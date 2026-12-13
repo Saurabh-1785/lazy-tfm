@@ -681,9 +681,9 @@ class TorchQuantiles(_OnGrid):
             locs.detach().numpy(),
             values[:, None],
         )
-        mass, gap = mass[:, 0], torch.as_tensor(gap[:, 0])
+        mass, left = mass[:, 0], torch.as_tensor(gap[:, 0])
         rows = torch.arange(len(values))
-        width = locs[rows, gap + 1] - locs[rows, gap]
+        width = locs[rows, left + 1] - locs[rows, left]
         valid = torch.as_tensor(mass > 0) & (width > 0)
         log_mass = torch.log(torch.as_tensor(mass))
         return torch.where(
