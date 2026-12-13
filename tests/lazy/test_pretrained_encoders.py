@@ -325,6 +325,41 @@ def test_images_stacked_together_embed_as_one_at_a_time(fakes, monkeypatch):
     np.testing.assert_allclose(together, alone, rtol=1e-6)
 
 
+def test_an_8_bit_stack_moves_as_bytes_and_embeds_as_in_float64(
+    fakes, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(3)
+    images = [rng.integers(0, 256, (9, 7, 3), dtype=np.uint8) for _ in range(3)]
+    images += [rng.integers(0, 256, (6, 8), dtype=np.uint8)]
+    images += [rng.gamma(2.0, size=(9, 7, 3))]
+    kinds = [
+        (images.dtype, deep) for _, images, deep in lazy.image._stacks(images)
+    ]
+    assert kinds == [
+        (torch.uint8, False),
+        (torch.uint8, False),
+        (torch.float64, True),
+    ]
+    encoder = lazy.image.Pretrained(device="cpu", cache=False)
+    as_bytes = encoder.fit_transform(images)
+    # The stacks as they were before: every image in float64 on the host.
+    native = lazy.image._native
+
+    def in_float64(item):
+        """The image as before: float64 whatever its kind."""
+        pixels, deep = native(item)
+        return pixels.astype(float), deep
+
+    monkeypatch.setattr(lazy.image, "_native", in_float64)
+    np.testing.assert_array_equal(as_bytes, encoder.fit_transform(images))
+
+
+def test_an_8_bit_image_without_pixels_is_refused():
+    with pytest.raises(ValueError, match="must have pixels"):
+        lazy.image._native(np.zeros((0, 4, 3), dtype=np.uint8))
+
+
 def test_an_augmentation_shows_the_network_another_view(fakes):
     rng = np.random.default_rng(2)
     images = [rng.integers(0, 256, (5, 4, 3), dtype=np.uint8) for _ in range(3)]
