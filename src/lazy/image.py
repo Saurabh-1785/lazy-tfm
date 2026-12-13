@@ -1116,7 +1116,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
             groups.setdefault(tuple(read.shape[1:]), []).append((rows, read))
         embeddings = np.empty((len(items), recipe.width), dtype=np.float32)
         for stacks in groups.values():
-            rows: list[int] = []
+            rows = []
             for part, _ in stacks:
                 rows.extend(part)
             group = torch.cat([read for _, read in stacks])
