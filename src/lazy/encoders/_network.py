@@ -153,7 +153,12 @@ class Network(_base.BaseEncoder):
         """An unfitted copy that shares the module, which ``fit`` copies."""
         params = self.get_params(deep=False)
         module = params.pop("module")
-        return type(self)(module, **copy.deepcopy(params))
+        clone = type(self)(module, **copy.deepcopy(params))
+        # As scikit-learn's clone: set_output's and routing's settings.
+        for name in ("_sklearn_output_config", "_metadata_request"):
+            if name in self.__dict__:
+                setattr(clone, name, copy.deepcopy(self.__dict__[name]))
+        return clone
 
     # -- scikit-learn's interface --------------------------------------------
 
@@ -326,8 +331,9 @@ class Network(_base.BaseEncoder):
 
         Raises:
             TypeError: If ``value`` is another object the base refuses, or
-                a function whose name may not identify it: a lambda, one
-                defined in a function, or one of a script (``__main__``).
+                a callable whose name may not identify it: a lambda, a
+                function defined in a function or in a script
+                (``__main__``), or an object, such as a tokenizer.
         """
         if value is self.module:
             if self.digest_ is None:
@@ -335,11 +341,16 @@ class Network(_base.BaseEncoder):
             return f"{_qualname(type(value))} {self.digest_}"
         if callable(value):
             name = _qualname(value)
-            if "<" in name or name.startswith("__main__."):
+            # An object, such as a tokenizer, is named by its class alone.
+            if (
+                "<" in name
+                or name.startswith("__main__.")
+                or not hasattr(value, "__qualname__")
+            ):
                 raise TypeError(
                     f"a Network with a cache keys preprocess and output by"
                     f" name, and {name} may not identify its function:"
-                    " define it in a module, or pass cache=False"
+                    " define a function in a module, or pass cache=False"
                 )
             return name
         return super()._unkeyed_parameter(value)

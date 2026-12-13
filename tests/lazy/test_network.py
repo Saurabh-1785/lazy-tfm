@@ -1,5 +1,7 @@
 """Tests of lazy.encoders.Network, an encoder from a user's torch module."""
 
+import functools
+
 import numpy as np
 import pytest
 from sklearn import base as sklearn_base
@@ -86,6 +88,31 @@ def test_a_cache_refuses_a_function_its_name_may_not_identify(tmp_path):
     )
     with pytest.raises(TypeError, match="pass cache=False"):
         encoder.fit(_cutouts()).transform(_cutouts())
+
+
+def test_a_cache_refuses_a_callable_object_named_by_its_class(tmp_path):
+    encoder = lazy.encoders.Network(
+        _cnn(),
+        output=functools.partial(torch.flatten, start_dim=1),
+        device="cpu",
+        cache=tmp_path,
+    )
+    with pytest.raises(TypeError, match="may not identify"):
+        encoder.fit(_cutouts()).transform(_cutouts())
+
+
+def test_a_clone_keeps_set_outputs_setting():
+    encoder = lazy.encoders.Network(_cnn(), device="cpu")
+    encoder.set_output(transform="pandas")
+    table = sklearn_base.clone(encoder).fit_transform(_cutouts())
+    assert list(table.columns)[:1] == ["image_network_0"]
+
+
+def test_a_networks_group_label_names_its_modules_class():
+    model = lazy.encoders.Network(_cnn(), output=_by_hand, device="cpu")
+    assert lazy.interp._label(model) == (
+        "image: Network(module=Sequential, output=_by_hand)"
+    )
 
 
 def test_networks_of_other_modules_are_other_encoders():

@@ -2753,7 +2753,7 @@ def _label(encoder: Any) -> str:
     leads = getattr(encoder, "_LABEL_LEAD", ())
     parts = [str(params[key]) for key in leads]
     parts += [
-        f"{key}={params[key]!r}"
+        f"{key}={_shown(params[key])}"
         for key in _granularity.structure(encoder)[1]
         if key not in leads
         and _granularity.structure(params[key])
@@ -2761,6 +2761,19 @@ def _label(encoder: Any) -> str:
     ]
     shown = f"({', '.join(parts)})" if parts else ""
     return f"{encoder.modality}: {type(encoder).__name__}{shown}"
+
+
+def _shown(value: Any) -> str:
+    """A parameter as a label shows it.
+
+    A function or a class by its name, a torch module by its class's name,
+    and anything else by its ``repr``.
+    """
+    if inspect.isroutine(value) or inspect.isclass(value):
+        return value.__qualname__
+    if hasattr(value, "state_dict") and hasattr(value, "forward"):
+        return type(value).__name__
+    return repr(value)
 
 
 def _grouped(  # noqa: GS030 - scikit-learn's X.
