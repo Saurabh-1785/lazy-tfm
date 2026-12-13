@@ -295,6 +295,36 @@ def test_an_image_file_pillow_image_and_array_give_the_same_row(
     np.testing.assert_allclose(rows, rows[:1].repeat(4, axis=0))
 
 
+def test_images_stacked_together_embed_as_one_at_a_time(fakes, monkeypatch):
+    rng = np.random.default_rng(3)
+    # Two flux images of one shape, an 8-bit one, a grey one, a flux one.
+    images = [
+        rng.gamma(2.0, size=(9, 7, 3)),
+        rng.gamma(2.0, size=(9, 7, 3)),
+        rng.integers(0, 256, (9, 7, 3), dtype=np.uint8),
+        rng.gamma(2.0, size=(6, 8)),
+        rng.gamma(2.0, size=(9, 7, 3)),
+    ]
+    stacks = []
+    stacked = lazy.image._stacks
+
+    def spy(items):
+        """The stacks, recording the rows of each."""
+        for rows, *rest in stacked(items):
+            stacks.append(rows)
+            yield rows, *rest
+
+    monkeypatch.setattr(lazy.image, "_stacks", spy)
+    encoder = lazy.image.Pretrained(device="cpu", cache=False)
+    together = encoder.fit_transform(images)
+    assert stacks == [[0, 1], [2], [3], [4]]
+    monkeypatch.setattr(lazy.image, "_STACK_BYTES", 1)
+    alone = encoder.fit_transform(images)
+    assert stacks[4:] == [[0], [1], [2], [3], [4]]
+    # The matrix products batch differently: float rounding at most.
+    np.testing.assert_allclose(together, alone, rtol=1e-6)
+
+
 def test_an_augmentation_shows_the_network_another_view(fakes):
     rng = np.random.default_rng(2)
     images = [rng.integers(0, 256, (5, 4, 3), dtype=np.uint8) for _ in range(3)]
