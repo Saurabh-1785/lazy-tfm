@@ -1215,6 +1215,45 @@ def catalog_file(tmp_path, monkeypatch):
     return path, digest
 
 
+def test_a_file_rewritten_just_after_its_check_is_hashed_again(
+    catalog_file, monkeypatch
+):
+    path, digest = catalog_file
+    monkeypatch.setitem(datasets._SHA256, "trainz_test.npz", digest)
+    with open(path, "rb") as stream:
+        datasets._check_checksum(stream, "trainz_test.npz")
+    damaged = bytearray(path.read_bytes())
+    damaged[-1] ^= 0xFF
+    path.write_bytes(bytes(damaged))
+    with open(path, "rb") as stream, pytest.raises(OSError, match="differs"):
+        datasets._check_checksum(stream, "trainz_test.npz")
+
+
+@pytest.mark.parametrize(
+    ("settled_ns", "n_hashes"),
+    [(0, 1), (10**18, 3)],
+    ids=["settled_file_hashed_once", "fresh_file_hashed_each_time"],
+)
+def test_a_file_is_remembered_only_once_it_has_settled(
+    catalog_file, monkeypatch, settled_ns, n_hashes
+):
+    path, digest = catalog_file
+    monkeypatch.setitem(datasets._SHA256, "trainz_test.npz", digest)
+    monkeypatch.setattr(datasets, "_SETTLED_NS", settled_ns)
+    hashed = []
+    real = hashlib.file_digest
+
+    def counted(stream, name):
+        hashed.append(stream.name)
+        return real(stream, name)
+
+    monkeypatch.setattr(hashlib, "file_digest", counted)
+    for _ in range(3):
+        with open(path, "rb") as stream:
+            datasets._check_checksum(stream, "trainz_test.npz")
+    assert hashed == [str(path)] * n_hashes
+
+
 def test_a_changed_catalogue_is_refused_before_it_is_unpickled(
     catalog_file, monkeypatch
 ):
