@@ -2047,7 +2047,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         queries = X
         if frozen:
             (context, queries), named = _through_steps(
-                model, [context, X], named
+                model, [context, X], named, _Labels(None, None)
             )
             model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
         values, full = _leave_one_out(
@@ -3233,7 +3233,7 @@ def _labelled(frame: pd.DataFrame, labels: pd.Index | None) -> pd.DataFrame:
 
 
 def _table(
-    frame: pd.DataFrame, named: bool, labels: pd.Index | None = None
+    frame: pd.DataFrame, named: bool, labels: pd.Index | None
 ) -> pd.DataFrame | _typing.FloatArray:
     """``frame`` as a model should get it.
 
@@ -3245,7 +3245,7 @@ def _table(
         frame: Features, shape (n, p), indexed by their positions.
         named: Whether the caller named the columns.
         labels: The caller's labels of the table's rows, as
-            :func:`_labelled` takes them.
+            :func:`_labelled` takes them; ``None`` keeps the positions.
 
     Returns:
         The frame, or its values when the names are placeholders.
@@ -3455,8 +3455,9 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
         params = (
             {} if is_categorical is None else {"categorical_features": marked}
         )
-        context = _labelled(context, labels.context)
-        queries = _labelled(queries, labels.rows)
+        if named:
+            context = _labelled(context, labels.context)
+            queries = _labelled(queries, labels.rows)
         if coalition.all() or not coalition.any():
             return _fit_predict(model, params, context, y_context, queries)
         try:
@@ -3789,7 +3790,7 @@ def _through_steps(
     model: pipeline.LazyPipeline,
     frames: Sequence[pd.DataFrame],
     named: bool,
-    labels: Sequence[pd.Index | None] = (None, None),
+    labels: _Labels,
 ) -> tuple[list[pd.DataFrame], bool]:
     """Tables after a fitted pipeline's steps, before its model.
 
@@ -3800,10 +3801,11 @@ def _through_steps(
 
     Args:
         model: The fitted pipeline.
-        frames: Tables of its input, each shape (n_i, n_columns).
+        frames: The context's and the rows' tables of its input, each
+            shape (n_i, n_columns).
         named: Whether the caller named the columns; see :func:`_table`.
-        labels: The caller's labels of each table's rows, which the steps
-            get; see :func:`_labelled`.
+        labels: The caller's labels of the context's and the rows' rows,
+            which the steps get; see :func:`_labelled`.
 
     Returns:
         A tuple (tables, named_out): each table after the steps, as a
@@ -3823,7 +3825,9 @@ def _through_steps(
         _inputs.to_frame(
             _stages._through(head, _table(frame, as_frame, rows))  # noqa: SLF001 - the steps as a stage runs them.
         )
-        for frame, rows in zip(frames, labels, strict=True)
+        for frame, rows in zip(
+            frames, (labels.context, labels.rows), strict=True
+        )
     ]
     return [
         table.set_axis(frame.index)
@@ -3869,7 +3873,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             predicts other means than ``model``: ``X_context`` is not its
             context.
     """
-    context, queries = _table(X_context, named), _table(X, named)
+    context, queries = _table(X_context, named, None), _table(X, named, None)
     # Behind fitted steps, every clone takes the fitted model's seed, so
     # that the whole context's predicts as it does and a row's difference
     # holds no other seed's noise.
@@ -3904,7 +3908,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             y_context,
             distribution.mean()[:_QUERY_BUDGET],
             model.predict_distribution(
-                _table(X.iloc[:_QUERY_BUDGET], named)
+                _table(X.iloc[:_QUERY_BUDGET], named, None)
             ).mean(),
             "; pass exact=True to refit the whole pipeline",
         )
@@ -4115,6 +4119,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
         baseline: The baseline ``b``, checked, or ``None`` for each leaf's
             own baselines or else the mean of its context (:func:`_origins`).
@@ -4139,9 +4144,10 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
             is not valid, or if torch's inference mode is on.
     """
     label = f"method={method!r}"
+    queries = _table(X, named, labels.rows)
     path = _paths.build(
         model,
-        _table(X, named, labels.rows),
+        queries,
         _table(X_context, named, labels.context),
         y_context,
         label=label,
@@ -4204,7 +4210,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     gap = np.zeros((n_metrics, len(y), len(keys)) if halved else 0)
     full = np.empty((n_metrics, len(y)))
     base = np.empty_like(full)
-    distribution = model.predict_distribution(_table(X, named, labels.rows))
+    distribution = model.predict_distribution(queries)
     predicted = distribution.mean()
     exact = None
     if ranked:
@@ -4685,8 +4691,8 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     label = "method='gradient'"
     path = _paths.build(
         model,
-        _table(X, named),
-        _table(X_context, named),
+        _table(X, named, None),
+        _table(X_context, named, None),
         y_context,
         label=label,
         at=at,
@@ -4721,7 +4727,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     n_context = len(y_context)
     values = np.zeros((len(attributed), len(y), n_context))
     full = np.empty((len(attributed), len(y)))
-    predicted = model.predict_distribution(_table(X, named)).mean()
+    predicted = model.predict_distribution(_table(X, named, None)).mean()
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
         for start in range(0, len(y), _QUERY_BUDGET):

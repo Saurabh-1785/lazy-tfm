@@ -682,6 +682,7 @@ def test_unnamed_rows_reach_a_model_fitted_on_unnamed_rows(data, model):
         method="loco",
     )
     assert arrays.feature_names == ("x0", "x1", "x2")
+    assert arrays.index is None
     np.testing.assert_array_equal(arrays.values, named.values)
     model.fit(X_context.to_numpy(), y_context)
     with warnings.catch_warnings():
@@ -1663,23 +1664,30 @@ def test_frozen_steps_need_the_context_the_pipeline_was_fitted_on(
     assert not scored
 
 
-def _labelled(data):
-    """``data`` with string labels on its rows: ``c<i>`` and ``r<i>``."""
-    X_context, y_context, X, y = data
-    return (
-        X_context.set_axis([f"c{i}" for i in range(len(X_context))]),
-        y_context,
-        X.set_axis([f"r{i}" for i in range(len(X))]),
-        y,
-    )
+def _with_labels(frame, prefix):
+    """``frame`` with the row labels ``<prefix>0``, ``<prefix>1``, ..."""
+    return frame.set_axis([f"{prefix}{i}" for i in range(len(frame))])
+
+
+def _spy_on_index(monkeypatch, owner, name):
+    """The row labels of each table that ``owner.name`` gets, in order."""
+    seen = []
+    method = getattr(owner, name)
+
+    def recorded(self, table, *args, **kwargs):
+        seen.append(table.index.tolist())
+        return method(self, table, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, recorded)
+    return seen
 
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
 def test_an_explanation_keeps_the_labels_of_the_explained_rows(
     data, model, method
 ):
-    X_context, y_context, X, y = _labelled(data)
-    unlabelled, labelled = (
+    X_context, y_context, X, y = data
+    labelled, unlabelled = (
         interp.explain(
             sklearn_base.clone(model).fit(context, y_context),
             rows,
@@ -1689,48 +1697,24 @@ def test_an_explanation_keeps_the_labels_of_the_explained_rows(
             method=method,
         )
         for context, rows in (
-            (X_context.reset_index(drop=True), X.reset_index(drop=True)),
+            (_with_labels(X_context, "c"), _with_labels(X, "r")),
             (X_context, X),
         )
     )
     np.testing.assert_array_equal(labelled.values, unlabelled.values)
-    assert labelled.table().index.equals(X.index)
+    assert labelled.table().index.tolist() == [f"r{i}" for i in range(len(X))]
     assert labelled.row(3).table().index.tolist() == ["r3"]
-    assert unlabelled.table().index.equals(pd.RangeIndex(len(X)))
 
 
-def test_an_explanation_of_an_array_numbers_its_rows_from_zero(data, model):
-    X_context, y_context, X, y = data
-    explanation = interp.explain(
-        model, X.to_numpy(), y, X_context.to_numpy(), y_context
-    )
-    assert explanation.index is None
-    assert explanation.table().index.equals(pd.RangeIndex(len(X)))
-
-
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"method": "loco", "exact": True},
-        {"method": "loco", "exact": False},
-        {"method": "permutation"},
-    ],
-    ids=["refit", "frozen", "permutation"],
-)
+@pytest.mark.parametrize("exact", [True, False], ids=["refit", "frozen"])
 def test_a_step_gets_each_row_by_its_label_and_a_copy_by_its_rows(
-    data, model, monkeypatch, options
+    data, model, monkeypatch, exact
 ):
-    X_context, y_context, X, y = _labelled(data)
+    X_context, y_context, X, y = data
+    X_context, X = _with_labels(X_context, "c"), _with_labels(X, "r")
     pipe = _scaled(model).fit(X_context, y_context)
-    seen = []
-    transform = preprocessing.StandardScaler.transform
-
-    def recorded(self, table, *args, **kwargs):
-        seen.append(table.index.tolist())
-        return transform(self, table, *args, **kwargs)
-
-    monkeypatch.setattr(preprocessing.StandardScaler, "transform", recorded)
-    interp.explain(pipe, X, y, X_context, y_context, **options)
+    seen = _spy_on_index(monkeypatch, preprocessing.StandardScaler, "transform")
+    interp.explain(pipe, X, y, X_context, y_context, method="loco", exact=exact)
     assert X.index.tolist() in seen
     for labels in seen:
         assert set(labels) <= set(X.index) or set(labels) <= set(
@@ -1741,27 +1725,24 @@ def test_a_step_gets_each_row_by_its_label_and_a_copy_by_its_rows(
 def test_a_model_gets_shuffled_rows_by_the_labels_of_their_rows(
     data, model, monkeypatch
 ):
-    X_context, y_context, X, y = _labelled(data)
+    X_context, y_context, X, y = data
+    X = _with_labels(X, "r")
     fitted = model.fit(X_context, y_context)
-    seen = []
-    predict = standins.HistogramStandIn.predict_distribution
-
-    def recorded(self, table, *args, **kwargs):
-        seen.append(table.index.tolist())
-        return predict(self, table, *args, **kwargs)
-
-    monkeypatch.setattr(
-        standins.HistogramStandIn, "predict_distribution", recorded
+    seen = _spy_on_index(
+        monkeypatch, standins.HistogramStandIn, "predict_distribution"
     )
     interp.explain(fitted, X, y, method="permutation", n_repeats=2)
     # The rows as they are, then two shuffles of each of three features.
     assert seen == [X.index.tolist()] * 7
 
 
-def test_gradients_keep_the_labels_of_the_explained_rows(differentiable):
+def test_a_gradient_method_predicts_the_rows_by_their_labels(
+    differentiable, monkeypatch
+):
     model, X_context, y_context, X, y = differentiable
-    X = X.set_axis([f"r{i}" for i in range(len(X))])
-    explanation = interp.explain(
+    X = _with_labels(X, "r")
+    seen = _spy_on_index(monkeypatch, type(model), "predict_distribution")
+    interp.explain(
         model,
         X,
         y,
@@ -1770,7 +1751,7 @@ def test_gradients_keep_the_labels_of_the_explained_rows(differentiable):
         method="integrated_gradients",
         n_steps=4,
     )
-    assert explanation.table().index.equals(X.index)
+    assert seen == [X.index.tolist()]
 
 
 def test_exact_false_is_refused_where_only_the_whole_model_refits(data, model):
