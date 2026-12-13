@@ -981,6 +981,37 @@ def test_tirex_scales_its_windows_as_its_tokenizer_does():
     )
 
 
+@pytest.mark.parametrize("stretch", ["item", "context"])
+def test_patches_of_8_bit_images_put_back_the_images_as_they_were(
+    monkeypatch, tmp_path, stretch
+):
+    pytest.importorskip("torch")
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2, device="cpu", progress=False
+    )
+    fake_encoders.install(monkeypatch, tmp_path)
+    generator = np.random.default_rng(5)
+    images = generator.integers(0, 256, size=(30, 8, 8, 3), dtype=np.uint8)
+    X = pd.DataFrame({"cutout": list(images)})
+    y = images.mean(axis=(1, 2, 3))
+    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    tab = lazy.Tabularizer({"cutout": encoder}, n_columns=4)
+    model = lazy.make_pipeline(tab, backend).fit(X[:24], y[:24])
+    whole, patches = (
+        lazy.interp.explain(
+            model,
+            X[24:],
+            y[24:],
+            method="permutation",
+            n_repeats=1,
+            **options,
+        )
+        for options in ({}, {"expand": {"cutout": ("elements", 4)}})
+    )
+    assert len(patches.feature_names) == 4
+    np.testing.assert_allclose(patches.full_values, whole.full_values)
+
+
 def test_a_gradient_reaches_each_value_of_a_series_through_its_network(
     monkeypatch, tmp_path
 ):

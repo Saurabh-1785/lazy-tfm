@@ -611,7 +611,8 @@ an embedding's stage.
 
 A removal method sets a left-out element to its mean over the context's
 items, or over the explained rows for `"permutation"`, and refits on the
-elements that are present. The number of features grows with the elements, and
+elements that are present. An item keeps its type: an 8-bit image stays
+8-bit, its mean rounded to the nearest integer. The number of features grows with the elements, and
 so does the cost of Shapley values and leave one out. `explain` warns when
 they would fit the model more than 2,048 times, the fits of exact values of 11
 features. A gradient method sums each element's attribution into its patch.
