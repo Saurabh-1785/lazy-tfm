@@ -3260,7 +3260,7 @@ def _metric_values(
     named: bool,
     grid: grid_lib.Grid,
     attributed: tuple[Metric, ...],
-    labels: pd.Index | None = None,
+    labels: pd.Index | None,
 ) -> _typing.FloatArray:
     """Every attributed metric of each row's predicted distribution.
 

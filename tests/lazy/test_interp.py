@@ -881,7 +881,7 @@ def test_the_smoothing_gap_is_how_far_the_smoothed_statistics_are_from_predicts(
             assert explanation.smoothing_gap is None
             continue
         predicted = interp._metric_values(
-            model, X, y, True, grid, explanation.metrics
+            model, X, y, True, grid, explanation.metrics, None
         )
         np.testing.assert_allclose(
             explanation.full_values - explanation.smoothing_gap,
@@ -955,7 +955,9 @@ def test_gradient_times_input_is_the_derivative_times_the_offset(
             X.assign(**{column: X[column] + sign * step}) for sign in (1, -1)
         ]
         up, down = (
-            interp._metric_values(model, m, y, True, grid, explanation.metrics)
+            interp._metric_values(
+                model, m, y, True, grid, explanation.metrics, None
+            )
             for m in moved
         )
         expected[..., j] = (
@@ -965,7 +967,9 @@ def test_gradient_times_input_is_the_derivative_times_the_offset(
     np.testing.assert_allclose(explanation.values, expected, atol=2e-3)
     np.testing.assert_allclose(
         explanation.full_values,
-        interp._metric_values(model, X, y, True, grid, explanation.metrics),
+        interp._metric_values(
+            model, X, y, True, grid, explanation.metrics, None
+        ),
         rtol=1e-5,
         atol=1e-6,
     )
@@ -1258,7 +1262,9 @@ def test_context_gradients_are_the_derivative_along_the_rows_offset(
     np.testing.assert_array_equal(explanation.context_rows, np.arange(40))
     np.testing.assert_allclose(
         explanation.full_values,
-        interp._metric_values(model, X, y, True, grid, explanation.metrics),
+        interp._metric_values(
+            model, X, y, True, grid, explanation.metrics, None
+        ),
         rtol=1e-5,
         atol=1e-6,
     )
@@ -1277,7 +1283,7 @@ def test_context_gradients_are_the_derivative_along_the_rows_offset(
             refit = sklearn_base.clone(model).fit(context, y_context)
             moved.append(
                 interp._metric_values(
-                    refit, X, y, True, grid, explanation.metrics
+                    refit, X, y, True, grid, explanation.metrics, None
                 )
             )
         expected = (moved[0] - moved[1]) / (2 * step)
@@ -2427,7 +2433,13 @@ def test_frozen_leave_one_out_refits_only_the_model_behind_the_steps(
             fitted.fit(context[keep], y_context[keep])
             scores.append(
                 interp._metric_values(
-                    fitted, pd.DataFrame(queries), y, True, grid, frozen.metrics
+                    fitted,
+                    pd.DataFrame(queries),
+                    y,
+                    True,
+                    grid,
+                    frozen.metrics,
+                    None,
                 )
             )
         return np.stack([scores[0] - one for one in scores[1:]], axis=-1)

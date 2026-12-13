@@ -26,9 +26,9 @@ change the API.
 
 - `Explanation.table()` is indexed by the index of the `X` that
   `lazy.interp.explain` got, which `Explanation.index` holds, in place of
-  positions from 0. The tables that `explain` passes to the model and to a
-  pipeline's steps carry the labels of their rows as well, so a step can
-  find a row by its label. A shuffled or masked copy of a row keeps that
+  positions from 0. When the columns have names, the tables that `explain`
+  passes to the model and to a pipeline's steps carry the labels of their
+  rows as well, so a step can find a row by its label. A shuffled or masked copy of a row keeps that
   row's label ([#580](https://github.com/biprateep/lazy-tfm/issues/580)).
 - The adaptive reducer trains episodically, as a network trains in
   mini-batches: each step draws its own training queries,
