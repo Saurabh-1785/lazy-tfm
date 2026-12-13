@@ -319,7 +319,12 @@ The budget is shared by the *sources*: each embedding, and *the table*, the
 other columns as `remainder` gives them. Let source $k$ have the columns
 $e_k \in \mathbb{R}^{w_k}$ of a row. Each column $j$ of each source is
 standardized with its mean $\mu_{kj}$ and standard deviation $\sigma_{kj}$
-over the context, $z_k = (e_k - \mu_k) / \sigma_k$. Each source then gets
+over the context, $z_k = (e_k - \mu_k) / \sigma_k$. Source $k$ is computed
+in a precision of machine epsilon $\epsilon_k$: float32's, $2^{-23}$, for the
+pretrained encoders, whose networks compute in float32, and float64's,
+$2^{-52}$, for the classical encoders and the table. A column with
+$\sigma_{kj} \le 10\,\epsilon_k |\mu_{kj}|$ is constant up to
+rounding, and gets $\sigma_{kj} = 1$. Each source then gets
 principal components of its own: component $i$ of source $k$ has the loadings
 $c_{ki}$ and explains the variance $\lambda_{ki}$ of $z_k$ in the context.
 
@@ -346,9 +351,25 @@ $v_k$:
 Each reduced column of an embedding belongs to one column of items, and is
 named after it, as `notes__pc0`. So a missing item is `NaN` in its own columns
 alone: the model reads those as missing, and the row keeps what its other
-items say. A missing item is left out of the fit of its embedding. An
-embedding with fewer rows that have an item than it would keep components
-keeps one fewer than it has such rows, with a warning.
+items say. A missing item is left out of the fit of its embedding.
+
+A source keeps only the components that its $n_k$ rows in the context span.
+These are at most $n_k - 1$, and only those whose singular value
+$\sqrt{(n_k - 1)\lambda_{ki}}$ exceeds
+
+$$
+\sqrt{(n_k - 1)\lambda_{k1}}\;w_k\;\epsilon_k,
+$$
+
+the threshold of {func}`numpy.linalg.matrix_rank` at that precision, with
+the width $w_k$ in place of $\max(n_k, w_k)$: with $n_k$, a large context
+would drop real directions, such as those of a float32 embedding below
+about $10^{-4}$ of the leading variance at 100,000 rows. A
+component below it holds only rounding, as would a column constant up to
+rounding if it were scaled to unit variance. A model that ranks its inputs,
+such as TabPFN v3.5, would read that rounding as signal. When the sources
+have fewer components in all than `n_columns`, they keep them all, and fewer
+columns, with a warning.
 
 The reduced columns of the table are named `table__pc0` onwards, so a column
 of items named `table` is refused at `fit` when the table is reduced. Each

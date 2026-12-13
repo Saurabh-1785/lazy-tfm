@@ -350,10 +350,11 @@ included. As $m$ grows, $h$ shrinks, and the smoothed model tends to the model
 itself.
 
 A column whose ranked values do not move smoothly does not converge. One case
-is a column of float rounding noise, as when a `Tabularizer` keeps more columns
-than its embeddings' rank: its values jump between neighbouring points of the
-path, and the network ranks that noise as any other column
-([#450](https://github.com/biprateep/lazy-tfm/issues/450)).
+is a column of float rounding noise, such as an embedding's column that is
+constant up to rounding and that a `Tabularizer` passes unchanged, since its
+sources fit within `n_columns`: its values jump between neighbouring points
+of the path, and the network ranks that noise as any other column. A
+`Tabularizer` that reduces its sources keeps no such column.
 
 The longer the path's steps, the wider $h$, so the smoothing gap grows with
 the baseline's distance from the context. A baseline far outside it, such as

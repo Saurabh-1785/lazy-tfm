@@ -81,17 +81,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     :mod:`lazy.augment` that transform the column's items first, then its
     encoder, as ``[augment.Dihedral(), "image"]``.
 
-    The output has ``n_columns`` columns, whatever the number of columns
-    of items. Its sources are each embedding and the table: the other
-    columns, as ``remainder`` gives them, which must be numeric. Each
-    column of each source is standardized, and each source gets principal
-    components of its own. All the components are then ranked together,
-    by the variance each explains times its source's weight
+    The output has at most ``n_columns`` columns, whatever the number of
+    columns of items. Its sources are each embedding and the table: the
+    other columns, as ``remainder`` gives them, which must be numeric.
+    Each column of each source is standardized, and each source gets
+    principal components of its own. All the components are then ranked
+    together, by the variance each explains times its source's weight
     (``weights``), and the best ``n_columns`` are kept; every source
-    keeps at least its first, if there is room. :doc:`/guide/encoders`
-    gives the equations. Sources that have no more than ``n_columns``
-    columns between them pass unchanged: the embeddings with their
-    encoders' names, and the table's columns as ``remainder`` gives them.
+    keeps at least its first, if there is room. A source has only the
+    components that its rows in the context span beyond the rounding of
+    its precision, so sources with fewer in all give fewer columns, with a
+    warning. :doc:`/guide/encoders` gives the equations. Sources that
+    have no more than ``n_columns`` columns between them pass unchanged:
+    the embeddings with their encoders' names, and the table's columns as
+    ``remainder`` gives them.
 
     Each reduced column of an embedding belongs to one column of items. A
     missing item is therefore ``NaN`` in its own columns alone, which the
@@ -638,13 +641,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     ) -> dict[str, Any]:
         """The fitted standardization, the components kept and the network.
 
-        The sources are each embedding and the table. Each is standardized
-        and gets principal components of its own, an embedding fitted on
-        its rows that have an item, the table on every row with a value
-        that is not finite at its column's mean. All the components are
-        then ranked together by the variance they explain, times their
-        source's weight, and the best ``n_columns`` are kept; a source
-        keeps at least its first, if there is room.
+        The sources are each embedding and the table, reduced as
+        :doc:`/guide/encoders` states. An embedding is fitted on its rows
+        that have an item, the table on every row, with a value that is
+        not finite at its column's mean.
 
         Args:
             blocks: Each column's embeddings of the context, shape
@@ -664,13 +664,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         present = [~np.isnan(block).any(axis=1) for block in blocks]
         widths = [block.shape[1] for block in blocks]
-        scalers = [
-            preprocessing.StandardScaler().fit(block[rows])
-            if rows.any()
-            else None
-            for block, rows in zip(blocks, present, strict=True)
+        # Each source rounds at its own precision: an embedding at its
+        # encoder's, the table at float64.
+        epsilons = [
+            *(
+                float(np.finfo(encoder.precision).eps)
+                for encoder in self.encoders_.values()
+            ),
+            float(np.finfo(np.float64).eps),
         ]
-        table_mean, table_scale, varies = _finite_moments(others)
+        moments = [
+            _finite_moments(block, eps)
+            for block, eps in zip(blocks, epsilons[:-1], strict=True)
+        ]
+        table_mean, table_scale, varies = _finite_moments(others, epsilons[-1])
         n_tabular = others.shape[1]
         table_scale = table_scale * self._spread(n_tabular)
         # An encoded category counts as one column, as its scale makes it.
@@ -681,32 +688,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             table_varying += int(varies[start : start + width].any())
             start += width
         # A column that is constant has no variance to share.
-        varying = [
-            0 if scaler is None else int((scaler.var_ > 0).sum())
-            for scaler in scalers
-        ]
+        varying = [int(column_varies.sum()) for _, _, column_varies in moments]
         if n_tabular:
             varying.append(table_varying)
         factors = _factors(weights, varying, len(blocks))
         fitted: dict[str, Any] = {
-            "mean_": np.concatenate(
-                [
-                    np.empty(0),
-                    *(
-                        np.zeros(width) if scaler is None else scaler.mean_
-                        for scaler, width in zip(scalers, widths, strict=True)
-                    ),
-                ]
-            ),
-            "scale_": np.concatenate(
-                [
-                    np.ones(0),
-                    *(
-                        np.ones(width) if scaler is None else scaler.scale_
-                        for scaler, width in zip(scalers, widths, strict=True)
-                    ),
-                ]
-            ),
+            "mean_": np.concatenate([np.empty(0), *(m for m, _, _ in moments)]),
+            "scale_": np.concatenate([np.ones(0), *(s for _, s, _ in moments)]),
             "remainder_mean_": table_mean,
             "remainder_scale_": table_scale,
             "weights_": factors,
@@ -741,13 +729,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         for index, (block, rows) in enumerate(
             zip(blocks, present, strict=True)
         ):
-            scaler = scalers[index]
-            if scaler is None or rows.sum() < 2:
+            if rows.sum() < 2:
                 raise ValueError(
                     f"an embedding to reduce has {rows.sum()} rows with an"
                     " item that is not missing; it needs at least 2"
                 )
-            sources.append(scaler.transform(block[rows]))
+            mean, scale, _ = moments[index]
+            sources.append((block[rows] - mean) / scale)
         if n_tabular:
             standardized = (others - table_mean) / table_scale
             sources.append(
@@ -758,12 +746,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         scores: list[float] = []
         owners: list[int] = []
         numbers: list[int] = []
-        for index, rows in enumerate(sources):
+        for index, source in enumerate(sources):
             mean, components, variances = _principal_components(
-                rows,
+                source,
                 # The centred rows span one direction fewer than they are.
                 # No source can keep more than all the columns asked.
-                min(rows.shape[1], len(rows) - 1, target),
+                min(source.shape[1], len(source) - 1, target),
+                epsilons[index],
             )
             # A copy, which frees the rest of the decomposition.
             fits.append((mean, components.copy()))
@@ -782,8 +771,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         kept = np.sort(np.argsort(-np.array(scores), kind="stable")[:target])
         if len(kept) < min(target, total):
             _warnings.warn(
-                f"the sources reduced to n_columns={target} have too few"
-                f" rows for that many components, so they keep"
+                f"the sources reduced to n_columns={target} span only"
+                f" {len(kept)} directions in the context, which has too few"
+                " rows or linearly dependent columns, so they keep"
                 f" {len(kept)} columns",
                 _warnings.LazyWarning,
             )
@@ -1478,25 +1468,32 @@ def _context_mean(
 
 
 def _principal_components(
-    standardized: _typing.FloatArray, n_components: int
+    standardized: _typing.FloatArray, n_components: int, eps: float
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
-    """The leading principal components of standardized embedding rows.
+    """The leading principal components of the rows of one source.
 
     This is scikit-learn's ``PCA(svd_solver="full")``: the same SVD, sign
     convention and variances. LAPACK's default driver, ``gesdd``, fails to
     converge on some matrices and platforms; then the SVD runs again with the
     ``gesvd`` driver.
 
+    Unlike scikit-learn's, it keeps only the components that the rows
+    span, as :func:`numpy.linalg.matrix_rank` counts them at ``eps`` but
+    with ``n_columns`` in place of ``max(n_rows, n_columns)``, so that more
+    rows never drop more components; and always the first.
+
     Args:
-        standardized: Standardized rows of one embedding, shape
+        standardized: Standardized rows of one source, shape
             ``(n_rows, n_columns)``.
-        n_components: Number of components to keep, at most
+        n_components: The most components to keep, at most
             ``min(n_rows - 1, n_columns)``.
+        eps: The machine epsilon of the precision the source was
+            computed in.
 
     Returns:
         The column means, shape ``(n_columns,)``; the components, shape
-        ``(n_components, n_columns)``; and the variance each explains, shape
-        ``(n_components,)``.
+        ``(n_kept, n_columns)``, ``n_kept <= n_components``; and the variance
+        each explains, shape ``(n_kept,)``.
 
     Raises:
         numpy.linalg.LinAlgError: If neither driver converges.
@@ -1511,7 +1508,11 @@ def _principal_components(
         )
     _, vt = extmath.svd_flip(u, vt, u_based_decision=False)
     variances = singular**2 / (len(standardized) - 1)
-    return mean, vt[:n_components], variances[:n_components]
+    tolerance = singular[0] * standardized.shape[1] * eps
+    # A constant source keeps its first component, so a Tabularizer always
+    # has a column.
+    n_kept = min(n_components, max(1, int((singular > tolerance).sum())))
+    return mean, vt[:n_kept], variances[:n_kept]
 
 
 def _factors(
@@ -1646,29 +1647,30 @@ def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
 
 
 def _finite_moments(
-    values: _typing.FloatArray,
+    values: _typing.FloatArray, eps: float
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, npt.NDArray[np.bool_]]:
     """The mean and standard deviation of each column's finite values.
 
     Args:
-        values: The columns of the table of the context, shape (n_rows,
-            n_tabular).
+        values: The columns of one source in the context, shape (n_rows,
+            n_columns).
+        eps: The machine epsilon of the precision the source was
+            computed in.
 
     Returns:
-        A tuple (mean, scale, varies), each of shape (n_tabular,): 0 and
+        A tuple (mean, scale, varies), each of shape (n_columns,): 0 and
         1 for a column with no finite value, and a scale of 1 for a
-        constant one, a scale within rounding of zero included, as
-        scikit-learn's ``StandardScaler`` does; and whether each column
-        varies.
+        constant one, a scale of at most ``10 * eps * |mean|`` included;
+        and whether each column varies.
     """
     finite = np.isfinite(values)
     count = np.maximum(finite.sum(axis=0), 1)
     mean = np.where(finite, values, 0.0).sum(axis=0) / count
     variance = np.where(finite, values - mean, 0.0) ** 2
     scale = np.sqrt(variance.sum(axis=0) / count)
-    # Rounding of the mean leaves a constant column a tiny scale, which
-    # StandardScaler also reads as zero.
-    tiny = 10 * np.finfo(np.float64).eps * np.maximum(np.abs(mean), 1.0)
+    # A column constant but for rounding has a scale of that rounding,
+    # relative to its value: a column in small units still varies.
+    tiny = 10 * eps * np.abs(mean)
     varying = scale > tiny
     return mean, np.where(varying, scale, 1.0), varying
 

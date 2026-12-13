@@ -69,6 +69,8 @@ class PretrainedEncoder(_base.BaseEncoder):
     recipes: ClassVar[Mapping[str, Any]]
     package: ClassVar[str]
     barrier_reason = "lazy runs its network without gradients"
+    # The networks run in float32, as PINNED loads them.
+    precision = np.float32
 
     _UNKEYED: ClassVar[tuple[str, ...]] = (*_base.BASE_PARAMS, "device")
     _LABEL_LEAD: ClassVar[tuple[str, ...]] = ("model",)
