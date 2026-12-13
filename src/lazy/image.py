@@ -1088,7 +1088,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
         Consecutive images of one shape and kind are stretched and
         resampled together, on the network's device (on the CPU for Apple's
         MPS, which has no float64), at most :data:`_STACK_BYTES` of them at
-        their full size in float64 (:func:`_stacks`); the stretch and the
+        their full size in float64 (:func:`_stacks`). An 8-bit stack moves
+        to the device as ``uint8``, an eighth of the bytes, and becomes
+        float64 there. The stretch and the
         resampling take a few times that while they run. The stacks that
         the network reads at one size, all of them but at the framing
         ``"native"``, pass it together; the base class gives this at most
@@ -1104,7 +1106,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
         columns = np.empty((len(items), 3 * len(appended)))
         groups: dict[tuple[int, ...], list[tuple[list[int], Any]]] = {}
         for rows, images, deep in _stacks(items):
-            on_device = images.to(device)
+            on_device = images.to(device).double()
             stretched, bounds = self._stretched(on_device, deep)
             if appended:
                 columns[rows] = (
@@ -1265,6 +1267,21 @@ def _raw(item: Any) -> tuple[_typing.FloatArray, bool]:
         ValueError: If an array has neither 1 nor 3 channels (nor 4, for
             8-bit RGBA), no pixel, or a value that is not finite.
     """
+    pixels, deep = _native(item)
+    return pixels.astype(float), deep
+
+
+def _native(item: Any) -> tuple[npt.NDArray[Any], bool]:
+    """One image as :func:`_raw` gives it, but an 8-bit one as ``uint8``.
+
+    Returns:
+        A tuple (pixels, deep): the image, shape (height, width) or
+        (height, width, 3), as ``uint8`` if it is 8-bit and as float64
+        otherwise; and whether it is not 8-bit.
+
+    Raises:
+        ValueError: As :func:`_raw`.
+    """
     array = np.asarray(_read(item, _rgb))
     if array.ndim == 3 and array.shape[2] == 1:
         array = array[:, :, 0]
@@ -1275,7 +1292,8 @@ def _raw(item: Any) -> tuple[_typing.FloatArray, bool]:
             "an image for a pretrained network has the shape (height,"
             f" width) or (height, width, 3); got {array.shape}"
         )
-    return _finite(array).astype(float), array.dtype != np.uint8
+    deep = array.dtype != np.uint8
+    return _finite(array).astype(float) if deep else array, deep
 
 
 def _context_bounds(
@@ -1389,7 +1407,8 @@ def _band_statistics(
 _STACK_BYTES = 2**28
 """The most bytes of full-size float64 images that ``Pretrained`` stretches
 and resamples together. The host holds about twice that while it stacks
-them: the images as read, and the stack."""
+deep images, the images as read and the stack, and an eighth of that for
+8-bit images, which it stacks as ``uint8``."""
 
 
 def _stacks(items: list[Any]) -> Iterator[tuple[list[int], Any, bool]]:
@@ -1400,19 +1419,21 @@ def _stacks(items: list[Any]) -> Iterator[tuple[list[int], Any, bool]]:
 
     Yields:
         Tuples (rows, images, deep): the positions of the images in
-        ``items``; the images as they are read (:func:`_raw`), a float64
-        torch tensor of shape (n, height, width) or (n, height, width, 3)
-        on the CPU, of at most :data:`_STACK_BYTES` but for one image; and
-        whether they are not 8-bit.
+        ``items``; the images as they are read (:func:`_native`), a torch
+        tensor of shape (n, height, width) or (n, height, width, 3) on the
+        CPU, ``uint8`` for 8-bit images and float64 otherwise, of at most
+        :data:`_STACK_BYTES` in float64 but for one image; and whether they
+        are not 8-bit.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
     rows: list[int] = []
-    images: list[_typing.FloatArray] = []
+    images: list[npt.NDArray[Any]] = []
     kind: tuple[tuple[int, ...], bool] = ((), False)
     for row, item in enumerate(items):
-        image, deep = _raw(item)
-        full = (len(images) + 1) * image.nbytes > _STACK_BYTES
+        image, deep = _native(item)
+        # In float64 bytes, which the stack takes on the device.
+        full = (len(images) + 1) * image.size * 8 > _STACK_BYTES
         if images and ((image.shape, deep) != kind or full):
             yield rows, torch.from_numpy(np.stack(images)), kind[1]
             rows, images = [], []
