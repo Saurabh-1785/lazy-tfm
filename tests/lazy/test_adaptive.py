@@ -258,12 +258,23 @@ def test_the_reducer_trains_and_reduces_outside_the_callers_autocast(
         return train(*args, **kwargs)
 
     monkeypatch.setattr(_adaptive, "train", spy)
-    plain = _pipeline(model, n_steps=2).fit(X, y)
+
+    def reduced():
+        """A float32 module's columns, which an autocast would round."""
+        torch.manual_seed(0)
+        tab = lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+            n_columns=None,
+            reducer=encoders.AdaptiveReducer(torch.nn.Linear(8, 3), n_steps=2),
+        )
+        pipe = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
+        return pipe[0].transform(X_test)
+
+    plain = reduced()
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        cast = _pipeline(model, n_steps=2).fit(X, y)
-        tables = [pipe[0].transform(X_test) for pipe in (plain, cast)]
+        cast = reduced()
     assert seen == [False, False]
-    pd.testing.assert_frame_equal(*tables)
+    pd.testing.assert_frame_equal(cast, plain)
 
 
 def test_a_bad_target_is_refused_before_any_training(model, data, monkeypatch):
