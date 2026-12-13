@@ -1526,7 +1526,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
 class _Labels(typing.NamedTuple):
     """The caller's row labels of the context and of the explained rows.
 
-    Inside :func:`explain`, a table's index holds its rows' positions
+    Inside :func:`explain` and :func:`explain_context`, a table's index
+    holds its rows' positions
     (:func:`_noise` reads them); a frame takes these labels in their place
     where it reaches the model (:func:`_table`).
 
@@ -2016,6 +2017,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     exact = _check_exact(exact, method, model, None)
     frozen = exact is False
     baseline = _check_baseline(baseline)
+    labels = _Labels(_index(X_context), _index(X))
     X, named = _frame(X)
     if X.empty:
         raise ValueError("X has no rows to explain")
@@ -2034,6 +2036,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             X,
             y,
             named,
+            labels,
             grid,
             attributed,
             baseline,
@@ -2047,7 +2050,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         queries = X
         if frozen:
             (context, queries), named = _through_steps(
-                model, [context, X], named, _Labels(None, None)
+                model, [context, X], named, labels
             )
             model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
         values, full = _leave_one_out(
@@ -2057,6 +2060,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             queries,
             y,
             named,
+            labels,
             grid,
             attributed,
             chosen,
@@ -3844,6 +3848,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     X: pd.DataFrame,
     y: _typing.FloatArray,
     named: bool,
+    labels: _Labels,
     grid: grid_lib.Grid,
     attributed: tuple[Metric, ...],
     chosen: _typing.IntArray,
@@ -3858,6 +3863,8 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows; a
+            clone's context keeps the labels of its rows.
         grid: The grid on which the scores are computed.
         attributed: The metrics.
         chosen: The positions of the context rows to leave out, shape (m,).
@@ -3875,7 +3882,8 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             predicts other means than ``model``: ``X_context`` is not its
             context.
     """
-    context, queries = _table(X_context, named, None), _table(X, named, None)
+    context = _table(X_context, named, labels.context)
+    queries = _table(X, named, labels.rows)
     # Behind fitted steps, every clone takes the fitted model's seed, so
     # that the whole context's predicts as it does and a row's difference
     # holds no other seed's noise.
@@ -3909,9 +3917,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             "method='loo'",
             y_context,
             distribution.mean()[:_QUERY_BUDGET],
-            model.predict_distribution(
-                _table(X.iloc[:_QUERY_BUDGET], named, None)
-            ).mean(),
+            model.predict_distribution(queries[:_QUERY_BUDGET]).mean(),
             "; pass exact=True to refit the whole pipeline",
         )
     values = np.empty((*full.shape, len(chosen)))
@@ -4649,6 +4655,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     X: pd.DataFrame,
     y: _typing.FloatArray,
     named: bool,
+    labels: _Labels,
     grid: grid_lib.Grid,
     attributed: tuple[Metric, ...],
     baseline: _typing.FloatArray | None,
@@ -4670,6 +4677,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
         attributed: The metrics.
         baseline: The baseline ``b``, checked, or ``None`` for each leaf's
@@ -4691,10 +4699,11 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             is not valid, or if torch's inference mode is on.
     """
     label = "method='gradient'"
+    queries = _table(X, named, labels.rows)
     path = _paths.build(
         model,
-        _table(X, named, None),
-        _table(X_context, named, None),
+        queries,
+        _table(X_context, named, labels.context),
         y_context,
         label=label,
         at=at,
@@ -4729,7 +4738,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     n_context = len(y_context)
     values = np.zeros((len(attributed), len(y), n_context))
     full = np.empty((len(attributed), len(y)))
-    predicted = model.predict_distribution(_table(X, named, None)).mean()
+    predicted = model.predict_distribution(queries).mean()
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
         for start in range(0, len(y), _QUERY_BUDGET):
