@@ -80,6 +80,23 @@ def test_other_weights_or_functions_change_the_cache_key():
     assert identity(module=_cnn(), output=torch.tanh) != base
 
 
+def test_a_cache_refuses_a_function_its_name_may_not_identify(tmp_path):
+    encoder = lazy.encoders.Network(
+        _cnn(), output=lambda out: out, device="cpu", cache=tmp_path
+    )
+    with pytest.raises(TypeError, match="pass cache=False"):
+        encoder.fit(_cutouts()).transform(_cutouts())
+
+
+def test_networks_of_other_modules_are_other_encoders():
+    one, other = _cnn(), _cnn(seed=1)
+    structure = lazy._granularity.structure
+    network = lazy.encoders.Network
+    assert structure(network(one)) == structure(network(one))
+    assert structure(network(one)) != structure(network(other))
+    assert structure(network(one)) != structure(network(one, output=abs))
+
+
 @pytest.mark.parametrize(
     ("shapes", "bands"), [([(6, 6), (6, 6), (5, 7)], 1), ([(6, 6, 3)], 3)]
 )
@@ -198,11 +215,12 @@ def test_what_a_network_cannot_read_is_refused(options, items, error, message):
         lazy.encoders.Network(**options).fit(items)
 
 
-def test_a_network_clones_as_scikit_learn_clones():
+def test_a_clone_shares_the_module_which_fit_copies():
     encoder = lazy.encoders.Network(_cnn(), device="cpu", batch_size=2)
-    clone = sklearn_base.clone(encoder)
+    clone = sklearn_base.clone(encoder.fit(_cutouts()))
     assert clone.get_params()["batch_size"] == 2
-    assert clone.module is not encoder.module
+    assert clone.module is encoder.module
+    assert not hasattr(clone, "module_")
     np.testing.assert_allclose(
         clone.fit_transform(_cutouts()), encoder.fit_transform(_cutouts())
     )

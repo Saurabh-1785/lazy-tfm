@@ -24,6 +24,7 @@ from lazy import _steps
 from lazy import _typing
 from lazy.encoders import _base
 from lazy.models import _device
+from lazy.models import _differentiable
 
 
 class Network(_base.BaseEncoder):
@@ -73,8 +74,10 @@ class Network(_base.BaseEncoder):
 
     The cache keys an embedding by the module's class, a digest of its
     weights and buffers, and the qualified names of ``preprocess`` and
-    ``output``. An edit of a function that keeps its name keeps the key,
-    so ``cache`` is off by default; clear the cache
+    ``output``. With a cache, these must be functions of a module, not
+    lambdas, local functions or functions of a script, whose names may
+    not tell them apart. An edit of a function that keeps its name keeps
+    the key, so ``cache`` is off by default; clear the cache
     (:func:`lazy.encoders.clear_embedding_cache`) after such an edit.
 
     Attributes:
@@ -94,15 +97,9 @@ class Network(_base.BaseEncoder):
     """
 
     pads_items: ClassVar[str] = ""
-    # The functions and the module are keyed by name and digest instead, in
-    # _identity_head; the device changes an embedding only by rounding.
-    _UNKEYED: ClassVar[tuple[str, ...]] = (
-        *_base.BASE_PARAMS,
-        "module",
-        "preprocess",
-        "output",
-        "device",
-    )
+    # The device changes an embedding only by rounding. The module and the
+    # functions are keyed by _unkeyed_parameter, by digest and by name.
+    _UNKEYED: ClassVar[tuple[str, ...]] = (*_base.BASE_PARAMS, "device")
 
     def __init__(
         self,
@@ -142,9 +139,21 @@ class Network(_base.BaseEncoder):
 
     @property
     def precision(self) -> type[np.floating[Any]]:  # type: ignore[override]  # By module.
-        """The float type of the module's weights, float64 before ``fit``."""
-        dtype = getattr(self, "dtype_", None)
-        return np.float32 if str(dtype) == "torch.float32" else np.float64
+        """The float type of the module's weights, float64 before ``fit``.
+
+        bfloat16, which numpy lacks, reads as float16, whose rounding is
+        finer.
+        """
+        dtype = str(getattr(self, "dtype_", "torch.float64"))
+        if dtype in ("torch.float16", "torch.bfloat16"):
+            return np.float16
+        return np.float32 if dtype == "torch.float32" else np.float64
+
+    def __sklearn_clone__(self) -> Network:
+        """An unfitted copy that shares the module, which ``fit`` copies."""
+        params = self.get_params(deep=False)
+        module = params.pop("module")
+        return type(self)(module, **copy.deepcopy(params))
 
     # -- scikit-learn's interface --------------------------------------------
 
@@ -190,10 +199,11 @@ class Network(_base.BaseEncoder):
                 "a Network of texts needs preprocess, which maps a list of"
                 " strings to the module's input, such as a tokenizer's"
             )
-        for name in ("preprocess", "output"):
-            if getattr(self, name) is not None and not callable(
-                getattr(self, name)
-            ):
+        for name, value in (
+            ("preprocess", self.preprocess),
+            ("output", self.output),
+        ):
+            if value is not None and not callable(value):
                 raise TypeError(f"{name} must be callable or None")
         device = _device.resolve_device(self.device)
         first = next(
@@ -210,15 +220,17 @@ class Network(_base.BaseEncoder):
                 " missing, and every item that fit got is missing"
             )
         module = copy.deepcopy(self.module).to(device).eval()
-        module.requires_grad_(False)
-        floating = [
-            value.dtype
-            for value in (*module.parameters(), *module.buffers())
-            if value.is_floating_point()
-        ]
-        self.module_ = module
-        self.dtype_ = floating[0] if floating else torch.float32
-        self.digest_ = _digest(module)
+        _differentiable.frozen(module)
+        self.module_, self.device_ = module, torch.device(device)
+        self.dtype_ = next(
+            (
+                value.dtype
+                for value in (*module.parameters(), *module.buffers())
+                if value.is_floating_point()
+            ),
+            torch.float32,
+        )
+        self.digest_: str | None = None  # Taken when the cache needs it.
         with torch.enable_grad():
             if self.modality == "text":
                 probe = self._embedded([self._text(first)])
@@ -250,17 +262,9 @@ class Network(_base.BaseEncoder):
         Raises:
             lazy._steps.BarrierError: If no gradient reaches the items.
         """
-        import torch  # noqa: PLC0415 - an optional, heavy extra.
-
         if self.gradient_kind == "barrier":
             raise _steps.BarrierError(self.barrier_reason)
-        size = _base.positive_integer("batch_size", self.batch_size)
-        return torch.cat(
-            [
-                self._embedded(items[start : start + size])
-                for start in range(0, len(items), size)
-            ]
-        ).to(items)
+        return self._in_passes(items, self._embedded).to(items)
 
     # -- the per-encoder interface -------------------------------------------
 
@@ -272,12 +276,11 @@ class Network(_base.BaseEncoder):
         """The embeddings of a batch, items of one shape passing together."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        embeddings = np.empty((len(items), self.width_))
         with torch.inference_mode():
             if self.modality == "text":
                 texts = [self._text(item) for item in items]
-                embedded = self._embedded(texts)
-                return embedded.double().cpu().numpy()
+                return self._embedded(texts).double().cpu().numpy()
+            embeddings = np.empty((len(items), self.width_))
             arrays = [self._read(item) for item in items]
             groups: dict[tuple[int, ...], list[int]] = {}
             for row, array in enumerate(arrays):
@@ -310,19 +313,36 @@ class Network(_base.BaseEncoder):
         if self.modality == "image":
             from lazy import image  # noqa: PLC0415 - lazy.image imports this.
 
+            # As read: a Pillow image's own bytes may leave out its palette.
+            if isinstance(item, image.Image.Image):
+                item = image._rgb(item)  # noqa: SLF001 - as above.
             content = image._image_bytes(item)  # noqa: SLF001 - as above.
             if content is not None:
                 return content
         return super()._item_bytes(item)
 
-    def _identity_head(self) -> list[str]:
-        """The base's, the module's class and digest, the functions' names."""
-        return [
-            *super()._identity_head(),
-            f"module {_qualname(type(self.module))} {self.digest_}",
-            f"preprocess {_qualname(self.preprocess)}",
-            f"output {_qualname(self.output)}",
-        ]
+    def _unkeyed_parameter(self, value: object) -> Any:
+        """The module by its class and digest, a function by its name.
+
+        Raises:
+            TypeError: If ``value`` is another object the base refuses, or
+                a function whose name may not identify it: a lambda, one
+                defined in a function, or one of a script (``__main__``).
+        """
+        if value is self.module:
+            if self.digest_ is None:
+                self.digest_ = _digest(self.module_)
+            return f"{_qualname(type(value))} {self.digest_}"
+        if callable(value):
+            name = _qualname(value)
+            if "<" in name or name.startswith("__main__."):
+                raise TypeError(
+                    f"a Network with a cache keys preprocess and output by"
+                    f" name, and {name} may not identify its function:"
+                    " define it in a module, or pass cache=False"
+                )
+            return name
+        return super()._unkeyed_parameter(value)
 
     # -- the module's pass ---------------------------------------------------
 
@@ -373,15 +393,11 @@ class Network(_base.BaseEncoder):
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        device = next(
-            (value.device for value in self.module_.parameters()),
-            torch.device(_device.resolve_device(self.device)),
-        )
         if self.modality == "text":
             assert self.preprocess is not None  # Checked by fit.
-            inputs = _to_device(self.preprocess(items), device)
+            inputs = _to_device(self.preprocess(items), self.device_)
         else:
-            batch = items.to(device, self.dtype_)
+            batch = items.to(self.device_, self.dtype_)
             preprocess = self.preprocess or _DEFAULTS[self.modality]
             inputs = preprocess(batch)
         if isinstance(inputs, dict):
@@ -450,14 +466,12 @@ def _digest(module: Any) -> str:
         tensor = value.detach().cpu().contiguous()
         digest.update(f"{name}:{tensor.dtype}:{tuple(tensor.shape)}:".encode())
         # Its bytes, whatever its type, as numpy has no bfloat16.
-        digest.update(tensor.view(-1).view(torch.uint8).numpy().tobytes())
+        digest.update(memoryview(tensor.view(-1).view(torch.uint8).numpy()))
     return digest.hexdigest()
 
 
 def _qualname(function: Any) -> str:
-    """The module and qualified name of a function or a class; ``None``."""
-    if function is None:
-        return "None"
+    """The module and qualified name of a function or a class."""
     module = getattr(function, "__module__", "")
     name = getattr(function, "__qualname__", type(function).__qualname__)
     return f"{module}.{name}"
