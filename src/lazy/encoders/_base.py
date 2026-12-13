@@ -483,12 +483,16 @@ class BaseEncoder(
         self._n_features_out = int(self._width())
         return self
 
+    @_ensemble.own_precision()
     def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X, y.
         """The embedding of each item.
 
         Items are encoded ``batch_size`` at a time, in order of
         :meth:`_length`. With ``cache`` set, each embedding is read from, or
-        written to, its own file.
+        written to, its own file. The encoder runs outside any autocast
+        that the caller opened (:func:`lazy.models._ensemble.own_precision`),
+        so an embedding, and the cache, are the same inside one and
+        outside it.
 
         Args:
             X: One column of items, n of them; see the class docstring.
