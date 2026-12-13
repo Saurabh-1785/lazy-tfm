@@ -24,6 +24,11 @@ change the API.
 
 ### Changed
 
+- `image.Pretrained` stretches and resamples images on its network's
+  device, consecutive images of one shape at a time. On an NVIDIA RTX 5080,
+  DINOv2-small embeds 64 by 64 flux cutouts 2.4 to 2.7 times as fast, and
+  Zoobot 2.7 to 3.7 times. The embeddings are the same to the bit
+  ([#571](https://github.com/biprateep/lazy-tfm/issues/571)).
 - `Explanation.table()` is indexed by the index of the `X` that
   `lazy.interp.explain` got, which `Explanation.index` holds, in place of
   positions from 0. When the columns have names, the tables that `explain`
