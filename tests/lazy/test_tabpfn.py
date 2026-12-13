@@ -322,6 +322,26 @@ def test_no_regressor_argument_is_left_to_upstream(monkeypatch, kv_cache):
     assert set(est.regressor_.kwargs) == set(accepted)
 
 
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_a_bfloat16_autocast_leaves_fit_and_prediction_as_they_are(
+    small, device
+):
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    X, y, X_test = small
+    params = {"n_estimators": 2, "random_state": 0, "device": device}
+    plain = lazy.LazyModel("tabpfn", **params).fit(X, y)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        cast = lazy.LazyModel("tabpfn", **params).fit(X, y)
+        densities = [m.predict_proba(X_test).mean() for m in (plain, cast)]
+    expected = plain.predict_proba(X_test).mean()
+    for mean in densities:
+        assert mean.dtype == np.float64
+        np.testing.assert_array_equal(mean, expected)
+
+
 def test_an_unpickled_models_regressors_run_on_its_device(monkeypatch):
     torch = pytest.importorskip("torch")
     monkeypatch.setattr(_device, "resolve_device", lambda device: "cpu")

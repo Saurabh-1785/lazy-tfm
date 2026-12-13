@@ -428,11 +428,15 @@ def _inference(device: Any, *, mixed_precision: bool) -> Any:
 
 
 def _autocast(device: Any, *, mixed_precision: bool) -> Any:
-    """Upstream's autocast: on CUDA only, when mixed precision is asked."""
+    """Upstream's autocast: on CUDA only, when mixed precision is asked.
+
+    It is float16, whatever the type of an autocast around it.
+    """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
     return torch.autocast(
         device_type=device.type,
+        dtype=torch.float16,
         enabled=mixed_precision and device.type == "cuda",
     )
 

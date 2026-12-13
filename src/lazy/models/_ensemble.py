@@ -164,6 +164,43 @@ _NETWORK_HOOKS = (
 """The error of a backend that calls ``_network`` without its hooks."""
 
 
+@contextlib.contextmanager
+def own_precision() -> Iterator[None]:
+    """Turns off any autocast that the caller opened, on every device.
+
+    A backend runs at the precision that it sets itself, through
+    ``mixed_precision``. A caller's autocast would change it, and an
+    upstream model may then return a type that NumPy cannot read, such as
+    bfloat16. An autocast that upstream opens without a type takes the
+    type of the autocast around it, so here each device has torch's
+    default type, as outside any autocast. torch is not imported here: if
+    no module imported it, no autocast is open.
+
+    Yields:
+        Nothing; the caller's autocast and its type are back at the exit.
+    """
+    torch = sys.modules.get("torch")
+    with contextlib.ExitStack() as stack:
+        for device, dtype in _TORCH_AUTOCAST_TYPES.items():
+            if torch is not None and torch.amp.is_autocast_available(device):
+                stack.enter_context(
+                    torch.autocast(
+                        device, dtype=getattr(torch, dtype), enabled=False
+                    )
+                )
+        yield
+
+
+# torch's default type of an autocast on each device type;
+# test_own_precision_gives_each_device_torchs_default_type checks it.
+_TORCH_AUTOCAST_TYPES = {
+    "cuda": "float16",
+    "cpu": "bfloat16",
+    "mps": "float16",
+    "xpu": "float16",
+}
+
+
 class ContextSizeWarning(_warnings.LazyWarning):
     """The context is larger than the model was pretrained for."""
 
@@ -963,6 +1000,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         ).startswith("cuda")
         return problem is not None
 
+    @own_precision()
     def _fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         # A missing backend package is the likeliest reason a first fit
         # fails, so it is reported before any parameter complaint, except
@@ -1367,6 +1405,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         mask = self._transformed_categorical(group)
         return mask[self._view_columns(group, mask.size)]
 
+    @own_precision()
     def _predict_chunk(
         self, features: _typing.FloatArray
     ) -> distributions.Distribution:

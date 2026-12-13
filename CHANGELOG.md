@@ -80,6 +80,12 @@ change the API.
   `stretch="context"` refused it. A left-out element of an 8-bit image now
   takes its mean rounded to an integer. The attributions of the elements of
   8-bit images change ([#565](https://github.com/biprateep/lazy-tfm/issues/565)).
+- A foundation model fits and predicts outside any `torch.autocast` that the
+  caller opened, at the precision `mixed_precision` sets. Under a bfloat16
+  autocast, TabPFN's `predict_proba` failed with
+  `TypeError: Got unsupported ScalarType BFloat16`, and a fit on CUDA ran its
+  float16 autocast in bfloat16
+  ([#572](https://github.com/biprateep/lazy-tfm/issues/572)).
 
 ## [0.7.0] - 2026-12-09
 
