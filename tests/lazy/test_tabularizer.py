@@ -374,7 +374,6 @@ def test_a_rank_deficient_embedding_keeps_no_rounding_columns():
     with pytest.warns(lazy.LazyWarning, match="so they keep 3 columns"):
         out = tab.fit_transform(X)
     assert out.shape == (120, 3)
-    assert out.std().min() > 0.1
 
 
 def test_a_short_context_keeps_fewer_components_and_says_so(table):

@@ -337,7 +337,9 @@ every source, which is always kept if there is room. A source offers no
 component past its numerical rank in the context: such a component's variance
 is float rounding (the rank uses float32's epsilon, as `numpy.linalg.matrix_rank`
 does with its own), and a model that ranks values, such as TabPFN v3.5, would
-read the rounding as signal. With fewer components than `n_columns`, the
+read the rounding as signal. The table's standardized columns are a source
+too, where the rank drops only directions in which columns are collinear to
+float32 rounding. With fewer components than `n_columns`, the
 `Tabularizer` keeps fewer columns and warns. The output column of a
 kept component is its score, $h_{ki} = c_{ki}^\top z_k$. `weights` sets
 $v_k$:
