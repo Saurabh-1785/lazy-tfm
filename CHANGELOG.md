@@ -86,6 +86,11 @@ change the API.
   `TypeError: Got unsupported ScalarType BFloat16`, and a fit on CUDA ran its
   float16 autocast in bfloat16
   ([#572](https://github.com/biprateep/lazy-tfm/issues/572)).
+- The encoders and the `Tabularizer` run outside any `torch.autocast` that
+  the caller opened, the adaptive reducer's training included. Under a
+  bfloat16 autocast on a GPU, `image.Pretrained`'s embeddings moved by up to
+  0.8 and `text.Pretrained`'s by about 2e-3, and the embedding cache kept
+  them ([#594](https://github.com/biprateep/lazy-tfm/issues/594)).
 
 ## [0.7.0] - 2026-12-09
 

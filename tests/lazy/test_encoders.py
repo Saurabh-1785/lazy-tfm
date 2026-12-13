@@ -50,6 +50,22 @@ class _Series(_Counts):
         return np.array([[np.mean(item), np.std(item)] for item in items])
 
 
+def test_an_encoder_encodes_outside_the_callers_autocast():
+    torch = pytest.importorskip("torch")
+    seen = []
+
+    class _Recording(_Counts):
+        """Records whether an autocast is on as it encodes."""
+
+        def _encode(self, items):
+            seen.append(torch.is_autocast_enabled("cpu"))
+            return super()._encode(items)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        _Recording().fit_transform(TEXTS)
+    assert seen == [False]
+
+
 @pytest.fixture(name="cache")
 def _cache_directory(tmp_path):
     """A cache directory of this test's own."""

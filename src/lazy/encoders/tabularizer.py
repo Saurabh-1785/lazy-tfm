@@ -41,6 +41,7 @@ from lazy.encoders import _adaptive
 from lazy.encoders import _base
 from lazy.encoders import registry
 from lazy.models import _differentiable as differentiable
+from lazy.models import _ensemble
 from lazy.models import _members
 
 __all__ = ["Tabularizer"]
@@ -934,6 +935,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             self.remainder_scale_,
         )
 
+    @_ensemble.own_precision()
     def _fit_through(  # noqa: GS030 - scikit-learn's X, y.
         self, X: Any, y: Any, later: Sequence[Any], model: Any
     ) -> pd.DataFrame:
@@ -1837,7 +1839,8 @@ def _through_module(module: Any, standardized: Any) -> Any:
     dtype = standardized.dtype if weight is None else weight.dtype
     if array_api_compat.is_torch_array(standardized):
         return module(standardized.to(dtype)).to(standardized.dtype)
-    with torch.no_grad():
+    # Numbers, not a differentiable pass: at the module's own precision.
+    with torch.no_grad(), _ensemble.own_precision():
         out = module(torch.as_tensor(standardized, dtype=dtype))
     return out.double().numpy()
 
