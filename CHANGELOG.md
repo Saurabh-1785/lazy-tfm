@@ -33,6 +33,15 @@ change the API.
 
 ### Changed
 
+- `lazy.interp.explain(method="integrated_gradients")` takes 128 steps by
+  default, where it took 32. On TabICL, on two datasets, the median error of
+  the sum of the mean's attributions fell from 6% to 19% of the gain to under
+  2%. The smoothing of a ranking model, such as TabPFN v3.5, narrows with
+  `n_steps`, so its attributions change too. Each row takes four times the
+  backward passes it took. A context that the gradient
+  methods refuse for a model that predicts in mixed precision now says to
+  fit it with `mixed_precision=False`
+  ([#414](https://github.com/biprateep/lazy-tfm/issues/414)).
 - `image.Pretrained` stretches and resamples images on its network's
   device, consecutive images of one shape at a time. On an NVIDIA RTX 5080,
   DINOv2-small embeds 64 by 64 flux cutouts 2.4 to 2.7 times as fast, and

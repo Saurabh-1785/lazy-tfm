@@ -984,6 +984,20 @@ def test_a_context_other_than_the_fits_is_refused(differentiable):
         )
 
 
+@pytest.mark.parametrize(
+    "options",
+    [{"method": "gradient"}, {"method": "integrated_gradients", "n_steps": 2}],
+)
+def test_a_refused_context_suggests_float32_for_a_mixed_precision_model(
+    differentiable, options
+):
+    model, X_context, y_context, X, y = differentiable
+    # As if fitted on a GPU, where predict rounds in float16.
+    model.mixed_precision_ = True
+    with pytest.raises(ValueError, match="fit it with mixed_precision=False"):
+        interp.explain(model, X, y, X_context, y_context + 1.0, **options)
+
+
 def test_gradients_are_taken_inside_no_grad(differentiable):
     torch = pytest.importorskip("torch")
     model, X_context, y_context, X, y = differentiable
