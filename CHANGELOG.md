@@ -9,6 +9,14 @@ change the API.
 
 ### Added
 
+- `lazy.image.Pretrained` takes `append`, the statistics of each band
+  appended to the embedding (`"low"`, `"high"`, `"mean"`, `"std"` and
+  `"clipped"`), and `stretch_percentiles` and `stretch_softening`, which set
+  the stretch of an image that is not 8-bit. After `fit` at
+  `stretch="context"`, `clipped_` gives the fraction of each band's flux that
+  the stretch saturates
+  ([#575](https://github.com/biprateep/lazy-tfm/issues/575),
+  [#577](https://github.com/biprateep/lazy-tfm/issues/577)).
 - `lazy.encoders.Network` makes an encoder of any torch module, without a
   subclass. It reads images with any number of bands, series or texts, runs
   the module frozen at its own precision, sets its width in `fit`, keys the
@@ -33,6 +41,13 @@ change the API.
 
 ### Changed
 
+- `lazy.image.Pretrained(stretch="context")` appends each band's mean,
+  standard deviation and fraction of its flux clipped by the stretch
+  (`mean0` to `clipped2`), computed on the image before the stretch. Before,
+  it appended nothing, so the brightness of the cores that the clip
+  saturates reached the model nowhere. `stretch="item"` is unchanged
+  ([#575](https://github.com/biprateep/lazy-tfm/issues/575),
+  [#577](https://github.com/biprateep/lazy-tfm/issues/577)).
 - `lazy.interp.explain(method="integrated_gradients")` takes 128 steps by
   default, where it took 32. On TabICL, on two datasets, the median error of
   the sum of the mean's attributions fell from 6% to 19% of the gain to under

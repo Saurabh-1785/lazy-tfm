@@ -458,9 +458,22 @@ def test_brightness_and_colour_reach_the_embedding_under_each_stretch(
     plain, redder, brighter = encoder.fit(items).transform(items)
     width = encoder._recipe().width
     if stretch == "context":
-        assert len(plain) == width
-        assert not np.allclose(redder, plain)
-        assert not np.allclose(brighter, plain)
+        assert not np.allclose(redder[:width], plain[:width])
+        assert not np.allclose(brighter[:width], plain[:width])
+        # Each band's mean and std scale with it; the fraction clipped grows.
+        np.testing.assert_allclose(
+            redder[width : width + 6],
+            plain[width : width + 6] * np.tile([2, 1, 1], 2),
+        )
+        np.testing.assert_allclose(
+            brighter[width : width + 6], 3 * plain[width : width + 6]
+        )
+        assert np.all(brighter[width + 6 :] > plain[width + 6 :])
+        statistics = ("mean", "std", "clipped")
+        names = []
+        for name in statistics:
+            names.extend(f"image_pretrained_{name}{band}" for band in range(3))
+        assert list(encoder.get_feature_names_out()[width:]) == names
         return
     # The network reads one stretched image; the bounds tell them apart.
     np.testing.assert_allclose(redder[:width], plain[:width], atol=1e-6)
@@ -495,15 +508,145 @@ def test_the_context_stretch_takes_the_percentiles_of_the_contexts_pixels(
 
 
 @pytest.mark.parametrize(
-    ("stretch", "cropped"), [("item", False), ("context", True)]
+    ("options", "cropped"),
+    [
+        ({"stretch": "item", "append": ()}, False),
+        ({"stretch": "context"}, False),
+        ({"stretch": "context", "append": ("low", "high")}, True),
+        ({"stretch": "context", "append": ("mean",)}, False),
+    ],
 )
 def test_a_crop_records_no_window_when_every_pixel_sets_the_stretch(
-    fakes, stretch, cropped
+    fakes, options, cropped
 ):
-    """At "item", a stretched image's bounds come from every pixel."""
+    """Which statistics come from every pixel.
+
+    At "item", a stretched image's bounds do; the mean, the std and the
+    fraction clipped always do.
+    """
     flux = np.random.default_rng(2).lognormal(size=(24, 16, 3))
-    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    encoder = _encoder("image:dinov2-with-registers-small", **options)
     assert (encoder.fit([flux])._crop(flux.shape) is not None) == cropped
+
+
+def _clipped(pixels, low, high):
+    """The fraction of the flux above low that lies above high, by numpy."""
+    return np.maximum(pixels - high, 0).sum(0) / np.maximum(
+        pixels - low, 0
+    ).sum(0)
+
+
+@pytest.mark.parametrize("shape", [(12, 9, 3), (12, 9)])
+def test_the_appended_statistics_are_numpys_on_the_raw_image(fakes, shape):
+    generator = np.random.default_rng(11)
+    images = [generator.lognormal(size=shape) for _ in range(3)]
+    statistics = ("low", "high", "mean", "std", "clipped")
+    encoder = _encoder(
+        "image:dinov2-with-registers-small",
+        stretch="context",
+        append=statistics,
+        stretch_percentiles=(5, 90),
+    )
+    columns = encoder.fit(images).transform(images)[:, -15:]
+    pooled = np.concatenate([image.reshape(-1, *shape[2:]) for image in images])
+    low, high = np.percentile(pooled, [5, 90], axis=0)
+    np.testing.assert_allclose(
+        encoder.bounds_, np.reshape([low, high], (2, -1)), rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        encoder.clipped_, np.atleast_1d(_clipped(pooled, low, high)), rtol=1e-12
+    )
+    for image, row in zip(images, columns, strict=True):
+        pixels = image.reshape(-1, *shape[2:])
+        expected = [
+            low,
+            high,
+            pixels.mean(0),
+            pixels.std(0),
+            _clipped(pixels, low, high),
+        ]
+        # A grey image's band is repeated across RGB.
+        np.testing.assert_allclose(
+            row,
+            np.concatenate([np.broadcast_to(one, 3) for one in expected]),
+            rtol=1e-12,
+        )
+
+
+def test_an_8_bit_image_appends_its_statistics_and_nothing_clipped(fakes):
+    image = np.random.default_rng(12).integers(0, 256, (10, 10, 3), np.uint8)
+    encoder = _encoder(
+        "image:dinov2-with-registers-small",
+        append=("low", "high", "mean", "std", "clipped"),
+    )
+    row = encoder.fit([image]).transform([image])[0, -15:]
+    pixels = image.reshape(-1, 3).astype(float)
+    np.testing.assert_allclose(
+        row,
+        [*[0] * 3, *[255] * 3, *pixels.mean(0), *pixels.std(0), *[0] * 3],
+        rtol=1e-12,
+    )
+
+
+def test_a_band_of_one_value_gets_a_finite_gradient_through_its_std():
+    torch = pytest.importorskip("torch")
+    images = torch.ones((2, 6, 5, 3), dtype=torch.float64, requires_grad=True)
+    bounds = torch.zeros((2, 2, 3), dtype=torch.float64)
+    columns = lazy.image._band_statistics(images, bounds, ("std", "clipped"))
+    columns.sum().backward()
+    np.testing.assert_array_equal(columns[:, :3].detach(), 0)
+    assert torch.isfinite(images.grad).all()
+
+
+def test_the_percentiles_and_the_softening_set_the_stretch():
+    torch = pytest.importorskip("torch")
+    ramp = np.linspace(-1.0, 3.0, 101)
+    encoder = lazy.image.Pretrained(
+        stretch_percentiles=(10, 80), stretch_softening=3.0
+    )
+    stretched, bounds = encoder._stretched(
+        torch.from_numpy(ramp)[None, None], True
+    )
+    low, high = np.percentile(ramp, [10, 80])
+    x = (ramp - low) / (high - low)
+    expected = np.clip(np.arcsinh(3 * x) / np.arcsinh(3), 0, 1) * 255
+    np.testing.assert_allclose(stretched[0, 0], expected, rtol=1e-12)
+    np.testing.assert_allclose(bounds[0, :, 0], [low, high], rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"append": "mean"}, "a tuple of statistics"),
+        ({"append": ("mean", "median")}, "at most once"),
+        ({"append": ("mean", "mean")}, "at most once"),
+        ({"stretch_percentiles": (99, 1)}, "in increasing order"),
+        ({"stretch_percentiles": (1, 101)}, "in increasing order"),
+        ({"stretch_percentiles": (1, 50, 99)}, "in increasing order"),
+        ({"stretch_softening": 0.0}, "positive and finite"),
+        ({"stretch_softening": "soft"}, "stretch_softening one"),
+        ({"stretch_percentiles": ("low", 99)}, "two numbers"),
+    ],
+)
+def test_a_stretch_it_cannot_apply_is_refused(fakes, options, message):
+    encoder = _encoder("image:dinov2-with-registers-small", **options)
+    with pytest.raises(ValueError, match=message):
+        encoder.fit([np.ones((4, 4))])
+
+
+def test_the_stretchs_defaults_keep_the_caches_filed_before_them(fakes):
+    image = np.random.default_rng(13).lognormal(size=(8, 8))
+    default = _encoder("image:dinov2-with-registers-small").fit([image])
+    explicit = _encoder(
+        "image:dinov2-with-registers-small",
+        append=None,
+        stretch_percentiles=(1, 99),
+        stretch_softening=20.0,
+    ).fit([image])
+    assert explicit._cache_identity() == default._cache_identity()
+    assert "append" not in default._cache_identity()
+    other = sklearn_base.clone(default).set_params(stretch_percentiles=(2, 98))
+    assert other.fit([image])._cache_identity() != default._cache_identity()
 
 
 def test_a_failed_context_fit_leaves_the_encoder_unfitted(fakes):
