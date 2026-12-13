@@ -58,8 +58,10 @@ differs between backends, because the checkpoints do.
 The `softmax_temperature`, `mixed_precision` and `outlier_threshold` actually
 used are recorded in `provenance_`, together with the rest of the recipe (see
 {doc}`reproducibility`). A model sets its precision itself: it fits and
-predicts outside any `torch.autocast` that the caller opened, so its answers
-are the same inside one and outside it. A column is categorical only when
+predicts outside any `torch.autocast` that the caller opened, so its
+distributions are the same inside one and outside it. Its differentiable
+`forward` pass, and the encoders before it in a pipeline, still run under the
+caller's autocast. A column is categorical only when
 `categorical_features` marks it, so no model guesses that a column with few
 distinct values is a category.
 {doc}`scaling` describes `kv_cache`, `chunk_size` and `bag_size`, which affect

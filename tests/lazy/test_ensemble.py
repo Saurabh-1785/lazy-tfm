@@ -27,6 +27,7 @@ import lazy
 from lazy import base
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy.models import _ensemble
 from lazy.models import _members
 from lazy.models import ensemble
 
@@ -856,3 +857,12 @@ def test_a_backend_fits_and_predicts_outside_the_callers_autocast(
         assert torch.get_autocast_dtype("cpu") == torch.float16
     # Inside, torch's defaults, as outside any autocast.
     assert seen == [(False, torch.bfloat16, torch.float16)] * 2
+
+
+def test_own_precision_gives_each_device_torchs_default_type():
+    torch = pytest.importorskip("torch")
+    defaults = {
+        device: str(torch.get_autocast_dtype(device)).removeprefix("torch.")
+        for device in _ensemble._TORCH_AUTOCAST_TYPES
+    }
+    assert defaults == _ensemble._TORCH_AUTOCAST_TYPES

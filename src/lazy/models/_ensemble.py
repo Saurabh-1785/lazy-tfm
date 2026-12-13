@@ -191,7 +191,8 @@ def own_precision() -> Iterator[None]:
         yield
 
 
-# torch's default type of an autocast on each device type.
+# torch's default type of an autocast on each device type;
+# test_own_precision_gives_each_device_torchs_default_type checks it.
 _TORCH_AUTOCAST_TYPES = {
     "cuda": "float16",
     "cpu": "bfloat16",
