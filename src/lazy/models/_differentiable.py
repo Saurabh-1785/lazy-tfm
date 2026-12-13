@@ -118,14 +118,41 @@ def density(
 def frozen(*networks: Any) -> None:
     """Stops the networks' weights from collecting gradients, for good.
 
-    lazy trains no weight, so a backward pass through a shared network
-    computes no gradient for its weights, and leaves none on them.
+    Outside of training (:func:`training`), lazy changes no weight, so a
+    backward pass through a shared network computes no gradient for its
+    weights, and leaves none on them.
 
     Args:
         *networks: ``torch.nn.Module`` instances.
     """
     for network in networks:
         network.requires_grad_(False)
+
+
+@contextlib.contextmanager
+def training(network: Any) -> Iterator[None]:
+    """Trains a frozen network within the block, and freezes it after.
+
+    Within the block, the network is in training mode, its weights
+    collect gradients, and torch records the graph. After it, even on an
+    error, the network is in evaluation mode and :func:`frozen`.
+
+    Args:
+        network: A ``torch.nn.Module``.
+
+    Yields:
+        Nothing.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    network.requires_grad_(True)
+    network.train()
+    try:
+        with torch.enable_grad():
+            yield
+    finally:
+        network.eval()
+        frozen(network)
 
 
 def mean_of_softmaxes(log_probabilities: list[Any]) -> Any:

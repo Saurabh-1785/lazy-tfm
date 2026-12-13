@@ -13,15 +13,17 @@ Typical usage example:
 
 from __future__ import annotations
 
-import copy
+from collections.abc import Iterator
 import dataclasses
 import math
 import numbers
 from typing import Any
 
 import numpy as np
+from sklearn.utils import validation
 
 from lazy import _typing
+from lazy.encoders import _network
 
 
 @dataclasses.dataclass(frozen=True)
@@ -38,21 +40,30 @@ class Supervised:
     with the lowest held-out loss are kept. With no item held out, every
     epoch runs, and the last weights are kept.
 
+    The items are stacked once, in the module's dtype, and each batch is
+    moved to the module's device as it is used.
+
     Layers that act differently in training, such as dropout and batch
     normalization, run in training mode, and draw from torch's own
     generator, which ``random_state`` does not seed. On a GPU, some torch
     operations are not deterministic either, so two fits can differ.
 
     Attributes:
-        n_bins: The most bins of the targets; tied targets give fewer.
+        n_bins: The most bins of the targets, 2 or more; tied targets give
+            fewer.
         epochs: The most passes over the training items.
-        learning_rate: AdamW's learning rate.
-        weight_decay: AdamW's weight decay.
+        learning_rate: AdamW's learning rate, above 0.
+        weight_decay: AdamW's weight decay, 0 or more.
         batch_size: The most items in one step.
         validation_fraction: The share of the items held out, from 0 to
             below 1.
         patience: The epochs without a lower held-out loss before training
             stops.
+
+    Raises:
+        TypeError: If a count is not an integer, or a rate or share is not
+            a real number.
+        ValueError: If a setting is out of its range.
     """
 
     n_bins: int = 64
@@ -63,6 +74,36 @@ class Supervised:
     validation_fraction: float = 0.2
     patience: int = 10
 
+    def __post_init__(self) -> None:
+        """Checks the settings; see the class docstring."""
+        for name in ("n_bins", "epochs", "batch_size", "patience"):
+            validation.check_scalar(
+                getattr(self, name),
+                name,
+                numbers.Integral,
+                min_val=2 if name == "n_bins" else 1,
+            )
+        for name, bounds in (
+            ("learning_rate", "neither"),
+            ("weight_decay", "left"),
+        ):
+            validation.check_scalar(
+                getattr(self, name),
+                name,
+                numbers.Real,
+                min_val=0.0,
+                max_val=math.inf,
+                include_boundaries=bounds,
+            )
+        validation.check_scalar(
+            self.validation_fraction,
+            "validation_fraction",
+            numbers.Real,
+            min_val=0.0,
+            max_val=1.0,
+            include_boundaries="left",
+        )
+
     def __call__(
         self,
         network: Any,
@@ -70,31 +111,21 @@ class Supervised:
         y: _typing.FloatArray,
         random_state: int | None,
     ) -> None:
-        """Trains ``network`` in place; see the class docstring.
+        """Trains ``network`` in place, as a Network's ``train``.
 
         Args:
-            network: The trainable network that
-                :class:`~lazy.encoders.Network` passes: a torch module that
-                maps a list of items to embeddings, with a ``width``.
+            network: The trainable network; see
+                :class:`~lazy.encoders.Network`.
             items: The items, as read.
-            y: Their targets, a float64 array of shape (len(items),).
-            random_state: The seed of the split, the head and the batches.
+            y: Their targets, shape (len(items),).
+            random_state: The seed of the split, the head and the order of
+                the batches.
 
         Raises:
-            ValueError: If a setting is not valid, or the network has no
-                floating-point weight to train.
+            ValueError: If the network has no floating-point weight.
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        self._check()
-        rng = np.random.default_rng(random_state)
-        labels = _labels(y, self.n_bins)
-        n_labels = int(labels.max()) + 1
-        order = rng.permutation(len(items))
-        n_held = int(round(self.validation_fraction * len(items)))
-        if n_held < 1 or len(items) - n_held < 1:
-            n_held = 0
-        held, fitted = order[:n_held], order[n_held:]
         weight = next(
             (
                 value
@@ -108,12 +139,24 @@ class Supervised:
                 "Supervised trains a module's floating-point weights, and"
                 " this module has none"
             )
+        rng = np.random.default_rng(random_state)
+        labels = _labels(y, self.n_bins)
+        n_labels = int(labels.max()) + 1
+        order = rng.permutation(len(items))
+        n_held = int(round(self.validation_fraction * len(items)))
+        if n_held == len(items):
+            n_held = 0
+        held = _Groups(items, labels, order[:n_held], weight)
+        fitted = _Groups(items, labels, order[n_held:], weight)
         head = torch.nn.Linear(network.width, n_labels)
         with torch.no_grad():
-            scale = 1.0 / math.sqrt(network.width)
             head.weight.copy_(
                 torch.from_numpy(
-                    rng.normal(0.0, scale, (n_labels, network.width))
+                    rng.normal(
+                        0.0,
+                        1.0 / math.sqrt(network.width),
+                        (n_labels, network.width),
+                    )
                 )
             )
             head.bias.zero_()
@@ -123,37 +166,33 @@ class Supervised:
             lr=self.learning_rate,
             weight_decay=self.weight_decay,
         )
-        target = torch.from_numpy(labels).to(weight.device)
 
-        def loss_of(rows: Any) -> Any:
+        def loss_of(batch: Any, target: Any) -> Any:
             """The mean cross-entropy of one batch, on the graph."""
-            embeddings = network([items[row] for row in rows])
-            logits = head(embeddings.to(head.weight.dtype))
-            return torch.nn.functional.cross_entropy(
-                logits, target[torch.as_tensor(rows, device=target.device)]
-            )
+            logits = head(network(batch).to(weight.dtype))
+            return torch.nn.functional.cross_entropy(logits, target)
 
         best, best_state, waited = math.inf, None, 0
         for _ in range(self.epochs):
             network.train()
-            for rows in _batches(
-                items, rng.permutation(fitted), self.batch_size
-            ):
+            for batch, target in fitted.batches(self.batch_size, rng):
                 optimizer.zero_grad()
-                loss_of(rows).backward()
+                loss_of(batch, target).backward()
                 optimizer.step()
             if not n_held:
                 continue
             network.eval()
+            total = torch.zeros((), dtype=weight.dtype, device=weight.device)
             with torch.no_grad():
-                total = sum(
-                    float(loss_of(rows)) * len(rows)
-                    for rows in _batches(items, held, self.batch_size)
-                )
-            loss = total / n_held
+                for batch, target in held.batches(self.batch_size):
+                    total += loss_of(batch, target) * len(target)
+            loss = float(total) / n_held
             if loss < best:
                 best, waited = loss, 0
-                best_state = copy.deepcopy(network.state_dict())
+                best_state = {
+                    key: value.detach().clone()
+                    for key, value in network.state_dict().items()
+                }
             else:
                 waited += 1
                 if waited >= self.patience:
@@ -161,51 +200,60 @@ class Supervised:
         if best_state is not None:
             network.load_state_dict(best_state)
 
-    def _check(self) -> None:
-        """Raises unless every setting is valid.
 
-        Raises:
-            ValueError: If a count is not a positive integer (``n_bins`` at
-                least 2), a rate is not positive and finite, the weight
-                decay is negative, or ``validation_fraction`` is not in
-                [0, 1).
+class _Groups:
+    """Some of the items, stacked once by shape, to draw batches from."""
+
+    def __init__(
+        self, items: list[Any], labels: Any, rows: Any, weight: Any
+    ) -> None:
+        """Stacks the items of ``rows``, by shape.
+
+        Args:
+            items: The items, as read: float64 arrays, or texts.
+            labels: The label of each item, int64, shape (len(items),).
+            rows: The positions of the items to hold, an int array.
+            weight: A weight of the module: the arrays take its dtype, and
+                the labels go to its device.
         """
-        for name in ("n_bins", "epochs", "batch_size", "patience"):
-            value = getattr(self, name)
-            least = 2 if name == "n_bins" else 1
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, numbers.Integral)
-                or value < least
-            ):
-                raise ValueError(
-                    f"Supervised's {name} must be an integer of {least} or"
-                    f" more; got {value!r}"
-                )
-        if not (
-            isinstance(self.learning_rate, numbers.Real)
-            and math.isfinite(self.learning_rate)
-            and self.learning_rate > 0
-        ):
-            raise ValueError(
-                "Supervised's learning_rate must be positive and finite; got"
-                f" {self.learning_rate!r}"
-            )
-        if not (
-            isinstance(self.weight_decay, numbers.Real)
-            and math.isfinite(self.weight_decay)
-            and self.weight_decay >= 0
-        ):
-            raise ValueError(
-                "Supervised's weight_decay must be 0 or more and finite; got"
-                f" {self.weight_decay!r}"
-            )
-        fraction = self.validation_fraction
-        if not (isinstance(fraction, numbers.Real) and 0 <= fraction < 1):
-            raise ValueError(
-                "Supervised's validation_fraction must be in [0, 1); got"
-                f" {fraction!r}"
-            )
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        picked = [items[row] for row in rows]
+        self.groups: list[tuple[Any, Any]] = []
+        for positions in _network.by_shape(picked):
+            members = [picked[position] for position in positions]
+            if isinstance(members[0], str):
+                stack: Any = members
+            else:
+                stack = torch.from_numpy(np.stack(members)).to(weight.dtype)
+            target = torch.from_numpy(labels[rows[positions]])
+            self.groups.append((stack, target.to(weight.device)))
+
+    def batches(
+        self, batch_size: int, rng: np.random.Generator | None = None
+    ) -> Iterator[tuple[Any, Any]]:
+        """The batches and their labels, shuffled within a shape by ``rng``.
+
+        Args:
+            batch_size: The most items in a batch.
+            rng: What shuffles the items; ``None`` keeps their order.
+
+        Yields:
+            Each batch, a float tensor or a list of texts, and its labels,
+            an int64 tensor on the module's device.
+        """
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        for stack, target in self.groups:
+            n = len(target)
+            order = np.arange(n) if rng is None else rng.permutation(n)
+            for start in range(0, n, batch_size):
+                part = torch.from_numpy(order[start : start + batch_size])
+                if isinstance(stack, list):
+                    batch: Any = [stack[position] for position in part]
+                else:
+                    batch = stack[part]
+                yield batch, target[part.to(target.device)]
 
 
 def _labels(y: _typing.FloatArray, n_bins: int) -> Any:
@@ -221,27 +269,3 @@ def _labels(y: _typing.FloatArray, n_bins: int) -> Any:
     """
     inner = np.quantile(y, np.linspace(0.0, 1.0, n_bins + 1)[1:-1])
     return np.searchsorted(np.unique(inner), y, side="right").astype(np.int64)
-
-
-def _batches(items: list[Any], rows: Any, batch_size: int) -> list[list[int]]:
-    """Rows in batches of one shape, in their given order within a shape.
-
-    Args:
-        items: The items, as read.
-        rows: The rows to batch, in order.
-        batch_size: The most rows in a batch.
-
-    Returns:
-        The batches, each a list of rows whose items share a shape (all
-        texts share one).
-    """
-    groups: dict[tuple[int, ...], list[int]] = {}
-    for row in rows:
-        item = items[row]
-        shape = () if isinstance(item, str) else np.shape(item)
-        groups.setdefault(shape, []).append(int(row))
-    batches = []
-    for group in groups.values():
-        for start in range(0, len(group), batch_size):
-            batches.append(group[start : start + batch_size])
-    return batches

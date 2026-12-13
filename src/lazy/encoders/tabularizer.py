@@ -21,7 +21,7 @@ import dataclasses
 import itertools
 import math
 import numbers
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
 import array_api_compat
 import numpy as np
@@ -1768,35 +1768,32 @@ def _steps_of(
                 f"columns[{column!r}] must list augmentations, then what"
                 f" encodes the column; got {type(given).__name__} first"
             )
-        step = sklearn_base.clone(given)
-        if random_state is not None:
-            _members.seed_if_default(
-                step, _members.member_seed(random_state, index, position)
-            )
-        steps.append(step)
+        steps.append(
+            _seeded(sklearn_base.clone(given), random_state, index, position)
+        )
     encoder = _encoder(column, spec[-1])
     return steps, _seeded(encoder, random_state, index, len(steps))
 
 
-def _seeded(
-    encoder: _base.BaseEncoder,
-    random_state: int | None,
-    index: int,
-    position: int,
-) -> _base.BaseEncoder:
-    """An encoder, seeded as the augmentation at ``position`` would be.
+_Step = TypeVar("_Step")
 
-    Only an encoder with a ``random_state`` still at its default is seeded,
+
+def _seeded(
+    step: _Step, random_state: int | None, index: int, position: int
+) -> _Step:
+    """A step of a column, seeded by its column and its position.
+
+    Only a step with a ``random_state`` still at its default is seeded,
     and only if the Tabularizer has one.
 
     Returns:
-        ``encoder`` itself.
+        ``step`` itself.
     """
     if random_state is not None:
         _members.seed_if_default(
-            encoder, _members.member_seed(random_state, index, position)
+            step, _members.member_seed(random_state, index, position)
         )
-    return encoder
+    return step
 
 
 def _encoder(column: Hashable, spec: object) -> _base.BaseEncoder:

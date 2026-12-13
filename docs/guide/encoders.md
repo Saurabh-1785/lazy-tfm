@@ -564,7 +564,7 @@ lazy.Tabularizer({"cutout": encoder})
 By default `Network` does not train the module. With `train`, `fit` first
 trains its copy of the module on the items and targets it gets, then freezes
 it. In a pipeline, the {class}`~lazy.Tabularizer` passes the context's targets
-to each encoder's `fit`. {class}`lazy.encoders.Supervised` is the trainer that
+to each encoder's `fit`; augmentations do not get them. {class}`lazy.encoders.Supervised` is the trainer that
 lazy provides: a temporary linear head predicts the bin of each target, among
 `n_bins` bins of equal count, and is dropped after training. AdamW trains the
 module and the head together, and early stopping on a held-out share of the
@@ -584,8 +584,9 @@ encoder = lazy.encoders.Network(
   ([#578](https://github.com/biprateep/lazy-tfm/issues/578)).
 - **Your own trainer.** `train` is any function `train(network, items, y,
   random_state)` that changes the weights in place. `network` is a torch module
-  that maps a list of items to their embeddings on the autograd graph; its
-  parameters are those of the copy. The class's reference gives the details.
+  that maps a batch (a tensor of items of one shape, or a list of texts) to
+  their embeddings on the autograd graph; its parameters are those of the copy.
+  The class's reference gives the details.
 - **Seeds.** `random_state` seeds the trainer. A Tabularizer with a seed sets it
   when it is `None`. Dropout, batch normalization and some GPU operations are
   not seeded by it, so two fits can still differ.
