@@ -405,6 +405,7 @@ class _Chronos(_Recipe):
         import chronos  # noqa: PLC0415 - an optional, heavy extra.
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
+        settings: dict[str, Any]
         if self.pinned:
             settings = _pretrained.PINNED
         else:
