@@ -271,7 +271,7 @@ def test_an_ensembles_gradients_are_those_of_its_pooled_density(
     # predict's.
     _, _, X, y = numbers
     expected = interp._metric_values(
-        model, X, y, True, model.grid_, explanation.metrics
+        model, X, y, True, model.grid_, explanation.metrics, None
     )
     np.testing.assert_allclose(
         explanation.full_values - explanation.smoothing_gap,
@@ -783,6 +783,7 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(backend, images):
             True,
             model[-1].grid_,
             explanation.metrics,
+            None,
         )
         np.testing.assert_allclose(
             explanation.values[..., position],

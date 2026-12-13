@@ -682,6 +682,7 @@ def test_unnamed_rows_reach_a_model_fitted_on_unnamed_rows(data, model):
         method="loco",
     )
     assert arrays.feature_names == ("x0", "x1", "x2")
+    assert arrays.index is None
     np.testing.assert_array_equal(arrays.values, named.values)
     model.fit(X_context.to_numpy(), y_context)
     with warnings.catch_warnings():
@@ -880,7 +881,7 @@ def test_the_smoothing_gap_is_how_far_the_smoothed_statistics_are_from_predicts(
             assert explanation.smoothing_gap is None
             continue
         predicted = interp._metric_values(
-            model, X, y, True, grid, explanation.metrics
+            model, X, y, True, grid, explanation.metrics, None
         )
         np.testing.assert_allclose(
             explanation.full_values - explanation.smoothing_gap,
@@ -954,7 +955,9 @@ def test_gradient_times_input_is_the_derivative_times_the_offset(
             X.assign(**{column: X[column] + sign * step}) for sign in (1, -1)
         ]
         up, down = (
-            interp._metric_values(model, m, y, True, grid, explanation.metrics)
+            interp._metric_values(
+                model, m, y, True, grid, explanation.metrics, None
+            )
             for m in moved
         )
         expected[..., j] = (
@@ -964,7 +967,9 @@ def test_gradient_times_input_is_the_derivative_times_the_offset(
     np.testing.assert_allclose(explanation.values, expected, atol=2e-3)
     np.testing.assert_allclose(
         explanation.full_values,
-        interp._metric_values(model, X, y, True, grid, explanation.metrics),
+        interp._metric_values(
+            model, X, y, True, grid, explanation.metrics, None
+        ),
         rtol=1e-5,
         atol=1e-6,
     )
@@ -1257,7 +1262,9 @@ def test_context_gradients_are_the_derivative_along_the_rows_offset(
     np.testing.assert_array_equal(explanation.context_rows, np.arange(40))
     np.testing.assert_allclose(
         explanation.full_values,
-        interp._metric_values(model, X, y, True, grid, explanation.metrics),
+        interp._metric_values(
+            model, X, y, True, grid, explanation.metrics, None
+        ),
         rtol=1e-5,
         atol=1e-6,
     )
@@ -1276,7 +1283,7 @@ def test_context_gradients_are_the_derivative_along_the_rows_offset(
             refit = sklearn_base.clone(model).fit(context, y_context)
             moved.append(
                 interp._metric_values(
-                    refit, X, y, True, grid, explanation.metrics
+                    refit, X, y, True, grid, explanation.metrics, None
                 )
             )
         expected = (moved[0] - moved[1]) / (2 * step)
@@ -1661,6 +1668,96 @@ def test_frozen_steps_need_the_context_the_pipeline_was_fitted_on(
         interp.explain(pipe, X, y, X_context, y_context + 5.0, method="shapley")
     # The whole coalition is checked first, before any is scored.
     assert not scored
+
+
+def _with_labels(frame, prefix):
+    """``frame`` with the row labels ``<prefix>0``, ``<prefix>1``, ..."""
+    return frame.set_axis([f"{prefix}{i}" for i in range(len(frame))])
+
+
+def _spy_on_index(monkeypatch, owner, name):
+    """The row labels of each table that ``owner.name`` gets, in order."""
+    seen = []
+    method = getattr(owner, name)
+
+    def recorded(self, table, *args, **kwargs):
+        seen.append(table.index.tolist())
+        return method(self, table, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, recorded)
+    return seen
+
+
+@pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
+def test_an_explanation_keeps_the_labels_of_the_explained_rows(
+    data, model, method
+):
+    X_context, y_context, X, y = data
+    labelled, unlabelled = (
+        interp.explain(
+            sklearn_base.clone(model).fit(context, y_context),
+            rows,
+            y,
+            context,
+            y_context,
+            method=method,
+        )
+        for context, rows in (
+            (_with_labels(X_context, "c"), _with_labels(X, "r")),
+            (X_context, X),
+        )
+    )
+    np.testing.assert_array_equal(labelled.values, unlabelled.values)
+    assert labelled.table().index.tolist() == [f"r{i}" for i in range(len(X))]
+    assert labelled.row(3).table().index.tolist() == ["r3"]
+
+
+@pytest.mark.parametrize("exact", [True, False], ids=["refit", "frozen"])
+def test_a_step_gets_each_row_by_its_label_and_a_copy_by_its_rows(
+    data, model, monkeypatch, exact
+):
+    X_context, y_context, X, y = data
+    X_context, X = _with_labels(X_context, "c"), _with_labels(X, "r")
+    pipe = _scaled(model).fit(X_context, y_context)
+    seen = _spy_on_index(monkeypatch, preprocessing.StandardScaler, "transform")
+    interp.explain(pipe, X, y, X_context, y_context, method="loco", exact=exact)
+    assert X.index.tolist() in seen
+    for labels in seen:
+        assert set(labels) <= set(X.index) or set(labels) <= set(
+            X_context.index
+        )
+
+
+def test_a_model_gets_shuffled_rows_by_the_labels_of_their_rows(
+    data, model, monkeypatch
+):
+    X_context, y_context, X, y = data
+    X = _with_labels(X, "r")
+    fitted = model.fit(X_context, y_context)
+    seen = _spy_on_index(
+        monkeypatch, standins.HistogramStandIn, "predict_distribution"
+    )
+    interp.explain(fitted, X, y, method="permutation", n_repeats=2)
+    # The rows as they are, then two shuffles of each of three features.
+    assert seen == [X.index.tolist()] * 7
+
+
+def test_a_gradient_method_predicts_the_rows_by_their_labels(
+    differentiable, monkeypatch
+):
+    model, X_context, y_context, X, y = differentiable
+    X = _with_labels(X, "r")
+    seen = _spy_on_index(monkeypatch, type(model), "predict_distribution")
+    interp.explain(
+        model,
+        X,
+        y,
+        X_context,
+        y_context,
+        method="integrated_gradients",
+        n_steps=4,
+    )
+    assert seen == [X.index.tolist()]
 
 
 def test_exact_false_is_refused_where_only_the_whole_model_refits(data, model):
@@ -2336,7 +2433,13 @@ def test_frozen_leave_one_out_refits_only_the_model_behind_the_steps(
             fitted.fit(context[keep], y_context[keep])
             scores.append(
                 interp._metric_values(
-                    fitted, pd.DataFrame(queries), y, True, grid, frozen.metrics
+                    fitted,
+                    pd.DataFrame(queries),
+                    y,
+                    True,
+                    grid,
+                    frozen.metrics,
+                    None,
                 )
             )
         return np.stack([scores[0] - one for one in scores[1:]], axis=-1)

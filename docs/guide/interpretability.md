@@ -15,6 +15,12 @@ explanation.importance()   # one row per feature, one column per metric
 explanation.table()        # one row per explained row
 ```
 
+The table keeps the index of `X_test`. When the columns of `X_test` have
+names, the tables that `explain` passes to the model, and to the steps of a
+pipeline, keep the labels of their rows too, those of `X_test` and of
+`X_train`, so a step can look a row up by its label. A shuffled or masked copy of a row keeps that row's label, so the
+labels of such a table can repeat.
+
 The rows to explain should not be rows of the context. A model recognizes its
 context rows and predicts their targets whatever the features, so every
 feature would look less important than it is.
