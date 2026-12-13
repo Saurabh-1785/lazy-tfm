@@ -111,6 +111,10 @@ change the API.
 
 ### Fixed
 
+- A cached dataset file rewritten in place, at its size, within one tick of
+  the file system's clock after its checksum was confirmed is checked again.
+  Such a file could be read without its checksum
+  ([#604](https://github.com/biprateep/lazy-tfm/issues/604)).
 - `lazy.interp.explain` with `expand={column: ("elements", ...)}` puts a
   column's items back with their own type. An 8-bit image was rebuilt as
   float, so a pretrained image encoder stretched it as a flux image: the
