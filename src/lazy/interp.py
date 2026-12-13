@@ -4790,9 +4790,9 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
 def _precision_remedy(model: Any) -> str:
     """What a context error suggests for a model that predicts in float16.
 
-    A model's forward pass computes in float32, and its ``predict`` under
-    ``mixed_precision`` in float16, whose rounding can exceed the context
-    check's tolerance.
+    Under ``mixed_precision`` on a GPU, a model's forward pass and its
+    ``predict`` both compute in float16, along different paths, so their
+    means can differ by more than the context check's tolerance.
 
     Args:
         model: The fitted model, or a pipeline that ends with one.
