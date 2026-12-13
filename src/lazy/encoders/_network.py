@@ -48,9 +48,14 @@ class Network(_base.BaseEncoder):
       n images or series of one shape, as read, on any device; or a list
       of n texts. Its parameters are the copy's, which collect gradients.
       Its ``width`` is the embedding's.
-    - ``items``: the items that ``fit`` got that are not missing and have
-      a finite target, as they are read: arrays of float64, or strings.
-    - ``y``: their targets, a float64 array of shape (len(items),).
+      Only the parameters that collect gradients in ``module`` collect
+      them here, so a part of the module that the caller froze, such as
+      a pretrained backbone, stays as it is.
+    - ``items``: the items that ``fit`` got that are not missing and, if
+      ``fit`` got targets, have a finite target, as they are read: arrays
+      of float64, or strings.
+    - ``y``: their targets, a float64 array of shape (len(items),); or
+      ``None`` if ``fit`` got none, for a trainer that needs none.
     - ``random_state``: this encoder's ``random_state``.
 
     ``train`` changes the copy's weights in place, and returns nothing.
@@ -97,7 +102,9 @@ class Network(_base.BaseEncoder):
 
     The cache keys an embedding by the module's class, a digest of its
     weights and buffers, after any training, and the qualified names of
-    ``preprocess`` and ``output``. With a cache, these must be functions
+    ``preprocess`` and ``output``. A module trained in ``fit`` has new
+    weights at each fit, so its embeddings are read from the cache only
+    within that fit's encoder. With a cache, these must be functions
     of a module, not lambdas, local functions or functions of a script,
     whose names may not tell them apart. An edit of a function that
     keeps its name keeps the key, so ``cache`` is off by default; clear
@@ -207,8 +214,8 @@ class Network(_base.BaseEncoder):
         Args:
             X: One column of items; see the class docstring. One at least
                 is not missing.
-            y: The targets, one for each item; needed with ``train``, and
-                ignored without it.
+            y: The targets, one for each item, or ``None``; ``train`` gets
+                them, and without ``train`` they are ignored.
 
         Returns:
             The encoder itself.
@@ -222,8 +229,9 @@ class Network(_base.BaseEncoder):
                 ``preprocess`` is ``None``; if every item is missing; if
                 the first item cannot be read; if the module's output is
                 not a tensor of one row per item; if ``train`` is given
-                without ``y``, with another number of targets than items,
-                or with fewer than two items that have a target; or if
+                with another number of targets than items, or with fewer
+                than two items that are not missing and have a finite
+                target; or if
                 ``device``, ``batch_size`` or ``cache`` is not valid.
             RuntimeError: If ``device`` names an accelerator that is not
                 there.
@@ -268,6 +276,8 @@ class Network(_base.BaseEncoder):
                 " missing, and every item that fit got is missing"
             )
         module = copy.deepcopy(self.module).to(device).eval()
+        # The weights that the caller froze stay frozen in training.
+        self._learnable = [value.requires_grad for value in module.parameters()]
         _differentiable.frozen(module)
         self.module_, self.device_ = module, torch.device(device)
         self.dtype_ = next(
@@ -322,26 +332,23 @@ class Network(_base.BaseEncoder):
         Args:
             train: The trainer.
             X: The column of items that ``fit`` got.
-            y: Their targets.
+            y: Their targets, or ``None``.
 
         Raises:
-            ValueError: If ``y`` is ``None``, is not one target for each
-                item, or fewer than two items have a finite target.
+            ValueError: If ``y`` is not one target for each item, or fewer
+                than two items are not missing and have a finite target.
         """
-        if y is None:
-            raise ValueError(
-                "a Network with train needs the targets in fit: fit(X, y),"
-                " or a pipeline, whose Tabularizer passes them"
-            )
         items = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
-        targets = _inputs.as_target(y)
-        if len(targets) != len(items):
-            raise ValueError(
-                f"a Network with train got {len(targets)} targets for"
-                f" {len(items)} items"
-            )
-        present = [not _base._is_missing(item) for item in items]  # noqa: SLF001 - as above.
-        rows = np.flatnonzero(np.isfinite(targets) & np.array(present))
+        kept = np.array([not _base._is_missing(item) for item in items])  # noqa: SLF001 - as above.
+        targets = None if y is None else _inputs.as_target(y)
+        if targets is not None:
+            if len(targets) != len(items):
+                raise ValueError(
+                    f"a Network with train got {len(targets)} targets for"
+                    f" {len(items)} items"
+                )
+            kept &= np.isfinite(targets)
+        rows = np.flatnonzero(kept)
         if len(rows) < 2:
             raise ValueError(
                 "a Network with train needs two items at least that are not"
@@ -352,7 +359,7 @@ class Network(_base.BaseEncoder):
             train(
                 network,
                 [read(items[row]) for row in rows],
-                targets[rows],
+                None if targets is None else targets[rows],
                 self.random_state,
             )
 
@@ -363,10 +370,12 @@ class Network(_base.BaseEncoder):
         Yields:
             A torch module whose parameters are the copy's, in training
             mode, that maps a batch to its embeddings on the autograd
-            graph; see the class docstring. After the block, the copy is
-            frozen and in evaluation mode.
+            graph; see the class docstring. The parameters that do not
+            collect gradients in ``module`` do not collect them here
+            either. After the block, the copy is frozen and in evaluation
+            mode.
         """
-        with _differentiable.training(self.module_):
+        with _differentiable.training(self.module_, self._learnable):
             yield _Trainable(self)
 
     # -- the per-encoder interface -------------------------------------------

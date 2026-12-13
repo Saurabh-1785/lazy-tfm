@@ -84,7 +84,7 @@ class Reading(tabularizer.Tabularizer):
         """Whether the fit had no column to read, and reads none."""
         return not self.encoders_ and _drops(self.remainder_)
 
-    def _fit_table(self, X: Any, y: Any = None) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
+    def _fit_table(self, X: Any, y: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """Fits on the columns it is given; noise if there is none.
 
         Args:
@@ -503,8 +503,11 @@ def embed(
 
 
 def fit_embed(
-    tab: tabularizer.Tabularizer, columns: Sequence[Hashable], X: Any
-) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
+    tab: tabularizer.Tabularizer,
+    columns: Sequence[Hashable],
+    X: Any,
+    y: Any,
+) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
     """Fits some columns' augmentations and encoders, then embeds them.
 
     Each item is encoded once. ``tab`` is then fitted for :func:`embed` of
@@ -515,6 +518,7 @@ def fit_embed(
         tab: A Tabularizer, which is fitted in place.
         columns: Columns of items of its ``columns``.
         X: The table, as the Tabularizer's fit takes it.
+        y: Its targets, as the Tabularizer's fit takes them, or ``None``.
 
     Returns:
         The table as :func:`embed` gives it.
@@ -532,7 +536,7 @@ def fit_embed(
     ]
     positions = [_position(frame, column) for column in columns]
     tab.encoders_, tab.augmentations_, blocks = tab._fit_items(  # noqa: SLF001 - as above.
-        frame, given, positions
+        frame, given, positions, y
     )
     tab.embedding_names_ = tabularizer._embedding_names(tab.encoders_)  # noqa: SLF001 - as above.
     return _spread(tab, frame, columns, blocks)

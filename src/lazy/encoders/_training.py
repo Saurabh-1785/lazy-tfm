@@ -117,15 +117,21 @@ class Supervised:
             network: The trainable network; see
                 :class:`~lazy.encoders.Network`.
             items: The items, as read.
-            y: Their targets, shape (len(items),).
+            y: Their targets, shape (len(items),); ``None`` is refused.
             random_state: The seed of the split, the head and the order of
                 the batches.
 
         Raises:
-            ValueError: If the network has no floating-point weight.
+            ValueError: If ``y`` is ``None``, or the network has no
+                floating-point weight.
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
+        if y is None:
+            raise ValueError(
+                "Supervised needs the targets: fit(X, y), or a pipeline,"
+                " whose Tabularizer passes them"
+            )
         weight = next(
             (
                 value

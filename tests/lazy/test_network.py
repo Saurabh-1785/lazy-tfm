@@ -314,14 +314,40 @@ def test_what_train_does_to_the_weights_is_in_the_embeddings_and_forward():
     assert pixels.grad is not None and pixels.grad.abs().sum() > 0
 
 
-def test_a_network_that_trains_needs_the_targets():
+def test_targets_that_do_not_fit_the_items_are_refused():
     encoder = lazy.encoders.Network(_cnn(), device="cpu", train=_shifted)
-    with pytest.raises(ValueError, match="needs the targets"):
-        encoder.fit(_cutouts())
     with pytest.raises(ValueError, match="3 targets for 4 items"):
         encoder.fit(_cutouts(), [1.0, 2.0, 3.0])
     with pytest.raises(ValueError, match="two items at least"):
         encoder.fit(_cutouts(), [1.0, np.nan, np.nan, np.nan])
+
+
+def test_without_targets_train_gets_none_and_supervised_refuses():
+    record, seen = _recorder()
+    images = _cutouts(n=3)
+    lazy.encoders.Network(_cnn(), device="cpu", train=record).fit(
+        [*images, None]
+    )
+    assert seen["n"] == 3 and seen["y"].item() is None
+    supervised = lazy.encoders.Network(
+        _cnn(), device="cpu", train=lazy.encoders.Supervised()
+    )
+    with pytest.raises(ValueError, match="Supervised needs the targets"):
+        supervised.fit(images)
+
+
+def test_a_part_of_the_module_that_the_caller_froze_is_not_trained():
+    images, y = _bright(24, seed=0)
+    module = _cnn(bands=2)
+    module[0].requires_grad_(False)
+    before = [value.clone() for value in module.parameters()]
+    trainer = lazy.encoders.Supervised(n_bins=4, epochs=3, batch_size=8)
+    encoder = lazy.encoders.Network(module, device="cpu", train=trainer)
+    trained = list(encoder.fit(images, y).module_.parameters())
+    # The frozen convolution keeps its weights; the last layer changes.
+    torch.testing.assert_close(trained[0], before[0])
+    torch.testing.assert_close(trained[1], before[1])
+    assert not torch.equal(trained[-1], before[-1])
 
 
 def test_a_tabularizer_passes_the_targets_and_its_seed_to_a_network():

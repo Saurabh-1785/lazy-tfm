@@ -590,8 +590,14 @@ encoder = lazy.encoders.Network(
 - **Seeds.** `random_state` seeds the trainer. A Tabularizer with a seed sets it
   when it is `None`. Dropout, batch normalization and some GPU operations are
   not seeded by it, so two fits can still differ.
-- **Cache.** The digest of the trained weights keys the embeddings, so a
-  network trained again on other rows never reuses them.
+- **Frozen parts.** A parameter whose `requires_grad` is `False` in the module
+  you pass stays as it is, so you can freeze a pretrained backbone and train
+  only the last layers.
+- **Without targets.** `fit` without `y` calls `train` with `y=None`, for a
+  trainer that needs no target. `Supervised` needs them.
+- **Cache.** The digest of the trained weights keys the embeddings. A network
+  trained again, on other rows or with another seed, has other weights, so the
+  cache saves work only within one fit.
 
 ## The cache
 

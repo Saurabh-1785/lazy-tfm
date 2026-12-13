@@ -411,7 +411,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             raise ValueError("columns must name at least one column")
         return self._fit_table(X, y)
 
-    def _fit_table(self, X: Any, y: Any = None) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
+    def _fit_table(self, X: Any, y: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """Fits as :meth:`fit_transform` does, on the columns it is given.
 
         The columns of items fitted are those of :meth:`_given`. With none,
@@ -558,7 +558,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         frame: pd.DataFrame,
         given: Sequence[tuple[int, Hashable, Any]],
         positions: Sequence[int],
-        y: Any = None,
+        y: Any,
     ) -> tuple[
         dict[Hashable, _base.BaseEncoder],
         dict[Hashable, list[Any]],

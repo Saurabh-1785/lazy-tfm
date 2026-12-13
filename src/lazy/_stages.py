@@ -138,7 +138,7 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
         # The columns' own augmentations and encoders, fitted on the
         # context, which they encode once.
         tab = sklearn_base.clone(tab)
-        context = _reading.fit_embed(tab, columns, context)
+        context = _reading.fit_embed(tab, columns, context, y_context)
     queries = _reading.embed(tab, columns, queries)
     sources, kinds = _granularity.inside_tabularizer(
         tab, _granularity.describe(head, raw), list(queries.columns), False

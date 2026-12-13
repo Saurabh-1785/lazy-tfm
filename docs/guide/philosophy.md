@@ -11,8 +11,8 @@ Every model in LAZY is pretrained, and LAZY keeps its weights frozen. `fit`
 stores the labeled rows as the context, and a prediction is a forward pass
 over the context and the queries (see {doc}`tfm`). For a user, this means:
 
-- `fit` trains no weights, so it needs no epochs, learning rate or early
-  stopping (see [the FAQ](faq.md#what-does-fit-do)).
+- By default `fit` trains no weights, so it needs no epochs, learning rate or
+  early stopping (see [the FAQ](faq.md#what-does-fit-do)).
 - A new dataset needs only a new context. The same weights answer for every
   dataset.
 - The cost moves from `fit` to the prediction, and it grows with the size
@@ -56,7 +56,8 @@ tuning. Since each is a parameter, scikit-learn's searches, such as
 
 LAZY trains no weights by default. A method that trains weights, such as
 fine-tuning or an adapter, can only be an option that the user turns on, and
-never the default; the one so far is the
-[adaptive reducer](adapter.md) of the Tabularizer, which trains a small
-network before a frozen model. A user who wants to change a prediction changes the context or the
+never the default. So far these are the [adaptive reducer](adapter.md) of the
+Tabularizer, which trains a small network before a frozen model, and a
+{class}`~lazy.encoders.Network` with `train`, which trains the user's module
+on the context. A user who wants to change a prediction changes the context or the
 parameters instead (see [the FAQ](faq.md#can-i-fine-tune)).

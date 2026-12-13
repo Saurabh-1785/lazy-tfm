@@ -940,3 +940,24 @@ def test_a_frozen_coalition_drops_the_columns_its_absences_make_constant(
         exact=False,
     )
     assert np.isfinite(explanation.values).all()
+
+
+def _needs_targets(network, items, y, random_state):
+    """A trainer that trains nothing, and fails without the targets."""
+    assert y is not None and len(y) == len(items)
+
+
+def test_refitting_a_stage_passes_the_targets_to_a_network_that_trains(
+    backend, images
+):
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+    cnn = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(16, 3))
+    columns = {
+        "cutout": lazy.encoders.Network(cnn, device="cpu", train=_needs_targets)
+    }
+    model = lazy.make_pipeline(lazy.Tabularizer(columns), backend())
+    # The embedding of a column refits that column's encoder on the context.
+    at = "tabularizer['cutout']"
+    explanation = _explain(model.fit(*images[:2]), images, method="loco", at=at)
+    assert explanation.stage == at

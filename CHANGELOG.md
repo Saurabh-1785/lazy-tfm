@@ -16,6 +16,9 @@ change the API.
   The `Tabularizer` now passes the targets to each encoder's `fit`, and seeds
   an encoder whose `random_state` is `None`
   ([#578](https://github.com/biprateep/lazy-tfm/issues/578)).
+  An encoder of your own whose `fit` takes no `y`, as `def fit(self, X)`,
+  now fails in a `Tabularizer` fitted with targets: give it `y=None`, as
+  scikit-learn asks.
 - `lazy.image.Pretrained` takes `append`, the statistics of each band
   appended to the embedding (`"low"`, `"high"`, `"mean"`, `"std"` and
   `"clipped"`), and `stretch_percentiles` and `stretch_softening`, which set

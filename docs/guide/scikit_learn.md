@@ -6,7 +6,7 @@ of a usual regressor:
 
 | Method          | A usual scikit-learn estimator      | A LAZY model                                                                                       |
 | --------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `fit`           | Trains the model.                   | Stores the context and trains no weights (see [the FAQ](faq.md#what-does-fit-do)).                             |
+| `fit`           | Trains the model.                   | Stores the context and, by default, trains no weights (see [the FAQ](faq.md#what-does-fit-do)).                |
 | `predict`       | The prediction.                     | The mode of each row's density by default, with a `FutureWarning`: the default is the median from 0.8.0. `method=` picks another point estimate. |
 | `predict_proba` | A classifier's class probabilities. | Densities on a grid, shape `(n_samples, n_bins)`.                                                  |
 | `score`         | R² for a regressor.                 | The negative CDE loss, so higher is better.                                                        |

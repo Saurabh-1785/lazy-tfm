@@ -12,7 +12,9 @@ states what runs there.
 
 ## What does fit do?
 
-`fit` trains no weights. On TabPFN, TabICL, LimiX-2 and Kumo Tabular it fits
+`fit` trains no weights, unless you ask for it: a
+{class}`~lazy.encoders.Network` with `train` trains its module on the context
+(see {doc}`encoders`). On TabPFN, TabICL, LimiX-2 and Kumo Tabular it fits
 each member's preprocessing on the context and, with the key/value cache on
 (`kv_cache=True`, the default), also runs the context through the network and stores the result,
 so it costs one forward pass over the context per member. TabPFN builds this
