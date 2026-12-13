@@ -68,6 +68,15 @@ change the API.
   `lazy.image.Pretrained`, `lazy.time.Spectrum` or `lazy.text.Hashing` must
   be fitted again, since those embeddings have new columns.
 
+### Fixed
+
+- A foundation model fits and predicts outside any `torch.autocast` that the
+  caller opened, at the precision `mixed_precision` sets. Under a bfloat16
+  autocast, TabPFN's `predict_proba` failed with
+  `TypeError: Got unsupported ScalarType BFloat16`, and a fit on CUDA ran its
+  float16 autocast in bfloat16
+  ([#572](https://github.com/biprateep/lazy-tfm/issues/572)).
+
 ## [0.7.0] - 2026-12-09
 
 A release that explains predictions, reads tables with columns of images,

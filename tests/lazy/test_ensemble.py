@@ -25,6 +25,7 @@ import lazy
 from lazy import base
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy.models import _ensemble
 from lazy.models import _members
 from lazy.models import ensemble
 
@@ -818,3 +819,15 @@ def test_a_model_member_is_fitted_on_codes_beside_a_pipeline(
         model.estimators_[1].categories_[-1], [0.0, 1.0, 2.0]
     )
     assert list(model.estimators_[0][-1].categories_[-1]) == ["p", "q", "r"]
+
+
+def test_own_precision_turns_off_the_callers_autocast_and_gives_it_back():
+    torch = pytest.importorskip("torch")
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        with _ensemble.own_precision():
+            assert not torch.is_autocast_enabled("cpu")
+            # A backend's own autocast on CUDA takes float16, as without
+            # the caller's autocast.
+            assert torch.get_autocast_dtype("cuda") == torch.float16
+        assert torch.is_autocast_enabled("cpu")
+        assert torch.get_autocast_dtype("cpu") == torch.bfloat16

@@ -964,6 +964,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         return problem is not None
 
     def _fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
+        with own_precision():
+            self._fit_at_own_precision(X, y)
+
+    def _fit_at_own_precision(
+        self, X: pd.DataFrame, y: _typing.FloatArray
+    ) -> None:
+        """:meth:`_fit`, inside :func:`own_precision`."""
         # A missing backend package is the likeliest reason a first fit
         # fails, so it is reported before any parameter complaint, except
         # an unknown version: the table of versions needs no package.
@@ -1371,6 +1378,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         self, features: _typing.FloatArray
     ) -> distributions.Distribution:
         """Every group's prediction for some query features, combined."""
+        with own_precision():
+            return self._predict_chunk_at_own_precision(features)
+
+    def _predict_chunk_at_own_precision(
+        self, features: _typing.FloatArray
+    ) -> distributions.Distribution:
+        """:meth:`_predict_chunk`, inside :func:`own_precision`."""
         self._restore_caches()
         if self.member_combination == "quantile_trimmed_average":
             return self._predict_trimmed(features)
@@ -1856,6 +1870,53 @@ def _resolve_seed(random_state: int | None) -> int:
     if random_state is None:
         return int(np.random.SeedSequence().entropy % 2**31)  # type: ignore[operator]  # entropy is an int when drawn
     return int(random_state)
+
+
+@contextlib.contextmanager
+def own_precision() -> Iterator[None]:
+    """Turns off any autocast that the caller opened, on every device.
+
+    A backend runs at the precision that it sets itself, through
+    ``mixed_precision``: float16 autocast on CUDA. A caller's autocast
+    would change it, and an upstream model may then return a type that
+    NumPy cannot read, such as bfloat16. An autocast that a backend opens
+    without a type takes the type of the autocast around it, so on CUDA
+    the type is float16 here. torch is not imported here: if no module
+    imported it, no autocast is open.
+
+    Yields:
+        Nothing; the caller's autocast and its type are back at the exit.
+    """
+    with contextlib.ExitStack() as stack:
+        if "torch" in sys.modules:
+            stack.enter_context(_without_autocast())
+        yield
+
+
+@contextlib.contextmanager
+def _without_autocast() -> Iterator[None]:
+    """:func:`own_precision`, once torch is imported."""
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    with contextlib.ExitStack() as stack:
+        for device in _AUTOCAST_DEVICES:
+            if not torch.amp.is_autocast_available(device):
+                continue
+            dtype = getattr(torch, _OWN_DTYPES.get(device, ""), None)
+            if torch.is_autocast_enabled(device) or (
+                dtype is not None and torch.get_autocast_dtype(device) != dtype
+            ):
+                stack.enter_context(
+                    torch.autocast(device, dtype=dtype, enabled=False)
+                )
+        yield
+
+
+# The device types whose autocast own_precision turns off.
+_AUTOCAST_DEVICES = ("cuda", "cpu", "mps", "xpu")
+# The type of the backends' mixed precision, on the devices where they run
+# it: an autocast that a backend opens without a type takes this one.
+_OWN_DTYPES = {"cuda": "float16"}
 
 
 def _subset(
