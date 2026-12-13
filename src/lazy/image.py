@@ -461,20 +461,11 @@ def _resampling(
     return np.stack([np.nonzero(kept)[0], pixel[kept]]), weights[kept]
 
 
-@functools.lru_cache(maxsize=16)
-def _resampling_matrix(
-    n_in: int,
-    start: float,
-    stop: float,
-    n_out: int,
-    resample: str,
-    dtype: Any,
-    device: Any,
+@functools.lru_cache(maxsize=64)
+def _sparse_resampling(
+    n_in: int, start: float, stop: float, n_out: int, resample: str, dtype: Any
 ) -> Any:
-    """The weights of :func:`_resampling`, as a dense torch matrix.
-
-    Dense, so that a matrix product applies it on any device; it is small
-    next to the images it resamples (224 by 64 for a cutout of 64 pixels).
+    """The weights of :func:`_resampling`, as a sparse torch tensor.
 
     Args:
         n_in: The number of pixels along the axis.
@@ -483,20 +474,25 @@ def _resampling_matrix(
         n_out: The number of output pixels.
         resample: A key of :data:`_FILTERS`.
         dtype: The torch type of the weights.
-        device: The torch device of the weights.
 
     Returns:
-        A tensor of shape (n_out, n_in), which no caller changes.
+        A COO tensor of shape (n_out, n_in) on the CPU, which no caller
+        changes; a caller moves it to its images' device.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
     indices, values = _resampling(n_in, start, stop, n_out, resample)
-    weights = np.zeros((n_out, n_in))
-    weights[indices[0], indices[1]] = values
     # Not an inference tensor, even when first built by a transform: a
     # forward on the autograd graph reuses it.
     with torch.inference_mode(False):
-        return torch.from_numpy(weights).to(device=device, dtype=dtype)
+        return torch.sparse_coo_tensor(
+            torch.from_numpy(indices),
+            torch.from_numpy(values).to(dtype),
+            size=(n_out, n_in),
+            # Built in row-major order, with no repeated index.
+            check_invariants=False,
+            is_coalesced=True,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -606,7 +602,8 @@ class _Recipe:
         """What the network reads of images, on torch's autograd graph.
 
         The images are resampled on their own device, by a product with
-        each axis's weights.
+        each axis's sparse weights; on Apple's MPS, which has no sparse
+        product, on the CPU, and the gradient follows them there and back.
 
         Args:
             images: Images of one size, a float torch tensor of shape (n,
@@ -622,6 +619,9 @@ class _Recipe:
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
+        device = images.device
+        if device.type == "mps":
+            images = images.cpu()
         grey = images.ndim == 3
         if grey:
             images = images[..., None]
@@ -631,8 +631,8 @@ class _Recipe:
             self.axis(axis, short, long, framing) for axis in (height, width)
         ]
         rows, columns = (
-            _resampling_matrix(
-                axis, *span, self.resample, images.dtype, images.device
+            _sparse_resampling(axis, *span, self.resample, images.dtype).to(
+                images.device
             )
             for axis, span in zip((height, width), spans, strict=True)
         )
@@ -640,12 +640,13 @@ class _Recipe:
         # Pillow resamples each row, then each column, and clips each pass
         # to the 8-bit range, which the overshoot of the bicubic kernel
         # leaves. Each pass is (n_out, axis) @ (axis, the rest).
-        across = columns @ images.permute(2, 0, 1, 3).flatten(1)
+        across = torch.sparse.mm(columns, images.permute(2, 0, 1, 3).flatten(1))
         across = across.clamp(0, 255).unflatten(1, (n, height, channels))
-        resized = rows @ across.permute(2, 1, 0, 3).flatten(1)
+        resized = torch.sparse.mm(rows, across.permute(2, 1, 0, 3).flatten(1))
         resized = resized.clamp(0, 255).unflatten(1, (n, n_columns, channels))
         # (rows, n, columns, channels) -> (n, channels, rows, columns).
         resized = resized.permute(1, 3, 0, 2)
+        resized = resized.to(device)
         if grey:
             resized = resized.expand(-1, 3, -1, -1)
         mean, std = (
@@ -986,8 +987,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
         Consecutive images of one shape and kind are stretched and
         resampled together, on the network's device (on the CPU for Apple's
         MPS, which has no float64), at most :data:`_STACK_BYTES` of them at
-        their full size in float64 (:func:`_stacks`). The images that the
-        network reads at one size, all of them but at the framing
+        their full size in float64 (:func:`_stacks`); the stretch and the
+        resampling take a few times that while they run. The stacks that
+        the network reads at one size, all of them but at the framing
         ``"native"``, pass it together; the base class gives this at most
         ``batch_size`` images.
         """
@@ -997,23 +999,23 @@ class Pretrained(_pretrained.PretrainedEncoder):
         device = network.device
         if device.type == "mps":
             device = torch.device("cpu")
-        pixels: list[Any] = [None] * len(items)
-        bounds = np.empty((len(items), 6))
+        bounded = self._bounded()
+        bounds = np.empty((len(items), len(_BOUNDS)))
+        groups: dict[tuple[int, ...], list[tuple[list[int], Any]]] = {}
         for rows, images, deep in _stacks(items):
             stretched, kept = self._stretched(images.to(device), deep)
-            read = recipe.pixels(stretched, self.framing)
-            bounds[rows] = kept.flatten(1).cpu().numpy()
-            for row, one in zip(rows, read, strict=True):
-                pixels[row] = one[None]
-        groups: dict[tuple[int, ...], list[int]] = {}
-        for row, read in enumerate(pixels):
-            groups.setdefault(tuple(read.shape), []).append(row)
+            # As the network reads them (_embedded): float32.
+            read = recipe.pixels(stretched, self.framing).float()
+            groups.setdefault(tuple(read.shape[1:]), []).append((rows, read))
+            if bounded:
+                bounds[rows] = kept.flatten(1).cpu().numpy()
         embeddings = np.empty((len(items), recipe.width), dtype=np.float32)
-        for rows in groups.values():
-            group = torch.cat([pixels[row] for row in rows])
+        for stacks in groups.values():
+            rows = [row for part, _ in stacks for row in part]
+            group = torch.cat([read for _, read in stacks])
             embedded = self._embedded(network, group)
             embeddings[rows] = embedded.float().cpu().numpy()
-        if not self._bounded():
+        if not bounded:
             return embeddings
         return np.hstack([embeddings, bounds])
 
