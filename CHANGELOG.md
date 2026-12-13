@@ -9,6 +9,13 @@ change the API.
 
 ### Added
 
+- `lazy.encoders.Network` takes `train` and `random_state`: `fit` trains its
+  copy of the module on the items and their targets, then freezes it.
+  `lazy.encoders.Supervised` is a trainer through a temporary head that
+  predicts the bin of each target, with early stopping on a held-out share.
+  The `Tabularizer` now passes the targets to each encoder's `fit`, and seeds
+  an encoder whose `random_state` is `None`
+  ([#578](https://github.com/biprateep/lazy-tfm/issues/578)).
 - `lazy.image.Pretrained` takes `append`, the statistics of each band
   appended to the embedding (`"low"`, `"high"`, `"mean"`, `"std"` and
   `"clipped"`), and `stretch_percentiles` and `stretch_softening`, which set

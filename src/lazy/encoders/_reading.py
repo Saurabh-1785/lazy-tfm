@@ -84,11 +84,12 @@ class Reading(tabularizer.Tabularizer):
         """Whether the fit had no column to read, and reads none."""
         return not self.encoders_ and _drops(self.remainder_)
 
-    def _fit_table(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
+    def _fit_table(self, X: Any, y: Any = None) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """Fits on the columns it is given; noise if there is none.
 
         Args:
             X: The table, as :func:`embed` gives it.
+            y: The targets, as the Tabularizer's ``_fit_table`` takes them.
 
         Returns:
             The table as :meth:`transform` returns it.
@@ -109,7 +110,7 @@ class Reading(tabularizer.Tabularizer):
             self.encoders_, self.remainder_ = {}, "drop"
             table = frame.iloc[:, :0]
         else:
-            table = super()._fit_table(X)
+            table = super()._fit_table(X, y)
         self._noise_rng = np.random.default_rng(0)
         return self._noise_if_empty(table)
 
