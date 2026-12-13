@@ -625,6 +625,8 @@ def test_the_percentiles_and_the_softening_set_the_stretch():
         ({"stretch_percentiles": (1, 101)}, "in increasing order"),
         ({"stretch_percentiles": (1, 50, 99)}, "in increasing order"),
         ({"stretch_softening": 0.0}, "positive and finite"),
+        ({"stretch_softening": "soft"}, "stretch_softening one"),
+        ({"stretch_percentiles": ("low", 99)}, "two numbers"),
     ],
 )
 def test_a_stretch_it_cannot_apply_is_refused(fakes, options, message):

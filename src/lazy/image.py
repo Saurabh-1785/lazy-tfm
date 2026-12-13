@@ -987,7 +987,15 @@ class Pretrained(_pretrained.PretrainedEncoder):
                 f" {', '.join(map(repr, _STATISTICS))} at most once:"
                 f" append={self.append!r}"
             )
-        percentiles = np.asarray(self.stretch_percentiles, dtype=float)
+        try:
+            percentiles = np.asarray(self.stretch_percentiles, dtype=float)
+            softening = float(self.stretch_softening)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "stretch_percentiles takes two numbers and stretch_softening"
+                f" one: stretch_percentiles={self.stretch_percentiles!r},"
+                f" stretch_softening={self.stretch_softening!r}"
+            ) from error
         if (
             percentiles.shape != (2,)
             or not 0 <= percentiles[0] < percentiles[1] <= 100
@@ -997,9 +1005,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
                 " in increasing order:"
                 f" stretch_percentiles={self.stretch_percentiles!r}"
             )
-        if not (
-            np.isfinite(self.stretch_softening) and self.stretch_softening > 0
-        ):
+        if not (np.isfinite(softening) and softening > 0):
             raise ValueError(
                 "stretch_softening must be positive and finite:"
                 f" stretch_softening={self.stretch_softening!r}"
