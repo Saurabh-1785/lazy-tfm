@@ -3,7 +3,9 @@
 :class:`Network` wraps a :class:`torch.nn.Module`, such as a network
 trained elsewhere, as an encoder of images, series or texts, without a
 subclass. It runs the module frozen, in evaluation mode, on the items as
-they are read, and gives its output as the embedding.
+they are read, and gives its output as the embedding. With ``train``, it
+first trains its copy of the module on the items and targets that ``fit``
+gets, such as with :class:`~lazy.encoders.Supervised`.
 
 Typical usage example:
 
@@ -13,13 +15,15 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+import contextlib
 import copy
 import hashlib
 from typing import Any, ClassVar
 
 import numpy as np
 
+from lazy import _inputs
 from lazy import _steps
 from lazy import _typing
 from lazy.encoders import _base
@@ -30,11 +34,35 @@ from lazy.models import _differentiable
 class Network(_base.BaseEncoder):
     """The output of a user's torch module on each item, frozen.
 
-    The module runs in evaluation mode, without training: an item's
-    embedding does not depend on the items that ``fit`` got. ``fit``
-    copies the module to ``device`` and runs it on the first item, which
-    sets the width of the embedding; the module the caller passed is not
-    changed.
+    ``fit`` copies the module to ``device`` and runs it on the first item,
+    which sets the width of the embedding; the module the caller passed is
+    not changed. By default the copy is not trained: an item's embedding
+    does not depend on the items that ``fit`` got.
+
+    With ``train``, ``fit`` then trains the copy, and freezes it after.
+    ``train`` is called as ``train(network, items, y, random_state)``:
+
+    - ``network``: a torch module, in training mode, that maps a batch to
+      its embeddings, of shape (n, width), as ``transform`` would give
+      them but on the autograd graph. A batch is a float torch tensor of
+      n images or series of one shape, as read, on any device; or a list
+      of n texts. Its parameters are the copy's, which collect gradients.
+      Its ``width`` is the embedding's.
+      Only the parameters that collect gradients in ``module`` collect
+      them here, so a part of the module that the caller froze, such as
+      a pretrained backbone, stays as it is.
+    - ``items``: the items that ``fit`` got that are not missing and, if
+      ``fit`` got targets, have a finite target, as they are read: arrays
+      of float64, or strings.
+    - ``y``: their targets, a float64 array of shape (len(items),); or
+      ``None`` if ``fit`` got none, for a trainer that needs none.
+    - ``random_state``: this encoder's ``random_state``.
+
+    ``train`` changes the copy's weights in place, and returns nothing.
+    :class:`~lazy.encoders.Supervised` is one such trainer. In a
+    :class:`~lazy.encoders.Tabularizer`, ``fit`` gets the targets of the
+    context, so the context's embeddings come from a network trained on
+    those same rows: they fit the context better than a query's do.
 
     An item is read by its ``modality``:
 
@@ -73,12 +101,15 @@ class Network(_base.BaseEncoder):
     (``gradient_kind``).
 
     The cache keys an embedding by the module's class, a digest of its
-    weights and buffers, and the qualified names of ``preprocess`` and
-    ``output``. With a cache, these must be functions of a module, not
-    lambdas, local functions or functions of a script, whose names may
-    not tell them apart. An edit of a function that keeps its name keeps
-    the key, so ``cache`` is off by default; clear the cache
-    (:func:`lazy.encoders.clear_embedding_cache`) after such an edit.
+    weights and buffers, after any training, and the qualified names of
+    ``preprocess`` and ``output``. A module trained in ``fit`` has new
+    weights at each fit, so its embeddings are read from the cache only
+    within that fit's encoder. With a cache, these must be functions
+    of a module, not lambdas, local functions or functions of a script,
+    whose names may not tell them apart. An edit of a function that
+    keeps its name keeps the key, so ``cache`` is off by default; clear
+    the cache (:func:`lazy.encoders.clear_embedding_cache`) after such an
+    edit.
 
     Attributes:
         module: The torch module.
@@ -92,14 +123,25 @@ class Network(_base.BaseEncoder):
         batch_size: The most items in one pass of the module.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`. ``False`` by default.
-        module_: The frozen copy of ``module`` on ``device``.
+        train: What trains the copy of the module in ``fit``; ``None``, the
+            default, for no training.
+        random_state: The seed that ``train`` gets; a
+            :class:`~lazy.encoders.Tabularizer` with a seed sets it, if it
+            is ``None``.
+        module_: The frozen copy of ``module`` on ``device``, trained if
+            ``train`` is given.
         differentiable_: Whether a gradient reaches the items.
     """
 
     pads_items: ClassVar[str] = ""
     # The device changes an embedding only by rounding. The module and the
-    # functions are keyed by _unkeyed_parameter, by digest and by name.
-    _UNKEYED: ClassVar[tuple[str, ...]] = (*_base.BASE_PARAMS, "device")
+    # functions are keyed by _unkeyed_parameter, by digest and by name. The
+    # seed changes only the trained weights, which the digest keys.
+    _UNKEYED: ClassVar[tuple[str, ...]] = (
+        *_base.BASE_PARAMS,
+        "device",
+        "random_state",
+    )
 
     def __init__(
         self,
@@ -111,6 +153,8 @@ class Network(_base.BaseEncoder):
         device: str = "auto",
         batch_size: int = 64,
         cache: bool | str | Any = False,
+        train: Callable[..., None] | None = None,
+        random_state: int | None = None,
     ) -> None:
         self.module = module
         # An instance chooses its modality, which other encoders fix.
@@ -120,6 +164,8 @@ class Network(_base.BaseEncoder):
         self.device = device
         self.batch_size = batch_size
         self.cache = cache
+        self.train = train
+        self.random_state = random_state
 
     @property
     def gradient_kind(self) -> str:  # type: ignore[override]  # By fit.
@@ -168,21 +214,25 @@ class Network(_base.BaseEncoder):
         Args:
             X: One column of items; see the class docstring. One at least
                 is not missing.
-            y: Ignored; scikit-learn passes it.
+            y: The targets, one for each item, or ``None``; ``train`` gets
+                them, and without ``train`` they are ignored.
 
         Returns:
             The encoder itself.
 
         Raises:
-            TypeError: If ``module`` is not a torch module, ``preprocess``
-                or ``output`` is not callable, or ``X`` is not a column of
-                items.
+            TypeError: If ``module`` is not a torch module, ``preprocess``,
+                ``output`` or ``train`` is not callable, or ``X`` is not a
+                column of items.
             ValueError: If ``modality`` is not one of
                 :data:`~lazy.encoders.MODALITIES`; if it is ``"text"`` and
                 ``preprocess`` is ``None``; if every item is missing; if
                 the first item cannot be read; if the module's output is
-                not a tensor of one row per item; or if ``device``,
-                ``batch_size`` or ``cache`` is not valid.
+                not a tensor of one row per item; if ``train`` is given
+                with another number of targets than items, or with fewer
+                than two items that are not missing and have a finite
+                target; or if
+                ``device``, ``batch_size`` or ``cache`` is not valid.
             RuntimeError: If ``device`` names an accelerator that is not
                 there.
         """
@@ -207,6 +257,7 @@ class Network(_base.BaseEncoder):
         for name, value in (
             ("preprocess", self.preprocess),
             ("output", self.output),
+            ("train", self.train),
         ):
             if value is not None and not callable(value):
                 raise TypeError(f"{name} must be callable or None")
@@ -225,6 +276,8 @@ class Network(_base.BaseEncoder):
                 " missing, and every item that fit got is missing"
             )
         module = copy.deepcopy(self.module).to(device).eval()
+        # The weights that the caller froze stay frozen in training.
+        self._learnable = [value.requires_grad for value in module.parameters()]
         _differentiable.frozen(module)
         self.module_, self.device_ = module, torch.device(device)
         self.dtype_ = next(
@@ -247,6 +300,8 @@ class Network(_base.BaseEncoder):
                 differentiable = bool(probe.requires_grad)
         self.width_ = int(probe.shape[1])
         self.differentiable_ = differentiable
+        if self.train is not None:
+            self._train(self.train, X, y)
         super().fit(X, y)
         return self
 
@@ -271,6 +326,58 @@ class Network(_base.BaseEncoder):
             raise _steps.BarrierError(self.barrier_reason)
         return self._in_passes(items, self._embedded).to(items)
 
+    def _train(self, train: Callable[..., None], X: Any, y: Any) -> None:  # noqa: GS030 - scikit-learn's X, y.
+        """Trains the copy of the module with ``train``, then freezes it.
+
+        Args:
+            train: The trainer.
+            X: The column of items that ``fit`` got.
+            y: Their targets, or ``None``.
+
+        Raises:
+            ValueError: If ``y`` is not one target for each item, or fewer
+                than two items are not missing and have a finite target.
+        """
+        items = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
+        kept = np.array([not _base._is_missing(item) for item in items])  # noqa: SLF001 - as above.
+        targets = None if y is None else _inputs.as_target(y)
+        if targets is not None:
+            if len(targets) != len(items):
+                raise ValueError(
+                    f"a Network with train got {len(targets)} targets for"
+                    f" {len(items)} items"
+                )
+            kept &= np.isfinite(targets)
+        rows = np.flatnonzero(kept)
+        if len(rows) < 2:
+            raise ValueError(
+                "a Network with train needs two items at least that are not"
+                f" missing and have a finite target; got {len(rows)}"
+            )
+        read = self._text if self.modality == "text" else self._read
+        with self._trainable() as network:
+            train(
+                network,
+                [read(items[row]) for row in rows],
+                None if targets is None else targets[rows],
+                self.random_state,
+            )
+
+    @contextlib.contextmanager
+    def _trainable(self) -> Iterator[Any]:
+        """The fitted copy of the module, to train within the block.
+
+        Yields:
+            A torch module whose parameters are the copy's, in training
+            mode, that maps a batch to its embeddings on the autograd
+            graph; see the class docstring. The parameters that do not
+            collect gradients in ``module`` do not collect them here
+            either. After the block, the copy is frozen and in evaluation
+            mode.
+        """
+        with _differentiable.training(self.module_, self._learnable):
+            yield _Trainable(self)
+
     # -- the per-encoder interface -------------------------------------------
 
     def _width(self) -> int:
@@ -287,10 +394,7 @@ class Network(_base.BaseEncoder):
                 return self._embedded(texts).double().cpu().numpy()
             embeddings = np.empty((len(items), self.width_))
             arrays = [self._read(item) for item in items]
-            groups: dict[tuple[int, ...], list[int]] = {}
-            for row, array in enumerate(arrays):
-                groups.setdefault(array.shape, []).append(row)
-            for rows in groups.values():
+            for rows in by_shape(arrays):
                 stack = torch.from_numpy(np.stack([arrays[i] for i in rows]))
                 embedded = self._embedded(stack)
                 embeddings[rows] = embedded.double().cpu().numpy()
@@ -339,6 +443,9 @@ class Network(_base.BaseEncoder):
             if self.digest_ is None:
                 self.digest_ = _digest(self.module_)
             return f"{_qualname(type(value))} {self.digest_}"
+        if value is self.train:
+            # The digest of the trained weights keys what it did.
+            return _qualname(value)
         if callable(value):
             name = _qualname(value)
             # An object, such as a tokenizer, is named by its class alone.
@@ -437,6 +544,52 @@ class Network(_base.BaseEncoder):
                 f" fit found {width}"
             )
         return embeddings
+
+
+def by_shape(items: list[Any]) -> list[list[int]]:
+    """The positions of items, grouped by shape, in order within a group.
+
+    Args:
+        items: Arrays, or texts, which all share the shape ``()``.
+
+    Returns:
+        One list of positions for each shape, in the order of first sight.
+    """
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for position, item in enumerate(items):
+        groups.setdefault(np.shape(item), []).append(position)
+    return list(groups.values())
+
+
+def _Trainable(network: Network) -> Any:  # noqa: N802 - a class, made lazily.
+    """A torch module that embeds a batch as ``network`` does, for ``train``.
+
+    Its parameters are those of ``network.module_``. Called on a float
+    tensor of items of one shape, or on a list of texts, it gives their
+    embeddings, of shape (n, width), on the module's device and on the
+    autograd graph.
+
+    Args:
+        network: The fitted encoder, whose ``module_`` is to be trained.
+
+    Returns:
+        The module.
+    """
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    class Trainable(torch.nn.Module):
+        """The encoder's pass, as a module whose parameters train."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.module = network.module_
+            self.width = network.width_
+
+        def forward(self, items: Any) -> Any:
+            """The embeddings of a batch, on the autograd graph."""
+            return network._embedded(items)  # noqa: SLF001 - the encoder's own pass.
+
+    return Trainable()
 
 
 def _channels_first(images: Any) -> Any:

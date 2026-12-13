@@ -251,3 +251,195 @@ def test_a_clone_shares_the_module_which_fit_copies():
     np.testing.assert_allclose(
         clone.fit_transform(_cutouts()), encoder.fit_transform(_cutouts())
     )
+
+
+# -- learning in fit ----------------------------------------------------------
+
+
+def _recorder():
+    """A trainer that records what it gets and trains nothing; its record."""
+    seen = {}
+
+    def record(network, items, y, random_state):
+        embeddings = network(torch.from_numpy(np.stack(items[:2])))
+        seen.update(
+            n=len(items),
+            shapes={np.shape(item) for item in items},
+            y=np.array(y),
+            random_state=random_state,
+            training=network.training,
+            width=network.width,
+            grad=embeddings.requires_grad,
+        )
+
+    return record, seen
+
+
+def _shifted(network, items, y, random_state):
+    """A trainer that adds 1 to the last layer's bias."""
+    with torch.no_grad():
+        network.module[-1].bias.add_(1.0)
+
+
+def test_train_gets_the_items_that_have_a_target_on_a_trainable_network():
+    record, seen = _recorder()
+    module, images = _cnn(), _cutouts(n=5)
+    encoder = lazy.encoders.Network(
+        module, device="cpu", train=record, random_state=7
+    )
+    y = [0.5, np.nan, 1.5, 2.5, 3.5]
+    encoder.fit([*images[:4], None], y)
+    # The missing item and the item without a target are left out.
+    assert seen["n"] == 3
+    assert seen["shapes"] == {(8, 8, 5)}
+    np.testing.assert_array_equal(seen["y"], [0.5, 1.5, 2.5])
+    assert seen["random_state"] == 7
+    assert seen["training"] and seen["grad"] and seen["width"] == 4
+    # After training, the copy is frozen and in evaluation mode.
+    assert not encoder.module_.training
+    assert not any(p.requires_grad for p in encoder.module_.parameters())
+    assert all(p.requires_grad for p in module.parameters())
+
+
+def test_what_train_does_to_the_weights_is_in_the_embeddings_and_forward():
+    module, images = _cnn(), _cutouts()
+    plain = lazy.encoders.Network(module, device="cpu").fit(images)
+    trained = lazy.encoders.Network(module, device="cpu", train=_shifted)
+    trained.fit(images, np.arange(4.0))
+    np.testing.assert_allclose(
+        trained.transform(images), plain.transform(images) + 1.0, rtol=1e-6
+    )
+    pixels = torch.tensor(np.stack(images), requires_grad=True)
+    trained.forward(pixels).sum().backward()
+    assert pixels.grad is not None and pixels.grad.abs().sum() > 0
+
+
+def test_targets_that_do_not_fit_the_items_are_refused():
+    encoder = lazy.encoders.Network(_cnn(), device="cpu", train=_shifted)
+    with pytest.raises(ValueError, match="3 targets for 4 items"):
+        encoder.fit(_cutouts(), [1.0, 2.0, 3.0])
+    with pytest.raises(ValueError, match="two items at least"):
+        encoder.fit(_cutouts(), [1.0, np.nan, np.nan, np.nan])
+
+
+def test_without_targets_train_gets_none_and_supervised_refuses():
+    record, seen = _recorder()
+    images = _cutouts(n=3)
+    lazy.encoders.Network(_cnn(), device="cpu", train=record).fit(
+        [*images, None]
+    )
+    assert seen["n"] == 3 and seen["y"].item() is None
+    supervised = lazy.encoders.Network(
+        _cnn(), device="cpu", train=lazy.encoders.Supervised()
+    )
+    with pytest.raises(ValueError, match="Supervised needs the targets"):
+        supervised.fit(images)
+
+
+def test_a_part_of_the_module_that_the_caller_froze_is_not_trained():
+    images, y = _bright(24, seed=0)
+    module = _cnn(bands=2)
+    module[0].requires_grad_(False)
+    before = [value.clone() for value in module.parameters()]
+    trainer = lazy.encoders.Supervised(n_bins=4, epochs=3, batch_size=8)
+    encoder = lazy.encoders.Network(module, device="cpu", train=trainer)
+    trained = list(encoder.fit(images, y).module_.parameters())
+    # The frozen convolution keeps its weights; the last layer changes.
+    torch.testing.assert_close(trained[0], before[0])
+    torch.testing.assert_close(trained[1], before[1])
+    assert not torch.equal(trained[-1], before[-1])
+
+
+def test_a_tabularizer_passes_the_targets_and_its_seed_to_a_network():
+    pd = pytest.importorskip("pandas")
+    record, seen = _recorder()
+    images = _cutouts(n=6)
+    table = pd.DataFrame({"cutout": images})
+    y = np.arange(6.0)
+    encoder = lazy.encoders.Network(_cnn(), device="cpu", train=record)
+    tab = lazy.Tabularizer({"cutout": encoder}, n_columns=None, random_state=3)
+    tab.fit_transform(table, y)
+    np.testing.assert_array_equal(seen["y"], y)
+    seeded = seen.pop("random_state")
+    assert isinstance(seeded, int)
+    # One seed of the Tabularizer gives the encoder one seed.
+    sklearn_base.clone(tab).fit_transform(table, y)
+    assert seen["random_state"] == seeded
+
+
+def _bright(n, seed):
+    """Images whose target is the brightness of their first band."""
+    rng = np.random.default_rng(seed)
+    images = rng.normal(size=(n, 8, 8, 2))
+    y = rng.uniform(-2.0, 2.0, n)
+    images[..., 0] += y[:, None, None]
+    return list(images), y
+
+
+def _linear_fit(features, y):
+    """The R² of least squares from the features to ``y``."""
+    design = np.column_stack([features, np.ones(len(y))])
+    coef, *_ = np.linalg.lstsq(design, y, rcond=None)
+    residual = y - design @ coef
+    return 1.0 - residual.var() / y.var()
+
+
+def test_supervised_training_puts_the_target_into_the_embedding():
+    images, y = _bright(160, seed=0)
+    tests, y_test = _bright(120, seed=1)
+    # A network that discards the first band cannot see the target.
+    module = _cnn(bands=2, width=4, seed=2)
+    with torch.no_grad():
+        module[0].weight[:, 0] = 0.0
+    before = lazy.encoders.Network(module, device="cpu").fit(images)
+    trainer = lazy.encoders.Supervised(n_bins=8, epochs=20, batch_size=32)
+    after = lazy.encoders.Network(
+        module, device="cpu", train=trainer, random_state=0
+    ).fit(images, y)
+    assert _linear_fit(before.transform(tests), y_test) < 0.2
+    assert _linear_fit(after.transform(tests), y_test) > 0.8
+
+
+def test_supervised_training_is_repeated_by_its_seed():
+    images, y = _bright(60, seed=0)
+    trainer = lazy.encoders.Supervised(n_bins=4, epochs=5, batch_size=16)
+
+    def fitted(seed):
+        encoder = lazy.encoders.Network(
+            _cnn(bands=2), device="cpu", train=trainer, random_state=seed
+        )
+        return encoder.fit(images, y).transform(images)
+
+    np.testing.assert_array_equal(fitted(0), fitted(0))
+    assert not np.array_equal(fitted(0), fitted(1))
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("n_bins", 1),
+        ("epochs", 0),
+        ("batch_size", 2.5),
+        ("patience", "3"),
+        ("learning_rate", 0.0),
+        ("learning_rate", float("inf")),
+        ("weight_decay", -1.0),
+        ("validation_fraction", 1.0),
+    ],
+)
+def test_supervised_refuses_a_setting_it_cannot_use(name, value):
+    with pytest.raises((TypeError, ValueError), match=name):
+        lazy.encoders.Supervised(**{name: value})
+
+
+def test_a_trained_network_is_cached_by_its_trained_weights(tmp_path):
+    images, y = _bright(20, seed=0)
+    trainer = lazy.encoders.Supervised(n_bins=4, epochs=3, batch_size=8)
+    trained = lazy.encoders.Network(
+        _cnn(bands=2), device="cpu", cache=tmp_path, train=trainer
+    ).fit(images, y)
+    plain = lazy.encoders.Network(
+        _cnn(bands=2), device="cpu", cache=tmp_path
+    ).fit(images)
+    assert trained._cache_identity() != plain._cache_identity()
+    assert not np.allclose(trained.transform(images), plain.transform(images))

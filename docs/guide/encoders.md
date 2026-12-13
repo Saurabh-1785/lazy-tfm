@@ -559,8 +559,45 @@ lazy.Tabularizer({"cutout": encoder})
   module. An edit of a function that keeps its name keeps the key, so `cache`
   is off by default.
 
-`Network` does not train the module. Training it on the context, in `fit`, is
-issue [#578](https://github.com/biprateep/lazy-tfm/issues/578).
+### Training it on the context
+
+By default `Network` does not train the module. With `train`, `fit` first
+trains its copy of the module on the items and targets it gets, then freezes
+it. In a pipeline, the {class}`~lazy.Tabularizer` passes the context's targets
+to each encoder's `fit`; augmentations do not get them. {class}`lazy.encoders.Supervised` is the trainer that
+lazy provides: a temporary linear head predicts the bin of each target, among
+`n_bins` bins of equal count, and is dropped after training. AdamW trains the
+module and the head together, and early stopping on a held-out share of the
+context keeps the best weights.
+
+```python
+encoder = lazy.encoders.Network(
+    cnn, train=lazy.encoders.Supervised(epochs=50), random_state=0
+)
+```
+
+- **In-sample features.** The context's embeddings come from a network trained
+  on those same rows, so they fit the context better than a query's embeddings
+  do. The held-out share limits this, but does not remove it. On photometric
+  redshifts from galaxy images, features of a network trained on the context
+  itself kept almost all of the gain of a network trained on other galaxies
+  ([#578](https://github.com/biprateep/lazy-tfm/issues/578)).
+- **Your own trainer.** `train` is any function `train(network, items, y,
+  random_state)` that changes the weights in place. `network` is a torch module
+  that maps a batch (a tensor of items of one shape, or a list of texts) to
+  their embeddings on the autograd graph; its parameters are those of the copy.
+  The class's reference gives the details.
+- **Seeds.** `random_state` seeds the trainer. A Tabularizer with a seed sets it
+  when it is `None`. Dropout, batch normalization and some GPU operations are
+  not seeded by it, so two fits can still differ.
+- **Frozen parts.** A parameter whose `requires_grad` is `False` in the module
+  you pass stays as it is, so you can freeze a pretrained backbone and train
+  only the last layers.
+- **Without targets.** `fit` without `y` calls `train` with `y=None`, for a
+  trainer that needs no target. `Supervised` needs them.
+- **Cache.** The digest of the trained weights keys the embeddings. A network
+  trained again, on other rows or with another seed, has other weights, so the
+  cache saves work only within one fit.
 
 ## The cache
 

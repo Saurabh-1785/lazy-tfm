@@ -21,7 +21,7 @@ import dataclasses
 import itertools
 import math
 import numbers
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
 import array_api_compat
 import numpy as np
@@ -353,7 +353,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Args:
             X: The table: a DataFrame, or an array whose columns are named
                 by position.
-            y: Ignored; scikit-learn passes it.
+            y: The targets, one for each row, or ``None``; see
+                :meth:`fit_transform`.
 
         Returns:
             The tabularizer itself.
@@ -387,7 +388,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Args:
             X: The table: a DataFrame, or an array whose columns are named
                 by position.
-            y: Ignored; scikit-learn passes it.
+            y: The targets, one for each row, or ``None``. Each encoder's
+                ``fit`` gets them: a frozen encoder ignores them, and one
+                that learns in ``fit``, such as a
+                :class:`~lazy.encoders.Network` with ``train``, uses them.
 
         Returns:
             The table as :meth:`transform` returns it.
@@ -397,7 +401,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             UnknownNameError: As :meth:`fit` raises it.
             ValueError: As :meth:`fit` raises it.
         """
-        del y  # Unused: the steps are fitted without the target.
         self._reset()
         if not isinstance(self.columns, Mapping):
             raise TypeError(
@@ -406,9 +409,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         if not self.columns:
             raise ValueError("columns must name at least one column")
-        return self._fit_table(X)
+        return self._fit_table(X, y)
 
-    def _fit_table(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
+    def _fit_table(self, X: Any, y: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """Fits as :meth:`fit_transform` does, on the columns it is given.
 
         The columns of items fitted are those of :meth:`_given`. With none,
@@ -416,6 +419,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Args:
             X: The table, as :meth:`fit` takes it.
+            y: The targets, as :meth:`fit_transform` takes them.
 
         Returns:
             The table as :meth:`transform` returns it.
@@ -431,7 +435,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         frame = _frame(packed)
         positions = [_position(frame, column) for _, column, _ in given]
         encoders, augmentations, blocks = self._fit_items(
-            frame, given, positions
+            frame, given, positions, y
         )
         rest = frame.drop(columns=frame.columns[positions])
         remainder = self.remainder
@@ -554,6 +558,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         frame: pd.DataFrame,
         given: Sequence[tuple[int, Hashable, Any]],
         positions: Sequence[int],
+        y: Any,
     ) -> tuple[
         dict[Hashable, _base.BaseEncoder],
         dict[Hashable, list[Any]],
@@ -562,14 +567,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """Fits some columns' augmentations and encoders, and encodes them.
 
         Augmentation ``j`` of the entry at ``index`` of ``columns`` is
-        seeded from ``SeedSequence([random_state, index, j])``, whichever
-        columns are fitted.
+        seeded from ``SeedSequence([random_state, index, j])``, and its
+        encoder, after ``k`` augmentations, from ``SeedSequence([
+        random_state, index, k])``, whichever columns are fitted.
 
         Args:
             frame: The table.
             given: The columns, each as (its position in ``columns``, its
                 name, what encodes it).
             positions: Each column's position in ``frame``.
+            y: The targets, one for each row of ``frame``, which each
+                encoder's ``fit`` gets; or ``None``.
 
         Returns:
             A tuple (encoders, augmentations, blocks): the fitted encoder
@@ -588,7 +596,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             for step in steps:
                 items = step.fit_transform(items)
             augmentations[column] = steps
-            blocks.append(encoders[column].fit_transform(items))
+            blocks.append(encoders[column].fit_transform(items, y))
         return encoders, augmentations, blocks
 
     def _weights_of(
@@ -1738,8 +1746,10 @@ def _steps_of(
 
     Returns:
         A tuple (augmentations, encoder), all unfitted clones; augmentation
-        ``j`` is seeded from ``member_seed(random_state, index, j)`` if
-        ``random_state`` is given and its own seed is still its default.
+        ``j``, and the encoder after ``k`` augmentations, are seeded from
+        ``member_seed(random_state, index, j)`` and ``member_seed(
+        random_state, index, k)`` if ``random_state`` is given and their
+        own seed is still its default.
 
     Raises:
         TypeError: If an entry of a list but the last is no transformer,
@@ -1748,7 +1758,7 @@ def _steps_of(
         ValueError: If a list is empty.
     """
     if not isinstance(spec, (list, tuple)):
-        return [], _encoder(column, spec)
+        return [], _seeded(_encoder(column, spec), random_state, index, 0)
     if not spec:
         raise ValueError(f"columns[{column!r}] must not be an empty list")
     steps = []
@@ -1758,13 +1768,32 @@ def _steps_of(
                 f"columns[{column!r}] must list augmentations, then what"
                 f" encodes the column; got {type(given).__name__} first"
             )
-        step = sklearn_base.clone(given)
-        if random_state is not None:
-            _members.seed_if_default(
-                step, _members.member_seed(random_state, index, position)
-            )
-        steps.append(step)
-    return steps, _encoder(column, spec[-1])
+        steps.append(
+            _seeded(sklearn_base.clone(given), random_state, index, position)
+        )
+    encoder = _encoder(column, spec[-1])
+    return steps, _seeded(encoder, random_state, index, len(steps))
+
+
+_Step = TypeVar("_Step")
+
+
+def _seeded(
+    step: _Step, random_state: int | None, index: int, position: int
+) -> _Step:
+    """A step of a column, seeded by its column and its position.
+
+    Only a step with a ``random_state`` still at its default is seeded,
+    and only if the Tabularizer has one.
+
+    Returns:
+        ``step`` itself.
+    """
+    if random_state is not None:
+        _members.seed_if_default(
+            step, _members.member_seed(random_state, index, position)
+        )
+    return step
 
 
 def _encoder(column: Hashable, spec: object) -> _base.BaseEncoder:

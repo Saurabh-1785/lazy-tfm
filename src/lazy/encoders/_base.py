@@ -496,7 +496,7 @@ class BaseEncoder(
                 ``cache`` is not a bool or a path, or ``X`` is a table that
                 is not one column of items.
         """
-        del y  # Unused: an encoder is fitted without the target.
+        del y  # Unused: an encoder that learns from it overrides fit.
         positive_integer("batch_size", self.batch_size)
         if not isinstance(self.cache, (bool, str, os.PathLike)) or (
             isinstance(self.cache, str) and not self.cache
