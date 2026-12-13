@@ -30,6 +30,9 @@ change the API.
   passes to the model and to a pipeline's steps carry the labels of their
   rows as well, so a step can find a row by its label. A shuffled or masked copy of a row keeps that
   row's label ([#580](https://github.com/biprateep/lazy-tfm/issues/580)).
+  `lazy.interp.explain_context` does the same: a clone fitted without a
+  context row gets the other rows by their labels
+  ([#590](https://github.com/biprateep/lazy-tfm/issues/590)).
 - The adaptive reducer trains episodically, as a network trains in
   mini-batches: each step draws its own training queries,
   `AdaptiveReducer(query_size=256)` by default, and reads them against the
