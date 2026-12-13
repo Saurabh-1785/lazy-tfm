@@ -58,6 +58,17 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     support rows, both mapped by the network. The step with the lowest
     validation NLL is kept, step 0 included.
 
+    The training is episodic, as a network is trained in mini-batches:
+    each step draws its own training queries (``query_size``) and support
+    rows (the others, at most ``support_size``) from the rows that are not
+    validation queries. The support is held as a constant: the gradient
+    reaches the network through the queries alone, so the autograd graph of
+    a step holds its queries only, and a model that can encode the support
+    once without autograd does. A step's memory is then about a
+    prediction's on the same context. The model is
+    fitted on, and the validation queries read, the support of the first
+    episode.
+
     A model that ranks each value among the support rows' values of its
     column, as TabPFN v3.5 does, trains through its exact ranks, whose
     gradient is zero: the network learns through the values alone.
@@ -75,13 +86,30 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             most ``n_columns`` of the Tabularizer.
         hidden: For ``"mlp"``, the units of the one hidden layer, which
             applies ``tanh``.
-        n_steps: The steps of Adam; 0 keeps the network as it starts.
+        n_steps: The most steps of Adam; 0 keeps the network as it starts.
         learning_rate: Adam's learning rate.
+        validate_every: The steps between two validations, a positive
+            integer. Step 0 and the last step are validated too, and only
+            a validated step can be kept.
+        patience: The validations in a row without a lower validation NLL
+            after which training stops, a positive integer, or ``None`` to
+            run every step.
         validation_fraction: The share of the context's rows held out as
             validation queries, in (0, 1).
         query_fraction: The share of them used as training queries, in
             (0, 1). The two fractions sum to less than 1; the other rows
             are the support rows.
+        support_size: The most support rows of a step, a positive integer,
+            or ``None`` for every row that the step's queries leave, as
+            the model reads the whole context when it predicts. A backend
+            that can encode the support once holds a step's memory near a
+            prediction's; another holds the support's autograd graph too,
+            which grows with it, the columns and the model's members, so
+            set a cap for it on a large context.
+        query_size: The training queries of each step, the batch, a
+            positive integer, or ``None`` for the number that
+            ``query_fraction`` gives, which also caps it. The autograd
+            graph of a step grows with it.
         block_dropout: The probability that a training step treats an
             item of a row as missing, in [0, 1), so that the network
             learns to map a row that lacks an item; a row that would lose
@@ -100,8 +128,12 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         hidden: int = 64,
         n_steps: int = 200,
         learning_rate: float = 1e-3,
+        validate_every: int = 10,
+        patience: int | None = 10,
         validation_fraction: float = 0.2,
         query_fraction: float = 0.2,
+        support_size: int | None = None,
+        query_size: int | None = 256,
         block_dropout: float = 0.1,
         random_state: int | None = 0,
     ) -> None:
@@ -109,8 +141,12 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.hidden = hidden
         self.n_steps = n_steps
         self.learning_rate = learning_rate
+        self.validate_every = validate_every
+        self.patience = patience
         self.validation_fraction = validation_fraction
         self.query_fraction = query_fraction
+        self.support_size = support_size
+        self.query_size = query_size
         self.block_dropout = block_dropout
         self.random_state = random_state
 
@@ -127,7 +163,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 "network must be 'mlp' or a torch.nn.Module:"
                 f" network={self.network!r}"
             )
-        for name, low in (("hidden", 1), ("n_steps", 0)):
+        for name, low in (("hidden", 1), ("n_steps", 0), ("validate_every", 1)):
             validation.check_scalar(
                 getattr(self, name), name, numbers.Integral, min_val=low
             )
@@ -147,6 +183,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 max_val=1.0,
                 include_boundaries="neither",
             )
+        for name in ("support_size", "query_size", "patience"):
+            if getattr(self, name) is not None:
+                validation.check_scalar(
+                    getattr(self, name), name, numbers.Integral, min_val=1
+                )
         validation.check_scalar(
             self.block_dropout,
             "block_dropout",
@@ -170,7 +211,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     def split(
         self, n_rows: int, rng: np.random.Generator
     ) -> tuple[_typing.IntArray, _typing.IntArray, _typing.IntArray]:
-        """The rows of the support, the training and the validation queries.
+        """The validation queries, and the first episode of training.
 
         Args:
             n_rows: The rows of the context.
@@ -178,7 +219,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
 
         Returns:
             A tuple (support, queries, held_out) of sorted row positions,
-            which partition ``range(n_rows)``.
+            apart from each other: the first episode's support rows and
+            training queries, as many as every later episode has, and the
+            validation queries.
 
         Raises:
             ValueError: If a part would have no row.
@@ -193,11 +236,14 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 f" {n_queries} training queries and {n_held} validation"
                 " queries; each part needs a row"
             )
+        if self.query_size is not None:
+            n_queries = min(n_queries, self.query_size)
+        n_support = n_rows - n_held - n_queries
+        if self.support_size is not None:
+            n_support = min(n_support, self.support_size)
         order = rng.permutation(n_rows)
-        held_out, queries, support = np.split(
-            order, [n_held, n_held + n_queries]
-        )
-        return np.sort(support), np.sort(queries), np.sort(held_out)
+        support, queries = _episode(order[n_held:], n_support, n_queries, rng)
+        return support, queries, np.sort(order[:n_held])
 
     def initial(
         self,
@@ -268,6 +314,34 @@ def residual(
     return base + hidden @ network["output_weight"].T + network["output_bias"]
 
 
+def _episode(
+    pool: _typing.IntArray,
+    n_support: int,
+    n_queries: int,
+    rng: np.random.Generator,
+    askable: _typing.BoolArray | None = None,
+) -> tuple[_typing.IntArray, _typing.IntArray]:
+    """Draws support rows and training queries, apart, from some rows.
+
+    Args:
+        pool: The rows to draw from, row positions.
+        n_support: The support rows to draw.
+        n_queries: The most training queries to draw.
+        rng: The generator that draws them.
+        askable: Whether each row is preferred as a query, shape
+            (n_rows,); the other rows are queries only when too few are
+            preferred. ``None`` prefers every row.
+
+    Returns:
+        A tuple (support, queries) of sorted row positions of ``pool``.
+    """
+    order = rng.permutation(pool)
+    support, rest = order[:n_support], order[n_support:]
+    if askable is not None:
+        rest = rest[np.argsort(~askable[rest], kind="stable")]
+    return np.sort(support), np.sort(rest[:n_queries])
+
+
 def train(  # noqa: GS030 - scikit-learn's y.
     reducer: AdaptiveReducer,
     weights: list[Any],
@@ -276,12 +350,21 @@ def train(  # noqa: GS030 - scikit-learn's y.
     parts: tuple[_typing.IntArray, _typing.IntArray, _typing.IntArray],
     backend: Any,
     snapshot: Callable[[], Any],
+    rng: np.random.Generator,
+    askable: _typing.BoolArray,
 ) -> tuple[Any, list[tuple[float, float]], int]:
     """Trains a network's weights by Adam, through a frozen backend.
 
-    Each step maps the support rows and the training queries alone, and
-    then, for the validation NLL, the support rows and the validation
-    queries.
+    Each step draws as many support rows and training queries as ``parts``
+    has, from the rows that are not validation queries, and maps them
+    alone; then, for the validation NLL, the support rows of ``parts`` and
+    the validation queries, before the training pass holds its graph. The
+    support's columns are constants of each pass, inside
+    :func:`lazy.models._differentiable.constant_context`, so a backend
+    that can encode them once without autograd does. A step whose training NLL
+    is not finite makes no update. Validation runs every
+    ``validate_every`` steps and at the last, and training stops after
+    ``patience`` validations in a row without a lower validation NLL.
 
     Args:
         reducer: The settings.
@@ -292,16 +375,20 @@ def train(  # noqa: GS030 - scikit-learn's y.
             whether to drop items at random, as a training step does, and
             which rows, an int array of positions.
         y: Every row's target, shape (n_rows,).
-        parts: The rows of the support, the training and the validation
-            queries.
+        parts: What :meth:`AdaptiveReducer.split` gives.
         backend: A backend fitted on the support rows, with a
             differentiable forward pass.
         snapshot: Gives a copy of the network at its current weights.
+        rng: The generator that draws the episodes.
+        askable: Whether each row is preferred as a training query, shape
+            (n_rows,): a row whose target is outside the model's buckets
+            has no density there, and no gradient.
 
     Returns:
         A tuple (kept, history, step): the snapshot of the step with the
         lowest finite validation NLL, or of step 0 if none is finite; the
-        (training, validation) NLL of each step; and the kept step.
+        (training, validation) NLL of each step run, the validation NLL
+        ``NaN`` where none ran; and the kept step.
 
     Raises:
         ValueError: If the backend refuses the pass, or torch's inference
@@ -312,17 +399,22 @@ def train(  # noqa: GS030 - scikit-learn's y.
     label = LABEL
     differentiable.refuse_inference_mode(label)
     support, queries, held_out = parts
-    n_support = len(support)
+    pool = np.setdiff1d(np.arange(len(y)), held_out)
+    sizes = (len(support), len(queries))
 
-    def nll(columns: Any, rows: _typing.IntArray) -> Any:
-        """The mean NLL of some rows, whose columns follow the support's."""
-        # The network moves the context's columns at every step.
+    def nll(
+        columns: Any, context: _typing.IntArray, rows: _typing.IntArray
+    ) -> Any:
+        """The mean NLL of some rows, whose columns follow the context's."""
+        # The network moves the context's columns at every step; the
+        # gradient reaches it through the queries' columns alone.
+        n_context = len(context)
         density = differentiable.density(
             backend,
             label,
-            columns[n_support:],
-            columns[:n_support],
-            y[support],
+            columns[n_context:],
+            columns[:n_context].detach(),
+            y[context],
             context_moves=True,
         )
         return -density.log_prob(y[rows]).mean()
@@ -330,23 +422,32 @@ def train(  # noqa: GS030 - scikit-learn's y.
     optimizer = torch.optim.Adam(weights, lr=reducer.learning_rate)
     kept, best, best_step = snapshot(), math.inf, 0
     history = []
-    fitting = np.concatenate([support, queries])
     checking = np.concatenate([support, held_out])
     # Inside torch.no_grad() too, which would build no graph.
-    with torch.enable_grad():
+    with torch.enable_grad(), differentiable.constant_context():
         for step in range(reducer.n_steps + 1):
-            columns = features(True, fitting)
-            with torch.no_grad():
-                checked = features(False, checking)
-            if not bool(columns.isfinite().all() & checked.isfinite().all()):
+            episode = _episode(pool, *sizes, rng, askable)
+            columns = features(True, np.concatenate(episode))
+            if not bool(columns.isfinite().all()):
                 break
-            loss = nll(columns, queries)
-            with torch.no_grad():
-                held = float(nll(checked, held_out))
+            held = math.nan
+            if step % reducer.validate_every == 0 or step == reducer.n_steps:
+                with torch.no_grad():
+                    checked = features(False, checking)
+                    if not bool(checked.isfinite().all()):
+                        break
+                    held = float(nll(checked, support, held_out))
+            loss = nll(columns, *episode)
             history.append((float(loss.detach()), held))
             if held < best:
                 kept, best, best_step = snapshot(), held, step
-            if step < reducer.n_steps:
+            # Validation runs every validate_every steps, so this counts
+            # the validations since the kept step's.
+            elif reducer.patience is not None and (
+                step - best_step >= reducer.patience * reducer.validate_every
+            ):
+                break
+            if step < reducer.n_steps and bool(loss.isfinite()):
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()

@@ -25,7 +25,6 @@ import test_golden
 import test_weights_cache
 
 import lazy
-from lazy.models import _ensemble
 
 ROOT = pathlib.Path(__file__).parents[2]
 MODELS_DOCS = ROOT / "docs" / "models"
@@ -51,39 +50,15 @@ def _docs_toctree():
     }
 
 
-def _checkpoint_gaps(name, cls):
-    """What the backend's pinned versions lack."""
-    if name not in lazy.DEFAULT_VERSIONS:
-        return [f"no default version: add {name!r} to _hub.DEFAULT_VERSIONS"]
+def _checkpoint_gaps(name):
+    """What the backend's pinned versions lack for the docs' tables.
+
+    Registering a backend already refused a version without a commit or a
+    recipe (lazy.models._conformance).
+    """
     found = []
     for version in lazy.list_versions(name):
-        revision = lazy.get_checkpoint(name, version).revision or ""
-        if not re.fullmatch("[0-9a-f]{40}", revision):
-            found.append(
-                f"checkpoint {name}:{version} pins no full commit hash "
-                f"(revision={revision!r} in _hub.CHECKPOINTS)"
-            )
         found.extend(_table_gaps(lazy.get_checkpoint(name, version)))
-        try:
-            recipe = cls._pinned_recipe(version)
-        except KeyError:
-            found.append(
-                f"no recipe pinned for version {version!r} "
-                f"({cls.__name__}.recipes)"
-            )
-        else:
-            if not recipe:
-                found.append(f"the recipe pinned for {version!r} is empty")
-            for attribute in (
-                "softmax_temperature_key",
-                "outlier_threshold_key",
-            ):
-                key = getattr(cls, attribute)
-                if key is not None and key not in recipe:
-                    found.append(
-                        f"{cls.__name__}.{attribute} = {key!r} is not a key "
-                        f"of the recipe pinned for {version!r}"
-                    )
     return found
 
 
@@ -176,21 +151,7 @@ def _test_gaps(name, cls):
 def _missing(name):
     """Everything the backend registered as ``name`` lacks, one line each."""
     cls = lazy.ESTIMATORS[name]
-    found = _checkpoint_gaps(name, cls)
-    imports = (
-        cls._import_backend
-        is not _ensemble.ContextEnsembleEstimator._import_backend
-    )
-    if not (cls.upstream_package or imports):
-        found.append(
-            f"no package to import: set {cls.__name__}.upstream_package or "
-            "override _import_backend"
-        )
-    if cls.has_softmax and cls.softmax_temperature_key is None:
-        found.append(
-            f"a softmax but no temperature: set "
-            f"{cls.__name__}.softmax_temperature_key"
-        )
+    found = _checkpoint_gaps(name)
     if cls.extra not in _extras():
         found.append(f"no pip extra {cls.extra!r} in pyproject.toml")
     found.extend(_docs_gaps(name, cls))
@@ -210,7 +171,6 @@ def test_a_new_backend_is_told_everything_it_lacks(monkeypatch):
     monkeypatch.setitem(lazy.ESTIMATORS, "newcomer", standins.HistogramStandIn)
     missing = "\n".join(_missing("newcomer"))
     for gap in (
-        "DEFAULT_VERSIONS",
         "pip extra",
         "docs/models/newcomer.md",
         "toctree",
@@ -226,37 +186,7 @@ def test_a_new_backend_is_told_everything_it_lacks(monkeypatch):
         assert gap in missing
 
 
-@pytest.mark.parametrize(
-    ("attribute", "value", "gap"),
-    [
-        ("upstream_package", "", "no package to import"),
-        ("softmax_temperature_key", None, "a softmax but no temperature"),
-        ("outlier_threshold_key", "nope", "'nope' is not a key"),
-    ],
-)
-def test_a_backend_attribute_the_base_cannot_use_is_reported(
-    monkeypatch, attribute, value, gap
-):
-    cls = lazy.ESTIMATORS["tabfm"]
-    monkeypatch.setattr(cls, attribute, value)
-    assert any(gap in line for line in _missing("tabfm"))
-
-
-def test_a_version_without_a_recipe_is_reported(monkeypatch):
-    cls = lazy.ESTIMATORS["tabicl"]
-    checkpoint = lazy.get_checkpoint("tabicl")
-    monkeypatch.setitem(
-        lazy.CHECKPOINTS,
-        "tabicl:v9",
-        type(checkpoint)(**{**vars(checkpoint), "version": "v9"}),
-    )
-    assert _checkpoint_gaps("tabicl", cls) == [
-        "no recipe pinned for version 'v9' (TabICLQuantile.recipes)"
-    ]
-
-
 def test_a_checkpoint_without_its_table_fields_is_reported(monkeypatch):
-    cls = lazy.ESTIMATORS["tabicl"]
     checkpoint = lazy.get_checkpoint("tabicl")
     bare = {
         **vars(checkpoint),
@@ -266,7 +196,7 @@ def test_a_checkpoint_without_its_table_fields_is_reported(monkeypatch):
         "size_note": "About 100 MB.",
     }
     monkeypatch.setitem(lazy.CHECKPOINTS, "tabicl:v2", type(checkpoint)(**bare))
-    missing = "\n".join(_checkpoint_gaps("tabicl", cls))
+    missing = "\n".join(_checkpoint_gaps("tabicl"))
     for gap in ("display_name", "parameters", "gpu='some'", "size_note"):
         assert gap in missing
     assert "size_bytes" not in missing

@@ -6,7 +6,9 @@
 # add CPU-only PyTorch, so the code that needs torch runs. The `platforms` and
 # `minimum-dependencies` jobs have no torch, which checks that lazy works
 # without it. The `backends` job installs every backend's locked package with
-# CPU-only PyTorch and runs them. No job needs a GPU or downloads a checkpoint.
+# CPU-only PyTorch and runs them. Seldon's package conflicts with Kumo's, so
+# the `backends-seldon` job runs the suite again with the seldon extra alone.
+# No job needs a GPU or downloads a checkpoint.
 
 name: Unit test and code coverage
 
@@ -45,8 +47,8 @@ jobs:
       run: uv sync --locked --python ${{ matrix.python-version }}
     - name: Add CPU-only PyTorch at its locked version
       run: |
-        torch=$(uv export --locked --all-extras --no-hashes \
-          --no-emit-project | grep '^torch==' | cut -d' ' -f1)
+        torch=$(uv export --locked --all-extras --no-extra seldon \
+          --no-hashes --no-emit-project | grep '^torch==' | cut -d' ' -f1)
         uv pip install --torch-backend cpu "$torch"
     - name: Run unit tests with pytest
       run: uv run --no-sync pytest --cov
@@ -114,6 +116,25 @@ jobs:
       # This job also runs the tests that need a backend package, so it
       # holds coverage to a higher floor than pyproject.toml's.
       run: .venv/bin/python -m pytest --cov --cov-fail-under=93
+
+  # The seldon extra's package pins structured-data-models and pandas below
+  # the kumo extra's, so Seldon's fakes run in an environment of their own,
+  # with the seldon extra alone; the other backends' tests skip there.
+  backends-seldon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install uv
+      uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      with:
+        enable-cache: true
+    - name: Install the locked Seldon side with CPU-only PyTorch
+      run: .github/scripts/install-backends-cpu.sh --seldon
+    - name: Run unit tests with pytest
+      run: .venv/bin/python -m pytest
 
   # The same build and checks the release runs, on every push and pull request,
   # so a packaging mistake surfaces here rather than on release day.

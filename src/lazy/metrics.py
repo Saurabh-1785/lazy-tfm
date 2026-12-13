@@ -62,12 +62,6 @@ trapezoid rule over their centers. With bare centers, the densities are
 trapezoid-normalized. To score densities that are constant across each bin on
 edges ``e``, pass ``lazy.Grid.from_edges(e, normalization="histogram")``.
 
-The ``bin_edges`` argument, shape (g + 1,), which marks bare centers as a
-histogram grid, is deprecated and will be removed in lazy 0.7.0. Passing it
-warns with a ``FutureWarning``. It means the same as the histogram Grid above,
-with centers at the midpoints of the edges. Edges passed with a Grid must be its
-own, or ``ValueError`` is raised.
-
 Typical usage example::
 
   pdfs = model.predict_proba(X_test)
@@ -296,8 +290,6 @@ def _check_pair(
 def normalize_grid_pdfs(
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """Clip to non-negative, then renormalize each row to unit trapezoid mass.
 
@@ -311,13 +303,12 @@ def normalize_grid_pdfs(
         y_grid: Strictly increasing bin centers, shape (g,) with g >= 2, or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g).
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         A tuple (grid, density) -- the centers as a float array, shape (g,),
         and the normalized densities, shape (n, g).
     """
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
+    y_grid, bin_edges = _split_grid(y_grid)
     grid = np.asarray(y_grid, dtype=float)
     density = np.array(pdfs, dtype=float)
     if grid.ndim != 1 or density.ndim != 2 or density.shape[1] != grid.size:
@@ -392,8 +383,6 @@ def _trapezoid(y: Any, x: _typing.FloatArray) -> Any:
 def normalization_error(
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> _typing.FloatArray:
     """``|trapz(p, y) - 1|`` per row: the check callers assert on.
 
@@ -401,12 +390,11 @@ def normalization_error(
         y_grid: Bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g).
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         The absolute normalization error of each row, shape (n,).
     """
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
+    y_grid, bin_edges = _split_grid(y_grid)
     grid = np.asarray(y_grid, dtype=float)
     if bin_edges is not None:
         widths = _bin_widths(bin_edges, grid.size)
@@ -419,8 +407,6 @@ def normalization_error(
 def grid_cdf(
     y_grid: grid_lib.Grid | npt.ArrayLike,
     density: _typing.FloatArray,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> _typing.FloatArray:
     """Cumulative mass at each grid point, by the trapezoid rule of the norm.
 
@@ -428,14 +414,13 @@ def grid_cdf(
         y_grid: Bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         density: Densities at those centers, shape (n, g).
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         The cumulative mass below each center, shape (n, g). By trapezoid
         column 0 is zero; for a histogram grid each entry is the mass below
         the bin's left edge plus half its own.
     """
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
+    y_grid, bin_edges = _split_grid(y_grid)
     grid = np.asarray(y_grid, dtype=float)
     return _grid_cdf(grid, bin_edges, np.asarray(density, dtype=float))
 
@@ -467,7 +452,7 @@ def mode(
     Returns:
         The center of each row's highest bin, shape (n,).
     """
-    y_grid, _ = _split_grid(y_grid, None)
+    y_grid, _ = _split_grid(y_grid)
     grid = np.asarray(y_grid, dtype=float)
     return grid[np.argmax(np.asarray(density, dtype=float), axis=1)]
 
@@ -476,8 +461,6 @@ def peak_mean(
     y_grid: grid_lib.Grid | npt.ArrayLike,
     density: npt.ArrayLike,
     frac: float = 0.05,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> _typing.FloatArray:
     """The mean over the main peak: DC1's ``z_WEIGHT`` (Dahlen et al. 2013).
 
@@ -490,13 +473,12 @@ def peak_mean(
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         density: Densities at those centers, shape (n, g).
         frac: Fraction of the peak density that bounds the main peak.
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         The main-peak weighted mean of each row, shape (n,). A peak one grid
         point wide falls back to the mode.
     """
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
+    y_grid, bin_edges = _split_grid(y_grid)
     grid = np.asarray(y_grid, dtype=float)
     dens = np.asarray(density, dtype=float)
     n, g = dens.shape
@@ -536,8 +518,6 @@ returns them."""
 def grid_point_estimates(
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> dict[str, _typing.FloatArray]:
     """Every point estimate of each row: mode, peak mean, mean and median.
 
@@ -548,14 +528,13 @@ def grid_point_estimates(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g).
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         A dict with keys ``"mode"``, ``"peak_mean"``, ``"mean"`` and
         ``"median"``, each an array of shape (n,).
     """
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
-    grid, density = normalize_grid_pdfs(y_grid, pdfs, bin_edges=bin_edges)
+    _, bin_edges = _split_grid(y_grid)
+    grid, density = normalize_grid_pdfs(y_grid, pdfs)
     return {
         method: _point_estimate(grid, density, method, bin_edges)
         for method in POINT_ESTIMATORS
@@ -566,8 +545,6 @@ def grid_point_estimate(
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
     method: str,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> _typing.FloatArray:
     """One point estimate of each row, as :func:`grid_point_estimates` gives it.
 
@@ -576,7 +553,6 @@ def grid_point_estimate(
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g).
         method: One of :data:`POINT_ESTIMATORS`.
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         The estimate of each row, shape (n,).
@@ -586,23 +562,23 @@ def grid_point_estimate(
         raise ValueError(
             f"method must be one of {POINT_ESTIMATORS}, got {method!r}"
         )
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
-    grid, density = normalize_grid_pdfs(y_grid, pdfs, bin_edges=bin_edges)
+    _, bin_edges = _split_grid(y_grid)
+    grid, density = normalize_grid_pdfs(y_grid, pdfs)
     return _point_estimate(grid, density, method, bin_edges)
 
 
 def _checked_point_estimate(
-    y_grid: npt.ArrayLike,
+    y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
     point: str,
-    bin_edges: npt.ArrayLike | None,
 ) -> _typing.FloatArray:
     """:func:`grid_point_estimate` for ``point``, checked after the densities.
 
     The grid and densities are validated first, and an unhashable ``point``
     raises TypeError, as ``evaluate_grid_pdfs`` and ``summarize`` always have.
     """
-    grid, density = normalize_grid_pdfs(y_grid, pdfs, bin_edges=bin_edges)
+    _, bin_edges = _split_grid(y_grid)
+    grid, density = normalize_grid_pdfs(y_grid, pdfs)
     if point not in frozenset(POINT_ESTIMATORS):
         raise ValueError(f"point must be one of {sorted(POINT_ESTIMATORS)}")
     return _point_estimate(grid, density, point, bin_edges)
@@ -624,7 +600,7 @@ def _point_estimate(
     if method == "mode":
         return mode(grid, density)
     if method == "peak_mean":
-        return peak_mean(grid, density, bin_edges=bin_edges)
+        return peak_mean(_with_edges(grid, bin_edges), density)
     if bin_edges is None:
         if method == "mean":
             return np.asarray(
@@ -681,8 +657,6 @@ def evaluate_grid_at_truth(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> tuple[
     _typing.FloatArray,
     _typing.FloatArray,
@@ -702,9 +676,6 @@ def evaluate_grid_at_truth(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g).
-        bin_edges: Deprecated; see the module docstring. With them, the
-            density at the truth is its bin's, zero outside the edges, and
-            the PIT is the exact piecewise-linear CDF.
 
     Returns:
         A tuple (grid, density, pdf_at_truth, pit) -- the centers, shape (g,);
@@ -712,9 +683,9 @@ def evaluate_grid_at_truth(
         shape (n,), zero for a truth more than half a bin outside the grid;
         and the PIT values, shape (n,), in [0, 1].
     """
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
+    _, bin_edges = _split_grid(y_grid)
     truth = np.asarray(y_true, dtype=float)
-    grid, density = normalize_grid_pdfs(y_grid, pdfs, bin_edges=bin_edges)
+    grid, density = normalize_grid_pdfs(y_grid, pdfs)
     if truth.ndim != 1 or truth.size != len(density):
         raise ValueError("y_true must have one value per PDF")
     if not np.isfinite(truth).all():
@@ -793,8 +764,6 @@ def cde_loss(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> float:
     """The conditional-density-estimate loss; lower is better.
 
@@ -808,12 +777,11 @@ def cde_loss(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         The loss, averaged over objects.
     """
-    terms, _ = per_object_scores(y_true, y_grid, pdfs, bin_edges=bin_edges)
+    terms, _ = per_object_scores(y_true, y_grid, pdfs)
     return float(np.mean(terms))
 
 
@@ -821,8 +789,6 @@ def per_object_scores(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """Each object's contribution to the CDE loss, and its PIT.
 
@@ -834,13 +800,12 @@ def per_object_scores(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         A tuple (cde_terms, pit) -- ``integral p_i^2 - 2 p_i(z_true_i)`` per
         object, shape (n,), and the PIT values, shape (n,).
     """
-    rows = _checked_rows(y_true, y_grid, pdfs, bin_edges)
+    rows = _checked_rows(y_true, y_grid, pdfs)
     return _cde_terms(rows), rows.pit
 
 
@@ -848,8 +813,6 @@ def crps(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> float:
     """The continuous ranked probability score; lower is better.
 
@@ -865,22 +828,17 @@ def crps(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         The score, averaged over objects, in the target's units.
     """
-    return float(
-        np.mean(per_object_crps(y_true, y_grid, pdfs, bin_edges=bin_edges))
-    )
+    return float(np.mean(per_object_crps(y_true, y_grid, pdfs)))
 
 
 def per_object_crps(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> _typing.FloatArray:
     """Each object's continuous ranked probability score.
 
@@ -900,12 +858,11 @@ def per_object_crps(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         The score of each object, shape (n,), in the target's units.
     """
-    return _crps_terms(_checked_rows(y_true, y_grid, pdfs, bin_edges))
+    return _crps_terms(_checked_rows(y_true, y_grid, pdfs))
 
 
 def nll(
@@ -913,7 +870,6 @@ def nll(
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
     *,
-    bin_edges: npt.ArrayLike | None = None,
     floor: float = NLL_DENSITY_FLOOR,
 ) -> float:
     """The mean negative log predictive density at the truth; lower is better.
@@ -930,20 +886,13 @@ def nll(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
-        bin_edges: Deprecated; see the module docstring.
         floor: Positive density, in the target's inverse units, below which
             the density at the truth is clipped.
 
     Returns:
         The score, averaged over objects.
     """
-    return float(
-        np.mean(
-            per_object_nll(
-                y_true, y_grid, pdfs, bin_edges=bin_edges, floor=floor
-            )
-        )
-    )
+    return float(np.mean(per_object_nll(y_true, y_grid, pdfs, floor=floor)))
 
 
 def per_object_nll(
@@ -951,7 +900,6 @@ def per_object_nll(
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
     *,
-    bin_edges: npt.ArrayLike | None = None,
     floor: float = NLL_DENSITY_FLOOR,
 ) -> _typing.FloatArray:
     """Each object's negative log predictive density at its truth.
@@ -968,7 +916,6 @@ def per_object_nll(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
-        bin_edges: Deprecated; see the module docstring.
         floor: Positive density, in the target's inverse units, below which
             the density at the truth is clipped.
 
@@ -976,7 +923,7 @@ def per_object_nll(
         ``-log max(p_i(y_true_i), floor)`` for each object, shape (n,).
     """
     _check_floor(floor)
-    return _nll_terms(_checked_rows(y_true, y_grid, pdfs, bin_edges, floor))
+    return _nll_terms(_checked_rows(y_true, y_grid, pdfs, floor))
 
 
 def per_object_metrics(
@@ -984,7 +931,6 @@ def per_object_metrics(
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
     *,
-    bin_edges: npt.ArrayLike | None = None,
     floor: float = NLL_DENSITY_FLOOR,
 ) -> tuple[
     _typing.FloatArray,
@@ -1006,14 +952,13 @@ def per_object_metrics(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
-        bin_edges: Deprecated; see the module docstring.
         floor: The NLL's density floor, as in :func:`per_object_nll`.
 
     Returns:
         A tuple (cde_terms, pit, crps_terms, nll_terms), each of shape (n,).
     """
     _check_floor(floor)
-    rows = _checked_rows(y_true, y_grid, pdfs, bin_edges, floor)
+    rows = _checked_rows(y_true, y_grid, pdfs, floor)
     return _cde_terms(rows), rows.pit, _crps_terms(rows), _nll_terms(rows)
 
 
@@ -1054,7 +999,6 @@ def _checked_rows(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    bin_edges: npt.ArrayLike | None,
     floor: float = NLL_DENSITY_FLOOR,
 ) -> _Rows:
     """The rows of a public metric's arguments, once they are checked.
@@ -1063,16 +1007,15 @@ def _checked_rows(
         y_true: Finite true values, one per PDF, shape (n,).
         y_grid: Bin centers, shape (g,), or a :class:`~lazy.grid.Grid`.
         pdfs: Densities at the centers, shape (n, g); a copy is normalized.
-        bin_edges: Deprecated; see the module docstring.
         floor: The NLL's density floor, already checked.
 
     Returns:
         The rows, as numpy arrays.
     """
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
+    _, bin_edges = _split_grid(y_grid)
     truth = np.asarray(y_true, dtype=float)
     grid, density, pdf_at_truth, pit = evaluate_grid_at_truth(
-        truth, y_grid, pdfs, bin_edges=bin_edges
+        truth, y_grid, pdfs
     )
     return _Rows(truth, grid, density, pdf_at_truth, pit, bin_edges, floor)
 
@@ -1440,8 +1383,6 @@ def pdf_metrics(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    *,
-    bin_edges: npt.ArrayLike | None = None,
 ) -> tuple[PDFMetrics, _typing.FloatArray]:
     """Scores grid PDFs with the CDE loss, the PIT statistics, CRPS and NLL.
 
@@ -1450,15 +1391,12 @@ def pdf_metrics(
         y_grid: Strictly increasing bin centers, shape (g,), or the
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
-        bin_edges: Deprecated; see the module docstring.
 
     Returns:
         A tuple (metrics, pit) -- the metric bundle and the per-object PIT
         values, shape (n,).
     """
-    terms, pit, crps_terms, nll_terms = per_object_metrics(
-        y_true, y_grid, pdfs, bin_edges=bin_edges
-    )
+    terms, pit, crps_terms, nll_terms = per_object_metrics(y_true, y_grid, pdfs)
     return _pdf_metrics_from(terms, pit, crps_terms, nll_terms), pit
 
 
@@ -1496,7 +1434,6 @@ def evaluate_grid_pdfs(
     pdfs: npt.ArrayLike,
     point: str = _warnings.POINT_DEFAULT,
     *,
-    bin_edges: npt.ArrayLike | None = None,
     scale: Scale = "none",
 ) -> tuple[PointMetrics, PDFMetrics, _typing.FloatArray]:
     """Convenience: point metrics from a PDF reduction plus the PDF metrics.
@@ -1511,7 +1448,6 @@ def evaluate_grid_pdfs(
             ``"mean"`` or ``"median"``). The default is ``"mode"`` until
             lazy 0.8.0, which changes it to ``"median"``; leaving it out
             warns.
-        bin_edges: Deprecated; see the module docstring.
         scale: How the point metrics scale residuals: ``"none"`` (the
             default) or ``"1+y"`` (DC1's); see :func:`point_metrics`.
 
@@ -1521,9 +1457,8 @@ def evaluate_grid_pdfs(
         values, shape (n,).
     """
     point = _warnings.resolve_default(point, "point", "median")
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
-    estimate = _checked_point_estimate(y_grid, pdfs, point, bin_edges)
-    distribution, pit = pdf_metrics(y_true, y_grid, pdfs, bin_edges=bin_edges)
+    estimate = _checked_point_estimate(y_grid, pdfs, point)
+    distribution, pit = pdf_metrics(y_true, y_grid, pdfs)
     return (
         point_metrics(y_true, estimate, scale=scale),
         distribution,
@@ -1538,7 +1473,6 @@ def summarize(
     point: str = _warnings.POINT_DEFAULT,
     label: str | None = None,
     *,
-    bin_edges: npt.ArrayLike | None = None,
     scale: Scale = "none",
 ) -> pd.DataFrame:
     """Every point and PDF metric as a one-row table.
@@ -1555,7 +1489,6 @@ def summarize(
             :func:`evaluate_grid_pdfs`, with the same default and warning.
         label: Model name for a leading ``model`` column; no such column
             when ``None``.
-        bin_edges: Deprecated; see the module docstring.
         scale: How the point metrics scale residuals: ``"none"`` (the
             default) for plain residuals, or ``"1+y"`` for DC1's
             photometric-redshift convention; see :func:`point_metrics`.
@@ -1577,10 +1510,9 @@ def summarize(
     if scale not in SCALES:
         raise ValueError(f"scale must be one of {SCALES}: {scale=}")
     point = _warnings.resolve_default(point, "point", "median")
-    y_grid, bin_edges = _split_grid(y_grid, bin_edges)
-    estimate = _checked_point_estimate(y_grid, pdfs, point, bin_edges)
+    estimate = _checked_point_estimate(y_grid, pdfs, point)
     cde_terms, pit, crps_terms, nll_terms = per_object_metrics(
-        y_true, y_grid, pdfs, bin_edges=bin_edges
+        y_true, y_grid, pdfs
     )
     return summarize_scores(
         y_true,
@@ -1655,55 +1587,40 @@ def summarize_scores(
 # --------------------------------------------------------------------------
 
 
-class _Edges(np.ndarray):
-    """Bin edges that lazy resolved, not a caller's ``bin_edges``.
+class _Centers(np.ndarray):
+    """Bin centers that carry the edges of their histogram densities.
 
-    Passing them on to another metric is not a use of the deprecated
-    argument, so it does not warn. A forwarder passes them on unconverted,
-    since ``np.asarray`` drops the mark.
+    The metrics pass them to one another, and the plots to the metrics, in
+    place of a grid: a :class:`~lazy.grid.Grid` cannot hold centers that are
+    not the midpoints of its edges, which the plots allow.
     """
 
+    edges: _typing.FloatArray | None
 
-_BIN_EDGES_DEPRECATED = (
-    "bin_edges is deprecated and is removed in lazy 0.7.0: pass "
-    "lazy.Grid.from_edges(bin_edges, normalization='histogram') as the grid "
-    "instead, whose centres are the midpoints of the edges."
-)
+
+def _with_edges(
+    centers: npt.ArrayLike, edges: npt.ArrayLike | None
+) -> _Centers:
+    """Marks ``centers`` with ``edges``, or with None for a trapezoid grid."""
+    marked = np.asarray(centers, dtype=float).view(_Centers)
+    marked.edges = None if edges is None else np.asarray(edges, dtype=float)
+    return marked
 
 
 def _split_grid(
-    y_grid: grid_lib.Grid | npt.ArrayLike, bin_edges: npt.ArrayLike | None
+    y_grid: grid_lib.Grid | npt.ArrayLike,
 ) -> tuple[npt.ArrayLike, npt.ArrayLike | None]:
-    """Returns a tuple (centers, bin_edges) from a Grid or bare centers.
+    """Returns the centers and histogram edges of a Grid or bare centers.
 
     A :class:`~lazy.grid.Grid` gives its centers and, when it is
     histogram-normalized, its edges, so its own convention scores it. Bare
-    centers pass through with ``bin_edges`` as given. A user's ``bin_edges``
-    warns; the edges returned are marked as resolved, so the metric that
-    passes them to another does not warn again.
+    centers have no edges, unless :func:`_with_edges` marked them.
     """
-    if bin_edges is not None and not isinstance(bin_edges, _Edges):
-        _warnings.warn(_BIN_EDGES_DEPRECATED, FutureWarning)
-    if not isinstance(y_grid, grid_lib.Grid):
-        return y_grid, _resolved(bin_edges)
-    if bin_edges is None:
-        return y_grid.centers, _resolved(y_grid.histogram_edges)
-    edges = np.asarray(bin_edges, dtype=float)
-    if not grid_lib._edges_agree(edges, y_grid.edges):  # noqa: SLF001 - the grid's rule.
-        raise ValueError(
-            "bin_edges differ from the edges of the Grid passed as y_grid; "
-            "pass the Grid alone"
-        )
-    return y_grid.centers, _resolved(y_grid.edges)
-
-
-def _resolved(
-    bin_edges: npt.ArrayLike | None,
-) -> _typing.FloatArray | None:
-    """Marks ``bin_edges`` as lazy's own, without copying them."""
-    if bin_edges is None:
-        return None
-    return np.asarray(bin_edges, dtype=float).view(_Edges)
+    if isinstance(y_grid, _Centers):
+        return np.asarray(y_grid), y_grid.edges
+    if isinstance(y_grid, grid_lib.Grid):
+        return y_grid.centers, y_grid.histogram_edges
+    return y_grid, None
 
 
 def _bin_widths(bin_edges: npt.ArrayLike, n_bins: int) -> _typing.FloatArray:
@@ -1711,12 +1628,12 @@ def _bin_widths(bin_edges: npt.ArrayLike, n_bins: int) -> _typing.FloatArray:
     edges = np.asarray(bin_edges, dtype=float)
     if edges.ndim != 1 or edges.size != n_bins + 1:
         raise ValueError(
-            f"bin_edges must have one more entry than the grid: "
+            f"histogram edges must have one more entry than the grid: "
             f"{edges.shape=}, {n_bins=}"
         )
     widths = np.diff(edges)
     if not np.all(widths > 0):
-        raise ValueError("bin_edges must be strictly increasing")
+        raise ValueError("histogram edges must be strictly increasing")
     return widths
 
 

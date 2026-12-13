@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-lazy-tfm (imported as `lazy`) predicts the full conditional distribution of a continuous target from pretrained tabular foundation models (TabPFN, TabICL, TabFM, LimiX-2, Kumo Tabular), behind the scikit-learn API. The models are never trained: `fit` stores labelled rows as context, and each prediction is a forward pass over them. The PyPI package is `lazy-tfm`. The owner and lead is `biprateep`; `joshspeagle` is a co-maintainer.
+lazy-tfm (imported as `lazy`) predicts the full conditional distribution of a continuous target from pretrained tabular foundation models (TabPFN, TabICL, TabFM, LimiX-2, Kumo Tabular, Causilo, Seldon), behind the scikit-learn API. The models are never trained: `fit` stores labelled rows as context, and each prediction is a forward pass over them. The PyPI package is `lazy-tfm`. The owner and lead is `biprateep`; `joshspeagle` is a co-maintainer.
 
 Part 1 applies to every session. Part 2 applies only to sessions working through the account of `joshspeagle`. Part 3 applies only to sessions working through the account of `biprateep` on Biprateep's machines.
 
@@ -14,21 +14,23 @@ lazy asks the user to do as little as possible. `docs/guide/philosophy.md` state
 - scikit-learn's API and tools come first. lazy adds its own equivalent only where scikit-learn's tool cannot carry a density.
 - Training-free methods (bagging, ensembles, transforms, pools of models) improve a prediction before anything trains. Each is a parameter with a sensible default.
 - Data that is not a table goes through a frozen pretrained encoder that turns it into table columns, never through a model trained per dataset.
+- An encoder that scales an item's values by the item's own statistics returns that scale as columns, so that the model still reads what the scaling removes. A network's own normalization of its output, such as a text embedding's unit length, is part of its embedding.
 - Anything that trains weights is opt-in, never the default.
 
 ### Layout
 
 - `src/lazy/`: the package.
   - `base.py` holds `BaseDensityRegressor`, the estimator protocol every model meets.
-  - `models/` holds the backends (`tabpfn.py`, `tabicl.py`, `tabfm.py`, `limix.py`, `kumo.py`), the layer they share (`_ensemble.py`, `ContextEnsembleEstimator`), `LazyModel` (`lazy_model.py`, a backend chosen by name), `LazyEnsembleModel` (`ensemble.py`), the registry, and the pinned checkpoints and default versions (`_hub.py`).
+  - `models/` holds the backends (`tabpfn.py`, `tabicl.py`, `tabfm.py`, `limix.py`, `kumo.py`, `causilo.py`, `seldon.py`), the layer they share (`_ensemble.py`, `ContextEnsembleEstimator`), `LazyModel` (`lazy_model.py`, a backend chosen by name), `LazyEnsembleModel` (`ensemble.py`), the registry, and the pinned checkpoints and default versions (`_hub.py`).
   - `pipeline.py` holds `LazyPipeline`, a scikit-learn pipeline with the density methods of the model at its end. Its `fit` also trains a step that must train through the model, such as the `Tabularizer`'s adaptive reducer (`encoders/_adaptive.py`), which is opt-in.
   - `_steps.py` holds the step contract of gradients: each step's gradient kind and its forward on torch tensors. `_sklearn_forwards.py` holds the forwards of fitted scikit-learn transformers, and `_paths.py` the path of a gradient through a model, a pipeline or an ensemble.
   - `encoders/` holds `BaseEncoder`, the contract of the transformers that turn items which are not table cells into table columns (`_base.py`), their registry, the cache of their embeddings (`_cache.py`) and `Tabularizer`, which encodes the columns of items of a table and reduces their embeddings together (`tabularizer.py`).
   - `time.py`, `image.py` and `text.py` hold the encoders of each kind of item: a pretrained one, which runs one of several networks pinned to a commit on the Hugging Face Hub (`encoders/_pretrained.py` holds their contract; `models/_hub.py` pins the weights), and classical ones, fixed computations that need no download.
   - `augment.py` holds the augmentations: steps that transform a table or the items of a column, trained on nothing; an ensemble of seeded copies of a pipeline averages over them.
+  - `testing.py` holds the checks that a backend runs with its real weights, which lazy runs on its own backends and exports for a backend in another package. Such a package names its class in the entry point group `lazy_tfm.backends`, which `models/registry.py` loads.
   - `interp.py` holds `explain`, the entry point for interpretability: attributions of a predicted distribution to the features, of the raw input or of any stage of a pipeline.
   - `grid.py`, `distributions.py` and `metrics.py` hold the output grids, the native distributions and the scores.
-  - `datasets.py` is the data API: `load_dataset` and `list_datasets` load every benchmark (OpenML datasets, DC1 from Zenodo, PLAsTiCC from Zenodo through `_plasticc.py`, MulTaBench from the Hugging Face Hub through `_multabench.py`, generated data), and every benchmark loads through them. It also holds the DC1 photometry tools. `selection.py` and `plotting/` hold the photometric-redshift selection function and figures.
+  - `datasets.py` is the data API: `load_dataset` and `list_datasets` load every benchmark (OpenML datasets, DC1 from Zenodo, PLAsTiCC from Zenodo through `_plasticc.py`, MulTaBench from the Hugging Face Hub through `_multabench.py`, the regression tasks of TabArena and OpenML-CTR23 from OpenML with their split files, through `_openml_tasks.py` and the tables `_tabarena.py` and `_ctr23.py`, generated data), and every benchmark loads through them. It also holds the DC1 photometry tools. `selection.py` and `plotting/` hold the photometric-redshift selection function and figures.
   - `_cli.py` is the `lazy` command.
 - `tests/lazy/`: the test suite. `fakes/` stands in for each backend's upstream package. `golden/` holds densities, and encoder embeddings, recorded on a CPU from the real checkpoints by `record_golden.py`.
 - `docs/`: the Sphinx site in MyST Markdown, built by Read the Docs. `docs/tutorials/*.py` are py:percent sources; the executed notebooks live on the orphan branch `tutorials`. `docs/conf.py` writes the model tables and the tutorial gallery at build time.
@@ -45,7 +47,7 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 - `predict` returns the mode of each row's density when `method=` is left out, with a `FutureWarning`: from 0.8.0 the default is the median. `predict(method=...)` picks a point estimate without the warning.
 - `predict_proba` returns densities on a grid, not class probabilities; `predict_pdf` is an alias.
 - `score` returns the negative CDE loss, not R².
-- The 13 checkpoints and their default versions are pinned in `models/_hub.py`, and each backend pins its recipe per checkpoint version.
+- The 17 checkpoints and their default versions are pinned in `models/_hub.py`, and each backend pins its recipe per checkpoint version.
 
 ### Code
 

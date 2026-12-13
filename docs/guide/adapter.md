@@ -73,11 +73,13 @@ the one given is left as it is.
 
 ## Training
 
-`fit` splits the context once, with `random_state`, into three parts: the
-validation queries $V$ (`validation_fraction` of the rows), the training
-queries $Q$ (`query_fraction`) and the support rows $S$ (the rest). The loss is
-the mean negative log-likelihood (NLL) of the training queries under the model
-given the support rows, both mapped by the network:
+`fit` sets aside the validation queries $V$ (`validation_fraction` of the
+rows), with `random_state`. Training is episodic, as a network is trained in
+mini-batches: each step draws its own training queries $Q$ (`query_size`, 256
+by default), and its support rows $S$ are the other rows (at most
+`support_size`, no cap by default). The loss of a step is the mean negative
+log-likelihood (NLL) of its training queries under the model given its support
+rows, both mapped by the network:
 
 $$
 L_Q(\theta) = -\frac{1}{|Q|} \sum_{q \in Q}
@@ -85,6 +87,19 @@ L_Q(\theta) = -\frac{1}{|Q|} \sum_{q \in Q}
 $$
 
 where $\theta = (W, A, a, B, b)$ and $p$ is the model's predicted density.
+Each step reads the network's support columns as constants, so the gradient
+reaches $\theta$ through the queries' columns alone, and each step draws other
+queries. The model reads its support once without autograd where it can: TabPFN
+encodes the support rows into upstream's cache of attention keys and values,
+then reads the queries against it, exactly. The graph of a step then holds its
+$|Q|$ queries, and the cache costs about what a prediction on the same context
+does.
+
+Each size is capped by the rows: $|Q|$ by `query_fraction` of them, and $|S|$
+by the rest of those that are not validation queries; `None` sets no other
+cap. The training queries are, where enough are, rows whose target is inside the
+buckets of the model fitted for the training. A step whose loss is still
+infinite, since each support moves the buckets a little, makes no update.
 The gradient of $L_Q$ passes through the forward of each step between the
 Tabularizer and the model, and through the model's differentiable forward
 pass, which {doc}`interpretability` also uses, to $\theta$ alone. Each of the
@@ -94,18 +109,30 @@ So that the network learns to map a row that lacks an item, each step treats
 each item of each row as missing with the probability `block_dropout` (0.1 by
 default); a row that would lose every item it has loses none. A missing or dropped item's own
 columns are 0 during training, since the model's differentiable pass takes no
-`NaN`; at prediction they are `NaN`. The validation NLL drops nothing.
+`NaN`; at prediction they are `NaN`. The validation NLL drops nothing. It reads
+one support of $|S|$ rows, the first episode's, on which the model is fitted
+for the training.
 
-The reducer keeps the step with the lowest validation NLL $L_V(\theta_t)$,
-over $t = 0, \ldots,$ `n_steps`. Step 0 is a candidate, so the reducer falls
-back to PCA when training does not help. `history_` holds $L_Q$ and $L_V$ at
-each step, and `best_step_` the step kept.
+Validation runs at step 0, every `validate_every` steps (10 by default) and at
+the last step. The reducer keeps the validated step with the lowest validation
+NLL $L_V(\theta_t)$. Step 0 is a candidate, so the reducer falls back to PCA
+when training does not help. Training stops early after `patience` validations
+in a row (10 by default) without a lower $L_V$, so `n_steps` is a cap. If the
+kept step is the last of `n_steps`, $L_V$ was still falling, and `fit` warns
+that the training may not have converged. `history_` holds $L_Q$ at each step
+run and $L_V$ where it ran (`NaN` elsewhere), and `best_step_` the step kept.
 
 ## Cost and limits
 
-- Each step runs the model's forward pass twice: on the training queries, with
-  the autograd graph of the support rows and the queries held in memory, and
-  on the validation queries, without one. `fit` also fits the model twice: on
+- Each step runs the model's forward pass on its training queries, with their
+  autograd graph, against the support rows, which TabPFN encodes once without
+  one; a validated step also runs it on the validation queries, without a
+  graph. With TabPFN v3.5-fast on 10,000 rows, 120 columns and 2 members in
+  float32, the training peaked at 9.3 GB on an NVIDIA RTX 5080, about the
+  9.1 GB of fitting and predicting on the same rows, at about 7 s a step.
+  Another backend holds the graph of the support rows too, which grows with
+  them, the columns and the members; lower `support_size` then, as one lowers
+  a batch size. `fit` also fits the model twice: on
   the support rows, for the forward pass, and on the whole context, mapped by
   the kept network. Given parameters, as metadata routing passes them, it
   also fits the model with them on the whole context before the training.

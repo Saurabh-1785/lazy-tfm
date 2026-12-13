@@ -1,6 +1,6 @@
 [project]
 name = "lazy-tfm"
-version = "0.7.0.dev0"
+version = "0.8.0.dev0"
 license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
@@ -73,10 +73,19 @@ tabicl = [
     "tabicl>=2.2.1,<2.3", # TabICLv2; its checkpoint is fetched from Hugging Face on first use
 ]
 tabpfn = [
-    "tabpfn>=9.2.0,<9.3", # TabPFN-3; its checkpoint is fetched from Hugging Face on first use
+    "tabpfn>=10.3.0,<10.4", # TabPFN-3; its checkpoint is fetched from Hugging Face on first use
 ]
 kumo = [
     "structured-data-models>=0.3.0,<0.4", # NVIDIA's package holding Kumo Tabular
+]
+causilo = [
+    "causilo>=1.5.1,<1.6", # Nums AI's package holding Causilo
+]
+seldon = [
+    # Neuralk-AI's package holding Seldon. It requires
+    # structured-data-models==0.2.1 and pandas<3, so it conflicts with the
+    # kumo extra, and all leaves it out ([tool.uv] conflicts below).
+    "neuralk-oss>=0.4.0,<0.5",
 ]
 limix = [
     # LimiX's code is downloaded at a pinned commit, not installed (see
@@ -114,9 +123,10 @@ qp = [
 ]
 # Everything: every backend and every interoperability extra. A new extra
 # joins this list too (tests/lazy/test_packaging.py checks it), except tirex,
-# whose package's own licence restricts commercial use.
+# whose package's own licence restricts commercial use, and seldon, which
+# conflicts with kumo.
 all = [
-    "lazy-tfm[encoders,kumo,limix,multabench,qp,tabfm,tabicl,tabpfn]",
+    "lazy-tfm[causilo,encoders,kumo,limix,multabench,qp,tabfm,tabicl,tabpfn]",
 ]
 
 # PEP 735 groups: development tooling, never published in the wheel metadata.
@@ -142,6 +152,14 @@ docs = [
     "sphinx-design>=0.6",
     "myst-nb>=1.1", # MyST Markdown pages and the tutorial notebooks
     "pydata-sphinx-theme>=0.16",
+]
+
+# The seldon extra's neuralk-oss pins structured-data-models==0.2.1, which the
+# kumo extra's >=0.3 excludes, so uv resolves the two apart.
+[tool.uv]
+conflicts = [
+    [{ extra = "seldon" }, { extra = "kumo" }],
+    [{ extra = "seldon" }, { extra = "all" }],
 ]
 
 # Development-only source overrides: honoured by `uv sync` in a checkout, never
@@ -295,7 +313,7 @@ disable_error_code = ["import-untyped"]
 # The optional backends and encoders: CI type-checks without the extras installed, so these
 # may be absent. Where they are installed, mypy still reads their types.
 [[tool.mypy.overrides]]
-module = ["chronos", "chronos.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "transformers", "transformers.*"]
+module = ["causilo", "causilo.*", "chronos", "chronos.*", "neuralk_oss", "neuralk_oss.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "transformers", "transformers.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]

@@ -44,7 +44,14 @@ non-commercial. LimiX-2's weights are released under the
 StableAI LimiX Non-Commercial License 1.0, which also requires distributions,
 derivatives and publications to display "Built with StableAI LimiX", while
 LimiX's code is under the Apache-2.0-based Stable AI Technology Co., Ltd.
-License 1.0. The networks of the pretrained encoders have licenses of their
+License 1.0. Causilo's weights (the Nums AI Model License for 1.5, the
+Causilo License v1.0 for 1.0) allow only research, testing and evaluation,
+and commercial or production use of the model's outputs also needs a
+separate license. Seldon's weights allow only non-commercial research and
+evaluation, and Seldon-Mini's allow internal use, commercial use included,
+but not as a service to others; both need Neuralk's consent to publish
+benchmarks or other public statements about the model
+({doc}`../models/seldon`). The networks of the pretrained encoders have licenses of their
 own, which {doc}`encoders` lists: the default network of each modality allows
 commercial use, and TimesFM-3.0 and TiRex restrict it. Please check the
 license of each backend and network at its original source before use.

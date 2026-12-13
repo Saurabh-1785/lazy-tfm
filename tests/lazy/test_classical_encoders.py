@@ -85,14 +85,17 @@ def test_a_series_too_short_or_constant_for_a_statistic_gives_zero():
     for name in ("std", "skewness", "kurtosis", "slope", "autocorrelation"):
         np.testing.assert_array_equal(rows[f"time_statistics_{name}"], 0)
     np.testing.assert_array_equal(rows["time_statistics_roughness"], 0)
-    np.testing.assert_array_equal(lazy.time.Spectrum().fit_transform(series), 0)
+    spectrum = lazy.time.Spectrum().fit_transform(series)
+    np.testing.assert_array_equal(spectrum[:, :-2], 0)
+    np.testing.assert_array_equal(spectrum[:, -2:], [[3, 0], [2, 0]])
 
 
 def test_a_constant_series_with_rounding_residue_is_still_constant():
     series = [[0.1] * 7]  # 0.1 - mean(0.1, ...) is not exactly 0.
     rows = lazy.time.Statistics().fit_transform(series)
     np.testing.assert_array_equal(rows[0, 7:12], 0)
-    np.testing.assert_array_equal(lazy.time.Spectrum().fit_transform(series), 0)
+    spectrum = lazy.time.Spectrum().fit_transform(series)[0]
+    np.testing.assert_array_equal(np.delete(spectrum, -2), 0)
 
 
 def test_values_that_are_not_finite_are_dropped_from_a_series():
@@ -120,7 +123,8 @@ def test_a_sine_has_its_power_in_its_octave_whatever_the_length(length):
     cycles = round(0.1 * length)
     series = np.sin(2 * np.pi * cycles * np.arange(length) / length)
     row = lazy.time.Spectrum(n_octaves=4).fit_transform([series])[0]
-    np.testing.assert_allclose(row, [0, 0, 1, 0, cycles / length], atol=1e-12)
+    expected = [0, 0, 1, 0, cycles / length, 0, np.sqrt(0.5)]
+    np.testing.assert_allclose(row, expected, atol=1e-12)
 
 
 def test_the_shares_are_shares_of_the_variance_up_to_the_nyquist_frequency():
@@ -135,8 +139,20 @@ def test_the_shares_of_the_octaves_sum_to_one_and_the_last_takes_the_rest():
     series = ITEMS["time"][2]
     fine = lazy.time.Spectrum(n_octaves=6).fit_transform([series])[0]
     coarse = lazy.time.Spectrum(n_octaves=2).fit_transform([series])[0]
-    assert fine[:-1].sum() == pytest.approx(1)
-    np.testing.assert_allclose(coarse, [fine[0], fine[1:-1].sum(), fine[-1]])
+    assert fine[:6].sum() == pytest.approx(1)
+    np.testing.assert_allclose(coarse[:2], [fine[0], fine[1:6].sum()])
+    np.testing.assert_array_equal(coarse[2:], fine[6:])
+
+
+def test_the_spectrum_keeps_the_mean_and_the_scale_its_shares_remove():
+    series = ITEMS["time"][0]
+    spectrum = lazy.time.Spectrum().fit(ITEMS["time"])
+    names = list(spectrum.get_feature_names_out())
+    row, moved = spectrum.transform([series, 3 * series + 5])
+    np.testing.assert_allclose(moved[:-2], row[:-2], atol=1e-12)
+    np.testing.assert_allclose(row[-2:], [series.mean(), series.std()])
+    np.testing.assert_allclose(moved[-2:], 3 * row[-2:] + [5, 0])
+    assert names[-2:] == ["time_spectrum_mean", "time_spectrum_scale"]
 
 
 def test_the_image_statistics_agree_with_direct_computations():
@@ -269,8 +285,19 @@ def test_hashing_keeps_no_vocabulary_and_gives_rows_of_unit_length():
     np.testing.assert_array_equal(
         rows, lazy.text.Hashing(n_features=32).fit_transform(texts)
     )
-    np.testing.assert_allclose(np.linalg.norm(rows, axis=1), [1, 0, 1, 1])
-    assert rows[3] @ rows[2] > rows[3] @ rows[0]  # "CONTEXT" is in "context".
+    np.testing.assert_allclose(
+        np.linalg.norm(rows[:, :-1], axis=1), [1, 0, 1, 1]
+    )
+    unit = rows[:, :-1]
+    assert unit[3] @ unit[2] > unit[3] @ unit[0]  # "CONTEXT" is in "context".
+
+
+def test_hashing_keeps_the_length_that_scaling_removes():
+    """A text written twice has twice the n-grams, so twice the norm."""
+    once, twice = lazy.text.Hashing().fit_transform(["galaxy", "galaxy galaxy"])
+    np.testing.assert_allclose(twice[:-1], once[:-1])
+    assert once[-1] > 0
+    assert twice[-1] == pytest.approx(2 * once[-1])
 
 
 def test_an_item_that_is_no_text_is_refused():

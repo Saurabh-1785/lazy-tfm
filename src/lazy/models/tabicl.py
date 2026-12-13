@@ -72,14 +72,10 @@ __all__ = [
 ]
 
 NATIVE_QUANTILE_BINS = _quantile_head.NATIVE_QUANTILE_BINS
-"""Bins of the native grid across the training targets' range. As fine as the
-999 quantiles resolve. The padding adds bins of the same width.
-"""
+"""Described at ``lazy.models._quantile_head.NATIVE_QUANTILE_BINS``."""
 
 NATIVE_PAD = _quantile_head.NATIVE_PAD
-"""How far the native grid extends beyond the training targets on each side, as
-a fraction of their range: TabICL's quantiles extrapolate.
-"""
+"""Described at ``lazy.models._quantile_head.NATIVE_PAD``."""
 
 quantile_levels = _quantile_head.quantile_levels
 """A function of ``n_quantiles`` that returns the cumulative probabilities
@@ -588,6 +584,7 @@ class TabICLQuantile(
                 try:
                     with torch.autocast(
                         torch.device(self.device_).type,
+                        dtype=torch.float16,
                         enabled=self.mixed_precision_,
                     ):
                         out = model.quantile_dist(

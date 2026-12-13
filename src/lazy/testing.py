@@ -1,0 +1,484 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Biprateep Dey
+"""Checks that a registered backend meets lazy's contract.
+
+A package that adds a backend (:func:`lazy.models.register`) runs these
+checks in its own test suite, as lazy runs them on its own backends. They
+check the registration, scikit-learn's constructor rules, the common API,
+the uniform features (the cache, chunking, bagging, the transforms) and,
+for a backend with a differentiable forward pass, gradients through
+:func:`lazy.interp.explain`. All but the first two fit the model, so they
+load its real weights; each check fits on 200 rows and 2 features, on a CPU
+unless the parameters set a ``device``.
+
+A check raises :class:`AssertionError` when the backend falls short, and
+:class:`unittest.SkipTest`, which pytest reports as a skip, when the
+backend's package is not installed or the backend has no differentiable
+forward pass.
+
+Typical usage example, in the plugin's tests::
+
+  import pytest
+  from lazy import testing
+
+  CHECKS = testing.backend_checks("mymodel", version="v1", n_estimators=2)
+
+  @pytest.mark.parametrize("check", CHECKS.values(), ids=CHECKS.keys())
+  def test_mymodel_meets_the_contract(check):
+      check()
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+import functools
+import pickle
+from typing import Any
+import unittest
+import warnings
+
+import numpy as np
+import numpy.typing as npt
+from sklearn import base as sklearn_base
+from sklearn import exceptions
+from sklearn.utils import estimator_checks
+
+from lazy import base
+from lazy import datasets
+from lazy import interp
+from lazy.models import _conformance
+from lazy.models import _ensemble
+from lazy.models import _hub
+from lazy.models import _transforms
+from lazy.models import lazy_model
+from lazy.models import registry
+
+__all__ = ["backend_checks"]
+
+_Check = Callable[[str, Mapping[str, Any]], None]
+
+_GRID = datasets.DC1_GRID
+"""The grid the checks compare densities on."""
+
+_CONSTRUCTOR_CHECKS: tuple[Callable[[str, Any], None], ...] = (
+    estimator_checks.check_no_attributes_set_in_init,
+    estimator_checks.check_parameters_default_constructible,
+    estimator_checks.check_get_params_invariance,
+    estimator_checks.check_set_params,
+    estimator_checks.check_do_not_raise_errors_in_init_or_set_params,
+)
+"""The checks of scikit-learn's that an unfitted estimator of lazy's meets."""
+
+
+def backend_checks(name: str, **params: Any) -> dict[str, Callable[[], None]]:
+    """Returns every check of a registered backend, by name.
+
+    Building them runs nothing; each check fits its own model when called.
+
+    Args:
+        name: A registered backend name, one of
+            :func:`lazy.list_estimators`.
+        **params: Constructor parameters every check's model takes, such as
+            a small ``n_estimators`` and a ``version`` that runs fast.
+
+    Returns:
+        Each check's name, mapped to a function of no arguments that
+        raises :class:`AssertionError` if the backend fails it.
+
+    Raises:
+        UnknownNameError: If no backend is registered under ``name``.
+    """
+    if name not in registry.ESTIMATORS:
+        raise _hub.unknown_name("backend", name, registry.list_estimators())
+    return {
+        check.__name__.removeprefix("_check_"): functools.partial(
+            check, name, params
+        )
+        for check in _CHECKS
+    }
+
+
+@functools.cache
+def _data() -> tuple[npt.NDArray[np.float64], ...]:
+    """Two smooth features of a target, split into 200 and 40 rows."""
+    rng = np.random.default_rng(4)
+    y = rng.uniform(0.2, 1.6, 240)
+    X = np.column_stack(
+        [np.sin(y * k) + 0.2 * y + rng.normal(0, 0.05, y.size) for k in (1, 2)]
+    )
+    return X[:200], y[:200], X[200:], y[200:]
+
+
+def _settings(params: Mapping[str, Any], **overrides: Any) -> dict[str, Any]:
+    """The checks' parameters: on a CPU, without a progress bar."""
+    return {"device": "cpu", "progress": False, **params, **overrides}
+
+
+def _fit(
+    name: str,
+    params: Mapping[str, Any],
+    *,
+    by_name: bool = False,
+    X: npt.NDArray[np.float64] | None = None,
+    **overrides: Any,
+) -> base.BaseDensityRegressor:
+    """The backend fitted on the checks' context; skips if not installed.
+
+    Args:
+        name: The backend name.
+        params: The caller's parameters.
+        by_name: Whether to build it as ``LazyModel(name)`` rather than
+            from its class.
+        X: Context features in place of the checks' own.
+        **overrides: Parameters over ``params``.
+
+    Returns:
+        The fitted model.
+
+    Raises:
+        unittest.SkipTest: If the backend's package is not installed.
+    """
+    cls = registry.ESTIMATORS[name]
+    try:
+        cls()._import_backend()  # noqa: SLF001 - what fit imports first.
+    except ImportError as error:
+        raise unittest.SkipTest(f"{name} is not installed: {error}") from None
+    settings = _settings(params, **overrides)
+    model = (
+        lazy_model.LazyModel(name, **settings) if by_name else cls(**settings)
+    )
+    context, y, _, _ = _data()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", _ensemble.PerformanceWarning)
+        return model.fit(context if X is None else X, y)
+
+
+def _densities(model: base.BaseDensityRegressor) -> npt.NDArray[np.float64]:
+    """The model's densities of the query rows on the checks' grid."""
+    return model.predict_proba(_data()[2], _GRID)
+
+
+def _require(condition: bool, message: str) -> None:
+    """Fails a check with ``message`` unless ``condition`` holds.
+
+    Raises:
+        AssertionError: If ``condition`` is false, even under ``python -O``.
+    """
+    if not condition:
+        raise AssertionError(message)
+
+
+def _assert_close(
+    actual: npt.ArrayLike, expected: npt.ArrayLike, rtol: float
+) -> None:
+    """Asserts agreement relatively, and absolutely to ``rtol`` of the peak."""
+    expected = np.asarray(expected)
+    np.testing.assert_allclose(
+        np.asarray(actual),
+        expected,
+        rtol=rtol,
+        atol=rtol * np.abs(expected).max(),
+    )
+
+
+def _check_registration(name: str, params: Mapping[str, Any]) -> None:
+    """The backend is found by its name.
+
+    :func:`lazy.get_estimator` and :class:`~lazy.LazyModel` build it, and
+    :func:`lazy.get_checkpoint` finds its default version.
+    """
+    cls = registry.ESTIMATORS[name]
+    _require(name in registry.list_estimators(), "not in list_estimators()")
+    _require(
+        isinstance(registry.get_estimator(name, **params), cls),
+        f"get_estimator({name!r}) does not build {cls.__name__}",
+    )
+    _require(
+        lazy_model.LazyModel(name, **params).get_params()["model"] == name,
+        f"LazyModel({name!r}) does not name the backend",
+    )
+    pinned, default = _conformance.pins(cls, name)
+    _require(
+        _hub.get_checkpoint(name).version == default,
+        f"get_checkpoint({name!r}) is not the default version {default!r}",
+    )
+    _require(
+        set(_hub.list_versions(name)) == set(pinned),
+        f"list_versions({name!r}) is not the pinned {sorted(pinned)}",
+    )
+
+
+def _check_scikit_learn_constructor(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """The constructor follows scikit-learn's rules, alone and by name."""
+    model = registry.ESTIMATORS[name](**_settings(params))
+    for estimator in (model, lazy_model.LazyModel(name, **params)):
+        for check in _CONSTRUCTOR_CHECKS:
+            check(type(estimator).__name__, estimator)
+    try:
+        model.predict(_data()[2], method="median")
+    except exceptions.NotFittedError:
+        pass
+    else:
+        raise AssertionError("predict before fit did not raise NotFittedError")
+
+
+def _check_common_api(name: str, params: Mapping[str, Any]) -> None:
+    """Every prediction method answers in its shape, range and units.
+
+    The native grid is the default, its densities integrate to one, and
+    quantiles invert the native distribution.
+    """
+    model = _fit(name, params)
+    _, _, X_test, y_test = _data()
+    n_rows = len(X_test)
+    missing = set(_ensemble.REQUIRED_PROVENANCE) - set(model.provenance_)
+    _require(not missing, f"provenance_ lacks {sorted(missing)}")
+    _require(model.provenance_["backend"] == name, "provenance_ backend")
+    for method in base.POINT_ESTIMATORS:
+        point = model.predict(X_test, method=method)
+        _require(
+            point.shape == (n_rows,) and bool(np.isfinite(point).all()),
+            f"predict(method={method!r}) is not finite, shape ({n_rows},)",
+        )
+    _require(model.grid_ == model.native_grid_, "grid_ is not native_grid_")
+    _require(
+        model.grid_.normalization == "histogram",
+        "the native grid is not normalized as a histogram",
+    )
+    np.testing.assert_allclose(
+        model.predict_proba(X_test) @ model.grid_.widths, 1.0
+    )
+    pdfs = _densities(model)
+    _require(
+        pdfs.shape == (n_rows, _GRID.n_bins) and bool((pdfs >= 0).all()),
+        "predict_proba is negative or of the wrong shape",
+    )
+    np.testing.assert_allclose(_GRID.cdf(pdfs)[:, -1], 1.0, rtol=1e-6)
+    levels = np.array([0.16, 0.5, 0.84])
+    quantiles = model.predict_quantiles(X_test, levels)
+    _require(
+        quantiles.shape == (n_rows, levels.size)
+        and bool((np.diff(quantiles, axis=1) >= 0).all()),
+        "predict_quantiles decreases or has the wrong shape",
+    )
+    dist = model.predict_distribution(X_test)
+    for row in range(n_rows):
+        np.testing.assert_allclose(
+            dist[row].cdf(quantiles[row])[0], levels, atol=1e-6
+        )
+    cdfs = model.predict_cdf(X_test, _GRID)
+    _require(
+        cdfs.shape == pdfs.shape
+        and bool((np.diff(cdfs, axis=1) >= -1e-12).all()),
+        "predict_cdf decreases or has the wrong shape",
+    )
+    pit = model.predict_pit(X_test, y_test)
+    _require(
+        pit.shape == (n_rows,) and bool(((pit >= 0) & (pit <= 1)).all()),
+        "predict_pit is outside [0, 1] or of the wrong shape",
+    )
+    _require(
+        bool(np.isfinite(model.score(X_test, y_test, y_grid=_GRID))),
+        "score is not finite",
+    )
+    table = model.evaluate(X_test, y_test, method="median", y_grid=_GRID)
+    _require(len(table) == 1, "evaluate does not give one row")
+    points = model.point_estimates(pdfs, _GRID)
+    _require(
+        set(points) == set(base.POINT_ESTIMATORS),
+        "point_estimates does not give every point estimate",
+    )
+
+
+def _check_lazy_model_agrees(name: str, params: Mapping[str, Any]) -> None:
+    """The model by name predicts what the class predicts."""
+    np.testing.assert_array_equal(
+        _densities(_fit(name, params, by_name=True)),
+        _densities(_fit(name, params)),
+    )
+
+
+def _check_clone_and_pickle(name: str, params: Mapping[str, Any]) -> None:
+    """A clone keeps every parameter, and a pickled fit predicts the same."""
+    model = _fit(name, params)
+    _require(
+        sklearn_base.clone(model).get_params() == model.get_params(),
+        "a clone changes the parameters",
+    )
+    again = pickle.loads(pickle.dumps(model))
+    np.testing.assert_array_equal(_densities(again), _densities(model))
+
+
+def _check_cache_changes_nothing(name: str, params: Mapping[str, Any]) -> None:
+    """The key-value cache changes the densities only by float rounding."""
+    cached = _densities(_fit(name, params, kv_cache=True))
+    uncached = _densities(_fit(name, params, kv_cache=False))
+    _assert_close(cached, uncached, registry.ESTIMATORS[name].kv_cache_rtol)
+
+
+def _check_chunking_changes_nothing(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """A query's density does not depend on the other queries in its chunk."""
+    whole = _densities(_fit(name, params, chunk_size=0, kv_cache=False))
+    chunked = _densities(_fit(name, params, chunk_size=7, kv_cache=False))
+    # Batched differently: float rounding.
+    _assert_close(chunked, whole, 1e-4)
+
+
+def _check_a_bag_of_the_whole_context_is_no_bag(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """A bag as large as the context gives what no bag gives."""
+    np.testing.assert_array_equal(
+        _densities(_fit(name, params)),
+        _densities(_fit(name, params, bag_size=10**6)),
+    )
+
+
+def _check_the_seed_controls_bagging(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """Bagging repeats under one seed and changes under another."""
+    first = _densities(_fit(name, params, bag_size=0.5))
+    again = _densities(_fit(name, params, bag_size=0.5))
+    other = _densities(_fit(name, params, bag_size=0.5, random_state=7))
+    np.testing.assert_array_equal(first, again)
+    _require(bool(np.isfinite(first).all()), "bagged densities are not finite")
+    _require(
+        not np.array_equal(first, other), "another seed gives the same bags"
+    )
+
+
+def _check_every_transform_runs(name: str, params: Mapping[str, Any]) -> None:
+    """Every uniform feature transform gives finite densities."""
+    for transforms in (*_transforms.BASE_TRANSFORMS, "limix"):
+        pdfs = _densities(_fit(name, params, transforms=transforms))
+        _require(
+            bool(np.isfinite(pdfs).all()),
+            f"transforms={transforms!r} gives densities that are not finite",
+        )
+
+
+def _check_the_auto_recipe_is_the_default(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """``transforms="auto"`` is what the default runs."""
+    np.testing.assert_array_equal(
+        _densities(_fit(name, params)),
+        _densities(_fit(name, params, transforms="auto")),
+    )
+
+
+def _check_missing_values_run(name: str, params: Mapping[str, Any]) -> None:
+    """Missing values, with unshuffled columns, give finite densities."""
+    X = _data()[0].copy()
+    X[::5, 1] = np.nan
+    model = _fit(name, params, X=X, feature_shuffle=False)
+    _require(
+        bool(np.isfinite(_densities(model)).all()),
+        "missing values give densities that are not finite",
+    )
+
+
+def _differentiable_fit(
+    name: str, params: Mapping[str, Any]
+) -> _ensemble.ContextEnsembleEstimator:
+    """A fit whose prediction is differentiable; skips if there is none."""
+    cls = registry.ESTIMATORS[name]
+    hooks = ("_forward_group", "_forward_members", "_differentiable_density")
+    if not any(_conformance.overrides(cls, hook) for hook in hooks):
+        raise unittest.SkipTest(f"{name} has no differentiable forward pass")
+    try:
+        import torch  # noqa: F401, PLC0415 - only to skip without it.
+    except ImportError:
+        raise unittest.SkipTest("torch is not installed") from None
+    model = _fit(
+        name,
+        params,
+        transforms=("none",),
+        outlier_threshold=None,
+        kv_cache=False,
+    )
+    if not isinstance(model, _ensemble.ContextEnsembleEstimator):
+        raise AssertionError(f"{name} is not a ContextEnsembleEstimator")
+    return model
+
+
+def _check_the_gradient_pass_matches_predict(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """The differentiable pass predicts what ``predict`` does, with gradients.
+
+    Its means are the native distribution's to within 1e-4 of the context
+    targets' standard deviation: float rounding, which a quantile model's
+    density, an inverse of its quantiles' spacing, would magnify. Its
+    log-likelihood is finite and has finite gradients, not all zero, for the
+    queries and for the context.
+    """
+    model = _differentiable_fit(name, params)
+    import torch  # noqa: PLC0415 - optional; the fit checked it is installed.
+
+    X, y, X_test, y_test = _data()
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    # The pass that lazy.interp's gradient methods run.
+    density = model._differentiable_density(query, context, y)  # noqa: SLF001
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        model.predict_distribution(X_test).mean(),
+        rtol=0,
+        atol=1e-4 * y.std(),
+    )
+    log_likelihood = density.log_prob(torch.tensor(y_test))
+    _require(
+        bool(log_likelihood.isfinite().all()),
+        "the log-likelihood of the pass is not finite",
+    )
+    log_likelihood.sum().backward()
+    for label, grad in (("query", query.grad), ("context", context.grad)):
+        _require(
+            grad is not None
+            and bool(grad.isfinite().all())
+            and bool(grad.abs().sum() > 0),
+            f"the {label} gradients are missing, not finite, or all zero",
+        )
+
+
+def _check_explain_gives_gradients(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """``explain(method="gradient")`` attributes each row to the features."""
+    model = _differentiable_fit(name, params)
+    X, y, X_test, y_test = _data()
+    explanation = interp.explain(model, X_test, y_test, X, y, method="gradient")
+    values = np.asarray(explanation.values)
+    _require(
+        values.shape[-1] == X_test.shape[1],
+        "explain gives no value per feature",
+    )
+    _require(
+        bool(np.isfinite(values).all() and np.abs(values).sum() > 0),
+        "explain's gradients are not finite, or all zero",
+    )
+
+
+_CHECKS: tuple[_Check, ...] = (
+    _check_registration,
+    _check_scikit_learn_constructor,
+    _check_common_api,
+    _check_lazy_model_agrees,
+    _check_clone_and_pickle,
+    _check_cache_changes_nothing,
+    _check_chunking_changes_nothing,
+    _check_a_bag_of_the_whole_context_is_no_bag,
+    _check_the_seed_controls_bagging,
+    _check_every_transform_runs,
+    _check_the_auto_recipe_is_the_default,
+    _check_missing_values_run,
+    _check_the_gradient_pass_matches_predict,
+    _check_explain_gives_gradients,
+)
+"""Every check, in the order :func:`backend_checks` lists them."""

@@ -111,13 +111,3 @@ def test_normalization_is_part_of_grid_identity():
 def test_an_unknown_normalization_is_rejected():
     with pytest.raises(ValueError, match="normalization must be one of"):
         lazy.Grid.linear(0.0, 1.0, 4, normalization="simpson")
-
-
-def test_bin_edges_must_match_the_grid():
-    with (
-        pytest.warns(FutureWarning, match="bin_edges is deprecated"),
-        pytest.raises(ValueError, match="one more entry"),
-    ):
-        metrics.normalize_grid_pdfs(
-            np.array([0.5, 1.5]), np.ones((1, 2)), bin_edges=[0.0, 1.0]
-        )

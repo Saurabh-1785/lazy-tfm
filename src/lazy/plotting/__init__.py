@@ -38,7 +38,6 @@ from lazy.plotting.rows import RowsPlot
 from lazy.plotting.style import ASPECTS
 from lazy.plotting.style import COLUMN_WIDTH
 from lazy.plotting.style import figsize
-from lazy.plotting.style import grid_figsize
 from lazy.plotting.style import Journal
 from lazy.plotting.style import journal
 from lazy.plotting.style import JOURNALS
@@ -65,7 +64,6 @@ __all__ = [
     "Journal",
     "diagnostic_panel",
     "figsize",
-    "grid_figsize",
     "journal",
     "one_to_one",
     "plot_coverage",

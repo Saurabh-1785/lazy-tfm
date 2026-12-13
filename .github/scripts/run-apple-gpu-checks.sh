@@ -5,9 +5,11 @@
 #
 # Starts the workflow at ref (default main), registers this Mac as a
 # self-hosted runner for one job, and runs that job here; the runner removes
-# itself when the job ends. Needs an Apple silicon Mac and gh, logged in to an
-# account that administers the repository. The runner, a pinned release of
-# GitHub's, is kept in ~/.cache/lazy-apple-gpu-runner.
+# itself when the job ends. The job's log, which names this Mac, is then kept
+# in ~/.cache/lazy-apple-gpu-runner/logs and deleted from GitHub. Needs an
+# Apple silicon Mac and gh, logged in to an account that administers the
+# repository. The runner, a pinned release of GitHub's, is kept in
+# ~/.cache/lazy-apple-gpu-runner.
 set -euo pipefail
 
 repo=biprateep/lazy-tfm
@@ -41,23 +43,46 @@ if [[ -n "$queued" ]]; then
   exit 1
 fi
 
-# A runner stopped before its job ends stays registered; remove it.
-remove() {
+# On any exit: a runner stopped before its job ends stays registered, so it
+# is removed. The job's log names this Mac and its user's paths, so it is kept
+# here and deleted from GitHub, which keeps the result and the annotations.
+run=
+clean_up() {
   if [[ -f .runner ]]; then
     ./config.sh remove --token "$(gh api -X POST \
       "repos/$repo/actions/runners/remove-token" --jq .token)" || true
   fi
+  if [[ -n "$run" ]]; then
+    if [[ "$(gh run view "$run" --repo "$repo" --json status --jq .status)" \
+      != completed ]]; then
+      gh run cancel "$run" --repo "$repo" > /dev/null || true
+    fi
+    gh run watch "$run" --repo "$repo" > /dev/null 2>&1 || true
+    local log=$HOME/.cache/lazy-apple-gpu-runner/logs/$run.log
+    mkdir -p "$(dirname "$log")"
+    gh run view "$run" --repo "$repo" --log > "$log" || true
+    gh api -X DELETE "repos/$repo/actions/runs/$run/logs" || true
+    echo "The job's log is in $log."
+  fi
 }
-trap remove EXIT
+trap clean_up EXIT
 
 gh workflow run apple-gpu.yml --repo "$repo" --ref "$ref" -f select="$select"
-sleep 5  # until the new run is listed
-run=$(gh run list --repo "$repo" --workflow apple-gpu.yml --status queued \
-  --limit 1 --json databaseId --jq '.[0].databaseId')
+for _ in {1..30}; do  # until the new run is listed
+  sleep 2
+  run=$(gh run list --repo "$repo" --workflow apple-gpu.yml --status queued \
+    --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+  [[ -n "$run" ]] && break
+done
+if [[ -z "$run" ]]; then
+  echo "error: the run of apple-gpu.yml started here is not listed" >&2
+  exit 1
+fi
 ./config.sh --unattended --ephemeral --replace \
   --url "https://github.com/$repo" --labels apple-gpu \
   --name "apple-gpu-$(date +%s)" \
   --token "$(gh api -X POST "repos/$repo/actions/runners/registration-token" \
     --jq .token)"
 ./run.sh
+gh run watch "$run" --repo "$repo" > /dev/null || true
 gh run view "$run" --repo "$repo" --exit-status

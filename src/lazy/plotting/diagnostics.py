@@ -101,8 +101,9 @@ def _geometry(
 
     Raises:
         ValueError: If both a Grid and ``bin_edges`` are given, the edges
-            do not fit the centers, or bare centers are not uniformly
-            spaced, which leaves their bins unknown.
+            do not fit the centers or do not increase strictly, or bare
+            centers are not uniformly spaced, which leaves their bins
+            unknown.
     """
     if isinstance(y_grid, grid.Grid):
         if bin_edges is not None:
@@ -110,7 +111,7 @@ def _geometry(
                 "pass either a Grid or bin_edges, not both: the Grid "
                 "carries its own edges"
             )
-        return y_grid.centers, _own(y_grid.histogram_edges)
+        return y_grid.centers, y_grid.histogram_edges
     centers = np.asarray(y_grid, dtype=float)
     if bin_edges is not None:
         edges = np.asarray(bin_edges, dtype=float)
@@ -119,7 +120,9 @@ def _geometry(
                 f"bin_edges must have one more value than y_grid: "
                 f"{edges.shape=}, {centers.shape=}"
             )
-        return centers, _own(edges)
+        if not np.all(np.diff(edges) > 0):
+            raise ValueError(f"bin_edges must be strictly increasing: {edges}")
+        return centers, edges
     spacing = np.diff(centers)
     if spacing.size and not np.allclose(spacing, spacing[0], rtol=1e-6):
         raise ValueError(
@@ -130,16 +133,15 @@ def _geometry(
     return centers, None
 
 
-def _own(
-    edges: npt.NDArray[np.float64] | None,
-) -> npt.NDArray[np.float64] | None:
-    """Marks edges as lazy's own, so the metrics score the caller's centers.
+def _for_metrics(
+    centers: npt.NDArray[np.float64], edges: npt.NDArray[np.float64] | None
+) -> npt.NDArray[np.float64]:
+    """The grid as the metrics take it: the caller's centers and edges.
 
-    The plots' ``bin_edges`` is not deprecated, and a Grid cannot hold
-    centers that are not the midpoints of its edges, so the metrics get the
-    centers and the edges rather than a Grid.
+    A Grid cannot hold centers that are not the midpoints of its edges, which
+    the plots' ``bin_edges`` allows, so the metrics get both.
     """
-    return metrics._resolved(edges)  # noqa: SLF001 - see the docstring.
+    return metrics._with_edges(centers, edges)  # noqa: SLF001 - see docstring.
 
 
 def _stairs_or_line(
@@ -558,7 +560,7 @@ def plot_stacked_pdfs(
             or ``bin_edges``.
     """
     centers, edges = _geometry(y_grid, bin_edges)
-    _, density = metrics.normalize_grid_pdfs(centers, pdfs, bin_edges=edges)
+    _, density = metrics.normalize_grid_pdfs(_for_metrics(centers, edges), pdfs)
     stacked = density.mean(axis=0)
     ax = _axes(ax, width="column", aspect="golden")
     _stairs_or_line(ax, centers, edges, stacked, label=label, **kwargs)
@@ -689,7 +691,7 @@ def plot_pdfs(
         else np.atleast_1d(np.asarray(y_true, dtype=float))
     )
     _, density = metrics.normalize_grid_pdfs(
-        centers, pdfs[indices], bin_edges=edges
+        _for_metrics(centers, edges), pdfs[indices]
     )
     ranges = [
         _central_range(
@@ -754,9 +756,9 @@ def diagnostic_panel(
     """
     point = _warnings.resolve_default(point, "point", "median")
     y_true = np.asarray(y_true, dtype=float)
-    centers, edges = _geometry(y_grid, bin_edges)
-    y_pred = metrics.grid_point_estimates(centers, pdfs, bin_edges=edges)[point]
-    _, pit = metrics.pdf_metrics(y_true, centers, pdfs, bin_edges=edges)
+    marked = _for_metrics(*_geometry(y_grid, bin_edges))
+    y_pred = metrics.grid_point_estimates(marked, pdfs)[point]
+    _, pit = metrics.pdf_metrics(y_true, marked, pdfs)
 
     fig, axes = plt.subplots(
         2, 2, figsize=style.figsize(width="text", aspect=0.85)

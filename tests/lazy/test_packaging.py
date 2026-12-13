@@ -63,15 +63,19 @@ def test_public_api_is_importable():
         assert hasattr(lazy, name), name
 
 
+NOT_IN_ALL = {
+    "tirex": "its package's own licence restricts commercial use",
+    "seldon": "its package pins structured-data-models below kumo's",
+}
+"""The extras that ``all`` leaves out, with the reason for each."""
+
+
 def test_the_all_extra_installs_every_other_extra():
-    """Every extra but tirex, whose package restricts commercial use."""
-    pyproject = pathlib.Path(__file__).parents[2] / "pyproject.toml"
-    extras = tomllib.loads(pyproject.read_text())["project"][
-        "optional-dependencies"
-    ]
+    """Every extra but those in :data:`NOT_IN_ALL`."""
+    extras = PYPROJECT["project"]["optional-dependencies"]
     (requirement,) = extras["all"]
     named = requirement.partition("[")[2].rstrip("]").split(",")
-    assert sorted(named) == sorted(set(extras) - {"all", "tirex"})
+    assert sorted(named) == sorted(set(extras) - {"all", *NOT_IN_ALL})
 
 
 def test_lazy_setup_installs_the_tabfm_commit_uv_pins():
@@ -102,21 +106,25 @@ def test_the_published_requirements_hold_no_direct_url():
 def test_each_prediction_package_requires_its_locked_minor_release():
     """An install runs the release that CI and the golden files use."""
     lock = pathlib.Path(__file__).parents[2] / "uv.lock"
-    locked = {
-        package["name"]: version.Version(package["version"])
-        for package in tomllib.loads(lock.read_text())["package"]
-    }
+    # A package that conflicting extras resolve apart is locked twice.
+    locked: dict[str, set[version.Version]] = {}
+    for package in tomllib.loads(lock.read_text())["package"]:
+        locked.setdefault(package["name"], set()).add(
+            version.Version(package["version"])
+        )
     for lines in PYPROJECT["project"]["optional-dependencies"].values():
         for line in lines:
             requirement = requirements.Requirement(line)
             name = utils.canonicalize_name(requirement.name)
             if name in OTHER_PACKAGES:
                 continue
-            lower = locked[name]
-            expected = specifiers.SpecifierSet(
-                f">={lower},<{lower.major}.{lower.minor + 1}"
-            )
-            assert requirement.specifier == expected, line
+            expected = {
+                specifiers.SpecifierSet(
+                    f">={lower},<{lower.major}.{lower.minor + 1}"
+                )
+                for lower in locked[name]
+            }
+            assert requirement.specifier in expected, line
 
 
 def test_lazy_setup_kumo_installs_a_release_the_kumo_extra_allows():

@@ -107,7 +107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"unknown backends {unknown}; known: {sorted(registry.ESTIMATORS)}"
         )
     complete = [
-        cls.setup(dry_run=args.dry_run, requested=name in args.backends)
+        cls.setup(dry_run=args.dry_run)
         for name, cls in backends.items()
         if not args.backends or name in args.backends
     ]

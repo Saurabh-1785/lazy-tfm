@@ -52,60 +52,6 @@ def test_normalize_rescues_a_zero_row_instead_of_returning_nan():
     assert np.allclose(np.trapezoid(out, grid.centers, axis=1), 1.0)
 
 
-@pytest.mark.filterwarnings("ignore:Grid.*deprecated:FutureWarning")
-def test_rebin_conserves_mass_onto_a_coarser_grid():
-    """The whole point of rebin: no probability is created or lost."""
-    fine = lazy.Grid.linear(0.0, 2.0, 1000, normalization="trapezoid")
-    coarse = lazy.Grid.linear(0.0, 2.0, 50, normalization="trapezoid")
-    probs = np.random.default_rng(0).uniform(size=(4, 1000))
-    probs /= probs.sum(axis=1, keepdims=True)
-    density = coarse.rebin(probs, fine.edges)
-    assert np.allclose((density * coarse.widths).sum(axis=1), 1.0)
-
-
-@pytest.mark.filterwarnings("ignore:Grid.*deprecated:FutureWarning")
-def test_rebin_keeps_mass_from_bins_narrower_than_the_output_bin():
-    """Sampling the density at output centres drops them; integrating cannot.
-
-    Equal-mass bins are routinely narrower than an output bin.
-    """
-    output = lazy.Grid.linear(
-        0.0, 1.0, 2, normalization="trapezoid"
-    )  # two 0.5-wide bins
-    # Two bins 500x narrower than the output bin, then two that align with it.
-    narrow_edges = np.array([0.0, 0.001, 0.002, 0.5, 1.0])
-    probs = np.array([[0.4, 0.4, 0.1, 0.1]])
-    mass = output.rebin(probs, narrow_edges) * output.widths
-    assert mass[0, 0] == pytest.approx(0.9)  # both narrow bins survive, whole
-    assert mass[0, 1] == pytest.approx(0.1)
-    assert mass.sum() == pytest.approx(1.0)
-
-
-@pytest.mark.filterwarnings("ignore:Grid.*deprecated:FutureWarning")
-def test_rebin_rejects_mismatched_edges():
-    grid = lazy.Grid.linear(0.0, 1.0, 4, normalization="trapezoid")
-    with pytest.raises(ValueError, match="one more entry"):
-        grid.rebin(np.ones((2, 5)), np.linspace(0, 1, 5))
-
-
-@pytest.mark.filterwarnings("ignore:Grid.*deprecated:FutureWarning")
-def test_from_quantiles_recovers_a_known_uniform_distribution():
-    grid = lazy.Grid.linear(0.0, 1.0, 100, normalization="trapezoid")
-    levels = np.linspace(0.0, 1.0, 101)[1:-1]
-    values = np.tile(levels, (3, 1))  # CDF of U(0, 1) is the identity
-    density = grid.from_quantiles(values, levels)
-    assert np.allclose(density, 1.0, atol=0.05)
-
-
-@pytest.mark.filterwarnings("ignore:Grid.*deprecated:FutureWarning")
-def test_from_quantiles_conserves_mass_for_a_narrow_distribution():
-    grid = lazy.Grid.linear(0.0, 2.0, 200, normalization="trapezoid")
-    levels = np.linspace(0.0, 1.0, 101)[1:-1]
-    values = np.tile(0.5 + 1e-3 * (levels - 0.5), (2, 1))  # all mass in one bin
-    density = grid.from_quantiles(values, levels)
-    assert np.trapezoid(density, grid.centers, axis=1) == pytest.approx(1.0)
-
-
 def test_cdf_starts_at_zero_and_ends_at_one():
     grid = lazy.Grid.linear(0.0, 2.0, 200, normalization="trapezoid")
     density = grid.normalize(np.ones((3, 200)))
@@ -143,35 +89,6 @@ def test_from_centers_names_unsorted_centres():
 def test_from_centers_accepts_float_rounded_uniform_centres():
     centers = np.linspace(0.005, 2.995, 300)
     assert np.allclose(lazy.Grid.from_centers(centers).centers, centers)
-
-
-@pytest.mark.filterwarnings("ignore:Grid.*deprecated:FutureWarning")
-@pytest.mark.parametrize(
-    ("probs", "edges", "match"),
-    [
-        (np.ones((2, 4)), [0.0, 0.5, np.inf, 1.5, 2.0], "finite"),
-        (np.ones((2, 4)), [0.0, 0.5, np.nan, 1.5, 2.0], "finite"),
-        (np.ones((2, 4)), [0.0, 1.0, 0.5, 1.5, 2.0], "non-decreasing"),
-        ([[1.0, -0.5, 1.0, 1.0]], [0.0, 0.5, 1.0, 1.5, 2.0], "non-negative"),
-        ([[1.0, np.nan, 1.0, 1.0]], [0.0, 0.5, 1.0, 1.5, 2.0], "finite"),
-    ],
-)
-def test_rebin_refuses_what_a_histogram_distribution_refuses(
-    probs, edges, match
-):
-    with pytest.raises(ValueError, match=match):
-        lazy.Grid.linear(0.0, 2.0, 10, normalization="trapezoid").rebin(
-            probs, edges
-        )
-
-
-@pytest.mark.filterwarnings("ignore:Grid.*deprecated:FutureWarning")
-def test_rebin_accepts_zero_width_input_bins_without_mass():
-    edges = [0.0, 0.5, 0.5, 1.5, 2.0]
-    density = lazy.Grid.linear(0.0, 2.0, 10, normalization="trapezoid").rebin(
-        [[1.0, 0.0, 1.0, 1.0]], edges
-    )
-    assert np.isfinite(density).all()
 
 
 def test_cdf_column_zero_follows_the_normalisation_convention():
@@ -221,39 +138,6 @@ def test_grids_of_tiny_values_that_differ_are_not_equal():
     assert tiny != lazy.Grid.from_edges(
         10 * tiny.edges, normalization="trapezoid"
     )
-
-
-@pytest.mark.filterwarnings("ignore:Grid.*deprecated:FutureWarning")
-def test_from_quantiles_names_a_one_dimensional_input():
-    with pytest.raises(ValueError, match="values must be a 2D"):
-        lazy.datasets.DC1_GRID.from_quantiles(
-            [0.2, 0.5, 0.9], [0.16, 0.5, 0.84]
-        )
-
-
-@pytest.mark.parametrize(
-    ("method", "args", "expected"),
-    [
-        (
-            "rebin",
-            ([[1.0, 3.0]], [0.0, 1.0, 2.0]),
-            [[0.25, 0.25, 0.75, 0.75]],
-        ),
-        (
-            "from_quantiles",
-            ([[0.5, 1.5]], [0.25, 0.75]),
-            [[0.5, 0.5, 0.5, 0.5]],
-        ),
-    ],
-)
-def test_a_deprecated_grid_method_warns_once_and_still_works(
-    method, args, expected
-):
-    grid = lazy.Grid.linear(0.0, 2.0, 4, normalization="histogram")
-    with pytest.warns(FutureWarning, match="removed in 0.7.0") as record:
-        density = getattr(grid, method)(*args)
-    assert len(record) == 1
-    np.testing.assert_allclose(density, expected)
 
 
 @pytest.mark.parametrize(

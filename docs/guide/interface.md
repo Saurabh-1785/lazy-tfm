@@ -15,7 +15,9 @@ registry: see the "Tables of the models" section there. -->
 {class}`~lazy.models.limix.LimiXBarDistribution`,
 {class}`~lazy.models.tabicl.TabICLQuantile`,
 {class}`~lazy.models.tabfm.TabFMHistogram`,
-{class}`~lazy.models.kumo.KumoQuantile`) are the same models. The table
+{class}`~lazy.models.kumo.KumoQuantile`,
+{class}`~lazy.models.causilo.CausiloQuantile`,
+{class}`~lazy.models.seldon.SeldonQuantile`) are the same models. The table
 below gives what each shared parameter means, and each class page gives what
 it does on that model and the model's own parameters. We recommend
 `LazyModel` when the backend is a configuration value, as in a benchmark
@@ -55,7 +57,11 @@ differs between backends, because the checkpoints do.
 
 The `softmax_temperature`, `mixed_precision` and `outlier_threshold` actually
 used are recorded in `provenance_`, together with the rest of the recipe (see
-{doc}`reproducibility`). A column is categorical only when
+{doc}`reproducibility`). A model sets its precision itself: it fits and
+predicts outside any `torch.autocast` that the caller opened, so its
+distributions are the same inside one and outside it. Its differentiable
+`forward` pass, and the encoders before it in a pipeline, still run under the
+caller's autocast. A column is categorical only when
 `categorical_features` marks it, so no model guesses that a column with few
 distinct values is a category.
 {doc}`scaling` describes `kv_cache`, `chunk_size` and `bag_size`, which affect
@@ -66,17 +72,17 @@ the cost of a prediction.
 The table below shows how each model provides these parameters;
 "scaffolded" means that LAZY builds the feature itself.
 
-| Parameter             | TabPFN                                   | LimiX-2                                   | TabICL                                | TabFM                                     | Kumo Tabular                       |
-| --------------------- | ---------------------------------------- | ----------------------------------------- | ------------------------------------- | ----------------------------------------- | ---------------------------------- |
-| `kv_cache`            | its fit-time cache, at full precision    | ported                                    | its key/value cache                   | its streaming prefill/decode              | its fitted context cache           |
-| `feature_shuffle`     | `FEATURE_SHIFT_METHOD="shuffle"`         | its column shuffler                       | Latin-square shuffles                 | `feat_shuffle_method="random"`            | Latin-square shuffles              |
-| `transforms`          | `none` native, the rest scaffolded       | `none`, `quantile_uniform` native         | `none` native, the rest scaffolded    | `none`, `power` native                    | `none` native, the rest scaffolded |
-| `max_features`        | scaffolded: one regressor per subset     | scaffolded: one member per subset, shuffled by its shuffler | scaffolded: one regressor per subset | scaffolded: one member per subset | scaffolded: one member per subset |
-| `bag_size`            | scaffolded: one regressor per bag        | scaffolded: one member per bag            | scaffolded: one regressor per bag     | its members, given `lazy`'s bags          | scaffolded: one member per bag     |
-| `softmax_temperature` | its own; `"auto"` 0.9, v3.5 and fast 1.0 | its own; `"auto"` 0.9                     | no softmax: only `"auto"`             | its own; `"auto"` 0.9                     | no softmax: only `"auto"`          |
-| `mixed_precision`     | float16 autocast                         | float16 autocast                          | `use_amp=True`                        | bfloat16 weights                          | float16 autocast                   |
-| `outlier_threshold`   | `OUTLIER_REMOVAL_STD`                    | scaffolded (`lazy`'s clip)                | its `outlier_threshold`               | its `outlier_threshold`                   | its two-pass soft clip             |
-| members combined      | averaged buckets / mixture               | averaged buckets / mixture                | weighted average of quantiles         | logits averaged; dithers and groups mixed | 20% trimmed mean of quantiles      |
+| Parameter             | TabPFN                                   | LimiX-2                                   | TabICL                                | TabFM                                     | Kumo Tabular                       | Causilo                            | Seldon |
+| --------------------- | ---------------------------------------- | ----------------------------------------- | ------------------------------------- | ----------------------------------------- | ---------------------------------- | ---------------------------------- | ---------------------------------- |
+| `kv_cache`            | its fit-time cache, at full precision    | ported                                    | its key/value cache                   | its streaming prefill/decode              | its fitted context cache           | its key/value cache                | its encoded-context cache |
+| `feature_shuffle`     | `FEATURE_SHIFT_METHOD="shuffle"`         | its column shuffler                       | Latin-square shuffles                 | `feat_shuffle_method="random"`            | Latin-square shuffles              | none to switch: see its page       | Latin-square shuffles |
+| `transforms`          | `none` native, the rest scaffolded       | `none`, `quantile_uniform` native         | `none` native, the rest scaffolded    | `none`, `power` native                    | `none` native, the rest scaffolded | `none` native, the rest scaffolded | `none` native, the rest scaffolded |
+| `max_features`        | scaffolded: one regressor per subset     | scaffolded: one member per subset, shuffled by its shuffler | scaffolded: one regressor per subset | scaffolded: one member per subset | scaffolded: one member per subset | scaffolded: one member per subset  | scaffolded: one member per subset |
+| `bag_size`            | scaffolded: one regressor per bag        | scaffolded: one member per bag            | scaffolded: one regressor per bag     | its members, given `lazy`'s bags          | scaffolded: one member per bag     | scaffolded: one member per bag     | scaffolded: one member per bag |
+| `softmax_temperature` | its own; `"auto"` 0.9, v3.5 and fast 1.0 | its own; `"auto"` 0.9                     | no softmax: only `"auto"`             | its own; `"auto"` 0.9                     | no softmax: only `"auto"`          | no softmax: only `"auto"`          | no softmax: only `"auto"` |
+| `mixed_precision`     | float16 autocast                         | float16 autocast                          | `use_amp=True`                        | bfloat16 weights                          | float16 autocast                   | float16 autocast, always on CUDA   | float16 autocast |
+| `outlier_threshold`   | `OUTLIER_REMOVAL_STD`                    | scaffolded (`lazy`'s clip)                | its `outlier_threshold`               | its `outlier_threshold`                   | its two-pass soft clip             | scaffolded (`lazy`'s clip)         | scaffolded (`lazy`'s clip) |
+| members combined      | averaged buckets / mixture               | averaged buckets / mixture                | weighted average of quantiles         | logits averaged; dithers and groups mixed | 20% trimmed mean of quantiles      | 1.5: 25% trimmed mean of quantiles; 1.0: mean | 20% trimmed mean of quantiles, clamped near the targets' range |
 
 This contract is enforced: {func}`lazy.models.registry.register` refuses a
 backend that lacks any of these parameters or their shared defaults. A new
@@ -86,7 +92,8 @@ model joins by subclassing {class}`~lazy.models.ContextEnsembleEstimator`.
 
 Each model is run as an ensemble of `n_estimators` members, and exactly that
 many run on every model, including where a model's own default is a
-different count. The members differ in their feature transform, taken from
+different count, except where Causilo 1.5 has fewer distinct members to run
+({doc}`../models/causilo`). The members differ in their feature transform, taken from
 `transforms` in round-robin order, and with `feature_shuffle=True` each also
 sees the feature columns in a different order. Their answers are combined as in
 the last row of the table above. With `bag_size` set, each member also sees its
@@ -154,13 +161,16 @@ quantile-uniform with the originals and SVD components and half power; and
 Kumo Tabular's four transforms in turn (none, a power transform, a robust
 scaling with a soft clip at 3, and a Gaussian rank transform), its 4-sigma clip
 and its trimmed mean, which drops the highest and lowest 20% of the members at
-every quantile level.
+every quantile level; and Seldon's recipe, the same as Kumo Tabular's but for
+the random order of categories in half of its members, with the same trimmed
+mean and a clamp of the quantiles near the context targets' range.
 
 Any explicit value is all the model sees. Those extras are turned off (on
-Kumo Tabular, the members' quantiles are then averaged without the trim), and
+Kumo Tabular, the members' quantiles are then averaged without the trim; Seldon
+keeps its trim, its clamp and its 4-sigma clip), and
 outlier clipping runs only if `outlier_threshold` asks for it, which leaves
 each model's unavoidable input handling, listed in the table below. Since
-TabICL, TabFM and Kumo Tabular z-score whatever they are given, an affine
+TabICL, TabFM, Kumo Tabular and Seldon z-score whatever they are given, an affine
 transform such as `robust` changes nothing on them.
 
 | Model   | Runs whatever the recipe                                                                                  |
@@ -170,6 +180,8 @@ transform such as `robust` changes nothing on them.
 | TabICL  | fills missing values with the context mean; drops constant columns; z-scores, clipped at ±100; standardizes the target |
 | TabFM   | fills missing values with the context mean; drops constant columns; z-scores, clipped at ±100              |
 | Kumo Tabular | passes missing values to the network, which embeds them; drops constant columns; z-scores, clipped at ±100; flips the sign of a random half of the columns and of the target for each member; keeps at most 500 columns; standardizes the target |
+| Causilo | passes missing values to the network, which embeds them; drops constant columns; standardizes the target; in 1.5, flips the sign of the columns and of the target per member, standardizes each column and compresses it with an arcsinh beyond ±4 |
+| Seldon  | passes missing values to the network, which embeds them; drops constant columns; z-scores, clipped at ±100, and clips at ±4 after the transform; flips the sign of a random half of the columns and of the target for each member; keeps at most 500 columns; standardizes the target |
 
 `"limix"` is LimiX-2's two pipelines written in the shared vocabulary,
 `("quantile_uniform+original", "power")`, and it can be used on any model. It
@@ -197,10 +209,10 @@ a NumPy array, a structured or record array, a pandas DataFrame, an astropy
 `Table` or `QTable` (whose quantities give their values), or anything with a
 `to_pandas()` method. When the input has column names, they are recorded as
 `feature_names_in_` and checked at prediction time. Every name must be a
-string. A mix of strings and other types is read as no names and warns with
-a `FutureWarning`; from 0.7.0 it raises `TypeError`, as in scikit-learn. The
-same columns in a different order are reordered, while an unnamed table
-meeting a named fit, or the reverse, is used by position with a warning.
+string: a mix of strings and other types raises `TypeError`, as in
+scikit-learn. The same columns in a different order are reordered, while an
+unnamed table meeting a named fit, or the reverse, is used by position with a
+warning.
 
 Missing values are marked with `NaN`; the masked entries of an astropy
 table or masked array also become `NaN`. Each model handles them in its own
@@ -221,10 +233,9 @@ order of its categories. Infinities, complex
 values, sparse matrices and columns that are neither numeric nor categorical,
 such as text, are rejected; a column of text goes through
 {class}`~lazy.Tabularizer` (see {doc}`encoders`). An array or list of
-strings (`str` or `bytes` dtype) that hold numbers is still converted, with a
-`FutureWarning`; from 0.7.0 it raises `ValueError`, as in scikit-learn, which
-accepts a DataFrame column or an object array of such strings. The target is
-one finite, real value per row, validated as scikit-learn validates a regressor's target: a column
+strings (`str` or `bytes` dtype) that hold numbers raises `ValueError`, as in
+scikit-learn, which accepts a DataFrame column or an object array of such
+strings. The target is one finite, real value per row, validated as scikit-learn validates a regressor's target: a column
 vector of shape `(n_samples, 1)` is flattened with a
 `sklearn.exceptions.DataConversionWarning`, and a target with more columns
 raises `ValueError`.

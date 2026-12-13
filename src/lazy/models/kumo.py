@@ -56,23 +56,20 @@ import contextlib
 import copy
 import dataclasses
 import functools
-from importlib import util
 import pathlib
 import platform
+import re
 import types
-import typing
 from typing import Any, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
 
 from lazy import _typing
-from lazy import _warnings
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _differentiable
 from lazy.models import _ensemble
-from lazy.models import _install
 from lazy.models import _kumo_draws
 from lazy.models import _locks
 from lazy.models import _members
@@ -95,7 +92,7 @@ REPOSITORY_COMMIT = "c4e648505c09bbd54768618223b0b8f91b296313"
 """
 
 _VALIDATED_RELEASE = "structured-data-models==0.3.0"
-"""What the deprecated ``lazy setup kumo`` installs: the validated release."""
+"""The oldest structured-data-models release Kumo Tabular runs on."""
 
 _MPS_MACOS = (26, 6, 2)
 """The oldest macOS on which Kumo Tabular runs on MPS. Upstream's network
@@ -351,56 +348,16 @@ class KumoQuantile(
                 "has no models.KumoTabular; uninstall the package that "
                 "provides it, then pip install 'lazy-tfm[kumo]'"
             )
-        return sdm
-
-    @classmethod
-    def setup(cls, *, dry_run: bool, requested: bool = False) -> bool:
-        """Installs structured-data-models when named, which is deprecated.
-
-        The ``kumo`` extra installs the package, so unnamed this does
-        nothing. Named, ``lazy setup kumo`` warns, and installs
-        :data:`_VALIDATED_RELEASE` when ``sdm.models.KumoTabular`` does not
-        import (:func:`lazy.models._install.install`, with pip or
-        uv).
-
-        Args:
-            dry_run: Say what would be installed, and install nothing.
-            requested: Whether the backend was named on the command line.
-
-        Returns:
-            Whether the package is installed, or would be after a dry run;
-            True when the backend was not named.
-        """
-        if not requested:
-            return True
-        _warnings.warn(
-            "lazy setup kumo is deprecated and will be removed in 0.7.0: "
-            "pip install 'lazy-tfm[kumo]' now installs "
-            "structured-data-models.",
-            FutureWarning,
-        )
-        try:
-            # The check every fit makes, KumoTabular included.
-            cls()._import_backend()  # noqa: SLF001 - a classmethod of the same class.
-        except ImportError:
-            pass
-        else:
-            print("Kumo Tabular: structured-data-models is installed.")
-            return True
-        if util.find_spec("pyarrow") is None:
-            # The install leaves dependencies to the extra.
-            print(
-                "Kumo Tabular: install its dependencies first: pip install "
-                "'lazy-tfm[kumo]'."
+        oldest = _VALIDATED_RELEASE.partition("==")[2]
+        installed = _minor(sdm.__version__)
+        if installed and installed < _minor(oldest):
+            raise ImportError(
+                f"{type(self).__name__} needs structured-data-models {oldest} "
+                f"or later, but {sdm.__version__} is installed; the seldon "
+                "extra installs that release, and conflicts with the kumo "
+                "extra, so pip install 'lazy-tfm[kumo]' in another environment"
             )
-            return False
-        return _install.install(
-            "Kumo Tabular",
-            _VALIDATED_RELEASE,
-            what="structured-data-models",
-            check="from sdm.models import KumoTabular",
-            dry_run=dry_run,
-        )
+        return sdm
 
     def _check_backend_params(self) -> None:
         # The trim is part of Kumo's recipe, so it follows transforms as
@@ -980,6 +937,20 @@ def _macos_version() -> tuple[int, ...]:
         return ()
 
 
+def _minor(release: str) -> tuple[int, ...]:
+    """The major and minor numbers of a release, such as ``(0, 3)``.
+
+    Args:
+        release: A version such as ``"0.3.0"`` or ``"0.3.1.dev2"``.
+
+    Returns:
+        Its first two numbers, or ``()`` for a version without them, such
+        as the ``"0+unknown"`` of a source checkout.
+    """
+    match = re.match(r"(\d+)\.(\d+)", release)
+    return (int(match[1]), int(match[2])) if match else ()
+
+
 def _recipe(
     sp: types.ModuleType,
     tokens: tuple[str, ...],
@@ -1110,38 +1081,6 @@ def _group_tokens(group: _members.MemberGroup) -> tuple[str, ...]:
         "Kumo Tabular cycles its transforms over the members, so it "
         "cannot run {tokens}",
     )
-
-
-# Hidden from the type checker, which would otherwise type every misspelt
-# attribute of this module as a str.
-if not typing.TYPE_CHECKING:
-
-    def __getattr__(name: str) -> str:
-        """The deprecated ``REPOSITORY_BUILD``, with a FutureWarning.
-
-        Args:
-            name: The attribute looked up.
-
-        Returns:
-            The git requirement of :data:`REPOSITORY_COMMIT`.
-
-        Raises:
-            AttributeError: For any other name.
-        """
-        if name != "REPOSITORY_BUILD":
-            raise AttributeError(
-                f"module {__name__!r} has no attribute {name!r}"
-            )
-        _warnings.warn(
-            "lazy.models.kumo.REPOSITORY_BUILD is deprecated and will be "
-            "removed in 0.7.0: the kumo extra installs "
-            "structured-data-models from PyPI.",
-            FutureWarning,
-        )
-        return (
-            "structured-data-models @ git+https://github.com/NVIDIA/"
-            f"structured-data-models@{REPOSITORY_COMMIT}"
-        )
 
 
 def _load_network(

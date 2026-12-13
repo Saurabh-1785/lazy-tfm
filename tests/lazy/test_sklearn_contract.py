@@ -23,6 +23,7 @@ from sklearn.utils import estimator_checks
 import standins
 
 import lazy
+from lazy import testing
 from lazy.models import registry
 
 ESTIMATORS = [
@@ -34,13 +35,7 @@ ESTIMATORS = [
     lazy.LimiXBarDistribution(),
     lazy.KumoQuantile(),
 ]
-CHECKS = [
-    estimator_checks.check_no_attributes_set_in_init,
-    estimator_checks.check_parameters_default_constructible,
-    estimator_checks.check_get_params_invariance,
-    estimator_checks.check_set_params,
-    estimator_checks.check_do_not_raise_errors_in_init_or_set_params,
-]
+CHECKS = testing._CONSTRUCTOR_CHECKS
 
 
 @pytest.mark.filterwarnings("error::UserWarning")

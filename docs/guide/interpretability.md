@@ -15,6 +15,13 @@ explanation.importance()   # one row per feature, one column per metric
 explanation.table()        # one row per explained row
 ```
 
+The table keeps the index of `X_test`. When the columns of `X_test` have
+names, the tables that `explain` passes to the model, and to the steps of a
+pipeline, keep the labels of their rows too, those of `X_test` and of
+`X_train`, so a step can look a row up by its label. A shuffled or masked copy of a row keeps that row's label, so the
+labels of such a table can repeat. `explain_context` passes its tables with
+the labels of their rows in the same way.
+
 The rows to explain should not be rows of the context. A model recognizes its
 context rows and predicts their targets whatever the features, so every
 feature would look less important than it is.
@@ -252,6 +259,40 @@ independent samples, so their spread estimates the quadrature error, not a
 sampling error. On a model that ranks its inputs, both sums are of the same
 smoothed model.
 
+### When the sum error stays large
+
+`explanation.sum_error` is the check of every attribution by integrated
+gradients. On the real weights of each backend (200 context rows of 4
+lognormal columns, 6 rows explained from the context mean, on a CPU, as
+[#398](https://github.com/biprateep/lazy-tfm/issues/398#issuecomment-7525503647)
+records), the error summed over the rows was at most 1.4% of the gain at 128
+steps, for the CRPS, the NLL and the mean, on TabPFN and LimiX-2. Three cases
+converge more slowly, or not at all.
+
+- **The NLL of a distribution with bounded support.** The quantile
+  distributions of TabICL and Kumo Tabular have no density outside their
+  knots and one spacing of tail. Where the truth lies outside, the NLL is
+  clipped at $-\log 10^{-12} \approx 27.63$
+  (`lazy.metrics.NLL_DENSITY_FLOOR`), a constant without a gradient. Where
+  the support reaches the truth along the path, $-\log p$ falls steeply, and
+  a Riemann sum misses that fall at any `n_steps`. From the context mean,
+  which predicts a narrow distribution, the NLL missed 57% to 95% of the gain,
+  from 32 to 512 steps. A `base_values` of 27.63 for the NLL shows that the
+  baseline scores the floor. The CRPS and the mean converge on these models:
+  at 128 steps, 0.8% and 0.04% on TabICL, and 1.6% to 3.4% and 0.01% on Kumo
+  Tabular.
+- **Steep transitions.** TabFM's prediction can change within a small part
+  of the path: in one row, the predicted mean rose from 2.24 to 6.33 within a
+  tenth of it. The gradient is right, but 32 steps miss most of the turn: the
+  CRPS error of TabFM v1.0 was 85% of the gain at 32 steps, 10% at 128 and
+  0.6% at 512; that of v1.1 was 12% at 128.
+  Give TabFM several hundred steps.
+- **Sorted quantiles.** Kumo Tabular sorts its quantiles, and the order of
+  its raw quantiles changes many times along a path. The CRPS then has a
+  gradient that changes at each swap, and its error falls slowly and
+  unevenly with `n_steps`. The mean barely depends on the order, and
+  converges.
+
 ### Models that rank their inputs
 
 TabPFN v3.5 (`version="v3.5"` and `"v3.5-fast"`) feeds its network, beside
@@ -265,10 +306,10 @@ H(z) = \begin{cases} 0 & z < 0 \\ 1/2 & z = 0 \\ 1 & z > 0, \end{cases}
 $$
 
 where $e_k$ are the distinct context values of the column, $m_k$ the number of
-context rows at each, and $n$ the number of context rows. From tabpfn 9.2, a
-value outside the context's range is held at the midrank of the nearest
-extreme, $r_{\min} = m_1/(2n)$ and $r_{\max} = 1 - m_K/(2n)$ for the lowest
-and the highest distinct values; before, $r_{\min} = 0$ and $r_{\max} = 1$.
+context rows at each, and $n$ the number of context rows. A value outside
+the context's range is held at the midrank of the nearest extreme,
+$r_{\min} = m_1/(2n)$ and $r_{\max} = 1 - m_K/(2n)$ for the lowest and the
+highest distinct values.
 The rank is a step function of the query: its gradient is zero between the
 context values, and it jumps at each of them. A gradient misses those jumps,
 and so does every step of integrated gradients. On TabPFN v3.5, integrated
@@ -438,8 +479,10 @@ series as one of a set of tokens. The other networks of `lazy.time.Pretrained`
 pass the gradient to each value of a series, those of `lazy.text.Pretrained`
 to each token of a text, and every network of `lazy.image.Pretrained` to each
 pixel of an image of one size. For an image that is not 8-bit, the gradient
-reaches its stretched values ({doc}`encoders`); behind augmentations, whose
-forwards would run before the stretch, such a column is a barrier. Behind
+reaches its raw values through the stretch ({doc}`encoders`), behind
+augmentations too. A column of 8-bit images that an augmentation makes
+float, such as `Rescale`, is a barrier, since its items as they are given are
+not read as the encoder reads them. Behind
 augmentations, a column whose items are padded or lack some values is a
 barrier too, since the augmentations' forwards do not read the `NaN` that
 marks them: series of different lengths or with missing values. A text
@@ -570,7 +613,8 @@ an embedding's stage.
 
 A removal method sets a left-out element to its mean over the context's
 items, or over the explained rows for `"permutation"`, and refits on the
-elements that are present. The number of features grows with the elements, and
+elements that are present. An item keeps its type: an 8-bit image stays
+8-bit, its mean rounded to the nearest integer. The number of features grows with the elements, and
 so does the cost of Shapley values and leave one out. `explain` warns when
 they would fit the model more than 2,048 times, the fits of exact values of 11
 features. A gradient method sums each element's attribution into its patch.

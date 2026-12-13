@@ -76,7 +76,14 @@ def _member_calls(recorder):
 # -- every member sees the same rows on every backend ------------------------
 
 
-@pytest.mark.parametrize("name", ["tabpfn", "tabicl", "limix", "kumo"])
+@pytest.mark.parametrize(
+    "name",
+    sorted(
+        name
+        for name, cls in lazy.ESTIMATORS.items()
+        if not cls.supports_native_bagging
+    ),
+)
 def test_each_member_is_handed_exactly_its_bag(name, monkeypatch, data):
     X, y = data
     _, recorder = _fit(name, monkeypatch, X, y)
@@ -172,7 +179,7 @@ def test_tabfm_members_refit_their_preprocessing_on_their_rows(
         )  # its own rows, each once
 
 
-@pytest.mark.parametrize("name", ["tabicl", "limix", "kumo"])
+@pytest.mark.parametrize("name", ["tabicl", "limix", "kumo", "seldon"])
 def test_the_target_is_standardised_on_each_members_bag(
     name, monkeypatch, data
 ):

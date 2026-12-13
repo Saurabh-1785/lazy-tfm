@@ -289,7 +289,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         _limix_source.locate(download=download)
 
     @classmethod
-    def setup(cls, *, dry_run: bool, requested: bool = False) -> bool:
+    def setup(cls, *, dry_run: bool) -> bool:
         """Downloads LimiX's source into the cache, if nothing else has it.
 
         The source is not on PyPI, so this downloads it
@@ -299,12 +299,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
 
         Args:
             dry_run: Say what would be downloaded, and download nothing.
-            requested: Unused: the installed extra decides.
 
         Returns:
             Whether the source is there, or would be after a dry run.
         """
-        del requested  # Unused: the installed extra decides.
         if any(
             util.find_spec(name) is None for name in ("einops", "kditransform")
         ):
@@ -702,7 +700,7 @@ def _cache_dtype(network: Any, *, mixed_precision: bool) -> Any:
 
     device = next(network.parameters()).device
     if mixed_precision and device.type == "cuda":
-        return torch.get_autocast_dtype("cuda")
+        return torch.float16
     return torch.float32
 
 

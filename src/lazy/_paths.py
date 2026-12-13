@@ -905,9 +905,10 @@ def _pool(
     """The members' densities pooled on the pooling grid, on the graph.
 
     As :func:`lazy.models.ensemble._pool` pools their numpy twins: each
-    member's masses in the grid's bins, renormalized, then their weighted
-    mean (``"linear"``) or the weighted mean of the logarithms of their
-    floored densities (``"geometric"``).
+    member's masses in the grid's bins, not renormalized, then their
+    weighted mean (``"linear"``) or the weighted mean of the logarithms of
+    their floored densities (``"geometric"``); the histogram renormalizes
+    the pooled row.
 
     Args:
         parts: One density per member, all with the same rows.
@@ -922,12 +923,14 @@ def _pool(
 
     widths = torch.as_tensor(grid.widths)
     floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
-    masses = []
-    for part in parts:
-        inside = part._bin_densities(grid) * widths  # noqa: SLF001 - one implementation.
-        masses.append(inside / inside.sum(dim=1, keepdim=True))
+    densities = [
+        part._bin_densities(grid)  # noqa: SLF001 - one implementation.
+        for part in parts
+    ]
     if pooling == "linear":
-        total = _arrays.weighted_total(weights, masses)
+        total = _arrays.weighted_total(
+            weights, [density * widths for density in densities]
+        )
         # A bin that no member fills: log(0) there would make the
         # gradient of the whole row NaN.
         filled = total > 0
@@ -938,7 +941,7 @@ def _pool(
         )
         return differentiable.TorchHistogram(grid.edges, log_total)
     total = _arrays.weighted_total(
-        weights, [torch.log(mass / widths + floor) for mass in masses]
+        weights, [torch.log(density + floor) for density in densities]
     )
     total = total - total.max(dim=1, keepdim=True).values
     return differentiable.TorchHistogram(grid.edges, total + torch.log(widths))

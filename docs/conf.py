@@ -510,7 +510,8 @@ def _encoders_table() -> list[str]:
                 [
                     title,
                     f'`lazy.{modality}.Pretrained(model="{model}")`',
-                    str(cls.recipes[model].width),
+                    # At the defaults of the encoder's other parameters.
+                    str(cls(model=model)._width()),  # noqa: SLF001 - the encoders' contract.
                     _gigabytes(checkpoint.size_bytes),
                     _parameter_count(checkpoint.parameters),
                     checkpoint.license_name,

@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Biprateep Dey
+"""TabArena's regression tasks.
+
+TabArena (Erickson et al. 2025, arXiv:2506.16791) is a living benchmark of
+tabular models. :data:`TASKS` pins the 13 regression tasks of its v0.1
+suite, OpenML study 457. Each task's split file holds 10 repeats of 3 folds;
+TabArena uses all 10 repeats for a task under 2,500 rows and the first 3
+otherwise.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from lazy import _openml_tasks
+
+__all__ = ["CITATION", "NAME", "PREFIX", "TASKS"]
+
+PREFIX = "tabarena"
+"""The prefix of the suite's names in :func:`lazy.datasets.load_dataset`."""
+NAME = "TabArena"
+"""The suite's name."""
+CITATION = (
+    "Erickson et al. 2025, TabArena: A Living Benchmark for Machine Learning"
+    " on Tabular Data, NeurIPS, arXiv:2506.16791"
+)
+"""The reference to cite when using the suite."""
+
+
+def _task(**fields: Any) -> _openml_tasks.Task:
+    """A task, with the folds and repeats that TabArena uses for it."""
+    repeats = 10 if fields["n_rows"] < 2_500 else 3
+    return _openml_tasks.Task(folds=3, repeats=repeats, **fields)
+
+
+# Read from TabArena's curated metadata at autogluon/tabarena ec893f4
+# (curated_tabarena_dataset_metadata.csv), whose repeats per task follow
+# _task's rule, and checked against each task's OpenML record; the
+# checksums and sizes are those of the split files.
+TASKS: dict[str, _openml_tasks.Task] = {
+    "airfoil_self_noise": _task(
+        task_id=363612,
+        data_id=46904,
+        target="scaled-sound-pressure",
+        n_rows=1_503,
+        n_features=5,
+        description="Sound pressure of NACA airfoils in a wind tunnel",
+        license="CC BY 4.0",
+        sha256=(
+            "266eb71df63f999f5eb67967aa347932d51dba412e2a7930f09c1233829a450a"
+        ),
+        size=628_167,
+        parser="liac-arff",
+    ),
+    "used_fiat_500": _task(
+        task_id=363615,
+        data_id=46907,
+        target="price",
+        n_rows=1_538,
+        n_features=7,
+        description="Prices of used Fiat 500 cars in Italy",
+        license="CC0",
+        sha256=(
+            "b32663476ec1c81af3acd74ca0a7da597d660ad28cbabb14a12dbaeeeed86539"
+        ),
+        size=643_581,
+    ),
+    "concrete_compressive_strength": _task(
+        task_id=363625,
+        data_id=46917,
+        target="ConcreteCompressiveStrength",
+        n_rows=1_030,
+        n_features=8,
+        description="Compressive strength of concrete from its mixture and age",
+        license="CC BY 4.0",
+        sha256=(
+            "3f3a17de4d19bade7466313cd803f7a0f6c750dc9d54e4e77d183846b4b70a0f"
+        ),
+        size=420_058,
+    ),
+    "diamonds": _task(
+        task_id=363631,
+        data_id=46923,
+        target="price",
+        n_rows=53_940,
+        n_features=9,
+        description="Prices of round-cut diamonds, from ggplot2",
+        license="MIT",
+        sha256=(
+            "1c6787392a313464d7715581f6edf94457b631cca24d37e7188edcf66f424853"
+        ),
+        size=25_018_637,
+    ),
+    "food_delivery_time": _task(
+        task_id=363672,
+        data_id=46928,
+        target="Time_taken(min)",
+        n_rows=45_451,
+        n_features=9,
+        description="Times taken to deliver food orders in India",
+        license="DbCL v1.0",
+        sha256=(
+            "7be430ab221f2b7e5bacf3ab91b2a48cd7d3722295b9315927e63ac6b5eeb285"
+        ),
+        size=21_028_817,
+    ),
+    "healthcare_insurance_expenses": _task(
+        task_id=363675,
+        data_id=46931,
+        target="charges",
+        n_rows=1_338,
+        n_features=6,
+        description="Medical insurance charges of US individuals",
+        license="DbCL v1.0",
+        sha256=(
+            "494617797a4398f3051f302e9f690df8fb4b349b48958c4d417eda15414fd88b"
+        ),
+        size=555_578,
+    ),
+    "houses": _task(
+        task_id=363678,
+        data_id=46934,
+        target="LnMedianHouseValue",
+        n_rows=20_640,
+        n_features=8,
+        description="Log median house values of California block groups",
+        license="Public",
+        sha256=(
+            "94cd663542680058406a14b6485788844f2782ef19614aa734efdad98e172e04"
+        ),
+        size=9_367_635,
+    ),
+    "miami_housing": _task(
+        task_id=363686,
+        data_id=46942,
+        target="SALE_PRC",
+        n_rows=13_776,
+        n_features=15,
+        description="Sale prices of single-family homes in Miami, 2016",
+        license="CC BY-NC-SA",
+        sha256=(
+            "ff6cf25f064b9c28fdfca54243668af27463a0f4599bf706312a3c341f7fd7d1"
+        ),
+        size=6_141_562,
+        parser="liac-arff",
+    ),
+    "physiochemical_protein": _task(
+        task_id=363693,
+        data_id=46949,
+        target="ResidualSize",
+        n_rows=45_730,
+        n_features=9,
+        description="Deviation of protein tertiary structures, from CASP 5-9",
+        license="CC BY 4.0",
+        sha256=(
+            "8a404621daffccdca9198dbc2b6bdedb081b175f42d1d0a6c9448d58c7487ac8"
+        ),
+        size=21_159_951,
+    ),
+    "qsar_tid_11": _task(
+        task_id=363697,
+        data_id=46953,
+        target="MEDIAN_PXC50",
+        n_rows=5_742,
+        n_features=1_024,
+        description="Bioactivity of molecules against one target, from ChEMBL",
+        license="Public",
+        sha256=(
+            "a9c2076eea9f13339491dcff3f4587b4907ff67fcb2af089d8801aaa14404057"
+        ),
+        size=2_493_320,
+    ),
+    "qsar_fish_toxicity": _task(
+        task_id=363698,
+        data_id=46954,
+        target="LC50",
+        n_rows=907,
+        n_features=6,
+        description="Acute toxicity of chemicals to fathead minnows",
+        license="CC BY 4.0",
+        sha256=(
+            "19be9685c74a063bd93423cf5dd5f5ef8243bb1965de6c6c56694dbaa9f4a0ed"
+        ),
+        size=368_717,
+    ),
+    "superconductivity": _task(
+        task_id=363705,
+        data_id=46961,
+        target="critical_temp",
+        n_rows=21_263,
+        n_features=81,
+        description="Critical temperatures of superconductors",
+        license="CC BY 4.0",
+        sha256=(
+            "6999c31011f7044479c4aae7c386f1ea42cd08936a85ca217aaae53a03ab8491"
+        ),
+        size=9_660_456,
+    ),
+    "wine_quality": _task(
+        task_id=363708,
+        data_id=46964,
+        target="median_wine_quality",
+        n_rows=6_497,
+        n_features=12,
+        description="Quality scores of red and white Portuguese wines",
+        license="CC BY 4.0",
+        sha256=(
+            "a8d15a50fd2a7cfaf13bbe54ee2f91211a3a1406d9afb4e6642df68243250c15"
+        ),
+        size=2_825_521,
+    ),
+}
+"""TabArena's 13 regression tasks, by the name lazy gives them."""

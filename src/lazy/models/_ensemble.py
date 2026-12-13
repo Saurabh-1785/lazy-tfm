@@ -164,6 +164,43 @@ _NETWORK_HOOKS = (
 """The error of a backend that calls ``_network`` without its hooks."""
 
 
+@contextlib.contextmanager
+def own_precision() -> Iterator[None]:
+    """Turns off any autocast that the caller opened, on every device.
+
+    A backend runs at the precision that it sets itself, through
+    ``mixed_precision``. A caller's autocast would change it, and an
+    upstream model may then return a type that NumPy cannot read, such as
+    bfloat16. An autocast that upstream opens without a type takes the
+    type of the autocast around it, so here each device has torch's
+    default type, as outside any autocast. torch is not imported here: if
+    no module imported it, no autocast is open.
+
+    Yields:
+        Nothing; the caller's autocast and its type are back at the exit.
+    """
+    torch = sys.modules.get("torch")
+    with contextlib.ExitStack() as stack:
+        for device, dtype in _TORCH_AUTOCAST_TYPES.items():
+            if torch is not None and torch.amp.is_autocast_available(device):
+                stack.enter_context(
+                    torch.autocast(
+                        device, dtype=getattr(torch, dtype), enabled=False
+                    )
+                )
+        yield
+
+
+# torch's default type of an autocast on each device type;
+# test_own_precision_gives_each_device_torchs_default_type checks it.
+_TORCH_AUTOCAST_TYPES = {
+    "cuda": "float16",
+    "cpu": "bfloat16",
+    "mps": "float16",
+    "xpu": "float16",
+}
+
+
 class ContextSizeWarning(_warnings.LazyWarning):
     """The context is larger than the model was pretrained for."""
 
@@ -252,7 +289,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
     Attributes:
         display_name: The model's name in progress bars and warnings.
-        extra: The pip extra that installs the model.
+        extra: The pip extra of lazy-tfm that installs the model; empty for
+            a backend from another package.
         native_output: ``"histogram"`` or ``"quantiles"``.
         native_transforms: Uniform transform names the model implements,
             mapped to its own tokens.
@@ -316,6 +354,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             as ``"tabicl"``.
         recipes: Each version's own recipe, every upstream setting the
             backend pins for it, by name (:meth:`_pinned_recipe`).
+        checkpoints: The pinned weights of a backend from another package,
+            one :class:`~lazy.models.Checkpoint` per version, which
+            :func:`~lazy.models.registry.register` adds to
+            :data:`~lazy.models._hub.CHECKPOINTS`. lazy's own backends pin
+            theirs in :mod:`lazy.models._hub` and leave it empty.
+        default_version: The version of ``checkpoints`` that the backend
+            loads when none is asked for.
         softmax_temperature_key: The recipe setting that
             ``softmax_temperature="auto"`` resolves to, or None for none.
         outlier_threshold_key: The recipe setting that
@@ -348,6 +393,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     method_note: ClassVar[str] = ""
     upstream_package: ClassVar[str] = ""
     recipes: ClassVar[Mapping[str, Mapping[str, Any]]] = {}
+    checkpoints: ClassVar[tuple[_hub.Checkpoint, ...]] = ()
+    default_version: ClassVar[str] = ""
     softmax_temperature_key: ClassVar[str | None] = None
     outlier_threshold_key: ClassVar[str | None] = None
 
@@ -818,8 +865,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         leaving to the installed package: what ``transforms="auto"`` runs,
         and the settings it passes under any ``transforms``. A recipe is read
         from upstream for one checkpoint, so a version gains one only when
-        someone has checked it; tests/lazy/test_backend_completeness.py
-        reports a pinned checkpoint without one.
+        someone has checked it; registering the backend refuses a pinned
+        checkpoint without one.
 
         Args:
             version: A model version with a pinned checkpoint.
@@ -867,7 +914,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         return
 
     @classmethod
-    def setup(cls, *, dry_run: bool, requested: bool = False) -> bool:
+    def setup(cls, *, dry_run: bool) -> bool:
         """Finishes installing the model where its pip extra cannot.
 
         ``lazy setup`` calls it on every registered backend, or on those
@@ -879,15 +926,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         Args:
             dry_run: Say what would be done, and change nothing.
-            requested: Whether the backend was named on the command line.
-                Deprecated: only ``lazy setup kumo`` uses it, and it goes
-                with that command in 0.7.0.
 
         Returns:
             Whether the model is complete, or would be after a dry run;
             True for a model whose extra is not installed.
         """
-        del dry_run, requested  # Unused: nothing to do.
+        del dry_run  # Unused: nothing to do.
         return True
 
     # -- fitting -----------------------------------------------------------
@@ -956,6 +1000,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         ).startswith("cuda")
         return problem is not None
 
+    @own_precision()
     def _fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         # A missing backend package is the likeliest reason a first fit
         # fails, so it is reported before any parameter complaint, except
@@ -1360,6 +1405,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         mask = self._transformed_categorical(group)
         return mask[self._view_columns(group, mask.size)]
 
+    @own_precision()
     def _predict_chunk(
         self, features: _typing.FloatArray
     ) -> distributions.Distribution:
@@ -1817,7 +1863,8 @@ def import_extra(
     Args:
         module: The package to import, such as ``"tabicl"``.
         needed_by: The class that needs it, for the message.
-        extra: The pip extra of lazy-tfm that installs it.
+        extra: The pip extra of lazy-tfm that installs it; empty for a
+            backend from another package.
 
     Returns:
         The imported package.
@@ -1832,9 +1879,9 @@ def import_extra(
     except ImportError as error:
         if (error.name or "").partition(".")[0] != module.partition(".")[0]:
             raise
+        install = f"pip install 'lazy-tfm[{extra}]'" if extra else "install it"
         raise ImportError(
-            f"{needed_by} needs the {module} backend: "
-            f"pip install 'lazy-tfm[{extra}]'"
+            f"{needed_by} needs the {module} backend: {install}"
         ) from error
     return sys.modules[module]
 

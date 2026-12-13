@@ -12,6 +12,132 @@ change the API.
 - `BaseEncoder.precision`: the float type an encoder computes in, float64
   by default and float32 for the pretrained encoders. A `Tabularizer`
   reads a variation below its rounding as none.
+- `lazy.datasets.load_dataset("tabarena_<name>")` loads TabArena's 13
+  regression tasks from OpenML, and `split=True, fold=k` gives TabArena's
+  split `k` of each, from the task's own split file
+  ([#583](https://github.com/biprateep/lazy-tfm/issues/583)).
+- `lazy.datasets.load_dataset("ctr23_<name>")` loads the 35 regression tasks
+  of OpenML-CTR23, with `split=True, fold=k` as for TabArena
+  ([#585](https://github.com/biprateep/lazy-tfm/issues/585)).
+- `lazy.image.Pretrained(stretch="context")` stretches every image that is
+  not 8-bit with one set of bounds per band, the 1st and 99th percentiles of
+  all the pixels of the images that `fit` gets. Brightness and colour then
+  compare across images. The default, `stretch="item"`, stretches each image
+  by its own percentiles, as before.
+
+### Changed
+
+- `Explanation.table()` is indexed by the index of the `X` that
+  `lazy.interp.explain` got, which `Explanation.index` holds, in place of
+  positions from 0. When the columns have names, the tables that `explain`
+  passes to the model and to a pipeline's steps carry the labels of their
+  rows as well, so a step can find a row by its label. A shuffled or masked copy of a row keeps that
+  row's label ([#580](https://github.com/biprateep/lazy-tfm/issues/580)).
+  `lazy.interp.explain_context` does the same: a clone fitted without a
+  context row gets the other rows by their labels
+  ([#590](https://github.com/biprateep/lazy-tfm/issues/590)).
+- The adaptive reducer trains episodically, as a network trains in
+  mini-batches: each step draws its own training queries,
+  `AdaptiveReducer(query_size=256)` by default, and reads them against the
+  other rows, the whole context but the validation queries by default
+  (`support_size=None`). The support is a constant of each step, so the
+  gradient reaches the network through the queries alone; TabPFN encodes it
+  once without autograd, through upstream's cache of attention keys and
+  values, which gives the same densities to float rounding. A step's GPU
+  memory is then about a prediction's on the same context, and the network
+  no longer fits one fixed split. Validation runs every `validate_every`
+  steps (10), training stops after `patience` validations (10) without a
+  lower validation NLL, and `fit` warns when the validation NLL was still
+  falling at the last step. `reducer="mlp"` gives other columns for the same
+  seed ([#553](https://github.com/biprateep/lazy-tfm/issues/553)).
+- An encoder that scales an item by the item's own statistics now ends its
+  embedding with that scale, so that the model still reads what the scaling
+  removes. The columns it had before are unchanged, but a `Tabularizer`
+  reduces the new columns with them, so the predictions of a pipeline with
+  such a column change:
+  - `lazy.image.Pretrained`, at `stretch="item"`, ends each embedding with
+    the bounds of the stretch of each band, `low0` to `high2` (six columns):
+    an image's brightness and colour. An 8-bit image has the bounds 0 and
+    255. The golden embeddings of the image networks are recorded again.
+  - `lazy.time.Spectrum` ends each row with the series' `mean` and `scale`,
+    which its shares of the variance leave out (`n_octaves + 3` columns).
+  - `lazy.text.Hashing` ends each row with `norm`, the length of the row of
+    hashed n-grams before it is scaled to unit length (`n_features + 1`
+    columns).
+- `lazy.image.Pretrained.forward` takes an image that is not 8-bit as it is
+  given, and stretches it on the autograd graph, so a gradient method of
+  `lazy.interp` reaches the raw values, such as fluxes. Such a column behind
+  `lazy.augment.Crop` or `Mask` now passes the gradient instead of being a
+  barrier. A column of 8-bit images that an augmentation makes float stays a
+  barrier.
+- A model saved with 0.7.0 whose pipeline encodes a column with
+  `lazy.image.Pretrained`, `lazy.time.Spectrum` or `lazy.text.Hashing` must
+  be fitted again, since those embeddings have new columns.
+
+### Fixed
+
+- `lazy.interp.explain` with `expand={column: ("elements", ...)}` puts a
+  column's items back with their own type. An 8-bit image was rebuilt as
+  float, so a pretrained image encoder stretched it as a flux image: the
+  attributions of its elements were those of other embeddings, and
+  `stretch="context"` refused it. A left-out element of an 8-bit image now
+  takes its mean rounded to an integer. The attributions of the elements of
+  8-bit images change ([#565](https://github.com/biprateep/lazy-tfm/issues/565)).
+- A foundation model fits and predicts outside any `torch.autocast` that the
+  caller opened, at the precision `mixed_precision` sets. Under a bfloat16
+  autocast, TabPFN's `predict_proba` failed with
+  `TypeError: Got unsupported ScalarType BFloat16`, and a fit on CUDA ran its
+  float16 autocast in bfloat16
+  ([#572](https://github.com/biprateep/lazy-tfm/issues/572)).
+
+## [0.7.0] - 2026-12-09
+
+A release that explains predictions, reads tables with columns of images,
+text and time series, and adds backends. `lazy.interp` attributes a
+predicted distribution to features, to source columns and to context rows.
+`lazy.Tabularizer` turns columns that are not numbers into features with
+frozen pretrained encoders, and `lazy.LazyPipeline` keeps the density methods
+at the end of a scikit-learn pipeline. Causilo joins as a backend and Seldon
+as an experimental one, and a backend can live in a package of its own.
+Every backend passes its checkpoint tests on the GPU of an Apple silicon Mac.
+Outputs are unchanged except where an entry under Changed or Fixed says
+otherwise, as for TabPFN on tabpfn 10.3. What 0.6 deprecated is removed,
+and two defaults that change in 0.8.0 warn now.
+
+### Added
+
+- A sixth backend, Causilo from Nums AI (`LazyModel("causilo")`,
+  `lazy.CausiloQuantile`), whose regressor predicts 999 quantiles. It loads
+  Causilo 1.5 (`version="v1.5"`, the default) or Causilo 1.0
+  (`version="v1.0"`, CPU-friendly), pinned at the revisions causilo 1.5.1
+  pins, through the new `causilo` extra, which `all` includes. Both
+  releases' weights are non-commercial, as the license notice on first
+  download says.
+- A seventh backend, Seldon from Neuralk-AI (`LazyModel("seldon")`,
+  `lazy.SeldonQuantile`), supported on an experimental basis, whose
+  regressor predicts 999 quantiles. It loads Seldon (`version="seldon"`, the
+  default) or Seldon-Mini (`version="seldon-mini"`, CPU-friendly) through
+  the new `seldon` extra. The extra conflicts with the `kumo` extra, so
+  `all` leaves it out, and its gated weights need a Hugging Face login with
+  Neuralk's license accepted. Seldon's weights are non-commercial;
+  Seldon-Mini's allow internal commercial use.
+- A backend can live in a package of its own. The package names the
+  backend class in the entry point group `lazy_tfm.backends`, and the class
+  declares its pinned weights in the new class attributes `checkpoints` and
+  `default_version`; `import lazy` then registers it. A package that fails
+  to load or to register is left out with a `LazyWarning`. The new
+  `lazy.models.register` registers a backend class from a script or a
+  notebook. The new module `lazy.testing` exports the checks that lazy runs
+  on its own backends with their real weights, which `backend_checks`
+  gives one by one, for pytest. They check the
+  registration, scikit-learn's rules for a constructor, the common API, the
+  uniform features and gradients through `lazy.interp.explain`. The section
+  "A backend in its own package" of the guide to adding a backend shows how.
+- `lazy.models.QuantileHead`, `lazy.models.quantile_levels` and
+  `lazy.models.target_scaling` are public, for a backend in another package
+  whose model predicts quantiles.
+- `provenance_` and `Checkpoint.provenance()` record a new key, `plugin`:
+  what registered a backend from another package, or `None` for lazy's own.
 - `lazy.interp.explain`: which features a model's predicted distributions
   rely on. It attributes a metric of each row's predicted distribution to
   the features, or to groups of columns, by Shapley values, by leaving one
@@ -583,6 +709,22 @@ change the API.
 
 ### Changed
 
+- Every backend passes its checkpoint tests on the GPU of an Apple silicon
+  Mac with macOS 27.2.1, Kumo Tabular on the GPU included, and the hardware
+  guide's Apple table is measured again there with this release's packages,
+  with rows for Causilo and Seldon. On that GPU, TabPFN's repeated
+  predictions differ by up to 2e-9 of a row's range.
+- Three deprecations of 0.6 are now errors, as scikit-learn raises them:
+  `lazy.is_cached` raises `lazy.UnknownNameError` for an unknown backend or
+  version, features given as an array or list of strings that hold numbers
+  raise `ValueError`, and column names that mix strings with other types
+  raise `TypeError`.
+- Downloading gated weights without access raises `PermissionError`, which
+  says how to get access, in place of Hugging Face's `GatedRepoError` (both
+  are an `OSError`), also when part of the snapshot is cached.
+- Kumo Tabular refuses a `structured-data-models` older than 0.3, such as
+  the 0.2.1 that the `seldon` extra installs, with an `ImportError` that
+  names the conflict.
 - `lazy setup`, and a uv checkout, install TabFM's repository build at
   commit dc64ff2 instead of fbb6655. The commits between them change only
   upstream's README, so predictions do not change.
@@ -640,7 +782,7 @@ change the API.
   for with `metric`. It no longer needs the `shap` package.
 - Each package that computes a prediction now requires the release that
   lazy tests, below its next minor release, so an install runs what CI
-  ran: `tabpfn>=9.2.0,<9.3`, `tabicl>=2.2.1,<2.3`,
+  ran: `tabpfn>=10.3.0,<10.4`, `tabicl>=2.2.1,<2.3`,
   `tabfm[pytorch]>=1.0.1,<1.1` and, for LimiX-2, `kditransform>=1.2.0,<1.3`.
   The encoders' networks are bounded the same way. tabpfn 9.0 and 9.1,
   allowed before, rank values outside the context's range unlike 9.2.
@@ -654,6 +796,18 @@ change the API.
   `Clip(-3, 3, method="saturate")`, and the outlier clip is
   `ClipSigma(method="log")`, since 0.3 made a hard clip the default.
   Outputs are unchanged.
+- TabPFN runs on tabpfn 10.3 (`tabpfn>=10.3.0,<10.4`), which changes the
+  densities of every version whose recipe uses `safepower` (all but v2.6).
+  Its `safepower` target transform now standardizes the target before the
+  Yeo-Johnson transform, and from tabpfn 10.3 `safepower` no longer turns a
+  column far from zero, such as a year, into a constant. On six datasets,
+  v3.5 and v3.5-fast move a density by at most 1% of its peak, and v2 by as
+  much as its peak, with a CRPS 8% lower on California housing; v2.6 is
+  unchanged. The recipe pins the four new settings that can change a
+  prediction, as the checkpoints store them: `REGRESSION_TARGET_SIGN_FLIP`
+  and each preprocessor's `random_sign_flip_numericals` off,
+  `REGRESSION_READOUT="default"` and `SAMPLE_WEIGHT_MODE=None`, and
+  `provenance_["inference_config"]` records them.
 
 ### Deprecated
 
@@ -676,6 +830,19 @@ change the API.
 
 ### Removed
 
+- What 0.6 deprecated for removal in 0.7.0 is gone:
+  - `lazy setup kumo`, with the `requested` argument of the backends'
+    `setup` hook and `lazy.models.kumo.REPOSITORY_BUILD`. The `kumo` extra
+    installs `structured-data-models`, and `lazy setup kumo` now does
+    nothing, as for any backend with nothing to finish.
+  - `Grid.rebin` and `Grid.from_quantiles`.
+    `HistogramDistribution(edges, probs).on_grid(grid)` and
+    `QuantileDistribution(levels, values).on_grid(grid)` replace them.
+  - The `bin_edges` argument of the `lazy.metrics` functions. Pass
+    `lazy.Grid.from_edges(bin_edges, normalization="histogram")` as the
+    grid. The plots of `lazy.plotting` keep their `bin_edges`.
+  - `lazy.plotting.style.better_step`, `stacked_hist`, `running_median`,
+    `side_colorbar` and `grid_figsize`, with `lazy.plotting.grid_figsize`.
 - `TabFMHistogram` no longer takes `prior_shift`, and `lazy.models.tabfm`
   no longer exports `prior_shift_em` or sets the fitted attribute
   `bin_prior_`. The label-shift correction ran on TabFM alone, and it made
@@ -1889,7 +2056,8 @@ The first release. Everything below is new.
   its documentation now says so. The chunking test checks that chunks are really
   formed.
 
-[Unreleased]: https://github.com/biprateep/lazy-tfm/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/biprateep/lazy-tfm/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/biprateep/lazy-tfm/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/biprateep/lazy-tfm/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/biprateep/lazy-tfm/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/biprateep/lazy-tfm/compare/v0.6.0...v0.6.1

@@ -26,11 +26,11 @@ returns:
 ## Each model's native output
 
 TabPFN and LimiX-2 predict the probability of each of several thousand
-buckets, TabICL and Kumo Tabular predict 999 quantiles, and TabFM predicts the
+buckets, TabICL, Kumo Tabular, Causilo and Seldon predict 999 quantiles, and TabFM predicts the
 probability of equal-mass bins, averaged over shifted copies of them. LAZY keeps each of these
 as one of three kinds of distribution: {class}`~lazy.distributions.HistogramDistribution` (bucket
 masses, for TabPFN and LimiX), {class}`~lazy.distributions.QuantileDistribution`
-(for TabICL and Kumo Tabular) and {class}`~lazy.distributions.MixtureDistribution` (histograms
+(for TabICL, Kumo Tabular, Causilo and Seldon) and {class}`~lazy.distributions.MixtureDistribution` (histograms
 on different buckets, as from bagging or TabFM's shifted bins). Every
 operation is exact on the piecewise-linear CDF that the model implies.
 
@@ -98,6 +98,7 @@ grid of each backend:
 | `tabicl` | 1,500 equal bins over the context targets, padded by 25% each side. |
 | `tabfm`  | The union of every shifted copy's bin edges.                        |
 | `kumo`   | 1,500 equal bins over the context targets, padded by 25% each side. |
+| `seldon` | 1,500 equal bins over the context targets, padded by 25% each side. |
 
 The native bucket grids reach far into both tails, including below zero.
 Passing a grid restricts the range, and `"native"` asks for the native grid
@@ -174,9 +175,7 @@ grids such as {data}`~lazy.datasets.DC1_GRID` it uses the Data Challenge's
 trapezoid rule, so that the numbers are the challenge's, byte for byte. Bin
 centers alone also work, and are read as a trapezoid grid. To score
 densities that are constant across each bin on edges `e`, pass
-`lazy.Grid.from_edges(e, normalization="histogram")`. The `bin_edges=`
-argument is deprecated: passing it warns with a `FutureWarning`, and it will
-be removed in 0.7.0.
+`lazy.Grid.from_edges(e, normalization="histogram")`.
 
 The PDF metrics apply to any target. The conditional density estimate (CDE)
 loss, {func}`~lazy.metrics.cde_loss`, is the mean over objects of the integral

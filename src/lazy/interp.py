@@ -428,6 +428,11 @@ class Explanation:
             has none, nor has an entry of ``item_values`` kept per member,
             ``<member>__<column>``. ``None`` when no column is cropped, and
             for an explanation made by hand.
+        index: The explained rows' labels, the index of the ``X`` that
+            :func:`explain` got, length n_rows; :meth:`table` gives its
+            rows these labels. ``None`` for an ``X`` without an index, such
+            as an array, and for an explanation made by hand or pickled
+            before it was kept: the rows are then numbered from 0.
     """
 
     method: str
@@ -450,6 +455,7 @@ class Explanation:
     y: _typing.FloatArray | None = None
     element_grids: Mapping[str, _granularity.ElementGrid] | None = None
     crops: Mapping[str, _typing.Crop] | None = None
+    index: pd.Index | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -460,7 +466,8 @@ class Explanation:
         Shapley values, and to the error of the Riemann sum for integrated
         gradients, which more ``n_steps`` lower. For a smoothed model,
         both are the smoothed model's; :attr:`smoothing_gap` is how far it
-        is from the model's own.
+        is from the model's own. :doc:`/guide/interpretability` lists
+        the models and metrics for which it stays large.
 
         Returns:
             ``values.sum(axis=-1) - (full_values - base_values)``, shape
@@ -505,6 +512,7 @@ class Explanation:
             else {name: one[:, keep] for name, one in self.item_values.items()},
             columns=None if self.columns is None else self.columns.row(row),
             y=None if self.y is None else self.y[keep],
+            index=None if self.index is None else self.index[keep],
         )
 
     def patches(self, patch: int | tuple[int, int]) -> Explanation:
@@ -617,7 +625,7 @@ class Explanation:
 
         Returns:
             A table of shape (n_rows, n_features), with the features as
-            columns.
+            columns and ``index`` as its index.
 
         Raises:
             ValueError: If ``metric`` is not the name of one of
@@ -625,6 +633,7 @@ class Explanation:
         """
         return pd.DataFrame(
             self.values[_metric_index(self.metrics, metric)],
+            index=self.index,
             columns=list(self.feature_names),
         )
 
@@ -1498,6 +1507,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     recorded: dict[str, Any] = {
         "modalities": _modalities_of(model),
         "y": y,
+        "index": prepared.labels.rows,
         "crops": _crops_of(model, explanation),
     }
     n_members = _n_members(model)
@@ -1511,6 +1521,25 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         if level is None
         else dataclasses.replace(level, **recorded),
     )
+
+
+class _Labels(typing.NamedTuple):
+    """The caller's row labels of the context and of the explained rows.
+
+    Inside :func:`explain` and :func:`explain_context`, a table's index
+    holds its rows' positions
+    (:func:`_noise` reads them); a frame takes these labels in their place
+    where it reaches the model (:func:`_table`).
+
+    Attributes:
+        context: The index of ``X_context`` as given, length n_context;
+            ``None`` for a context without an index.
+        rows: The index of ``X`` as given, length n; ``None`` for rows
+            without an index.
+    """
+
+    context: pd.Index | None
+    rows: pd.Index | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1530,6 +1559,7 @@ class _Prepared:
         at: The checked stage, ``None`` for the input.
         exact: ``exact`` as :func:`_check_exact` resolves it: ``False``
             when a pipeline's fitted steps stay as they are.
+        labels: The caller's row labels of the context and of ``X``.
     """
 
     model: Any
@@ -1540,6 +1570,7 @@ class _Prepared:
     expansions: Mapping[str, Any]
     at: str | None
     exact: bool | None
+    labels: _Labels
 
 
 def _prepare(
@@ -1570,6 +1601,7 @@ def _prepare(
     Raises:
         ValueError: As :func:`explain` raises for these arguments.
     """
+    labels = _Labels(_index(X_context), _index(X))
     expansions = _granularity.check_expand(expand)
     at = _paths.check_stage(model, at)
     exact = _check_exact(exact, method, model, at)
@@ -1585,7 +1617,7 @@ def _prepare(
         )
     X, named = _frame(X)
     return _Prepared(
-        model, X, named, X_context, described, expansions, at, exact
+        model, X, named, X_context, described, expansions, at, exact, labels
     )
 
 
@@ -1729,6 +1761,7 @@ def _explain(
                 X,
                 y,
                 prepared.named,
+                prepared.labels.rows,
                 feature_of,
                 grid,
                 run.attributed,
@@ -1750,6 +1783,7 @@ def _explain(
             prepared.X,
             y,
             prepared.named,
+            prepared.labels,
             grid,
             run.baseline,
             n_steps,
@@ -1983,6 +2017,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     exact = _check_exact(exact, method, model, None)
     frozen = exact is False
     baseline = _check_baseline(baseline)
+    labels = _Labels(_index(X_context), _index(X))
     X, named = _frame(X)
     if X.empty:
         raise ValueError("X has no rows to explain")
@@ -2001,6 +2036,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             X,
             y,
             named,
+            labels,
             grid,
             attributed,
             baseline,
@@ -2014,7 +2050,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         queries = X
         if frozen:
             (context, queries), named = _through_steps(
-                model, [context, X], named
+                model, [context, X], named, labels
             )
             model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
         values, full = _leave_one_out(
@@ -2024,6 +2060,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             queries,
             y,
             named,
+            labels,
             grid,
             attributed,
             chosen,
@@ -2673,6 +2710,8 @@ def _crops_of(
             for name, (augmentations, encoder) in _reading.new_steps(
                 tab, named
             ).items():
+                # The fitted encoder, if any, knows the kind of its items.
+                encoder = getattr(tab, "encoders_", {}).get(name, encoder)
                 # An augmentation that moves the elements, or that does not
                 # say how a gradient passes it, moves the window.
                 moved = any(
@@ -2798,22 +2837,21 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
             one.source, shape, expansion.patch
         )
         names, _, _ = _granularity.element_features(str(column), shape, None)
-        flat = [_flattened(X[column])]
-        flat.append(
-            flat[0] if X_context is None else _flattened(X_context[column])
-        )
+        items = [_flattened(table[column]) for table in tables]
+        flat = [array.astype(np.float64) for array in items]
         steps.append(
             _granularity.Assembled(
                 column,
                 names,
                 shape,
-                flat[1].mean(axis=0),
+                flat[-1].mean(axis=0),
                 list(X.columns[:position]),
+                np.result_type(*items),
             )
         )
         X = _inputs.spread(X, position, names, flat[0])
         if X_context is not None:
-            X_context = _inputs.spread(X_context, position, names, flat[1])
+            X_context = _inputs.spread(X_context, position, names, flat[-1])
         described[position : position + 1] = [
             _granularity.Described(features[k], one.source, "elements", grid)
             for k in feature_of
@@ -2832,9 +2870,12 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
     )
 
 
-def _flattened(items: pd.Series) -> _typing.FloatArray:
-    """Each item's elements in C order, shape (n_items, n_elements)."""
-    return np.stack([np.asarray(item, np.float64).ravel() for item in items])
+def _flattened(items: pd.Series) -> npt.NDArray[Any]:
+    """Each item's elements in C order, shape (n_items, n_elements).
+
+    The array has the type that holds every item's values.
+    """
+    return np.stack([np.asarray(item).ravel() for item in items])
 
 
 def _warn_of_fits(
@@ -3173,22 +3214,49 @@ def _frame(features: Any) -> tuple[pd.DataFrame, bool]:
     return frame, named
 
 
+def _index(features: Any) -> pd.Index | None:
+    """The row labels of features as given; ``None`` without an index."""
+    return features.index if isinstance(features, pd.DataFrame) else None
+
+
+def _labelled(frame: pd.DataFrame, labels: pd.Index | None) -> pd.DataFrame:
+    """``frame`` with the caller's labels of its rows in place of positions.
+
+    A copy of a row, such as a shuffled or a masked one, keeps the row's
+    label, so the labels can repeat.
+
+    Args:
+        frame: Rows of a table, shape (n, p), indexed by their positions
+            in the table as given.
+        labels: The labels of the table as given; ``None`` for none.
+
+    Returns:
+        The frame with its rows' labels, or as it is without labels.
+    """
+    if labels is None:
+        return frame
+    return frame.set_axis(labels.take(frame.index.to_numpy()))
+
+
 def _table(
-    frame: pd.DataFrame, named: bool
+    frame: pd.DataFrame, named: bool, labels: pd.Index | None
 ) -> pd.DataFrame | _typing.FloatArray:
     """``frame`` as a model should get it.
 
     A model compares the column names of its queries with those of its fit,
     so a table that the caller gave without names goes to it without names.
+    A named table carries the caller's labels of its rows.
 
     Args:
-        frame: Features, shape (n, p).
+        frame: Features, shape (n, p), indexed by their positions.
         named: Whether the caller named the columns.
+        labels: The caller's labels of the table's rows, as
+            :func:`_labelled` takes them; ``None`` keeps the positions.
 
     Returns:
         The frame, or its values when the names are placeholders.
     """
-    return frame if named else frame.to_numpy()
+    return _labelled(frame, labels) if named else frame.to_numpy()
 
 
 def _metric_values(
@@ -3198,6 +3266,7 @@ def _metric_values(
     named: bool,
     grid: grid_lib.Grid,
     attributed: tuple[Metric, ...],
+    labels: pd.Index | None,
 ) -> _typing.FloatArray:
     """Every attributed metric of each row's predicted distribution.
 
@@ -3208,11 +3277,12 @@ def _metric_values(
         named: Whether the caller named the columns; see :func:`_table`.
         grid: The grid on which the scores are computed.
         attributed: The metrics.
+        labels: The caller's labels of the rows; see :func:`_labelled`.
 
     Returns:
         The metrics, in the order of ``attributed``, shape (n_metrics, n).
     """
-    distribution = model.predict_distribution(_table(X, named))
+    distribution = model.predict_distribution(_table(X, named, labels))
     return np.stack(_distribution_metrics(distribution, y, grid, attributed))
 
 
@@ -3294,6 +3364,7 @@ def _removal(
         context_targets,
         X,
         prepared.named,
+        prepared.labels,
         feature_of,
         random_state,
     )
@@ -3348,6 +3419,7 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
     y_context: _typing.FloatArray,
     X: pd.DataFrame,
     named: bool,
+    labels: _Labels,
     feature_of: _typing.IntArray,
     random_state: int,
 ) -> _DistributionFunction:
@@ -3366,6 +3438,7 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows.
         feature_of: The index of each column's feature, shape (n_columns,).
         random_state: The seed of the column of noise (:func:`_noise`).
 
@@ -3388,6 +3461,9 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
         params = (
             {} if is_categorical is None else {"categorical_features": marked}
         )
+        if named:
+            context = _labelled(context, labels.context)
+            queries = _labelled(queries, labels.rows)
         if coalition.all() or not coalition.any():
             return _fit_predict(model, params, context, y_context, queries)
         try:
@@ -3493,6 +3569,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     y_context: _typing.FloatArray,
     X: pd.DataFrame,
     named: bool,
+    labels: _Labels,
     feature_of: _typing.IntArray,
     random_state: int,
     described: list[_granularity.Described],
@@ -3524,6 +3601,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows.
         feature_of: The index of each column's feature, shape (n_columns,).
         random_state: The seed of the column of noise (:func:`_noise`).
         described: Each column of ``X``, described.
@@ -3548,7 +3626,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         for _, step in steps
         if not isinstance(step, _granularity.Assembled)
     ]
-    tables_of = _tables_after_steps(model, X_context, X, named)
+    tables_of = _tables_after_steps(model, X_context, X, named, labels)
     (context_full, queries_full), named_out = tables_of((), frozenset())
     reads, mixed = _output_sources(fitted, sources, context_full.shape[1])
     is_categorical = _categorical_mask(end, context_full, named_out)
@@ -3587,9 +3665,9 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         return _fit_predict(
             end,
             params,
-            _table(context, names),
+            _table(context, names, labels.context),
             y_context,
-            _table(queries, names),
+            _table(queries, names, labels.rows),
         )
 
     # The whole coalition first, so that a context the pipeline was not
@@ -3599,7 +3677,9 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         label,
         y_context,
         full.mean(),
-        end.predict_distribution(_table(queries_full, named_out)).mean(),
+        end.predict_distribution(
+            _table(queries_full, named_out, labels.rows)
+        ).mean(),
         "; pass exact=True to refit the whole pipeline",
     )
 
@@ -3615,6 +3695,7 @@ def _tables_after_steps(
     X_context: pd.DataFrame,
     X: pd.DataFrame,
     named: bool,
+    labels: _Labels,
 ) -> Callable[
     [tuple[int, ...], frozenset[Any]], tuple[list[pd.DataFrame], bool]
 ]:
@@ -3629,6 +3710,7 @@ def _tables_after_steps(
         X_context: The context, shape (n_context, n_columns).
         X: The rows, shape (n, n_columns).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows.
 
     Returns:
         A function of the positions of the columns to drop and the names
@@ -3651,7 +3733,7 @@ def _tables_after_steps(
                 # NaN is a missing value and a missing item alike.
                 frame[column] = pd.Series(np.nan, index=frame.index)
             frames.append(frame)
-        tables = _through_steps(model, frames, named)
+        tables = _through_steps(model, frames, named, labels)
         if not dropped:
             kept[key] = tables
         return tables
@@ -3711,7 +3793,10 @@ def _output_sources(
 
 
 def _through_steps(
-    model: pipeline.LazyPipeline, frames: Sequence[pd.DataFrame], named: bool
+    model: pipeline.LazyPipeline,
+    frames: Sequence[pd.DataFrame],
+    named: bool,
+    labels: _Labels,
 ) -> tuple[list[pd.DataFrame], bool]:
     """Tables after a fitted pipeline's steps, before its model.
 
@@ -3722,13 +3807,17 @@ def _through_steps(
 
     Args:
         model: The fitted pipeline.
-        frames: Tables of its input, each shape (n_i, n_columns).
+        frames: The context's and the rows' tables of its input, each
+            shape (n_i, n_columns).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows,
+            which the steps get; see :func:`_labelled`.
 
     Returns:
         A tuple (tables, named_out): each table after the steps, as a
-        frame, shape (n_i, n_out), and whether the steps named their
-        output columns.
+        frame, shape (n_i, n_out), indexed by its rows' positions as the
+        table of its input is, and whether the steps named their output
+        columns.
     """
     steps, _ = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
     head = [
@@ -3739,10 +3828,17 @@ def _through_steps(
         isinstance(step, _granularity.Assembled) for step in head
     )
     tables = [
-        _inputs.to_frame(_stages._through(head, _table(frame, as_frame)))  # noqa: SLF001 - the steps as a stage runs them.
-        for frame in frames
+        _inputs.to_frame(
+            _stages._through(head, _table(frame, as_frame, rows))  # noqa: SLF001 - the steps as a stage runs them.
+        )
+        for frame, rows in zip(
+            frames, (labels.context, labels.rows), strict=True
+        )
     ]
-    return [table for table, _ in tables], tables[0][1]
+    return [
+        table.set_axis(frame.index)
+        for (table, _), frame in zip(tables, frames, strict=True)
+    ], tables[0][1]
 
 
 def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
@@ -3752,6 +3848,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     X: pd.DataFrame,
     y: _typing.FloatArray,
     named: bool,
+    labels: _Labels,
     grid: grid_lib.Grid,
     attributed: tuple[Metric, ...],
     chosen: _typing.IntArray,
@@ -3766,6 +3863,8 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows; a
+            clone's context keeps the labels of its rows.
         grid: The grid on which the scores are computed.
         attributed: The metrics.
         chosen: The positions of the context rows to leave out, shape (m,).
@@ -3783,7 +3882,8 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             predicts other means than ``model``: ``X_context`` is not its
             context.
     """
-    context, queries = _table(X_context, named), _table(X, named)
+    context = _table(X_context, named, labels.context)
+    queries = _table(X, named, labels.rows)
     # Behind fitted steps, every clone takes the fitted model's seed, so
     # that the whole context's predicts as it does and a row's difference
     # holds no other seed's noise.
@@ -3817,9 +3917,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             "method='loo'",
             y_context,
             distribution.mean()[:_QUERY_BUDGET],
-            model.predict_distribution(
-                _table(X.iloc[:_QUERY_BUDGET], named)
-            ).mean(),
+            model.predict_distribution(queries[:_QUERY_BUDGET]).mean(),
             "; pass exact=True to refit the whole pipeline",
         )
     values = np.empty((*full.shape, len(chosen)))
@@ -3942,6 +4040,7 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
     X: pd.DataFrame,
     y: _typing.FloatArray,
     named: bool,
+    labels: pd.Index | None,
     feature_of: _typing.IntArray,
     grid: grid_lib.Grid,
     attributed: tuple[Metric, ...],
@@ -3955,6 +4054,8 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the rows; a shuffled row keeps its
+            row's label.
         feature_of: The index of each column's feature, shape (n_columns,);
             a feature's columns are shuffled together.
         grid: The grid on which the scores are computed.
@@ -3968,7 +4069,7 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         shape (n_metrics, n); and the loss of each shuffle, shape
         (n_metrics, n, n_features, n_repeats).
     """
-    full = _metric_values(model, X, y, named, grid, attributed)
+    full = _metric_values(model, X, y, named, grid, attributed, labels)
     n_features = feature_of.max() + 1
     values = np.zeros((*full.shape, n_features))
     draws = np.empty((*values.shape, n_repeats))
@@ -3980,7 +4081,7 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
             # A frame keeps each column's type, a category's included.
             shuffled.loc[:, columns] = moved.set_axis(X.index)
             draws[..., j, r] = full - _metric_values(
-                model, shuffled, y, named, grid, attributed
+                model, shuffled, y, named, grid, attributed, labels
             )
             values[..., j] += draws[..., j, r]
     return values / n_repeats, full, draws
@@ -3994,6 +4095,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     X: pd.DataFrame,
     y: _typing.FloatArray,
     named: bool,
+    labels: _Labels,
     grid: grid_lib.Grid,
     baseline: _typing.FloatArray | None,
     n_steps: int,
@@ -4025,6 +4127,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
         baseline: The baseline ``b``, checked, or ``None`` for each leaf's
             own baselines or else the mean of its context (:func:`_origins`).
@@ -4049,10 +4152,11 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
             is not valid, or if torch's inference mode is on.
     """
     label = f"method={method!r}"
+    queries = _table(X, named, labels.rows)
     path = _paths.build(
         model,
-        _table(X, named),
-        _table(X_context, named),
+        queries,
+        _table(X_context, named, labels.context),
         y_context,
         label=label,
         at=at,
@@ -4114,7 +4218,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     gap = np.zeros((n_metrics, len(y), len(keys)) if halved else 0)
     full = np.empty((n_metrics, len(y)))
     base = np.empty_like(full)
-    distribution = model.predict_distribution(_table(X, named))
+    distribution = model.predict_distribution(queries)
     predicted = distribution.mean()
     exact = None
     if ranked:
@@ -4551,6 +4655,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     X: pd.DataFrame,
     y: _typing.FloatArray,
     named: bool,
+    labels: _Labels,
     grid: grid_lib.Grid,
     attributed: tuple[Metric, ...],
     baseline: _typing.FloatArray | None,
@@ -4572,6 +4677,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
+        labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
         attributed: The metrics.
         baseline: The baseline ``b``, checked, or ``None`` for each leaf's
@@ -4593,10 +4699,11 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             is not valid, or if torch's inference mode is on.
     """
     label = "method='gradient'"
+    queries = _table(X, named, labels.rows)
     path = _paths.build(
         model,
-        _table(X, named),
-        _table(X_context, named),
+        queries,
+        _table(X_context, named, labels.context),
         y_context,
         label=label,
         at=at,
@@ -4631,7 +4738,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     n_context = len(y_context)
     values = np.zeros((len(attributed), len(y), n_context))
     full = np.empty((len(attributed), len(y)))
-    predicted = model.predict_distribution(_table(X, named)).mean()
+    predicted = model.predict_distribution(queries).mean()
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
         for start in range(0, len(y), _QUERY_BUDGET):

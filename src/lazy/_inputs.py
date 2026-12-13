@@ -19,10 +19,9 @@ in features and targets alike, never as the values underneath. Missing
 values are NaN and pass through untouched, for each model to handle in its
 own way; infinities are rejected. Column names are kept when the input has
 them (all strings), and then enforced at predict time, as
-``feature_names_in_`` is in scikit-learn. Two lenient readings are
-deprecated, each with a ``FutureWarning``, and become errors in 0.7.0:
-an array or list of strings that hold numbers, and column names that mix
-strings with other types.
+``feature_names_in_`` is in scikit-learn. As in scikit-learn, an array or
+list of strings that hold numbers is refused, and so are column names that
+mix strings with other types.
 
 Typical usage example:
 
@@ -61,14 +60,13 @@ __all__ = [
 
 _COMPLEX = "Complex data not supported"
 _NUMERIC_STRINGS = (
-    "X is an array or list of strings that hold numbers. It is converted to "
-    "float64 now. From 0.7.0 this raises ValueError, as "
-    "scikit-learn does; convert it first, for example with X.astype(float)."
+    "X is an array or list of strings that hold numbers, which scikit-learn "
+    "refuses too: convert it first, for example with X.astype(float)."
 )
 _MIXED_NAMES = (
-    "X has column names of both str and non-str types: {types}. They are "
-    "read as no feature names now. From 0.7.0 this raises TypeError, as "
-    "scikit-learn does; make every name a string."
+    "X has column names of both str and non-str types: {types}. Feature "
+    "names must all be strings, as in scikit-learn: convert them, for "
+    "example with X.columns = X.columns.astype(str), or drop them."
 )
 _COLUMN_VECTOR = (
     "A column-vector y was passed when a 1d array was expected. Please "
@@ -88,9 +86,11 @@ def to_frame(features: Any) -> tuple[pd.DataFrame, bool]:
         columns' types, and whether the column names came from the input.
 
     Raises:
-        TypeError: If the features are a sparse matrix or array.
-        ValueError: If the table is not two-dimensional, has no columns, or
-            has a complex column.
+        TypeError: If the features are a sparse matrix or array, or their
+            column names mix strings with other types.
+        ValueError: If the table is not two-dimensional, has no columns, has
+            a complex column, or is an array or list of strings that hold
+            numbers.
     """
     if sparse.issparse(features):
         raise TypeError(
@@ -513,13 +513,13 @@ def _to_frame(features: Any) -> tuple[pd.DataFrame, bool]:
     if isinstance(features, np.ndarray) and features.dtype.names is not None:
         return _from_structured(features), True
     array, mask = _unmask(features)
-    if array.dtype.kind in "SU":  # scikit-learn refuses these; see above.
+    if array.dtype.kind in "SU":
         try:
-            array = array.astype(np.float64)
+            array.astype(np.float64)
         except ValueError:
-            pass  # numeric_frame names the columns that fail.
+            pass  # Text: numeric_frame names the columns that fail.
         else:
-            _warnings.warn(_NUMERIC_STRINGS, FutureWarning)
+            raise ValueError(_NUMERIC_STRINGS)
     if mask is not None:
         _reject_complex(array)
         array = _masked(array, mask)
@@ -636,13 +636,13 @@ def _kind(column: pd.Series) -> str:
 def _all_strings(columns: pd.Index) -> bool:
     """Whether every column name is a string, as scikit-learn requires.
 
-    Warns:
-        FutureWarning: If the names mix strings with other types.
+    Raises:
+        TypeError: If the names mix strings with other types.
     """
     kinds = {isinstance(name, str) for name in columns}
     if kinds == {True, False}:
         types = sorted({type(name).__name__ for name in columns})
-        _warnings.warn(_MIXED_NAMES.format(types=types), FutureWarning)
+        raise TypeError(_MIXED_NAMES.format(types=types))
     return kinds == {True}
 
 

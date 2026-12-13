@@ -7,9 +7,9 @@ page that explains the term.
 :sorted:
 
 backend
-  One of the five models in LAZY, reached by its registered name
-  (`"tabpfn"`, `"limix"`, `"tabicl"`, `"tabfm"` or `"kumo"`) through
-  {class}`~lazy.models.lazy_model.LazyModel`, or by its class. See
+  One of the seven models in LAZY, reached by its registered name
+  (`"tabpfn"`, `"limix"`, `"tabicl"`, `"tabfm"`, `"kumo"`, `"causilo"` or `"seldon"`)
+  through {class}`~lazy.models.lazy_model.LazyModel`, or by its class. See
   {doc}`interface`.
 
 bag

@@ -19,7 +19,8 @@ redshift, a metallicity, a mass or a yield.
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23751881.svg)](https://doi.org/10.5281/zenodo.23751881)
 
 LAZY is a unified, scikit-learn-compatible wrapper around several pretrained
-tabular foundation models (TabPFN, TabICL, TabFM, LimiX-2 and Kumo Tabular).
+tabular foundation models (TabPFN, TabICL, TabFM, LimiX-2, Kumo Tabular,
+Causilo and, experimentally, Seldon).
 The models are pretrained and never fine-tuned: we hand them labeled rows as
 *context*, and they answer queries in one forward pass, with no training loop,
 no hyperparameter search and no per-dataset retraining. This is the sense in

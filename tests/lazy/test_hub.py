@@ -9,6 +9,7 @@ The Hugging Face Hub is replaced by a stand-in over a cache directory in
 import dataclasses
 
 import huggingface_hub
+from huggingface_hub import utils
 import pytest
 
 import lazy
@@ -157,6 +158,32 @@ def test_an_uncached_snapshot_still_fails_without_the_hub(hub, monkeypatch):
     monkeypatch.setattr(huggingface_hub, "snapshot_download", refused)
     # The license shows before the attempt, so again on the next one.
     with pytest.raises(ConnectionError), pytest.warns(lazy.LicenseWarning):
+        _hub.get_checkpoint("tabfm").download()
+
+
+class _Gated(utils.GatedRepoError):
+    """The Hub's refusal of gated weights, without an HTTP response."""
+
+    def __init__(self):
+        Exception.__init__(self, "gated")
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+@pytest.mark.parametrize("cached", [(), ("config.json",)])
+def test_gated_weights_say_how_to_get_access(hub, monkeypatch, cached):
+    """Even with part of the snapshot cached, which would not load."""
+    hub.write(*cached)
+
+    def gated(**kwargs):
+        if kwargs["local_files_only"]:
+            return hub.snapshot_download(**kwargs)
+        raise _Gated()
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", gated)
+    with pytest.raises(
+        PermissionError,
+        match=r"TabFM v1.\d weights are gated.*co/google/tabfm.*HF_TOKEN",
+    ):
         _hub.get_checkpoint("tabfm").download()
 
 

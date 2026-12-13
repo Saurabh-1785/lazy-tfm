@@ -2,22 +2,13 @@
 # Copyright (c) 2025 Biprateep Dey
 """What every backend with a quantile regression head shares.
 
-A model whose regressor answers with quantiles of the predictive CDF (TabICL
-and Kumo Tabular, each with 999) needs the same pieces around it: the levels
-the quantiles sit at, its targets standardized in float64 before the model
-sees them in float32, a native grid wide enough for the quantiles to
-extrapolate into, and a warning when a row puts noticeable probability
-outside that grid. :class:`QuantileHead` holds them, so that such a backend
-declares ``native_output = "quantiles"``, mixes the class in before
-:class:`~lazy.models.ContextEnsembleEstimator` and implements only
-what is its own.
-
-Typical usage example:
-
-  class MyQuantiles(_quantile_head.QuantileHead,
-                    _ensemble.ContextEnsembleEstimator):
-      native_output = "quantiles"
-      ...
+A model whose regressor answers with quantiles of the predictive CDF
+(TabICL, Kumo Tabular, Causilo and Seldon) needs the same pieces around it:
+the levels the quantiles sit at (:func:`quantile_levels`), its targets
+standardized in float64 before the model sees them in float32
+(:func:`target_scaling`), and the native grid and density tabulation that
+:class:`QuantileHead` holds. :mod:`lazy.models` exports all three, for a
+backend in another package; the class says what such a backend implements.
 """
 
 from __future__ import annotations
@@ -44,10 +35,14 @@ __all__ = [
 ]
 
 NATIVE_QUANTILE_BINS = 1000
-"""Described at ``lazy.models.tabicl.NATIVE_QUANTILE_BINS``."""
+"""Bins of the native grid across the context targets' range. As fine as 999
+quantiles resolve. The padding adds bins of the same width.
+"""
 
 NATIVE_PAD = 0.25
-"""Described at ``lazy.models.tabicl.NATIVE_PAD``."""
+"""How far the native grid extends beyond the context targets on each side, as
+a fraction of their range: the quantiles extrapolate.
+"""
 
 OUTSIDE_TOLERANCE = 0.01
 """The probability a row may put outside the native grid before tabulating it
@@ -104,11 +99,27 @@ class QuantileHead:
     """The native grid and density tabulation of a quantile-head backend.
 
     Mixed in before :class:`~lazy.models.ContextEnsembleEstimator`, whose
-    ``native_grid_`` it uses and whose ``_tabulate`` it overrides. The native
-    grid has :data:`NATIVE_QUANTILE_BINS` equal-width bins across the range of
-    every context target (bagged or not), padded by :data:`NATIVE_PAD` of that
-    range on each side; tabulating a row that puts more than
-    :data:`OUTSIDE_TOLERANCE` of its probability outside it warns.
+    ``native_grid_`` it uses and whose ``_before_fit``, ``_native_grid`` and
+    ``_tabulate`` it overrides. The native grid has equal-width bins across
+    the range of every context target (bagged or not), padded on each side
+    for the quantiles to extrapolate into. Tabulating a row that puts
+    noticeable probability outside it warns with a
+    :class:`~lazy.models.GridCoverageWarning`.
+
+    The backend mixes it in before the base class and declares
+    ``native_output = "quantiles"``. Its ``_predict_group`` returns a
+    :class:`~lazy.distributions.QuantileDistribution` at the levels of
+    :func:`quantile_levels`. A backend that overrides ``_before_fit`` calls
+    this one too. The progress bar shows the backend's ``n_quantiles_``, if
+    it sets one.
+
+    Typical usage example::
+
+        class MyQuantiles(
+            lazy.models.QuantileHead, lazy.models.ContextEnsembleEstimator
+        ):
+            native_output = "quantiles"
+            ...
     """
 
     # The whole context's target range, recorded at fit for the grid.
@@ -118,7 +129,7 @@ class QuantileHead:
     native_grid_: grid_lib.Grid
 
     def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
-        del X  # Unused: the native grid depends on the targets alone.
+        super()._before_fit(X, y)  # type: ignore[misc]  # The next class's.
         # The native grid spans every context target, not only those some
         # bag happened to draw.
         self._support = (float(np.min(y)), float(np.max(y)))
@@ -177,4 +188,5 @@ class QuantileHead:
         self, dist: distributions.Distribution
     ) -> dict[str, Any]:
         del dist  # Unused: the count is recorded when predicting.
-        return {"quantiles": getattr(self, "n_quantiles_", None)}
+        n_quantiles = getattr(self, "n_quantiles_", None)
+        return {} if n_quantiles is None else {"quantiles": n_quantiles}

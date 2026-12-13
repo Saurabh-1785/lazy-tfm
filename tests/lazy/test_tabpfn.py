@@ -7,6 +7,7 @@ marked ``checkpoint`` load one, on the CPU, and run only with
 ``LAZY_RUN_CHECKPOINT_TESTS=1``.
 """
 
+import contextlib
 import dataclasses
 import inspect
 import json
@@ -205,6 +206,8 @@ def test_the_oldest_recipes_are_what_upstream_ships_for_them(version):
 
 
 _NOT_PINNED = {
+    "APPEND_GROUP_AGGREGATES": "acts only with group_col, which lazy sets None",
+    "AVERAGE_BEFORE_SOFTMAX": "lazy passes average_before_softmax=False",
     "CLASS_SHIFT_METHOD": "acts on classification only",
     "MAX_CPU_SAMPLES": "a size limit that raises; changes no prediction",
     "MAX_NUMBER_OF_CLASSES": "acts on classification only",
@@ -216,6 +219,7 @@ _NOT_PINNED = {
         " turns off"
     ),
     "N_ESTIMATORS": "lazy hands n_estimators to upstream itself",
+    "POOL_GROUP_PREDICTIONS": "acts only with group_col, which lazy sets None",
     "TEXT_N_COMPONENTS": "acts only with TRANSFORM_TEXT",
     "TRANSFORM_DATES": "lazy gives numeric columns, no dates",
     "TRANSFORM_TEXT": "lazy gives numeric columns, no text",
@@ -318,33 +322,24 @@ def test_no_regressor_argument_is_left_to_upstream(monkeypatch, kv_cache):
     assert set(est.regressor_.kwargs) == set(accepted)
 
 
-def test_an_argument_a_later_tabpfn_adds_is_pinned(monkeypatch):
-    """Tabpfn 9.2 adds enable_torch_compile; its default is not left to it."""
-    rng = np.random.default_rng(0)
-    X = rng.normal(size=(40, 3))
-    estimator = fakes.install("tabpfn", monkeypatch)
-    signature = inspect.signature(fake_tabpfn.Regressor.upstream)
-    if "enable_torch_compile" not in signature.parameters:
-        compile_arg = inspect.Parameter(
-            "enable_torch_compile",
-            inspect.Parameter.KEYWORD_ONLY,
-            default=False,
-        )
-        signature = signature.replace(
-            parameters=[*signature.parameters.values(), compile_arg]
-        )
-
-    def later_upstream(**kwargs):
-        signature.bind(**kwargs)
-
-    later_upstream.__signature__ = signature
-    monkeypatch.setattr(
-        fake_tabpfn.Regressor, "upstream", staticmethod(later_upstream)
-    )
-    monkeypatch.setattr(fake_tabpfn.Regressor, "__signature__", signature)
-    est = estimator(n_estimators=1, device="cpu", progress=False)
-    est.fit(X, X[:, 0])
-    assert est.regressor_.kwargs["enable_torch_compile"] is False
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_a_bfloat16_autocast_leaves_fit_and_prediction_as_they_are(
+    small, device
+):
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    X, y, X_test = small
+    params = {"n_estimators": 2, "random_state": 0, "device": device}
+    plain = lazy.LazyModel("tabpfn", **params).fit(X, y)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        cast = lazy.LazyModel("tabpfn", **params).fit(X, y)
+        densities = [m.predict_proba(X_test).mean() for m in (plain, cast)]
+    expected = plain.predict_proba(X_test).mean()
+    for mean in densities:
+        assert mean.dtype == np.float64
+        np.testing.assert_array_equal(mean, expected)
 
 
 def test_an_unpickled_models_regressors_run_on_its_device(monkeypatch):
@@ -737,7 +732,9 @@ def test_an_explicit_recipe_reaches_upstream_bare(small, outlier_threshold):
         assert member.preprocess_config.global_transformer_name is None
         assert member.add_fingerprint_feature is False
         assert member.polynomial_features == "no"
-        assert member.target_transform is None
+        # The identity: upstream's own standardization of the target alone.
+        steps = [name for name, _ in member.target_transform.steps]
+        assert steps == ["standardize_target"]
         assert member.outlier_removal_std == expected
 
 
@@ -931,3 +928,100 @@ def test_soft_ranks_are_continuous_across_the_contexts_tied_extremes():
     values = np.array([-1.0, 0.0, 0.5, 2.5, 4.0, 5.0])
     exact, soft = _upstream_ranks(np.tile(values, 10**6), context, 10**6)
     np.testing.assert_allclose(soft, exact, atol=1e-5)
+
+
+class _CachingNetwork:
+    """Upstream's cache, in small: a query row reads the context's mean."""
+
+    builds = 0
+
+    def forward(
+        self,
+        x,
+        y,
+        *,
+        kv_cache=None,
+        return_kv_cache=False,
+        x_is_test_only=False,
+    ):
+        if kv_cache is not None:
+            assert x_is_test_only
+            return x * kv_cache
+        type(self).builds += 1
+        mean = x[: y.shape[0]].mean(0)
+        out = x[y.shape[0] :] * mean
+        return (out, mean) if return_kv_cache else out
+
+
+class _PlainNetwork:
+    """A network without upstream's cache."""
+
+    def forward(self, x, y):
+        return x[y.shape[0] :]
+
+
+def test_a_cached_context_gives_the_queries_and_gradients_of_a_whole_pass():
+    torch = pytest.importorskip("torch")
+    network, plain, y = _CachingNetwork(), _PlainNetwork(), torch.zeros(4)
+    x = torch.cat([torch.randn(4, 2, 3), torch.randn(7, 2, 3)])
+    x.requires_grad_()
+    whole = network.forward(x, y)
+    (expected,) = torch.autograd.grad(whole.sum(), x)
+    # Chunks of 3 queries, each read against the one cache.
+    with tabpfn._cached_context([network, plain], 3):
+        builds = _CachingNetwork.builds
+        cached = network.forward(x, y)
+        assert _CachingNetwork.builds == builds + 1
+        (gradient,) = torch.autograd.grad(cached.sum(), x)
+        torch.testing.assert_close(plain.forward(x, y), x[4:])
+    torch.testing.assert_close(cached, whole)
+    # The context is a constant of the cached pass: no gradient reaches it.
+    torch.testing.assert_close(gradient[4:], expected[4:])
+    assert not gradient[:4].any()
+    # Outside the block, or without a chunk, the network runs whole.
+    for block in (contextlib.nullcontext(), tabpfn._cached_context([], None)):
+        with block:
+            builds = _CachingNetwork.builds
+            network.forward(x, y)
+            assert _CachingNetwork.builds == builds + 1
+
+
+@pytest.mark.checkpoint
+def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass():
+    torch = pytest.importorskip("torch")
+    from lazy.models import _differentiable  # noqa: PLC0415 - one test.
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(240, 5))
+    y = X[:, 0] - 0.5 * X[:, 1] ** 2 + 0.1 * rng.normal(size=240)
+    model = lazy.LazyModel(
+        "tabpfn",
+        version="v3.5-fast",
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+        # Three chunks of the 40 queries against one cache.
+        chunk_size=16,
+    ).fit(X[:200], y[:200])
+    backend = _differentiable.backend(model, "test")
+    context = torch.tensor(X[:200], dtype=torch.float32)
+    results = []
+    for constant in (False, True):
+        query = torch.tensor(X[200:], dtype=torch.float32, requires_grad=True)
+        block = (
+            _differentiable.constant_context()
+            if constant
+            else contextlib.nullcontext()
+        )
+        with torch.enable_grad(), block:
+            density = backend._differentiable_density(
+                query, context, y[:200], context_moves=True
+            )
+            log_prob = density.log_prob(y[200:])
+            (gradient,) = torch.autograd.grad(log_prob.sum(), query)
+        results.append((log_prob.detach(), gradient))
+    # Float32 attention in another order: about 1e-5 apart.
+    torch.testing.assert_close(*(r[0] for r in results), rtol=0, atol=1e-4)
+    torch.testing.assert_close(*(r[1] for r in results), rtol=1e-3, atol=1e-4)

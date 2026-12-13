@@ -13,6 +13,7 @@ is checked on the real classes. Nothing here needs a GPU or a checkpoint.
 
 import builtins
 import copy
+import dataclasses
 import inspect
 import pathlib
 import pickle
@@ -22,6 +23,7 @@ import threading
 import warnings
 
 import fakes
+from fakes import kumo as fake_kumo
 import numpy as np
 import pandas as pd
 import pytest
@@ -680,8 +682,10 @@ def _tabicl_caches(model):
 
 
 _CACHES = {
+    "causilo": lambda model: [handle.regressor for handle in model.handles_],
     "kumo": lambda model: [handle.cache for handle in model.handles_],
     "limix": _limix_caches,
+    "seldon": lambda model: [handle.estimator for handle in model.handles_],
     "tabicl": _tabicl_caches,
 }
 """Each backend's key/value caches in a fitted model, by name. TabPFN's
@@ -1064,10 +1068,15 @@ def test_a_memoized_network_is_not_pickled(monkeypatch, data):
     assert restored.loads_ == 2
 
 
-def test_a_missing_extra_is_named(monkeypatch):
+@pytest.mark.parametrize(
+    ("extra", "install"),
+    [("mine", r"pip install 'lazy-tfm\[mine\]'"), ("", "install it")],
+)
+def test_a_missing_extra_is_named(monkeypatch, extra, install):
     monkeypatch.setitem(sys.modules, "mymodel", None)
-    with pytest.raises(ImportError, match=r"pip install 'lazy-tfm\[mine\]'"):
-        _ensemble.import_extra("mymodel", needed_by="Mine", extra="mine")
+    with pytest.raises(ImportError, match=install) as raised:
+        _ensemble.import_extra("mymodel", needed_by="Mine", extra=extra)
+    assert "lazy-tfm[]" not in str(raised.value)
 
 
 def test_a_broken_extra_reports_its_own_error(monkeypatch):
@@ -1248,7 +1257,7 @@ def _table(sdm, torch, features):
 
 def test_soft_clip_is_kumos_clip():
     """Kumo applies its own; the uniform clip must be the same one."""
-    sdm = pytest.importorskip("sdm")
+    sdm = fake_kumo.import_sdm()
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(1)
     context = rng.standard_t(2, size=(400, 4))
@@ -1381,6 +1390,35 @@ REGISTERED = [lazy.ESTIMATORS[name] for name in sorted(lazy.ESTIMATORS)]
 @pytest.mark.parametrize("name", sorted(lazy.ESTIMATORS))
 def test_every_registered_backend_meets_the_static_contract(name):
     assert _conformance.problems(lazy.ESTIMATORS[name], name) == []
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "problem"),
+    [
+        ("upstream_package", "", "set upstream_package"),
+        ("softmax_temperature_key", None, "has_softmax needs"),
+        ("outlier_threshold_key", "nope", "'nope' is not a key"),
+    ],
+)
+def test_a_backend_attribute_the_base_cannot_use_is_a_problem(
+    monkeypatch, attribute, value, problem
+):
+    monkeypatch.setattr(lazy.TabFMHistogram, attribute, value)
+    found = _conformance.problems(lazy.TabFMHistogram, "tabfm")
+    assert any(problem in line for line in found)
+
+
+def test_a_version_without_a_commit_or_a_recipe_is_a_problem(monkeypatch):
+    checkpoint = lazy.get_checkpoint("tabicl")
+    monkeypatch.setitem(
+        lazy.CHECKPOINTS,
+        "tabicl:v9",
+        dataclasses.replace(checkpoint, version="v9", revision="main"),
+    )
+    assert _conformance.problems(lazy.TabICLQuantile, "tabicl") == [
+        "checkpoint tabicl:v9 pins no full commit hash (revision='main')",
+        "no recipe for version 'v9' in recipes",
+    ]
 
 
 @pytest.mark.parametrize("cls", REGISTERED, ids=lambda c: c.__name__)

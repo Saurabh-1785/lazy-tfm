@@ -5,8 +5,15 @@
 # on a pull request, remove the label and add it back. Nothing runs on a
 # schedule. Run by hand with "record" naming backends, it re-records their
 # golden densities instead of testing, and uploads them as the artifact
-# "golden". No login is needed: every pinned checkpoint
-# downloads anonymously from Hugging Face.
+# "golden". Every pinned checkpoint but Seldon's downloads anonymously from
+# Hugging Face.
+#
+# Seldon's package conflicts with Kumo's, and its weights are gated, so its
+# tests run in a job of their own, the seldon job, on Linux: in an
+# environment with the seldon extra alone, and with the token of an account
+# that has accepted Seldon's license, from the secret HF_TOKEN of the
+# environment HF_TOKEN. It runs when select is empty or names seldon, and
+# records when record names seldon, into the artifact "golden-seldon".
 #
 # The pinned checkpoints come to about 11 GB (their size_bytes in
 # src/lazy/models/_hub.py), more than an Actions cache holds, so every run
@@ -38,7 +45,10 @@ permissions:
 
 jobs:
   checkpoints:
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'checkpoints'
+    # A run that records only Seldon's golden densities leaves this job out.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.record != 'seldon')
+      || github.event.label.name == 'checkpoints'
     runs-on: ${{ inputs.os || 'ubuntu-latest' }}
     timeout-minutes: 90
     # On the job, so that a run another label starts, which skips the job,
@@ -92,7 +102,7 @@ jobs:
     # PyTorch's wheels for macOS and Windows are CPU-only, with no triton.
     - name: Install the locked backend packages
       if: runner.os != 'Linux'
-      run: uv sync --locked --all-extras --python 3.12
+      run: uv sync --locked --all-extras --no-extra seldon --python 3.12
     - name: Run the checkpoint tests
       if: env.RECORD == ''
       run: |
@@ -101,11 +111,69 @@ jobs:
         uv run --no-sync python -m pytest "${args[@]}"
     - name: Record the golden densities
       if: env.RECORD != ''
-      # Unquoted, so that each name is its own argument.
-      run: uv run --no-sync python tests/lazy/record_golden.py $RECORD
+      # The seldon job records Seldon's. Unquoted, so that each name is its
+      # own argument.
+      run: |
+        names=$(tr ' ' '\n' <<< "$RECORD" | grep -vx seldon | xargs || true)
+        if [[ -n "$names" ]]; then
+          uv run --no-sync python tests/lazy/record_golden.py $names
+        fi
     - name: Upload the golden densities
       if: env.RECORD != ''
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
         name: golden
         path: tests/lazy/golden/
+
+  seldon:
+    if: >-
+      (github.event_name == 'workflow_dispatch'
+        && (inputs.os || 'ubuntu-latest') == 'ubuntu-latest'
+        && (inputs.record == '' && (inputs.select == '' || contains(inputs.select, 'seldon'))
+          || contains(inputs.record, 'seldon')))
+      || (github.event.label.name == 'checkpoints'
+        && !github.event.pull_request.head.repo.fork)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # A fork's pull request gets no secrets, so the job leaves it out.
+    environment: HF_TOKEN
+    concurrency:
+      group: ${{ github.workflow }}-seldon-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    env:
+      LAZY_RUN_CHECKPOINT_TESTS: "1"
+      SELECT: ${{ inputs.select || 'seldon' }}
+      RECORD: ${{ inputs.record }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - name: Report the processor
+      run: |
+        vendor=$(grep -m1 vendor_id /proc/cpuinfo | cut -d: -f2)
+        model=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2)
+        echo "::notice title=Processor::${vendor# },${model}"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install uv
+      uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      with:
+        enable-cache: true
+    - name: Install the locked Seldon side with CPU-only PyTorch
+      run: .github/scripts/install-backends-cpu.sh --seldon
+    - name: Run Seldon's checkpoint tests
+      if: env.RECORD == ''
+      run: >-
+        uv run --no-sync python -m pytest -m checkpoint -rs
+        -k "seldon and ($SELECT)"
+    - name: Record Seldon's golden densities
+      if: env.RECORD != ''
+      run: uv run --no-sync python tests/lazy/record_golden.py seldon
+    - name: Upload Seldon's golden densities
+      if: env.RECORD != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: golden-seldon
+        path: tests/lazy/golden/seldon.npz

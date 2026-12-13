@@ -30,24 +30,28 @@ GPU (float16 for most of them and bfloat16 for TabFM's weights).
 
 Every model runs on an Apple GPU, in single precision, with the limits below.
 Each model was fitted afresh on the CPU and on the GPU of an Apple M3 Ultra
-(28 CPU cores, 256 GB of memory, macOS 26.0.1, Python 3.12.16, torch 2.14.0
-at its default 20 threads, tabpfn 9.0.0, tabicl 2.2.0, tabfm 1.0.1,
-structured-data-models 0.2.1), at its defaults with `device="auto"` and
-`random_state=0`, on the first 300 `california_housing` rows, and predicted
-the next 50:
+(28 CPU cores, 60 GPU cores, 256 GB of memory, macOS 27.2.1, Python 3.12.16,
+torch 2.14.0 at its default 20 threads, tabpfn 10.3.0, tabicl 2.2.1, tabfm
+1.0.1, structured-data-models 0.3.0, causilo 1.5.1, neuralk-oss 0.4.0), at
+its defaults with `device="auto"` and `random_state=0`, on the first 300
+`california_housing` rows, and predicted the next 50:
 
 | Model | Ran on | CPU against `"auto"` | Seed 0 against seed 1 |
 |---|---|---:|---:|
-| TabPFN | GPU | $2.0 \times 10^{-5}$ | 0.06 |
-| TabICL | GPU | $4.8 \times 10^{-6}$ | 0.12 |
-| TabFM | GPU | $1.4 \times 10^{-6}$ | 0.11 |
-| LimiX-2 | GPU | $1.3 \times 10^{-4}$ | 0.13 |
-| Kumo Tabular | CPU (see below) | 0 | 0.11 |
+| TabPFN | GPU | $1.4 \times 10^{-5}$ | 0.057 |
+| TabICL | GPU | $3.6 \times 10^{-6}$ | 0.12 |
+| TabFM | GPU | $2.7 \times 10^{-6}$ | 0.11 |
+| LimiX-2 | GPU | $3.8 \times 10^{-4}$ | 0.13 |
+| Kumo Tabular | GPU | $5.7 \times 10^{-5}$ | 0.11 |
+| Causilo | GPU | $4.0 \times 10^{-6}$ | 0.11 |
+| Seldon | CPU (see below) | 0 | 0.20 |
 
 The figures are the largest change of the 5%, 50% and 95% quantiles, as a
 fraction of a row's 5% to 95% range, as in the
-[Across devices](reproducibility.md#across-devices) table. Each device
-repeats its own answer to the bit, and the models agree across devices to
+[Across devices](reproducibility.md#across-devices) table. The CPU repeats
+its own answer to the bit, and so does the GPU, except for TabPFN, whose
+repeated predictions on the GPU differ by up to $2 \times 10^{-9}$ of the
+range, even from one fitted model. The models agree across devices to
 float32 rounding. On an Apple M5 (10 CPU cores, 24 GB, macOS 26.6.2, torch
 2.15.0), the GPU predicted 1.7 to 3.1 times faster than the CPU at each
 model's defaults, and ran TabPFN contexts larger than TabPFN allows on a CPU
@@ -57,12 +61,16 @@ The limits are these:
 
 - **Kumo Tabular needs macOS 26.6.2 or later on the GPU.** NVIDIA's network
   writes matrix products into strided views of a buffer. On the M3 Ultra
-  above, with macOS 26.0.1, Metal fills them with wrong values, silently, and
-  Kumo Tabular's predictions ignored the features. On the M5 above, with
+  above, with macOS 26.0.1, Metal filled them with wrong values, silently,
+  and Kumo Tabular's predictions ignored the features. With macOS 27.2.1, the
+  same Mac agrees with its CPU as the table shows, and on the M5 above, with
   macOS 26.6.2, Kumo Tabular on its GPU agreed with its CPU to
   $4 \times 10^{-5}$ of the range. Before macOS 26.6.2, `"auto"` runs Kumo
   Tabular on the CPU with a warning, and `device="mps"` raises. macOS 15 and
   earlier, and the versions between 26.0.1 and 26.6.2, were not run.
+- **Seldon runs on the CPU.** Its package preprocesses the features in
+  float64 on the device, which Metal lacks, macOS 27.2.1 included, so
+  `"auto"` runs Seldon on the CPU with a warning, and `device="mps"` raises.
 - **TabPFN's `kv_cache="fp8"`.** PyTorch has no float8 on Metal. Under
   `"auto"` such a model runs on the CPU with a warning; `kv_cache="int8"` and
   the default `kv_cache=True` run on the GPU.

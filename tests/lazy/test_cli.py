@@ -158,34 +158,11 @@ def test_unnamed_setup_neither_installs_nor_mentions_kumo(backends, capsys):
     assert "Kumo" not in capsys.readouterr().out
 
 
-def test_naming_kumo_warns_and_installs_a_missing_package(backends):
+def test_naming_kumo_installs_nothing(backends, capsys):
     _, runs, fetched = backends
-    with pytest.warns(FutureWarning, match="removed in 0.7.0"):
-        assert _cli.main(["setup", "kumo"]) == 0
-    install, check = runs  # Kumo's alone: TabFM and LimiX were not named.
-    assert install[-1] == kumo._VALIDATED_RELEASE
-    assert check[:2] == [sys.executable, "-c"]
-    assert not fetched
-
-
-def test_naming_kumo_warns_and_leaves_an_importable_package(backends, capsys):
-    monkeypatch, runs, _ = backends
-    monkeypatch.setattr(kumo.KumoQuantile, "_import_backend", lambda self: None)
-    with pytest.warns(FutureWarning, match=r"'lazy-tfm\[kumo\]' now installs"):
-        assert _cli.main(["setup", "kumo"]) == 0
-    assert not runs
-    assert "structured-data-models is installed" in capsys.readouterr().out
-
-
-def test_naming_kumo_without_its_dependencies_fails(backends, capsys):
-    monkeypatch, runs, _ = backends
-    monkeypatch.setattr(
-        util, "find_spec", lambda name: None if name == "pyarrow" else object()
-    )
-    with pytest.warns(FutureWarning):
-        assert _cli.main(["setup", "kumo"]) == 1
-    assert not runs
-    assert "pip install 'lazy-tfm[kumo]'" in capsys.readouterr().out
+    assert _cli.main(["setup", "kumo"]) == 0
+    assert not runs and not fetched
+    assert not capsys.readouterr().out
 
 
 def test_an_unknown_backend_is_an_error(backends):

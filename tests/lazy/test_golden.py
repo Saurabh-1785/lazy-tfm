@@ -15,7 +15,9 @@ import pytest
 import lazy
 
 RTOL = {
+    "causilo": 1e-3,
     "kumo": 1e-3,
+    "seldon": 1e-3,
     "tabpfn": 1e-4,
     "tabicl": 1e-3,
     "tabfm": 1e-4,
@@ -30,7 +32,9 @@ by the checkpoint workflow on a GitHub runner of that vendor.
 """
 
 ATOL = {
+    "causilo": 3e-6,
     "kumo": 3e-6,
+    "seldon": 4e-5,
     "tabpfn": 1e-5,
     "tabicl": 3e-6,
     "tabfm": 2.5e-5,
@@ -44,6 +48,10 @@ recorded it and a 4-core AVX-512 machine, so 2.5e-5 leaves a margin of four.
 Kumo's and TabICL's far-tail bins move by more than their relative tolerance
 on another CPU: by up to 7.1e-7 and 2.4e-7 of the peak on a 4-core x86 machine
 (TabICL's at one thread and at four), so 3e-6 leaves a margin of four.
+Seldon's file, recorded on a GitHub runner, matched an Intel Xeon 6975P-C
+runner within 3e-6 and differed by up to 1.04e-5 of the peak on an AMD EPYC
+9V74 runner, so 4e-5 leaves a margin of four. It differs by 2.5e-4 on an Arm
+CPU, which no CI job runs.
 """
 
 

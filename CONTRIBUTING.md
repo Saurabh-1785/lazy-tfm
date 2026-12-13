@@ -12,11 +12,14 @@ pins every dependency, so everyone works in the same environment:
 git clone https://github.com/biprateep/lazy-tfm
 cd lazy-tfm
 uv sync                     # the package, editable, plus the dev tools
-uv sync --extra all         # ...and every backend
+uv sync --extra all         # ...and every backend but Seldon
 uv run pre-commit install   # lint and format on every commit
 ```
 
 A plain `uv sync` installs no extra, so it stays light, without PyTorch.
+The `seldon` extra conflicts with the `kumo` extra, and so with `all`, so
+`uv sync --extra seldon --extra tabpfn` makes an environment with Seldon in
+place of Kumo; uv resolves the two apart in the one lockfile.
 
 The hooks run ruff, mypy and the style checker from this environment, at the
 versions in `uv.lock`, so run `uv sync` again after the lockfile changes.
@@ -73,8 +76,11 @@ The script starts the workflow on the branch, registers the Mac as a runner,
 runs the job, removes the runner when the job ends, and exits with the job's
 status. The job runs as your user, so it reuses your caches of uv and of
 Hugging Face. A pull request from a fork can name the runner's label too, so
-the runner is online only while the script runs. A `-k` expression should
-leave out the golden-density tests, whose files match only Linux.
+the runner is online only while the script runs. The job's log names the Mac
+and your user's paths, so the script keeps it in
+`~/.cache/lazy-apple-gpu-runner/logs` and deletes it from GitHub; the run
+keeps its result, and an annotation gives pytest's counts. The golden-density
+tests run there too, and skip TabPFN, whose files are per processor.
 
 The docs-checks workflow checks, on request, what the docs build does not.
 Run it from the Actions tab ("Docs checks" -> Run workflow), or by adding the
@@ -97,12 +103,17 @@ re-recording TabPFN takes a run on each. With `record` naming `encoders`, the
 workflow records the embeddings of the networks that `encoders.npz` lacks or
 that are pinned to another revision, and keeps the others; to record them
 all again, delete `encoders.npz` on a branch and run the workflow there.
+Seldon's checkpoint tests run in a job of their own, the `seldon` job, with
+every extra but `kumo`, and with a Hugging Face token from the secret
+`HF_TOKEN` of the environment `HF_TOKEN`, since its weights are gated; it
+uploads Seldon's golden file as the artifact `golden-seldon`.
 
 On every pull request, CI runs the tests on Python 3.12 to 3.14 against the
 lockfile, on Linux with CPU-only PyTorch added, so that the code that needs
 torch runs through the fakes. Python 3.12 on macOS and Windows runs them
 without PyTorch, which checks that `lazy` works without it. It also runs
-them with every backend package on a CPU, and at the lowest dependency
+them with every backend package on a CPU, once with every extra but
+`seldon` and once with every extra but `kumo`, and at the lowest dependency
 versions `pyproject.toml` allows. It runs the pre-commit
 hooks, a docs build with warnings treated as errors, and a build of the package
 itself. Nothing runs on a schedule. The smoke-test workflow, run by hand from
@@ -177,6 +188,9 @@ recipe for every version, a pip extra, a docs page, golden densities and test
 fakes). `tests/lazy/test_backend_completeness.py` checks every registered
 backend for all of them. [Worked example: Kumo
 Tabular](docs/adding_a_backend_kumo.md) follows one backend through every step.
+A backend can also live in a package of its own, which names it in an entry
+point and tests it with `lazy.testing`, as the last section of [Adding a
+backend](docs/adding_a_backend.md) describes.
 
 ## Adding an encoder
 
@@ -193,7 +207,7 @@ Edit `pyproject.toml`, then run `uv lock` and commit both files. CI runs
 A package whose code computes a prediction (a backend's package, an
 encoder's network, or LimiX's preprocessing) requires the version in
 `uv.lock` and caps below its next minor release, such as
-`tabpfn>=9.2.0,<9.3`. So moving it in the lockfile means moving its bounds
+`tabpfn>=10.3.0,<10.4`. So moving it in the lockfile means moving its bounds
 too, and `test_packaging.py` fails until they agree. A package of an extra
 that computes no prediction joins `OTHER_PACKAGES` in that test instead.
 

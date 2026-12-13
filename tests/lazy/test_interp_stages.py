@@ -230,10 +230,11 @@ def test_an_encoder_that_is_a_barrier_gives_its_columns_as_features(
     assert opened.feature_names == (
         "cutout",
         *(f"notes__text_hashing_{i}" for i in range(4)),
+        "notes__text_hashing_norm",
         "number",
     )
     np.testing.assert_allclose(
-        opened.values[..., 1:5].sum(axis=-1), explanation.values[..., 1]
+        opened.values[..., 1:6].sum(axis=-1), explanation.values[..., 1]
     )
     # At the Tabularizer's output, its columns keep their sources.
     staged = _explain(model, items, method="gradient", at="tabularizer")
@@ -270,7 +271,7 @@ def test_an_ensembles_gradients_are_those_of_its_pooled_density(
     # predict's.
     _, _, X, y = numbers
     expected = interp._metric_values(
-        model, X, y, True, model.grid_, explanation.metrics
+        model, X, y, True, model.grid_, explanation.metrics, None
     )
     np.testing.assert_allclose(
         explanation.full_values - explanation.smoothing_gap,
@@ -466,6 +467,43 @@ def test_linear_pooling_has_a_finite_gradient_where_no_member_has_mass():
     pooled = _paths._pool(parts, np.array([0.5, 0.5]), "linear", grid)
     (gradient,) = torch.autograd.grad(pooled.mean().sum(), locs)
     assert torch.isfinite(gradient).all() and bool(gradient.abs().sum() > 0)
+
+
+@pytest.mark.parametrize("pooling", ["geometric", "linear"])
+def test_the_pass_pools_members_with_mass_off_the_grid_as_predict_does(
+    pooling,
+):
+    from lazy import _paths  # noqa: PLC0415 - beside torch.
+    from lazy.models import _differentiable  # noqa: PLC0415 - as above.
+    from lazy.models import ensemble  # noqa: PLC0415 - as above.
+
+    edges = np.linspace(-10.0, 20.0, 31)
+    generator = np.random.default_rng(0)
+    # The second member puts far more of its mass beyond the pooling
+    # grid than the first, so renormalizing each member first would move
+    # the pool.
+    masses = [generator.random((3, 30)) for _ in range(2)]
+    masses[1][:, 20:] *= 20.0
+    grid = lazy.Grid.linear(0.0, 10.0, 20, normalization="histogram")
+    weights = np.array([0.3, 0.7])
+    pooled = _paths._pool(
+        [
+            _differentiable.TorchHistogram(edges, torch.log(torch.tensor(m)))
+            for m in masses
+        ],
+        weights,
+        pooling,
+        grid,
+    )
+    expected = ensemble._pool(
+        [lazy.distributions.HistogramDistribution(edges, m) for m in masses],
+        weights,
+        pooling,
+        grid,
+    )
+    np.testing.assert_allclose(
+        pooled._probabilities().numpy(), expected.probabilities, rtol=1e-12
+    )
 
 
 def test_an_ensemble_of_backends_takes_a_baseline_of_the_tables_columns(
@@ -745,6 +783,7 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(backend, images):
             True,
             model[-1].grid_,
             explanation.metrics,
+            None,
         )
         np.testing.assert_allclose(
             explanation.values[..., position],

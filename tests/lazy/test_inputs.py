@@ -288,10 +288,6 @@ def ensemble_data(standin_backends):
     return model, X, y
 
 
-def _deprecations(record):
-    return [w for w in record if w.category is FutureWarning]
-
-
 def _text(X):
     return X.astype(str)
 
@@ -305,46 +301,23 @@ def _list_of_text(X):
 
 
 @pytest.mark.parametrize("convert", [_text, _bytes, _list_of_text])
-def test_numeric_strings_still_work_and_warn_once_in_every_entry_point(
-    ensemble_data, convert
-):
+def test_numeric_strings_are_refused_as_in_scikit_learn(ensemble_data, convert):
     model, X, y = ensemble_data
-    expected = model.fit(X, y).predict_proba(X[:30])
-    text = convert(X)
-    with pytest.warns(FutureWarning, match=r"0\.7\.0.*ValueError") as fit:
-        model.fit(text, y)
-    assert len(_deprecations(fit)) == 1
-    assert fit[0].filename == __file__
-    for call in (
-        lambda X: model.predict(X, method="mode"),
-        model.predict_proba,
-        model.predict_quantiles,
-        lambda X: model.score(X, y[:30]),
-        lambda X: model.evaluate(X, y[:30], method="mode"),
-    ):
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
-            call(convert(X[:30]))
-        (warning,) = _deprecations(record)
-        assert warning.filename == __file__
-    with pytest.warns(FutureWarning):
-        got = model.predict_proba(convert(X[:30]))
-    np.testing.assert_array_equal(got, expected)
+    with pytest.raises(ValueError, match="strings that hold numbers"):
+        model.fit(convert(X), y)
+    model.fit(X, y)
+    with pytest.raises(ValueError, match="strings that hold numbers"):
+        model.predict_proba(convert(X[:30]))
 
 
-def test_mixed_column_names_still_work_and_warn_once(ensemble_data):
+def test_mixed_column_names_are_refused_as_in_scikit_learn(ensemble_data):
     model, X, y = ensemble_data
-    plain = model.fit(X, y).predict_proba(X[:30])
     mixed = pd.DataFrame(X, columns=["a", 1, "c"])
-    with pytest.warns(FutureWarning, match=r"0\.7\.0.*TypeError") as fit:
+    with pytest.raises(TypeError, match=r"\['int', 'str'\]"):
         model.fit(mixed, y)
-    assert len(_deprecations(fit)) == 1
-    assert fit[0].filename == __file__
-    assert not hasattr(model, "feature_names_in_")
-    with pytest.warns(FutureWarning) as record:
-        got = model.predict_proba(mixed[:30])
-    assert len(_deprecations(record)) == 1
-    np.testing.assert_array_equal(got, plain)
+    model.fit(X, y)
+    with pytest.raises(TypeError, match="must all be strings"):
+        model.predict_proba(mixed[:30])
 
 
 def test_a_dataframe_of_strings_is_accepted_silently_as_in_scikit_learn(

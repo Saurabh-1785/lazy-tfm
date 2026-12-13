@@ -26,18 +26,15 @@ Depends only on numpy and matplotlib.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 import dataclasses
-import functools
 import os
 import pathlib
-from typing import Any, cast, TypeVar
+from typing import Any
 
 import cycler
 import matplotlib as mpl
 from matplotlib import axes as mpl_axes
-from matplotlib import cm
-from matplotlib import colorbar as mpl_colorbar
 from matplotlib import figure as mpl_figure
 from matplotlib import font_manager
 from matplotlib import typing as mpl_typing
@@ -70,46 +67,10 @@ __all__ = [
     "use_style",
     "verify_style",
     "figsize",
-    "grid_figsize",
-    "better_step",
-    "stacked_hist",
     "binned_quantiles",
-    "running_median",
     "one_to_one",
-    "side_colorbar",
     "save",
 ]
-
-# --------------------------------------------------------------------------
-# Deprecation
-# --------------------------------------------------------------------------
-_FuncT = TypeVar("_FuncT", bound=Callable[..., Any])
-_REMOVAL = "0.7.0"
-"""The lazy release that removes the deprecated helpers of this module."""
-
-
-def _deprecated(func: _FuncT) -> _FuncT:
-    """Makes ``func`` issue a FutureWarning naming its removal release.
-
-    Args:
-        func: The function to deprecate.
-
-    Returns:
-        A function with the same signature, docstring and behavior that
-        warns on every call.
-    """
-
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        _warnings.warn(
-            f"lazy.plotting.style.{func.__name__} is deprecated and will be "
-            f"removed in lazy {_REMOVAL}.",
-            FutureWarning,
-        )
-        return func(*args, **kwargs)
-
-    return cast(_FuncT, wrapper)
-
 
 # --------------------------------------------------------------------------
 # Journal geometry
@@ -526,179 +487,9 @@ def figsize(
     return (w, _resolve_aspect(aspect) * w)
 
 
-@_deprecated
-def grid_figsize(
-    nrows: int = 1,
-    ncols: int = 1,
-    width: str | float = "text",
-    panel_aspect: str | float = "golden",
-    journal: str | Journal | None = None,
-) -> tuple[float, float]:
-    """Returns ``(w, h)`` for a grid whose *panels* have ``panel_aspect``.
-
-    The figure spans ``width``; each panel is nominally ``width / ncols``
-    wide and ``panel_aspect`` times that tall, so the figure is
-    ``nrows * panel_aspect * width / ncols`` tall. Two golden panels across
-    the text width give ``0.31 * TEXT_WIDTH``; two-panel rows of 0.35–0.4
-    of the width need a ``panel_aspect`` of roughly 0.7–0.8.
-
-    .. deprecated:: 0.6.0
-        Removed in lazy 0.7.0; nothing in lazy uses it.
-
-    Args:
-        nrows: Number of panel rows.
-        ncols: Number of panel columns.
-        width: ``"column"``, ``"text"`` or an explicit width in inches, as
-            in :func:`figsize`.
-        panel_aspect: Height of each panel as a fraction of its width, as a
-            float or a key of :data:`ASPECTS`.
-        journal: Take the widths from this journal instead of the active
-            one.
-
-    Returns:
-        The figure size ``(w, h)`` in inches, as a tuple.
-    """
-    w = _resolve_width(width, journal)
-    return (w, nrows * _resolve_aspect(panel_aspect) * w / ncols)
-
-
 # --------------------------------------------------------------------------
 # Figure idioms
 # --------------------------------------------------------------------------
-@_deprecated
-def better_step(
-    bin_edges: npt.ArrayLike,
-    heights: npt.ArrayLike,
-    yerr: tuple[npt.ArrayLike, npt.ArrayLike] | None = None,
-    ax: mpl_axes.Axes | None = None,
-    **kwargs: Any,
-) -> mpl_axes.Axes:
-    """Plots a histogram outline: flat across each bin, vertical between bins.
-
-    Draws a line through ``(left, height)`` and ``(right, height)`` for every
-    bin, with the vertical jumps between bins.
-    With ``yerr``, also shades the band between the two limits per bin.
-
-    .. deprecated:: 0.6.0
-        Removed in lazy 0.7.0; nothing in lazy uses it.
-
-    Args:
-        bin_edges: The bin edges, shape (n_bins + 1,). This should be one
-            element longer than the bin heights array ``heights``.
-        heights: The bin heights, shape (n_bins,).
-        yerr: Asymmetric error on ``heights``, as a ``(lower, upper)`` pair
-            of the lower and upper band limits, each of shape (n_bins,).
-        ax: The axis where this should be plotted; the current axes if
-            None.
-        **kwargs: Passed straight through to matplotlib's ``plot``.
-
-    Returns:
-        The axes drawn into.
-    """
-    return _better_step(bin_edges, heights, yerr, ax, **kwargs)
-
-
-def _better_step(
-    bin_edges: npt.ArrayLike,
-    heights: npt.ArrayLike,
-    yerr: tuple[npt.ArrayLike, npt.ArrayLike] | None = None,
-    ax: mpl_axes.Axes | None = None,
-    **kwargs: Any,
-) -> mpl_axes.Axes:
-    """Implements :func:`better_step`, which is deprecated.
-
-    Args:
-        bin_edges: The bin edges, shape (n_bins + 1,).
-        heights: The bin heights, shape (n_bins,).
-        yerr: The ``(lower, upper)`` band limits, each of shape (n_bins,).
-        ax: The axes to draw into; the current axes if None.
-        **kwargs: Passed to matplotlib's ``plot``.
-
-    Returns:
-        The axes drawn into.
-    """
-    edges = np.asarray(bin_edges)
-    # Each bin contributes its left and right edge at its own height, so the
-    # line runs flat across every bin and jumps vertically between them.
-    new_x = np.column_stack([edges[:-1], edges[1:]]).ravel()
-    new_y = np.repeat(np.asarray(heights), 2)
-    if ax is None:
-        ax = plt.gca()
-    lines = ax.plot(new_x, new_y, **kwargs)
-    if yerr is not None:
-        new_yerr_lo = np.repeat(np.asarray(yerr[0]), 2)
-        new_yerr_up = np.repeat(np.asarray(yerr[1]), 2)
-        ax.fill_between(
-            new_x,
-            new_yerr_up,
-            new_yerr_lo,
-            alpha=0.1,
-            color=lines[0].get_color(),
-        )
-    return ax
-
-
-@_deprecated
-def stacked_hist(
-    ax: mpl_axes.Axes,
-    datasets: Sequence[npt.ArrayLike],
-    labels: str | Sequence[str] | None = None,
-    bins: int | Sequence[float] = 20,
-    colors: Sequence[Any] | None = None,
-    alpha: float = 0.5,
-    rwidth: float = 0.8,
-    **kwargs: Any,
-) -> tuple[Any, Any, Any]:
-    """Stacked histogram in house style: white step underlay + gapped fills.
-
-    Two passes over the same bin edges — a ``histtype="step"`` pass in white
-    that traces the full-width stacked envelope, then the semi-transparent
-    ``rwidth``-narrowed bars on top. The gap plus the underlay keeps the
-    individual bars legible where translucent stacks would otherwise merge.
-
-    .. deprecated:: 0.6.0
-        Removed in lazy 0.7.0; nothing in lazy uses it.
-
-    Args:
-        ax: The axes to draw into.
-        datasets: One array of values per stacked component.
-        labels: Legend label of each component.
-        bins: Number of bins, spanning the pooled data, or the bin edges.
-        colors: Color of each component; ``C0``, ``C1``, ... by default.
-        alpha: Opacity of the filled bars.
-        rwidth: Width of each bar as a fraction of its bin.
-        **kwargs: Passed to both ``ax.hist`` calls.
-
-    Returns:
-        The ``(counts, edges, patches)`` tuple of the filled pass, as
-        returned by ``ax.hist``.
-    """
-    datasets = list(datasets)
-    n_datasets = len(datasets)
-    if colors is None:
-        colors = [f"C{i}" for i in range(n_datasets)]
-    if np.isscalar(bins):
-        pooled = np.concatenate([np.asarray(d).ravel() for d in datasets])
-        bins = np.histogram_bin_edges(pooled, bins=bins).tolist()
-
-    ax.hist(
-        datasets,
-        bins=bins,
-        stacked=True,
-        histtype="step",
-        color=["white"] * n_datasets,
-        **kwargs,
-    )
-    return ax.hist(
-        datasets,
-        bins=bins,
-        stacked=True,
-        color=colors,
-        alpha=alpha,
-        rwidth=rwidth,
-        label=labels,
-        **kwargs,
-    )
 
 
 def binned_quantiles(
@@ -767,62 +558,6 @@ def binned_quantiles(
     return edges, values
 
 
-@_deprecated
-def running_median(
-    ax: mpl_axes.Axes,
-    x_values: npt.ArrayLike,
-    y_values: npt.ArrayLike,
-    nbins: int = 10,
-    equal_count: bool = True,
-    bins: npt.ArrayLike | None = None,
-    color: str = "C1",
-    global_median: bool = True,
-    **kwargs: Any,
-) -> tuple[
-    _typing.FloatArray,
-    _typing.FloatArray,
-    _typing.FloatArray,
-    _typing.FloatArray,
-]:
-    """Overlays a binned median with a 25–75 percentile band.
-
-    Draws the median as a :func:`better_step` staircase with a shaded IQR,
-    and (by default) the global median as a dashed line in the same color.
-
-    .. deprecated:: 0.6.0
-        Removed in lazy 0.7.0; nothing in lazy uses it.
-
-    Args:
-        ax: The axes to draw into.
-        x_values: The binned coordinate, shape (n,).
-        y_values: The values whose median is drawn, shape (n,).
-        nbins: Number of bins, as in :func:`binned_quantiles`.
-        equal_count: Equal-count rather than equal-width bins, as in
-            :func:`binned_quantiles`.
-        bins: Explicit bin edges, as in :func:`binned_quantiles`.
-        color: Color of the staircase, band and global median.
-        global_median: Also draw the median of all ``y_values``.
-        **kwargs: Passed to :func:`better_step`.
-
-    Returns:
-        A tuple ``(edges, p25, median, p75)``; the last three have shape
-        ``(len(edges) - 1,)``.
-    """
-    edges, (p25, med, p75) = binned_quantiles(
-        x_values,
-        y_values,
-        nbins=nbins,
-        equal_count=equal_count,
-        bins=bins,
-        percentiles=(25, 50, 75),
-    )
-    _better_step(edges, med, (p25, p75), ax=ax, c=color, **kwargs)
-    if global_median:
-        overall = float(np.nanmedian(np.asarray(y_values, dtype=float)))
-        ax.axhline(overall, color=color, ls="--", lw=1)
-    return edges, p25, med, p75
-
-
 def one_to_one(
     ax: mpl_axes.Axes,
     lo: float,
@@ -853,40 +588,6 @@ def one_to_one(
     if equal:
         ax.set_aspect("equal")
     return ax
-
-
-@_deprecated
-def side_colorbar(
-    fig: mpl_figure.Figure,
-    mappable: cm.ScalarMappable,
-    label: str | None = None,
-    rect: tuple[float, float, float, float] = (0.95, 0.15, 0.02, 0.7),
-    labelpad: float = 15,
-) -> mpl_colorbar.Colorbar:
-    """Adds a slim colorbar on its own axes to the right of the whole figure.
-
-    The label is rotated -90 deg so it reads top-to-bottom.
-
-    .. deprecated:: 0.6.0
-        Removed in lazy 0.7.0; nothing in lazy uses it.
-
-    Args:
-        fig: The figure to add the colorbar to.
-        mappable: The image, mesh or scatter the colorbar describes.
-        label: Colorbar label.
-        rect: ``[left, bottom, width, height]`` in figure coordinates; the
-            default sits just outside a standard axes and is shared by
-            every panel.
-        labelpad: Spacing between the colorbar and its label, in points.
-
-    Returns:
-        The new colorbar.
-    """
-    cax = fig.add_axes(rect)
-    cbar = fig.colorbar(mappable, cax=cax)
-    if label is not None:
-        cbar.set_label(label, rotation=-90, labelpad=labelpad)
-    return cbar
 
 
 def save(

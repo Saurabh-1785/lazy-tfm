@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
 
+import dataclasses
 import json
 import pathlib
 import re
+import types
 import warnings
 
 import huggingface_hub
@@ -195,8 +197,8 @@ def test_shared_code_reaches_a_backend_through_its_hooks(monkeypatch):
             calls.append(("clear_upstream_caches",))
 
         @classmethod
-        def setup(cls, *, dry_run, requested=False):
-            calls.append(("setup", dry_run, requested))
+        def setup(cls, *, dry_run):
+            calls.append(("setup", dry_run))
             return False
 
     monkeypatch.setattr(registry, "ESTIMATORS", {"tabicl": Hooked})
@@ -209,7 +211,7 @@ def test_shared_code_reaches_a_backend_through_its_hooks(monkeypatch):
         ("prefetch", "v2", True),
         ("prefetch", "v2", False),
         ("clear_upstream_caches",),
-        ("setup", True, False),
+        ("setup", True),
     ]
 
 
@@ -276,11 +278,9 @@ def test_unknown_name_error_is_both_a_key_error_and_a_value_error():
 @pytest.mark.parametrize(
     ("name", "version"), [("tabpf", None), ("tabpfn", "v9")]
 )
-def test_is_cached_is_false_with_a_warning_for_an_unknown_name(name, version):
-    with pytest.warns(FutureWarning, match="raises lazy.UnknownNameError") as w:
-        assert not lazy.is_cached(name, version)
-    assert len(w) == 1
-    assert "known: [" in str(w[0].message)
+def test_is_cached_refuses_an_unknown_name(name, version):
+    with pytest.raises(lazy.UnknownNameError, match="known: \\["):
+        lazy.is_cached(name, version)
 
 
 def test_is_cached_is_false_for_a_known_checkpoint_that_is_not_cached(
@@ -299,3 +299,170 @@ def test_a_backend_cannot_take_the_name_of_a_modality():
     with pytest.raises(ValueError, match="'text' is a modality"):
         lazy.models.registry.register("text", lazy.models.TabICLQuantile)
     assert "text" not in lazy.ESTIMATORS
+
+
+# -- backends from other packages --------------------------------------------
+
+
+@pytest.fixture
+def tables():
+    """Restores everything registering a backend writes."""
+    saved = [
+        (table, dict(table))
+        for table in (lazy.ESTIMATORS, lazy.CHECKPOINTS, lazy.DEFAULT_VERSIONS)
+    ]
+    yield
+    for table, before in saved:
+        table.clear()
+        table.update(before)
+
+
+def _plugin(name="mymodel", versions=("v2",), default="v2"):
+    """A backend from another package: TabICL's model under another name."""
+    spec = lazy.get_checkpoint("tabicl", "v2")
+    return type(
+        "MyModel",
+        (lazy.TabICLQuantile,),
+        {
+            "backend": name,
+            "checkpoints": tuple(
+                dataclasses.replace(spec, backend=name, version=v)
+                for v in versions
+            ),
+            "default_version": default,
+            "recipes": {v: lazy.TabICLQuantile.recipes["v2"] for v in versions},
+        },
+    )
+
+
+def test_a_registered_backend_is_found_by_its_name(tables):
+    cls = _plugin(versions=("v1", "v2"))
+    lazy.models.register("mymodel", cls)
+    assert lazy.list_estimators()[-1] == "tabpfn"
+    assert "mymodel" in lazy.list_estimators()
+    assert lazy.list_versions("mymodel") == ["v1", "v2"]
+    assert lazy.get_checkpoint("mymodel").version == "v2"
+    assert type(lazy.LazyModel("mymodel")._build()) is cls
+    record = lazy.get_checkpoint("mymodel").provenance()
+    assert record["plugin"] == cls.__module__
+    assert lazy.get_checkpoint("tabicl").provenance()["plugin"] is None
+
+
+def test_registering_again_replaces_the_versions(tables):
+    lazy.models.register("mymodel", _plugin(versions=("v1", "v2")))
+    lazy.models.register("mymodel", _plugin(versions=("v3",), default="v3"))
+    assert lazy.list_versions("mymodel") == ["v3"]
+
+
+def test_a_refused_backend_leaves_the_registry_as_it_was(tables):
+    written = (lazy.ESTIMATORS, lazy.CHECKPOINTS, lazy.DEFAULT_VERSIONS)
+    before = [dict(table) for table in written]
+    broken = _plugin(versions=("v1",), default="v1")
+    broken.recipes = {}
+    with pytest.raises(TypeError, match="no recipe for version 'v1'"):
+        lazy.models.register("mymodel", broken)
+    assert [dict(table) for table in written] == before
+
+
+@pytest.mark.parametrize(
+    ("attributes", "problem"),
+    [
+        ({"default_version": "v9"}, "default_version 'v9' is not a version"),
+        ({"backend": "other"}, "is not of the backend 'mymodel'"),
+    ],
+)
+def test_declared_checkpoints_that_cannot_be_pinned_are_refused(
+    tables, attributes, problem
+):
+    cls = _plugin(name=attributes.get("backend", "mymodel"))
+    cls.default_version = attributes.get("default_version", "v2")
+    with pytest.raises(TypeError, match=problem):
+        lazy.models.register("mymodel", cls)
+    assert "mymodel" not in lazy.ESTIMATORS
+
+
+def test_a_version_declared_twice_is_refused(tables):
+    with pytest.raises(TypeError, match="declare a version twice"):
+        lazy.models.register("mymodel", _plugin(versions=("v2", "v2")))
+
+
+def test_another_package_cannot_take_a_name_of_lazys(tables):
+    with pytest.raises(ValueError, match="already registered by lazy"):
+        lazy.models.register("tabicl", _plugin(name="tabicl"))
+    assert lazy.ESTIMATORS["tabicl"] is lazy.TabICLQuantile
+
+
+class _EntryPoint:
+    """An installed package's entry point, as importlib.metadata gives it."""
+
+    def __init__(self, name, target, dist="lazy-mymodel"):
+        self.name = name
+        self.value = f"lazy_mymodel:{name}"
+        self.dist = dist and types.SimpleNamespace(name=dist, version="1.0")
+        self._target = target
+
+    def load(self):
+        if isinstance(self._target, Exception):
+            raise self._target
+        return self._target
+
+
+def _install(monkeypatch, *entries):
+    """Makes the entry point group hold ``entries``, and loads it."""
+    monkeypatch.setattr(
+        registry.metadata,
+        "entry_points",
+        lambda group: (
+            list(entries) if group == registry.ENTRY_POINT_GROUP else []
+        ),
+    )
+    registry._load_plugins()
+
+
+def test_an_installed_package_registers_its_backend(tables, monkeypatch):
+    _install(monkeypatch, _EntryPoint("mymodel", _plugin()))
+    assert "mymodel" in lazy.ESTIMATORS
+    record = lazy.get_checkpoint("mymodel").provenance()
+    assert record["plugin"] == "lazy-mymodel 1.0"
+
+
+@pytest.mark.parametrize(
+    ("entry", "reason"),
+    [
+        (_EntryPoint("mymodel", ImportError("no torch")), "no torch"),
+        (_EntryPoint("tabicl", _plugin(name="tabicl")), "already registered"),
+        (_EntryPoint("mymodel", _plugin(name="other")), "not of the backend"),
+    ],
+    ids=["fails to import", "takes a name", "names another backend"],
+)
+def test_a_broken_package_is_left_out_with_a_warning(
+    tables, monkeypatch, entry, reason
+):
+    with pytest.warns(lazy.LazyWarning, match=reason):
+        _install(monkeypatch, entry, _EntryPoint("good", _plugin(name="good")))
+    assert "mymodel" not in lazy.ESTIMATORS and "good" in lazy.ESTIMATORS
+    assert lazy.ESTIMATORS["tabicl"] is lazy.TabICLQuantile
+
+
+def test_the_first_package_to_name_a_backend_keeps_it(tables, monkeypatch):
+    first = _EntryPoint("mymodel", _plugin())
+    second = _EntryPoint("mymodel", _plugin(), dist="lazy-other")
+    with pytest.warns(lazy.LazyWarning, match="registered by lazy-mymodel"):
+        _install(monkeypatch, first, second)
+    assert lazy.get_checkpoint("mymodel").plugin == "lazy-mymodel 1.0"
+
+
+def test_a_backend_from_outside_must_declare_its_checkpoints(tables):
+    declared = _plugin()
+    lazy.models.register("mymodel", declared)
+    bare = type("Bare", (declared,), {"checkpoints": ()})
+    with pytest.raises(TypeError, match="declares no checkpoints"):
+        lazy.models.register("mymodel", bare)
+    assert lazy.get_checkpoint("mymodel").plugin is not None
+
+
+def test_an_entry_point_without_a_distribution_is_named_by_its_target(
+    tables, monkeypatch
+):
+    _install(monkeypatch, _EntryPoint("mymodel", _plugin(), dist=None))
+    assert lazy.get_checkpoint("mymodel").plugin == "lazy_mymodel:mymodel"

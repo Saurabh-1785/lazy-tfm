@@ -109,16 +109,11 @@ class Regressor:
         from tabpfn import validation  # noqa: PLC0415 - optional extra.
         import torch  # noqa: PLC0415 - optional extra.
 
-        # Upstream passes the fit mode where its loader takes one (before
-        # tabpfn 9.2).
-        options = {"fit_mode": self.kwargs["fit_mode"]}
-        accepted = inspect.signature(base.initialize_tabpfn_model).parameters
         self.models_, self.configs_, *_ = base.initialize_tabpfn_model(
             model_path=self.model_path,
             which="regressor",
             softmax_temperature_override=None,
             n_estimators_override=self.kwargs["n_estimators"],
-            **{k: v for k, v in options.items() if k in accepted},
         )
         self.executor_ = Executor(list(self.models_))
         limit = self.limit or 10**9
@@ -266,12 +261,5 @@ def install(monkeypatch, recorder, *, limit=None):
     monkeypatch.setattr(Regressor, "recorder", recorder)
     monkeypatch.setattr(Regressor, "limit", limit)
     monkeypatch.setattr(Regressor, "upstream", upstream.TabPFNRegressor)
-    # So that lazy reads upstream's arguments from the fake, as from the real.
-    monkeypatch.setattr(
-        Regressor,
-        "__signature__",
-        inspect.signature(upstream.TabPFNRegressor),
-        raising=False,
-    )
     monkeypatch.setattr(upstream, "TabPFNRegressor", Regressor)
     return tabpfn.TabPFNBarDistribution

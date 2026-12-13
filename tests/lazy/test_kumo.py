@@ -18,6 +18,7 @@ import time
 import types
 
 import fakes
+from fakes import kumo as fake_kumo
 import numpy as np
 import pytest
 import threads
@@ -33,12 +34,12 @@ _CATEGORICAL = re.compile(r"\n( +)categorical=.*?\n\1\),", flags=re.DOTALL)
 
 
 def _upstream_recipe():
-    sdm = pytest.importorskip("sdm")
+    sdm = fake_kumo.import_sdm()
     return sdm.models.KumoTabular.default_recipe()
 
 
 def _auto_recipe():
-    sp = pytest.importorskip("sdm.processing")
+    sp = fake_kumo.import_sdm().processing
     return kumo._recipe(
         sp,
         kumo.AUTO_TRANSFORMS,
@@ -74,7 +75,7 @@ def test_the_pinned_output_keeps_the_members_upstream_trims():
 
 
 def test_an_explicit_recipe_drops_the_clip_and_the_shuffle():
-    sp = pytest.importorskip("sdm.processing")
+    sp = fake_kumo.import_sdm().processing
     recipe = kumo._recipe(
         sp, ("identity",), feature_shuffle=False, outlier_threshold=None
     )
@@ -90,7 +91,7 @@ def test_an_explicit_recipe_drops_the_clip_and_the_shuffle():
 def test_the_random_steps_draw_upstreams_cpu_draws_on_any_device(
     step, argument, device
 ):
-    sdm = pytest.importorskip("sdm")
+    sdm = fake_kumo.import_sdm()
     torch = pytest.importorskip("torch")
     draws = pytest.importorskip("lazy.models._kumo_draws")
     if device == "cuda" and not torch.cuda.is_available():
@@ -466,18 +467,26 @@ def test_a_numeric_fit_hands_upstream_plain_tensors(monkeypatch, data):
     assert not any(model._network().categorical)
 
 
-def test_the_deprecated_repository_build_still_names_the_commit():
-    with pytest.warns(FutureWarning, match="removed in 0.7.0"):
-        build = kumo.REPOSITORY_BUILD
-    assert build.endswith(f"@{kumo.REPOSITORY_COMMIT}")
-    with pytest.raises(AttributeError):
-        _ = kumo.REPOSITORY_BUILDS
-
-
 def test_another_package_called_sdm_is_refused(monkeypatch):
     monkeypatch.setitem(sys.modules, "sdm", types.ModuleType("sdm"))
     with pytest.raises(ImportError, match="has no models.KumoTabular"):
         kumo.KumoQuantile()._import_backend()
+
+
+@pytest.mark.parametrize(
+    ("release", "refused"), [("0.2.1", True), ("0+unknown", False)]
+)
+def test_an_sdm_older_than_kumos_api_is_refused(monkeypatch, release, refused):
+    """The seldon extra installs 0.2.1, whose recipe steps differ."""
+    sdm = types.ModuleType("sdm")
+    sdm.models = types.SimpleNamespace(KumoTabular=object)
+    sdm.__version__ = release
+    monkeypatch.setitem(sys.modules, "sdm", sdm)
+    if refused:
+        with pytest.raises(ImportError, match="0.3.0 or later.*seldon"):
+            kumo.KumoQuantile()._import_backend()
+    else:
+        assert kumo.KumoQuantile()._import_backend() is sdm
 
 
 def test_the_trim_follows_the_versions_recipe(monkeypatch, data):
@@ -556,7 +565,7 @@ def test_each_group_records_its_transforms_and_shuffle(
 @pytest.mark.checkpoint
 def test_the_default_path_is_upstreams_on_a_cpu():
     """The trim is lazy's, in float64; upstream's runs in float32."""
-    sdm = pytest.importorskip("sdm")
+    sdm = fake_kumo.import_sdm()
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(3)
     X = rng.normal(size=(260, 4))
@@ -590,7 +599,7 @@ def test_the_default_path_is_upstreams_on_a_cpu():
 @pytest.mark.parametrize("kv_cache", [True, False])
 def test_one_row_chunks_change_the_answer_by_rounding_alone(kv_cache):
     """A one-row chunk takes another matrix-multiply path: not bit for bit."""
-    pytest.importorskip("sdm")
+    fake_kumo.import_sdm()
     rng = np.random.default_rng(0)
     X = rng.normal(size=(112, 3))
     y = 2.0 + X[:, 0] + 0.1 * rng.normal(size=112)
@@ -634,7 +643,7 @@ def test_the_cache_agrees_as_the_docstring_says_on_a_cpu(params, rtol, atol):
     the Intel figure for other CPUs. The marked cases agree bit for bit on
     some CPUs, and within 1.5e-6 relatively on a 4-core x86 one.
     """
-    pytest.importorskip("sdm")
+    fake_kumo.import_sdm()
     rng = np.random.default_rng(3)
     X = rng.normal(size=(150, 4))
     X[::13, 1] = np.nan

@@ -35,9 +35,13 @@ from lazy.models._hub import list_versions
 from lazy.models._hub import UnknownNameError
 from lazy.models._limix_source import LimiXSourceWarning
 from lazy.models._quantile_head import GridCoverageWarning
+from lazy.models._quantile_head import quantile_levels
+from lazy.models._quantile_head import QuantileHead
+from lazy.models._quantile_head import target_scaling
 from lazy.models._weights import clear_model_cache
 from lazy.models._weights import model_cache_enabled
 from lazy.models._weights import set_model_cache
+from lazy.models.causilo import CausiloQuantile
 from lazy.models.ensemble import EnsembleSizeWarning
 from lazy.models.ensemble import LazyEnsembleModel
 from lazy.models.kumo import KumoQuantile
@@ -46,6 +50,8 @@ from lazy.models.limix import LimiXBarDistribution
 from lazy.models.registry import ESTIMATORS
 from lazy.models.registry import get_estimator
 from lazy.models.registry import list_estimators
+from lazy.models.registry import register
+from lazy.models.seldon import SeldonQuantile
 from lazy.models.tabfm import TabFMHistogram
 from lazy.models.tabfm import TabFMPerformanceWarning
 from lazy.models.tabicl import TabICLQuantile
@@ -53,6 +59,7 @@ from lazy.models.tabpfn import TabPFNBarDistribution
 
 __all__ = [
     "CHECKPOINTS",
+    "CausiloQuantile",
     "Checkpoint",
     "ContextEnsembleEstimator",
     "ContextSizeWarning",
@@ -67,6 +74,8 @@ __all__ = [
     "LimiXBarDistribution",
     "LimiXSourceWarning",
     "PerformanceWarning",
+    "QuantileHead",
+    "SeldonQuantile",
     "TabFMHistogram",
     "TabFMPerformanceWarning",
     "TabICLQuantile",
@@ -80,5 +89,8 @@ __all__ = [
     "list_estimators",
     "list_versions",
     "model_cache_enabled",
+    "quantile_levels",
+    "register",
     "set_model_cache",
+    "target_scaling",
 ]

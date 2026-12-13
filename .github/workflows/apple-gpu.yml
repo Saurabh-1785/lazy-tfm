@@ -33,7 +33,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
     - name: Install the locked backend packages
-      run: uv sync --locked --all-extras --python 3.12
+      # Seldon refuses MPS, and its extra conflicts with kumo's.
+      run: uv sync --locked --all-extras --no-extra seldon --python 3.12
     # The Apple GPU test skips without MPS, which would pass with nothing
     # tested.
     - name: Report the machine, and fail without MPS
@@ -49,5 +50,12 @@ jobs:
         mps = torch.backends.mps.is_available()
         print(f'torch {torch.__version__}, MPS available: {mps}')
         sys.exit(not mps)"
+    # The script deletes the log, which names the Mac, so the counts go to
+    # an annotation, which outlives it.
     - name: Run the checkpoint tests
-      run: uv run --no-sync python -m pytest -m checkpoint -rs -k "$SELECT"
+      run: |
+        status=0
+        uv run --no-sync python -m pytest -m checkpoint -rs -k "$SELECT" \
+          | tee pytest.log || status=$?
+        echo "::notice title=pytest::$(tail -n 1 pytest.log | tr -d '=')"
+        exit "$status"

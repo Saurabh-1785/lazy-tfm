@@ -80,6 +80,7 @@ import itertools
 import logging
 import os
 import pathlib
+import types
 import typing
 from typing import Any, Literal, TypeAlias
 import urllib.request
@@ -90,10 +91,13 @@ import numpy.typing as npt
 import pandas as pd
 from sklearn import datasets as sklearn_datasets
 
+from lazy import _ctr23
 from lazy import _home
 from lazy import _inputs
 from lazy import _multabench
+from lazy import _openml_tasks
 from lazy import _plasticc
+from lazy import _tabarena
 from lazy import _typing
 from lazy import _warnings
 from lazy import grid as grid_lib
@@ -144,6 +148,12 @@ FEATURE_MODES: dict[str, str] = {
 }
 """Feature mode -> one-line description, for help text and documentation."""
 
+# The suites of OpenML tasks, which fix their own splits.
+_SUITES = (_tabarena, _ctr23)
+_OPENML_TASKS = list(
+    itertools.chain.from_iterable(suite.TASKS.values() for suite in _SUITES)
+)
+
 _DC1_RECORD = 10975874
 _ZENODO = f"https://zenodo.org/records/{_DC1_RECORD}/files"
 _FILES = {"train": "trainz_train.npz", "test": "trainz_test.npz"}
@@ -168,6 +178,7 @@ _SHA256 = {
         "9621f9e30baeb87c53a2a8e803043f7c598479f93785a3707954e133074328de"
     ),
     **_plasticc.SHA256,
+    **{task.filename: task.sha256 for task in _OPENML_TASKS},
 }
 # Their sizes in bytes: a cached copy of another size is incomplete or
 # corrupted, a check cheap enough to make on every load, as hashing the
@@ -177,6 +188,7 @@ _SIZES = {
     "trainz_test.npz": 694_374_957,
     _HSC_FILE: 13_823_712,
     **_plasticc.SIZES,
+    **{task.filename: task.size for task in _OPENML_TASKS},
 }
 
 # Seconds a download may wait on the server before giving up, and the size of
@@ -1439,8 +1451,10 @@ class Dataset:
         y: The target, shape (n_rows,), as float64.
         target: The name of the target column at the source.
         description: What the dataset is, in one line.
-        source: Where it comes from: ``"OpenML <data_id>"``, a Zenodo
-            record, or a MulTaBench repository on the Hugging Face Hub.
+        source: Where it comes from: ``"OpenML <data_id>"``,
+            ``"OpenML task <task_id>"`` for a task of TabArena or
+            OpenML-CTR23, a Zenodo record, or a MulTaBench repository on
+            the Hugging Face Hub.
         license: The license the source states.
         url: The source's page for the dataset.
         citation: The reference to cite when using it, or ``""`` for none.
@@ -1489,6 +1503,7 @@ class _Entry:
         generated: Whether the data is generated on the spot by
             :func:`_make_chirp` rather than downloaded.
         multabench: The MulTaBench dataset it is, or ``None``.
+        openml_task: The OpenML task that fixes its splits, or ``None``.
         zenodo: The Zenodo record it is published in, or ``None``.
         options: The keywords of :func:`load_dataset` that it takes beyond
             the common ones.
@@ -1514,6 +1529,7 @@ class _Entry:
     generated: bool = False
     parser: Literal["auto", "liac-arff"] = "auto"
     multabench: _multabench.Table | None = None
+    openml_task: _openml_tasks.Task | None = None
     zenodo: int | None = None
     options: frozenset[str] = frozenset()
     has_split: bool = False
@@ -1527,6 +1543,8 @@ class _Entry:
             return f"Hugging Face multabench/{self.multabench.repo}"
         if self.zenodo is not None:
             return f"Zenodo {self.zenodo}"
+        if self.openml_task is not None:
+            return f"OpenML task {self.openml_task.task_id}"
         return f"OpenML {self.data_id}"
 
     @property
@@ -1543,6 +1561,8 @@ class _Entry:
             )
         if self.zenodo is not None:
             return f"https://zenodo.org/records/{self.zenodo}"
+        if self.openml_task is not None:
+            return f"https://www.openml.org/t/{self.openml_task.task_id}"
         return f"https://www.openml.org/d/{self.data_id}"
 
 
@@ -1750,6 +1770,40 @@ _REGISTRY.update(
 )
 
 
+def _suite(suite: types.ModuleType) -> dict[str, _Entry]:
+    """The entries of a suite's OpenML tasks, as ``"<PREFIX>_<name>"``.
+
+    Args:
+        suite: One of ``_SUITES``.
+
+    Returns:
+        The entries by name. Each task keeps the license that its suite
+        states for its dataset.
+    """
+    return {
+        f"{suite.PREFIX}_{name}": _Entry(
+            data_id=task.data_id,
+            target=task.target,
+            n_rows=task.n_rows,
+            n_features=task.n_features,
+            description=f"{suite.NAME}: {task.description}",
+            license=task.license,
+            citation=suite.CITATION,
+            parser=task.parser,
+            ordered=task.ordered,
+            openml_task=task,
+            options=frozenset({"fold"}),
+            has_split=True,
+        )
+        for name, task in suite.TASKS.items()
+    }
+
+
+# The suites of OpenML tasks, after MulTaBench.
+for _entries in map(_suite, _SUITES):
+    _REGISTRY.update(_entries)
+
+
 def list_datasets() -> pd.DataFrame:
     """Lists the datasets :func:`load_dataset` knows, without downloading any.
 
@@ -1856,6 +1910,11 @@ def load_dataset(
     series;
     ``return_X_y`` leaves it out.
 
+    The datasets named ``"tabarena_<name>"`` and ``"ctr23_<name>"`` are the
+    regression tasks of TabArena and of OpenML-CTR23: OpenML datasets pinned
+    to their ids and to the OpenML tasks that fix their splits. The user
+    guide's page on datasets describes them.
+
     ``"plasticc_ddf"`` is PLAsTiCC's simulated LSST light curves of the
     extragalactic objects in the Deep Drilling Fields, from Zenodo record
     2539456, with the target ``true_z``. Each ``flux_<band>`` column, one
@@ -1887,7 +1946,8 @@ def load_dataset(
         name: A dataset's name, one of the index of :func:`list_datasets`.
         split: When ``True``, return the dataset's own train/test split:
             DC1's challenge split, the chirp's gaps as the test rows, or
-            MulTaBench's split ``fold``. The OpenML datasets have none.
+            the split ``fold`` of MulTaBench, TabArena or OpenML-CTR23.
+            The other OpenML datasets have none.
             When ``False``, the training and test rows come concatenated,
             in that order.
         data_home: Cache directory; see :func:`data_home`.
@@ -1905,7 +1965,9 @@ def load_dataset(
             for at most 10,000 training and 5,000 test rows, or
             ``"full"``), with ``split`` only; and ``images`` (whether to
             download the images, default ``True``; without them an image
-            column holds the files' names within the dataset).
+            column holds the files' names within the dataset). A TabArena or
+            OpenML-CTR23 dataset's option: ``fold`` (its split, default 0),
+            with ``split`` only.
 
     Returns:
         A :class:`Dataset`, or with ``return_X_y`` a tuple (X, y) of its
@@ -1950,6 +2012,8 @@ def load_dataset(
     modalities: dict[str, str] = {}
     if entry.multabench is not None:
         parts, modalities = _load_multabench(entry, split, data_home, **options)
+    elif entry.openml_task is not None:
+        parts = _load_openml_task(entry, name, split, data_home, **options)
     elif entry.generated:
         x_train, x_test, y_train, y_test = _make_chirp(**options)
         parts = [
@@ -1975,21 +2039,7 @@ def load_dataset(
             for catalog in catalogs
         ]
     else:
-        bunch = sklearn_datasets.fetch_openml(
-            data_id=entry.data_id,
-            # scikit-learn caches under <data_home>/openml itself.
-            data_home=str(_resolve_home(data_home)),
-            target_column=entry.target,
-            as_frame=True,
-            parser=entry.parser,
-        )
-        features = bunch.data
-        for column, categories in entry.ordered.items():
-            # Raises if the source's categories ever stop matching.
-            features[column] = features[column].cat.reorder_categories(
-                categories, ordered=True
-            )
-        parts = [(features, bunch.target)]
+        parts = [_fetch_openml(entry, data_home)]
     parts = [(X, np.asarray(y, dtype=np.float64)) for X, y in parts]
     if not split:
         parts = [
@@ -2070,6 +2120,87 @@ def _load_multabench(
         for rows in _multabench.split(len(y), fold, size)
     ]
     return parts, modalities
+
+
+def _fetch_openml(
+    entry: _Entry, root: str | pathlib.Path | None
+) -> tuple[pd.DataFrame, _typing.FloatArray]:
+    """An OpenML dataset's features and target, from the cache once fetched.
+
+    Args:
+        entry: The dataset's entry.
+        root: The ``data_home`` argument.
+
+    Returns:
+        The features, with ordered columns ordered as ``entry`` states, and
+        the target as float64, shape (n_rows,), in the dataset's order of
+        rows.
+
+    Raises:
+        ValueError: If the source's categories of an ordered column are not
+            the expected ones.
+    """
+    bunch = sklearn_datasets.fetch_openml(
+        data_id=entry.data_id,
+        # scikit-learn caches under <data_home>/openml itself.
+        data_home=str(_resolve_home(root)),
+        target_column=entry.target,
+        as_frame=True,
+        parser=entry.parser,
+    )
+    features = bunch.data
+    for column, categories in entry.ordered.items():
+        # Raises if the source's categories ever stop matching.
+        # OpenML stores some as text, which becomes categories first.
+        features[column] = (
+            features[column]
+            .astype("category")
+            .cat.reorder_categories(categories, ordered=True)
+        )
+    return features, np.asarray(bunch.target, dtype=np.float64)
+
+
+def _load_openml_task(
+    entry: _Entry,
+    name: str,
+    split: bool,
+    root: str | pathlib.Path | None,
+    *,
+    fold: int | None = None,
+) -> list[tuple[pd.DataFrame, _typing.FloatArray]]:
+    """An OpenML task's dataset, whole or as its task splits it.
+
+    Args:
+        entry: The dataset's entry.
+        name: Its name, for the hint of an error.
+        split: Whether to split it.
+        root: The ``data_home`` argument.
+        fold: The split; 0 when ``split`` and ``None``.
+
+    Returns:
+        The parts, (X, y) each: the whole table, or its training and test
+        rows.
+
+    Raises:
+        ValueError: If ``fold`` is given without ``split``, or is not one
+            of the task's splits.
+        OSError: If the split file cannot be fetched, or is not the
+            published one.
+    """
+    if not split and fold is not None:
+        raise ValueError("fold chooses a split of the task: pass split=True")
+    task = entry.openml_task
+    assert task is not None
+    fold = 0 if fold is None else fold
+    _openml_tasks.check(task, fold)
+    X, y = _fetch_openml(entry, root)
+    if not split:
+        return [(X, y)]
+    path = _checked_file(task.filename, task.url, root, name)
+    return [
+        (X.iloc[rows], y[rows])
+        for rows in _openml_tasks.split(path, task, len(y), fold)
+    ]
 
 
 def _resolve_home(root: str | pathlib.Path | None) -> pathlib.Path:

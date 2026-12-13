@@ -32,6 +32,18 @@ SPREAD = np.linspace(-1.5, 1.5, 9)
 """Where the fake's quantiles sit, in standardized units of the target."""
 
 
+def import_sdm():
+    """Imports the sdm package Kumo needs, or skips the test.
+
+    Returns:
+        The ``sdm`` module.
+    """
+    try:
+        return kumo.KumoQuantile()._import_backend()
+    except ImportError as error:
+        pytest.skip(f"Kumo is not usable here: {error}")
+
+
 def _network_class(sdm, torch):
     """A stand-in for ``sdm.models.KumoTabular``, built on upstream's base."""
 
@@ -141,7 +153,7 @@ def install(monkeypatch, recorder):
     Returns:
         :class:`lazy.models.kumo.KumoQuantile`.
     """
-    sdm = pytest.importorskip("sdm")
+    sdm = import_sdm()
     torch = pytest.importorskip("torch")
     network = _network_class(sdm, torch)
     monkeypatch.setattr(network, "recorder", recorder)

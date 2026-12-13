@@ -29,7 +29,9 @@ from typing import Any
 
 import numpy as np
 import numpy.typing as npt
+from sklearn import preprocessing
 from sklearn.feature_extraction import text as sklearn_text
+from sklearn.utils import extmath
 
 from lazy import _steps
 from lazy import _typing
@@ -142,11 +144,14 @@ class Hashing(_base.BaseEncoder):
     :class:`~sklearn.feature_extraction.text.HashingVectorizer`, as a dense
     array: each n-gram of a lower-cased text adds or subtracts 1 in the
     column that its hash names, and each row is scaled to unit Euclidean
-    length. It keeps no vocabulary, so it learns nothing from the texts.
-    Two n-grams can share a column, more often with fewer columns.
+    length. The last column, ``norm``, is the length that the row had,
+    which grows with the number of n-grams of the text and which the
+    scaling removes. It keeps no vocabulary, so it learns nothing from the
+    texts. Two n-grams can share a column, more often with fewer columns.
 
     Attributes:
-        n_features: The number of columns.
+        n_features: The number of columns of hashed n-grams, before
+            ``norm``.
         analyzer: What is hashed: ``"char_wb"`` for n-grams of the
             characters inside each word, ``"char"`` for those of the whole
             text, or ``"word"`` for n-grams of words.
@@ -186,7 +191,7 @@ class Hashing(_base.BaseEncoder):
             strip_accents=None,
             token_pattern=r"(?u)\b\w\w+\b",
             alternate_sign=True,
-            norm="l2",
+            norm=None,
             binary=False,
             dtype=np.float64,
         )
@@ -195,12 +200,18 @@ class Hashing(_base.BaseEncoder):
         """The number of columns; scikit-learn checks the parameters."""
         n_features = _base.positive_integer("n_features", self.n_features)
         self._vectorizer().fit([])
-        return n_features
+        return n_features + 1
+
+    def _names(self) -> list[str]:
+        """``0`` onwards for the hashed n-grams, then ``norm``."""
+        return [*(str(i) for i in range(self.n_features)), "norm"]
 
     def _encode(self, items: list[Any]) -> _typing.FloatArray:
-        """The hashed n-grams, shape (len(items), n_features)."""
-        hashed = self._vectorizer().transform(_texts(items))
-        return np.asarray(hashed.toarray())
+        """The hashed n-grams and their norm, shape (len(items), width)."""
+        counts = self._vectorizer().transform(_texts(items))
+        # As HashingVectorizer scales them with norm="l2".
+        hashed = preprocessing.normalize(counts)
+        return np.column_stack([hashed.toarray(), extmath.row_norms(counts)])
 
 
 @dataclasses.dataclass(frozen=True)

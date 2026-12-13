@@ -230,10 +230,12 @@ class Spectrum(_SeriesEncoder):
     Octave ``j`` holds the frequencies above :math:`2^{-j-2}` and up to
     :math:`2^{-j-1}` cycles per sample, and the last octave everything
     below. The columns are each octave's share of the variance, from the
-    highest frequencies to the lowest, and then ``peak``, the frequency
-    that holds the most. :doc:`/guide/encoders` gives the equations. The
-    octaves do not depend on the length, so series of different lengths
-    compare. A constant series gives zeros.
+    highest frequencies to the lowest; ``peak``, the frequency that holds
+    the most; and ``mean`` and ``scale``, the mean and the standard
+    deviation of the values, which the shares leave out.
+    :doc:`/guide/encoders` gives the equations. The octaves do not depend
+    on the length, so series of different lengths compare. A constant
+    series gives zeros but for its mean.
 
     Attributes:
         n_octaves: The number of octaves.
@@ -254,20 +256,27 @@ class Spectrum(_SeriesEncoder):
         self.cache = cache
 
     def _width(self) -> int:
-        """One column per octave, and the peak frequency."""
-        return _base.positive_integer("n_octaves", self.n_octaves) + 1
+        """One column per octave, the peak frequency, the mean and scale."""
+        return _base.positive_integer("n_octaves", self.n_octaves) + 3
 
     def _names(self) -> list[str]:
-        """``octave0`` (the highest frequencies) onwards, then ``peak``."""
-        return [*(f"octave{j}" for j in range(self.n_octaves)), "peak"]
+        """``octave0`` (the highest frequencies) onwards, then the rest."""
+        octaves = (f"octave{j}" for j in range(self.n_octaves))
+        return [*octaves, "peak", "mean", "scale"]
 
     def _encode(self, items: list[Any]) -> _typing.FloatArray:
-        """The shares and the peak, shape (len(items), n_octaves + 1)."""
-        rows = np.zeros((len(items), self.n_octaves + 1))
+        """The shares, the peak, the mean and the scale of each series.
+
+        Returns:
+            The columns, shape (len(items), n_octaves + 3).
+        """
+        rows = np.zeros((len(items), self.n_octaves + 3))
         for row, item in zip(rows, items, strict=True):
             series = _values(item)
+            row[-2] = series.mean()
             if _is_constant(series):
                 continue
+            row[-1] = series.std()
             power = np.abs(np.fft.rfft(series - series.mean())[1:]) ** 2
             if series.size % 2 == 0:
                 # The Nyquist term appears once in the variance, the others
@@ -277,8 +286,9 @@ class Spectrum(_SeriesEncoder):
             frequency = np.fft.rfftfreq(series.size)[1:]
             octave = np.floor(-np.log2(2 * frequency)).astype(int)
             octave = np.minimum(octave, self.n_octaves - 1)
-            row[:-1] = np.bincount(octave, power, self.n_octaves) / total
-            row[-1] = frequency[np.argmax(power)]
+            row[: self.n_octaves] = np.bincount(octave, power, self.n_octaves)
+            row[: self.n_octaves] /= total
+            row[-3] = frequency[np.argmax(power)]
         return rows
 
     def forward(self, items: Any) -> Any:
@@ -292,16 +302,17 @@ class Spectrum(_SeriesEncoder):
                 length).
 
         Returns:
-            What ``transform`` gives, shape (n, n_octaves + 1).
+            What ``transform`` gives, shape (n, n_octaves + 3).
         """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
         n = self._stack(items).shape[1]
         encoded = items.new_tensor(self._encode(list(_arrays.detached(items))))
+        mean = items.mean(dim=1, keepdim=True)
         if n < 2:
-            # On the graph, with no gradient: one value has no spectrum.
-            return encoded + items[:, :1] * 0
-        centred = items - items.mean(dim=1, keepdim=True)
+            # One value has no spectrum and no spread: only its mean.
+            return torch.cat([encoded[:, :-2], mean, encoded[:, -1:]], dim=1)
+        centred = items - mean
         power = torch.fft.rfft(centred, dim=1)[:, 1:].abs().square()
         if n % 2 == 0:
             power = torch.cat([power[:, :-1], power[:, -1:] / 2], dim=1)
@@ -316,7 +327,9 @@ class Spectrum(_SeriesEncoder):
             1, bins, power / total
         )
         shares = torch.where(constant, 0.0, shares)
-        return torch.cat([shares, encoded[:, -1:]], dim=1)
+        variance = items.var(dim=1, correction=0, keepdim=True)
+        scale = _arrays.deviation(torch.where(constant, 0.0, variance), 0.0)
+        return torch.cat([shares, encoded[:, -3:-2], mean, scale], dim=1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -392,6 +405,7 @@ class _Chronos(_Recipe):
         import chronos  # noqa: PLC0415 - an optional, heavy extra.
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
+        settings: dict[str, Any]
         if self.pinned:
             settings = _pretrained.PINNED
         else:

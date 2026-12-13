@@ -21,6 +21,8 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 import pytest
+from sklearn import base as sklearn_base
+from sklearn import exceptions
 
 import lazy
 from lazy import _steps as steps
@@ -46,6 +48,13 @@ def _needing_its_package(key):
 
 MODELS = [_needing_its_package(key) for key in sorted(encoders.CHECKPOINTS)]
 """Every pinned model, as ``"<modality>:<model>"``."""
+
+GOLDEN_ATOL = {"image:dinov2-large": 5e-5}
+"""Absolute tolerance of a model's golden embeddings, where not 1e-5.
+
+``dinov2-large``, recorded on an AMD runner, moves by up to 2.1e-5 on an
+Intel one (#564).
+"""
 
 PRETRAINED = {
     name: cls
@@ -376,17 +385,25 @@ def test_the_resampling_weights_are_pillows(resample, box):
 
 
 def test_an_image_that_is_not_8_bit_is_stretched_band_by_band():
+    torch = pytest.importorskip("torch")
     ramp = np.linspace(-1.0, 3.0, 101)
     image = np.stack([ramp, 10 * ramp, np.full(101, 5.0)], axis=-1)[None]
-    stretched = lazy.image._image(image)[0]
+    pixels, deep = lazy.image._raw(image)
+    stretched, bounds = lazy.image.Pretrained()._stretched(
+        torch.from_numpy(pixels)[None], deep
+    )
     low, high = np.percentile(ramp, [1, 99])
     x = (ramp - low) / (high - low)
     expected = np.clip(np.arcsinh(20 * x) / np.arcsinh(20), 0, 1) * 255
-    np.testing.assert_allclose(stretched[:, 0], expected, rtol=1e-12)
-    np.testing.assert_allclose(stretched[:, 1], expected, rtol=1e-12)
-    np.testing.assert_array_equal(stretched[:, 2], 0)  # no contrast
-    grey = np.full((2, 2), 7, dtype=np.uint8)
-    np.testing.assert_array_equal(lazy.image._image(grey), 7)
+    np.testing.assert_allclose(stretched[0, 0, :, 0], expected, rtol=1e-12)
+    np.testing.assert_allclose(stretched[0, 0, :, 1], expected, rtol=1e-12)
+    np.testing.assert_array_equal(stretched[0, 0, :, 2], 0)  # no contrast
+    np.testing.assert_allclose(
+        bounds[0], [[low, 10 * low, 5], [high, 10 * high, 5]], rtol=1e-12
+    )
+    grey, deep = lazy.image._raw(np.full((2, 2), 7, dtype=np.uint8))
+    np.testing.assert_array_equal(grey, 7)
+    assert not deep
 
 
 @pytest.mark.parametrize(
@@ -398,7 +415,89 @@ def test_an_image_that_is_not_8_bit_is_stretched_band_by_band():
 )
 def test_what_a_network_cannot_read_as_rgb_is_refused(array, message):
     with pytest.raises(ValueError, match=message):
-        lazy.image._image(array)
+        lazy.image._raw(array)
+
+
+@pytest.mark.parametrize("stretch", ["item", "context"])
+def test_brightness_and_colour_reach_the_embedding_under_each_stretch(
+    fakes, stretch
+):
+    image = np.random.default_rng(3).lognormal(size=(16, 16, 3))
+    items = [image, image * [2.0, 1.0, 1.0], 3 * image]
+    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    plain, redder, brighter = encoder.fit(items).transform(items)
+    width = encoder._recipe().width
+    if stretch == "context":
+        assert len(plain) == width
+        assert not np.allclose(redder, plain)
+        assert not np.allclose(brighter, plain)
+        return
+    # The network reads one stretched image; the bounds tell them apart.
+    np.testing.assert_allclose(redder[:width], plain[:width], atol=1e-6)
+    np.testing.assert_allclose(brighter[:width], plain[:width], atol=1e-6)
+    np.testing.assert_allclose(
+        redder[width:], plain[width:] * [2, 1, 1, 2, 1, 1]
+    )
+    np.testing.assert_allclose(brighter[width:], 3 * plain[width:])
+    bounds = ("low0", "low1", "low2", "high0", "high1", "high2")
+    assert list(encoder.get_feature_names_out()[width:]) == [
+        f"image_pretrained_{bound}" for bound in bounds
+    ]
+
+
+def test_the_context_stretch_takes_the_percentiles_of_the_contexts_pixels(
+    fakes,
+):
+    generator = np.random.default_rng(8)
+    fluxes = [
+        generator.lognormal(size=shape) for shape in ((8, 8, 3), (6, 10, 3))
+    ]
+    items = [*fluxes, np.zeros((4, 4, 3), dtype=np.uint8), None]
+    encoder = _encoder("image:dinov2-with-registers-small", stretch="context")
+    encoder.fit(items)
+    pooled = np.concatenate([flux.reshape(-1, 3) for flux in fluxes])
+    np.testing.assert_allclose(
+        encoder.bounds_, np.percentile(pooled, [1, 99], axis=0)
+    )
+    # Another context gives other bounds, so other embeddings.
+    other = sklearn_base.clone(encoder).fit(items[1:])
+    assert other._cache_identity() != encoder._cache_identity()
+
+
+@pytest.mark.parametrize(
+    ("stretch", "cropped"), [("item", False), ("context", True)]
+)
+def test_a_crop_records_no_window_when_every_pixel_sets_the_stretch(
+    fakes, stretch, cropped
+):
+    """At "item", a stretched image's bounds come from every pixel."""
+    flux = np.random.default_rng(2).lognormal(size=(24, 16, 3))
+    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    assert (encoder.fit([flux])._crop(flux.shape) is not None) == cropped
+
+
+def test_a_failed_context_fit_leaves_the_encoder_unfitted(fakes):
+    encoder = _encoder("image:dinov2-with-registers-small", stretch="context")
+    with pytest.raises(ValueError, match="one number of bands"):
+        encoder.fit([np.ones((4, 4)), np.ones((4, 4, 3))])
+    with pytest.raises(exceptions.NotFittedError):
+        encoder.transform([np.ones((4, 4))])
+
+
+@pytest.mark.parametrize(
+    ("fitted", "given", "message"),
+    [
+        ([np.ones((4, 4)), np.ones((4, 4, 3))], None, "one number of bands"),
+        ([np.ones((4, 4), np.uint8)], [np.ones((4, 4))], "for 0 bands"),
+        ([np.ones((4, 4))], [np.ones((4, 4, 3))], "8-bit has 3$"),
+    ],
+)
+def test_the_context_stretch_refuses_images_its_bounds_do_not_cover(
+    fakes, fitted, given, message
+):
+    encoder = _encoder("image:dinov2-with-registers-small", stretch="context")
+    with pytest.raises(ValueError, match=message):
+        encoder.fit(fitted).transform(given)
 
 
 @pytest.mark.parametrize("name", sorted(PRETRAINED))
@@ -591,7 +690,7 @@ def test_the_real_weights_give_the_golden_embeddings(key):
             golden_data.embed(key),
             golden[key.replace(":", "__")],
             rtol=1e-4,
-            atol=1e-5,
+            atol=GOLDEN_ATOL.get(key, 1e-5),
         )
 
 
@@ -770,6 +869,16 @@ def test_a_forward_gives_what_transform_gives_and_has_gradients(fakes, key):
     _check_gradient(gradient)
 
 
+@pytest.mark.parametrize("stretch", ["item", "context"])
+@pytest.mark.parametrize("shape", [(40, 52, 3), (40, 52)])
+def test_a_forward_stretches_images_as_transform_does(fakes, stretch, shape):
+    images = np.random.default_rng(4).lognormal(size=(3, *shape))
+    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    forward, transform, gradient = _forward_and_transform(encoder, list(images))
+    np.testing.assert_allclose(forward, transform, rtol=1e-6, atol=1e-6)
+    _check_gradient(gradient)
+
+
 def test_an_image_forward_refuses_a_tensor_that_is_not_grey_or_rgb(fakes):
     torch = pytest.importorskip("torch")
     encoder = _encoder("image:dinov2-with-registers-small")
@@ -872,6 +981,37 @@ def test_tirex_scales_its_windows_as_its_tokenizer_does():
     )
 
 
+@pytest.mark.parametrize("stretch", ["item", "context"])
+def test_patches_of_8_bit_images_put_back_the_images_as_they_were(
+    monkeypatch, tmp_path, stretch
+):
+    pytest.importorskip("torch")
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2, device="cpu", progress=False
+    )
+    fake_encoders.install(monkeypatch, tmp_path)
+    generator = np.random.default_rng(5)
+    images = generator.integers(0, 256, size=(30, 8, 8, 3), dtype=np.uint8)
+    X = pd.DataFrame({"cutout": list(images)})
+    y = images.mean(axis=(1, 2, 3))
+    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    tab = lazy.Tabularizer({"cutout": encoder}, n_columns=4)
+    model = lazy.make_pipeline(tab, backend).fit(X[:24], y[:24])
+    whole, patches = (
+        lazy.interp.explain(
+            model,
+            X[24:],
+            y[24:],
+            method="permutation",
+            n_repeats=1,
+            **options,
+        )
+        for options in ({}, {"expand": {"cutout": ("elements", 4)}})
+    )
+    assert len(patches.feature_names) == 4
+    np.testing.assert_allclose(patches.full_values, whole.full_values)
+
+
 def test_a_gradient_reaches_each_value_of_a_series_through_its_network(
     monkeypatch, tmp_path
 ):
@@ -957,51 +1097,48 @@ def test_padded_series_behind_an_augmentation_are_a_barrier(fakes):
     assert "its items are padded, or lack some elements" in barriers[0].reason
 
 
-@pytest.mark.parametrize(
-    ("augmentation", "flux"),
-    [("Crop", True), ("Mask", True), ("Rescale", False)],
-)
-def test_images_stretched_behind_an_augmentation_are_a_barrier(
+def _leaves_behind(augmentation, images):
+    """Whether a column of images behind an augmentation passes a gradient.
+
+    Returns:
+        What the Tabularizer's leaves give: whether each column passes,
+        and the barriers.
+    """
+    X = pd.DataFrame({"cutout": list(images)})
+    tab = lazy.Tabularizer(
+        {
+            "cutout": [
+                augmentation,
+                _encoder("image:dinov2-with-registers-small"),
+            ]
+        },
+        n_columns=None,
+        remainder="drop",
+    ).fit(X)
+    _, through, barriers = tab._leaves(X, X, True, "tabularizer")
+    return through, barriers
+
+
+@pytest.mark.parametrize("augmentation", ["Crop", "Mask"])
+@pytest.mark.parametrize("flux", [False, True])
+def test_images_behind_a_crop_or_a_mask_pass_the_gradient(
     fakes, augmentation, flux
 ):
-    """The stretch, by percentiles, does not commute with the augmentation.
-
-    A flux image is stretched; an 8-bit image is too once ``Rescale``
-    makes it float.
-    """
+    """The forward stretches what the augmentation's forward gives."""
     generator = np.random.default_rng(9)
     images = generator.integers(0, 256, (4, 12, 10, 3), dtype=np.uint8)
-    X = pd.DataFrame({"cutout": list(images / 7.0 if flux else images)})
-    tab = lazy.Tabularizer(
-        {
-            "cutout": [
-                getattr(lazy.augment, augmentation)(),
-                _encoder("image:dinov2-with-registers-small"),
-            ]
-        },
-        n_columns=None,
-        remainder="drop",
-    ).fit(X)
-    _, through, barriers = tab._leaves(X, X, True, "tabularizer")
+    found = _leaves_behind(
+        getattr(lazy.augment, augmentation)(), images / 7.0 if flux else images
+    )
+    assert found == ([True], [])
+
+
+def test_8_bit_images_that_an_augmentation_makes_float_are_a_barrier(fakes):
+    """The column's own images are 8-bit, but the encoder stretches."""
+    generator = np.random.default_rng(9)
+    images = generator.integers(0, 256, (4, 12, 10, 3), dtype=np.uint8)
+    through, _ = _leaves_behind(lazy.augment.Rescale(), images)
     assert through == [False]
-    assert "such as a stretch" in barriers[0].reason
-
-
-def test_8_bit_images_behind_a_crop_pass_the_gradient(fakes):
-    images = np.random.default_rng(9).integers(0, 256, (4, 12, 10, 3))
-    X = pd.DataFrame({"cutout": list(images.astype(np.uint8))})
-    tab = lazy.Tabularizer(
-        {
-            "cutout": [
-                lazy.augment.Crop(),
-                _encoder("image:dinov2-with-registers-small"),
-            ]
-        },
-        n_columns=None,
-        remainder="drop",
-    ).fit(X)
-    _, through, barriers = tab._leaves(X, X, True, "tabularizer")
-    assert (through, barriers) == ([True], [])
 
 
 def test_chronos_normalizes_as_its_instance_norm_without_nan_gradients():

@@ -21,14 +21,14 @@ hence lazy::
     model.score(X_test, y_test)                        # negative CDE loss
 
 The API is scikit-learn's, with ``predict_proba`` returning a density on a
-grid of the target rather than class probabilities. Five backends ship --
-``tabpfn`` and ``limix`` predict bucket masses natively, ``tabicl`` and
-``kumo`` quantiles, ``tabfm`` a hierarchy of in-context classifiers -- behind
-one set of parameters, and all of them write onto whatever
-:class:`~lazy.grid.Grid` you pass, at prediction time, without refitting. The
-package grew out of photometric redshifts, and its benchmark tools (the DC1
-catalog, the HSC selection function, the Data Challenge metrics) are
-photo-z's.
+grid of the target rather than class probabilities. Seven backends ship --
+``tabpfn`` and ``limix`` predict bucket masses natively, ``tabicl``,
+``kumo``, ``causilo`` and ``seldon`` quantiles, ``tabfm`` a hierarchy of
+in-context classifiers -- behind one set of parameters, and all of them write
+onto whatever :class:`~lazy.grid.Grid` you pass, at prediction time, without
+refitting. The package grew out of photometric redshifts, and its benchmark
+tools (the DC1 catalog, the HSC selection function, the Data Challenge
+metrics) are photo-z's.
 
 The package is laid out as follows.
 
@@ -63,6 +63,10 @@ The package is laid out as follows.
 :mod:`lazy.interp`
     :func:`~lazy.interp.explain`: which features a model's predicted
     distributions rely on, by Shapley values, leave-one-out or permutation.
+:mod:`lazy.testing`
+    The checks a backend meets with its real weights, for a backend in a
+    package of its own. Not imported with :mod:`lazy`: ``from lazy import
+    testing``.
 :mod:`lazy.plotting`
     The publication style, and the standard diagnostic figures.
 :mod:`lazy.datasets`
@@ -102,6 +106,7 @@ from lazy.base import POINT_ESTIMATORS
 from lazy.encoders import Tabularizer
 from lazy.grid import as_grid
 from lazy.grid import Grid
+from lazy.models import CausiloQuantile
 from lazy.models import Checkpoint
 from lazy.models import CHECKPOINTS
 from lazy.models import clear_model_cache
@@ -124,6 +129,7 @@ from lazy.models import list_estimators
 from lazy.models import list_versions
 from lazy.models import model_cache_enabled
 from lazy.models import PerformanceWarning
+from lazy.models import SeldonQuantile
 from lazy.models import set_model_cache
 from lazy.models import TabFMHistogram
 from lazy.models import TabFMPerformanceWarning
@@ -143,6 +149,7 @@ _namespace.warn_if_shared()  # noqa: GS026 - the check must run at import.
 __all__ = [
     "BaseDensityRegressor",
     "CHECKPOINTS",
+    "CausiloQuantile",
     "Checkpoint",
     "ContextSizeWarning",
     "DEFAULT_VERSIONS",
@@ -161,6 +168,7 @@ __all__ = [
     "LimiXSourceWarning",
     "POINT_ESTIMATORS",
     "PerformanceWarning",
+    "SeldonQuantile",
     "TabFMHistogram",
     "TabFMPerformanceWarning",
     "TabICLQuantile",

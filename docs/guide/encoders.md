@@ -17,8 +17,20 @@ low, median, high = model.predict_quantiles(new_table, [0.16, 0.5, 0.84]).T
 ```
 
 An encoder is frozen: an item's row does not depend on the items that the
-encoder was fitted on, and `fit` only checks its input. A missing item (`None`
-or `NaN`) gets a row of `NaN`, which the models read as missing features.
+encoder was fitted on, and `fit` only checks its input, unless a parameter
+asks otherwise, as `stretch="context"` of {class}`lazy.image.Pretrained` does.
+A missing item (`None` or `NaN`) gets a row of `NaN`, which the models read as
+missing features.
+
+An encoder that scales an item by the item's own statistics gives that scale
+as columns of its own, so that the model still reads what the scaling
+removes: {class}`lazy.time.Pretrained` and {class}`lazy.time.Spectrum` give
+a series' `mean` and `scale`, {class}`lazy.image.Pretrained` the bounds of the
+stretch of an image ([Images that are not
+8-bit](#images-that-are-not-8-bit)), and {class}`lazy.text.Hashing` the
+`norm` of a text's n-grams. A network's own normalization of its output,
+such as the unit length of a text network's embedding, is part of the
+embedding as its authors define it, and stays.
 {func}`lazy.encoders.list_encoders` lists the encoders by name, and
 {func}`lazy.encoders.get_encoder` builds one from its name.
 
@@ -30,14 +42,14 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | Name | Class | Columns |
 | ---- | ----- | ------- |
 | `"text_pretrained"` (`"text"`) | {class}`lazy.text.Pretrained` | by `model` |
-| `"image_pretrained"` (`"image"`) | {class}`lazy.image.Pretrained` | by `model` |
+| `"image_pretrained"` (`"image"`) | {class}`lazy.image.Pretrained` | by `model`, and 6 at `stretch="item"` |
 | `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model` |
 | `"time_statistics"` | {class}`lazy.time.Statistics` | 13 |
-| `"time_spectrum"` | {class}`lazy.time.Spectrum` | `n_octaves + 1` (9) |
+| `"time_spectrum"` | {class}`lazy.time.Spectrum` | `n_octaves + 3` (11) |
 | `"image_statistics"` | {class}`lazy.image.Statistics` | `8 * n_channels` (24) |
 | `"image_pixels"` | {class}`lazy.image.Pixels` | `size**2 * n_channels` (192) |
 | `"text_statistics"` | {class}`lazy.text.Statistics` | 8 |
-| `"text_hashing"` | {class}`lazy.text.Hashing` | `n_features` (128) |
+| `"text_hashing"` | {class}`lazy.text.Hashing` | `n_features + 1` (129) |
 
 The count in parentheses is that of the default parameters. The models read
 at most a few hundred features well ({doc}`limits`), so keep the total small.
@@ -168,19 +180,37 @@ sources and the figures.
 ### Images that are not 8-bit
 
 The image networks read 8-bit RGB. An image of another type, such as a cutout
-of fluxes, is stretched band by band first. With $p_1$ and $p_{99}$ the 1st and
-99th percentiles of a band's values $v$,
+of fluxes, is stretched band by band first. With $a$ and $b$ the bounds of a
+band's values $v$,
 
 $$
-x = \frac{v - p_1}{p_{99} - p_1}, \qquad
+x = \frac{v - a}{b - a}, \qquad
 u = \min\!\left(1, \max\!\left(0,
     \frac{\operatorname{asinh}(20 x)}{\operatorname{asinh}(20)}\right)\right),
 $$
 
 and the network reads $255\,u$. This is the stretch that studies of galaxy
-images with general networks use. It keeps an image's contrast but not its
-brightness or its colour, so a flux or a colour that matters belongs in a
-table column of its own. A network reads one band (grey) or three.
+images with general networks use. A network reads one band (grey) or three.
+`stretch` sets the bounds, and so what the stretch keeps:
+
+| `stretch` | Bounds $a$, $b$ | The network reads | Extra columns |
+| --------- | --------------- | ----------------- | ------------- |
+| `"item"` (default) | the 1st and 99th percentiles of the image's own band | each image's contrast, but not its brightness or its colour | the bounds `low0`, `low1`, `low2`, `high0`, `high1`, `high2` |
+| `"context"` | the 1st and 99th percentiles of all the band's pixels in the images that `fit` gets | brightness and colour, on one scale for every image, up to the clipping at $b$ | none |
+
+With `"item"`, the bounds keep what the stretch removes: an image twice as
+bright has twice the bounds, and a redder one a higher ratio of the red
+band's bounds to the others. Each column is one band of RGB; a grey image's
+band is repeated. An 8-bit image is not stretched, and its bounds are 0 and
+255. With `"context"`, `fit` reads every image and holds its pixels in memory,
+and the images that are not 8-bit must all be grey or all RGB. Several
+single-band columns of one object, each with an encoder of its own, keep the
+ratios between them under either stretch: through the bounds with `"item"`,
+and through a fixed scale per column with `"context"`.
+
+```python
+lazy.image.Pretrained(stretch="context")
+```
 
 ### How a network reads an image
 
@@ -225,8 +255,8 @@ lazy does not round the values to 8 bits between the passes. Last, the values
 are divided by 255 and normalized by the processor's mean and standard
 deviation of each channel. Each step is differentiable, so a gradient method
 of {doc}`interpretability` reaches each pixel of an 8-bit image. For an image
-that is not 8-bit, it reaches the stretched values, not the raw ones, such as
-fluxes.
+that is not 8-bit, it reaches the raw values, such as fluxes, through the
+stretch.
 
 ### Rotated and flipped views
 
@@ -435,9 +465,11 @@ $$
 $$
 
 and the last octave holds every frequency below. The columns are each octave's
-share of the variance, from `octave0` (the fastest variations) downwards, and
-`peak`, the frequency of the largest $P_k$. The octaves do not depend on
-$n$, so series of different lengths compare. A constant series gives zeros.
+share of the variance, from `octave0` (the fastest variations) downwards;
+`peak`, the frequency of the largest $P_k$; and `mean` and `scale`, $m$ and
+$s$, which the shares leave out. The octaves do not depend on $n$, so series
+of different lengths compare. A constant series gives zeros but for its
+`mean`.
 
 ### Images
 
@@ -473,7 +505,8 @@ between whitespace.
 {class}`lazy.text.Hashing` is scikit-learn's
 {class}`~sklearn.feature_extraction.text.HashingVectorizer`. Each n-gram of a
 lower-cased text adds or subtracts 1 in the column that its hash names, and
-each row is scaled to unit length. By default the n-grams are of 2 to 4
+each row is scaled to unit length. A last column, `norm`, keeps the length
+the row had, which grows with the text's number of n-grams. By default the n-grams are of 2 to 4
 characters inside each word, which suits short texts and tolerates spelling
 variants; `analyzer="word"` hashes words. Hashing keeps no vocabulary, so the
 encoder stays frozen. A method that learns its vocabulary from the data, such

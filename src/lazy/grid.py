@@ -56,16 +56,6 @@ NORMALIZATIONS: tuple[str, ...] = ("trapezoid", "histogram")
 """The accepted values of Grid.normalization."""
 
 
-def _deprecated(method: str, replacement: str, difference: str) -> None:
-    """Warns that ``Grid.<method>`` is deprecated, naming its replacement."""
-    _warnings.warn(
-        f"Grid.{method} is deprecated and will be removed in 0.7.0. "
-        f"lazy.distributions.{replacement}.on_grid(grid) replaces it, but "
-        f"{difference}",
-        FutureWarning,
-    )
-
-
 def _edges_agree(a: _typing.FloatArray, b: _typing.FloatArray) -> bool:
     """Whether two edge arrays agree to rounding; see :class:`Grid`."""
     if a.shape != b.shape:
@@ -326,104 +316,6 @@ class Grid:
             starts at the first edge.
         """
         return metrics.grid_cdf(self, np.asarray(density, dtype=float))
-
-    def rebin(
-        self, probs: npt.ArrayLike, edges: npt.ArrayLike
-    ) -> _typing.FloatArray:
-        """Density on this grid from bin *probabilities* on other bin edges.
-
-        Deprecated, to be removed in 0.7.0. It is
-        ``HistogramDistribution(edges, probs)``'s densities before
-        :meth:`~lazy.distributions.HistogramDistribution.on_grid` normalizes
-        them by this grid's convention, except that an empty row stays zero.
-
-        Each output bin is given the exact probability mass the input
-        histogram places inside it. The input is piecewise constant, so its
-        CDF is piecewise linear and evaluating that CDF at this grid's edges
-        is exact. Point-sampling the input density at the output centers
-        instead would silently drop input bins narrower than an output bin --
-        which is the normal case for the equal-mass quantile bins a classifier
-        produces where the targets crowd together.
-
-        Args:
-            probs: Finite, non-negative masses, shape (n_rows, n_input_bins);
-                each row is renormalized to sum to one.
-            edges: The finite, non-decreasing edges the masses are defined
-                on, shape (n_input_bins + 1,).
-
-        Returns:
-            Densities on this grid, shape (n_rows, n_bins).
-        """
-        _deprecated(
-            "rebin",
-            "HistogramDistribution(edges, probs)",
-            "normalizes the densities by the grid's convention",
-        )
-        p = np.asarray(probs, dtype=float)
-        in_edges = np.asarray(edges, dtype=float)
-        if p.ndim != 2:
-            raise ValueError("probs must be a 2D (n_rows, n_bins) array")
-        if in_edges.ndim != 1 or in_edges.size != p.shape[1] + 1:
-            raise ValueError(
-                "edges must have one more entry than probs has columns"
-            )
-        if not np.isfinite(in_edges).all():
-            raise ValueError("edges must all be finite")
-        if np.any(np.diff(in_edges) < 0):
-            raise ValueError("edges must be non-decreasing")
-        if not np.isfinite(p).all() or np.any(p < 0):
-            raise ValueError("probs must be finite and non-negative")
-        from lazy import distributions  # noqa: PLC0415 - it imports grid.py.
-
-        dist = distributions.HistogramDistribution(in_edges, p)
-        density = dist._bin_densities(self)  # noqa: SLF001 - one implementation.
-        # An empty row has no mass here, where a distribution spreads it.
-        density[p.sum(axis=1) <= 0] = 0.0
-        return density
-
-    def from_quantiles(
-        self, values: npt.ArrayLike, levels: npt.ArrayLike
-    ) -> _typing.FloatArray:
-        """Density on this grid from per-row quantiles of the predictive CDF.
-
-        Deprecated, to be removed in 0.7.0. The replacement,
-        ``QuantileDistribution(levels, values).on_grid(grid)``, differs: it
-        spreads the probability beyond the outermost levels over a tail,
-        where this method puts it at the outermost values.
-
-        ``values[i]`` are the values at cumulative probabilities
-        ``levels``. Those pairs define a CDF; evaluating it at this grid's
-        edges and differencing gives each bin exactly the mass the quantiles
-        place inside it. Differencing at the bin *centers* instead
-        (``np.gradient``) would smear any feature narrower than a bin into its
-        neighbors and would not conserve mass.
-
-        Args:
-            values: Quantiles of the target, shape (n_rows, n_quantiles).
-            levels: The cumulative probabilities of the quantile columns,
-                shape (n_quantiles,).
-
-        Returns:
-            Normalized densities on this grid, shape (n_rows, n_bins).
-        """
-        _deprecated(
-            "from_quantiles",
-            "QuantileDistribution(levels, values)",
-            "adds tails beyond the outermost levels and normalizes the "
-            "densities by the grid's convention",
-        )
-        q = np.asarray(values, dtype=np.float64)
-        alphas = np.asarray(levels, dtype=np.float64)
-        if q.ndim != 2:
-            raise ValueError("values must be a 2D (n_rows, n_quantiles) array")
-        q = np.maximum.accumulate(q, axis=1)
-        if alphas.ndim != 1 or alphas.size != q.shape[1]:
-            raise ValueError("levels must have one entry per quantile column")
-        cdf = np.empty((q.shape[0], self.edges.size))
-        for i in range(q.shape[0]):
-            cdf[i] = np.interp(self.edges, q[i], alphas, left=0.0, right=1.0)
-        density = np.diff(cdf, axis=1) / self.widths
-        return self.normalize(np.clip(density, 0.0, None, out=density))
 
     def bin_index(self, values: npt.ArrayLike) -> _typing.IntArray:
         """Index of the bin each value falls in, clipped to the grid.

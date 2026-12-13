@@ -399,7 +399,9 @@ def test_the_network_reads_a_mask_and_a_missing_item_stays_nan(model, data):
     fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, data[1])
     # The hidden layer reads the six standardized columns and the two masks.
     assert fitted[0].network_["hidden_weight"].shape == (64, 8)
-    assert np.isfinite(fitted[0].history_["train_nll"]).all()
+    # A step may be infinite, a query outside that step's buckets, and
+    # then makes no update; the mask never makes the training NaN.
+    assert not np.isnan(fitted[0].history_["train_nll"]).any()
     out = fitted[0].transform(X_test)
     left = [name for name in out.columns if name.startswith("left__")]
     right = [name for name in out.columns if name.startswith("right__")]
@@ -526,15 +528,17 @@ def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
     tab = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=None,
-        reducer=encoders.AdaptiveReducer(module, n_steps=3, learning_rate=1e-2),
+        reducer=encoders.AdaptiveReducer(
+            module, n_steps=3, learning_rate=1e-2, validate_every=1
+        ),
     )
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     # Recorded with every row mapped in each pass of training; mapping
     # only the rows a pass reads moves them by about 1e-2. Machines differ
     # by about 1e-8, through float rounding over the training steps.
     pinned = [
-        [-0.1921642901872429, -0.4956605064179443, 0.5475099666686221],
-        [-0.1921866772356888, 0.21204747402363758, -0.311179466172248],
+        [-0.14721366611853426, -0.4420775503241127, 0.5087053001240148],
+        [-0.14495791363654875, 0.2591597473791045, -0.15681050782230327],
     ]
     np.testing.assert_allclose(
         fitted[0].transform(X_test[:2]).iloc[:, :3], pinned, rtol=1e-5
@@ -550,7 +554,8 @@ def test_training_never_copies_a_weight_off_the_graph(model, data, monkeypatch):
 
     monkeypatch.setattr(torch, "asarray", checked)
     fitted = _pipeline(model, n_steps=2).fit(_as_images(data[0]), data[1])
-    assert np.isfinite(fitted[0].history_["train_nll"]).all()
+    # A step ran backward; a step whose loss is infinite runs none.
+    assert np.isfinite(fitted[0].history_["train_nll"][:2]).any()
 
 
 def test_a_missing_tabular_value_trains_as_its_mean(model, data):
@@ -567,3 +572,157 @@ def test_a_missing_tabular_value_trains_as_its_mean(model, data):
     # as its mean, 0 once standardized, at training as at prediction.
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     assert np.isfinite(fitted[0].transform(X).to_numpy()).all()
+
+
+def _recorded_passes(monkeypatch):
+    """Records the context targets and query count of each model pass."""
+    passes = []
+    density = encoders._adaptive.differentiable.density
+
+    def recorded(backend, label, query, context, y_context, **kwargs):
+        passes.append(
+            (
+                torch.is_grad_enabled(),
+                tuple(np.round(y_context, 12)),
+                len(query),
+            )
+        )
+        return density(backend, label, query, context, y_context, **kwargs)
+
+    monkeypatch.setattr(encoders._adaptive.differentiable, "density", recorded)
+    return passes
+
+
+def test_episodic_training_draws_each_step_a_fresh_support_and_queries(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    passes = _recorded_passes(monkeypatch)
+    _pipeline(model, n_steps=4, support_size=10, query_size=4).fit(X, y)
+    training = [p for p in passes if p[0]]
+    checking = [p for p in passes if not p[0]]
+    assert len(training) == 5
+    # Each step: 10 support rows and at most 4 queries, drawn anew.
+    assert all(len(c) == 10 and 0 < n <= 4 for _, c, n in training)
+    assert len({c for _, c, _ in training}) == 5
+    # Validation reads one support of the same size and the 24 held-out
+    # rows at each step.
+    assert len({c for _, c, _ in checking}) == 1
+    assert all(len(c) == 10 and n == 24 for _, c, n in checking)
+    # The validation queries never enter an episode.
+    held = set(np.round(y, 12)) - set().union(*(c for _, c, _ in training))
+    assert len(held) >= 24
+
+
+def test_episode_sizes_are_capped_by_the_rows_of_the_split(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    passes = _recorded_passes(monkeypatch)
+    # The defaults, 1024 and 256, on 120 rows: 24 validation queries, then
+    # 24 training queries (query_fraction) and the other 72 as support.
+    _pipeline(model, n_steps=3).fit(X, y)
+    training = [p for p in passes if p[0]]
+    assert all(len(c) == 72 and 0 < n <= 24 for _, c, n in training)
+    # Every row that is not a validation query may be in each step, so a
+    # step differs from another in which rows are queries.
+    assert len({c for _, c, _ in training}) == 4
+
+
+@pytest.mark.parametrize(
+    ("setting", "error"),
+    [
+        ({"support_size": 0}, ValueError),
+        ({"query_size": 2.5}, TypeError),
+        ({"validate_every": 0}, ValueError),
+        ({"patience": 0}, ValueError),
+    ],
+)
+def test_a_size_or_count_that_is_not_a_positive_integer_is_refused(
+    setting, error
+):
+    with pytest.raises(error):
+        encoders.AdaptiveReducer(**setting).check()
+
+
+def test_a_narrow_output_grid_does_not_narrow_the_training_queries(
+    data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    fakes.install("tabpfn", monkeypatch)
+    # An output grid over the middle of the targets alone.
+    middle = np.linspace(*np.quantile(y, [0.25, 0.75]), 50)
+    model = lazy.LazyModel(
+        "tabpfn",
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        y_grid=middle,
+        **DIFFERENTIABLE,
+    )
+    drawn = []
+    episode = encoders._adaptive._episode
+
+    def recorded(*args, **kwargs):
+        support, queries = episode(*args, **kwargs)
+        drawn.append(queries)
+        return support, queries
+
+    monkeypatch.setattr(encoders._adaptive, "_episode", recorded)
+    # Small episodes, so that enough rows inside the buckets remain.
+    _pipeline(model, n_steps=3, support_size=20, query_size=5).fit(X, y)
+    targets = y[np.concatenate(drawn[1:])]
+    # Outside the output grid's edges, half a bin past its centres.
+    margin = middle[1] - middle[0]
+    outside = (targets < middle[0] - margin) | (targets > middle[-1] + margin)
+    assert outside.any()
+
+
+def test_an_episode_has_its_queries_when_too_few_rows_are_preferred():
+    rng = np.random.default_rng(0)
+    askable = np.zeros(50, dtype=bool)
+    askable[[3, 7]] = True
+    support, queries = encoders._adaptive._episode(
+        np.arange(50), 30, 5, rng, askable
+    )
+    assert len(support) == 30 and len(queries) == 5
+    assert not np.intersect1d(support, queries).size
+    # The preferred rows that the support leaves are queries.
+    assert set(np.setdiff1d([3, 7], support)) <= set(queries)
+
+
+def test_validation_runs_every_few_steps_and_at_the_last(model, data):
+    X, y = _as_images(data[0]), data[1]
+    fitted = _pipeline(model, n_steps=7, validate_every=3, patience=None).fit(
+        X, y
+    )
+    validated = fitted[0].history_["validation_nll"].notna()
+    assert list(validated[validated].index) == [0, 3, 6, 7]
+    assert validated[fitted[0].best_step_]
+
+
+def test_training_stops_after_patience_validations_without_a_lower_nll(
+    model, data
+):
+    X, y = _as_images(data[0]), data[1]
+    # A step this large only worsens the validation NLL.
+    worse = _pipeline(
+        model, n_steps=30, learning_rate=10.0, validate_every=1, patience=2
+    ).fit(X, y)
+    assert worse[0].best_step_ == 0
+    assert len(worse[0].history_) == 3
+
+
+def test_a_reducer_still_improving_at_its_last_step_warns(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    train = encoders._adaptive.train
+
+    def improving(reducer, *args, **kwargs):
+        kept, history, _ = train(reducer, *args, **kwargs)
+        return kept, history, reducer.n_steps
+
+    monkeypatch.setattr(encoders._adaptive, "train", improving)
+    with pytest.warns(lazy.LazyWarning, match="still falling at its last"):
+        _pipeline(model, n_steps=2).fit(X, y)

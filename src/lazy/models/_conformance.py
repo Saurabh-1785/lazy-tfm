@@ -19,13 +19,21 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import inspect
+import re
 from typing import Any
 
 from lazy.models import _ensemble
 from lazy.models import _hub
 from lazy.models import _transforms
 
-__all__ = ["check_static", "parameter_problems", "problems", "refuse"]
+__all__ = [
+    "check_static",
+    "overrides",
+    "parameter_problems",
+    "pins",
+    "problems",
+    "refuse",
+]
 
 
 def problems(cls: type, name: str) -> list[str]:
@@ -46,15 +54,50 @@ def problems(cls: type, name: str) -> list[str]:
     found = []
     if cls.backend != name:
         found.append(f"backend = {cls.backend!r}, registered as {name!r}")
-    if name not in _hub.DEFAULT_VERSIONS:
-        found.append(f"no pinned checkpoint: add {name!r} to DEFAULT_VERSIONS")
+    found.extend(_version_problems(cls, name))
     found.extend(
         parameter_problems(
             cls, _ensemble.UNIFORM_PARAMS, _ensemble.UNIFORM_DEFAULTS
         )
     )
-    found.extend(_declaration_problems(cls))
+    found.extend(_declaration_problems(cls, name))
     return found
+
+
+def overrides(cls: type, method: str) -> bool:
+    """Whether a backend replaces a method of the shared base class.
+
+    Args:
+        cls: A :class:`~lazy.models.ContextEnsembleEstimator` subclass.
+        method: The name of a method the base class defines.
+
+    Returns:
+        True if ``cls`` resolves ``method`` to another function.
+    """
+    return getattr(cls, method) is not getattr(
+        _ensemble.ContextEnsembleEstimator, method
+    )
+
+
+def pins(
+    cls: type[_ensemble.ContextEnsembleEstimator], name: str
+) -> tuple[dict[str, _hub.Checkpoint], str | None]:
+    """A backend's pinned checkpoints by version, and its default version.
+
+    Args:
+        cls: The backend class.
+        name: The name it is, or would be, registered under.
+
+    Returns:
+        Those the class declares (``checkpoints`` and ``default_version``),
+        or else those :mod:`lazy.models._hub` pins for ``name``, the
+        default being None when it pins none.
+    """
+    if cls.checkpoints:
+        declared = {spec.version: spec for spec in cls.checkpoints}
+        return declared, cls.default_version
+    pinned = {v: _hub.get_checkpoint(name, v) for v in _hub.list_versions(name)}
+    return pinned, _hub.DEFAULT_VERSIONS.get(name)
 
 
 def check_static(cls: type, name: str) -> None:
@@ -126,13 +169,59 @@ def parameter_problems(
     return found
 
 
+def _version_problems(
+    cls: type[_ensemble.ContextEnsembleEstimator], name: str
+) -> list[str]:
+    """Checkpoints of this backend, each pinned to a commit with a recipe."""
+    pinned, default = pins(cls, name)
+    if default is None:
+        return ["no pinned checkpoint: declare checkpoints and default_version"]
+    found = [
+        f"checkpoint {spec.key} is not of the backend {name!r}"
+        for spec in cls.checkpoints
+        if spec.backend != name
+    ]
+    if len(pinned) < len(cls.checkpoints):
+        found.append("checkpoints declare a version twice")
+    if default not in pinned:
+        found.append(
+            f"default_version {default!r} is not a version of checkpoints,"
+            f" {sorted(pinned)}"
+        )
+    for version, spec in pinned.items():
+        if not re.fullmatch("[0-9a-f]{40}", spec.revision or ""):
+            found.append(
+                f"checkpoint {name}:{version} pins no full commit hash "
+                f"(revision={spec.revision!r})"
+            )
+        try:
+            recipe = cls._pinned_recipe(version)
+        except KeyError:
+            recipe = {}
+        if not recipe:
+            found.append(f"no recipe for version {version!r} in recipes")
+            continue
+        for attribute in ("softmax_temperature_key", "outlier_threshold_key"):
+            key = getattr(cls, attribute)
+            if key is not None and key not in recipe:
+                found.append(
+                    f"{attribute} = {key!r} is not a key of the recipe of"
+                    f" {version!r}"
+                )
+    return found
+
+
 def _declaration_problems(
-    cls: type[_ensemble.ContextEnsembleEstimator],
+    cls: type[_ensemble.ContextEnsembleEstimator], name: str
 ) -> list[str]:
     """A coherent declaration of the model's native capabilities."""
     found = []
-    if not cls.display_name or not cls.extra:
-        found.append("display_name and extra must be set")
+    if not cls.display_name:
+        found.append("display_name must be set")
+    if not (cls.upstream_package or overrides(cls, "_import_backend")):
+        found.append("set upstream_package or override _import_backend")
+    if cls.has_softmax and cls.softmax_temperature_key is None:
+        found.append("has_softmax needs a softmax_temperature_key")
     if cls.native_output not in ("histogram", "quantiles"):
         found.append(f"native_output {cls.native_output!r} is not known")
     found.extend(_combination_problems(cls))
@@ -157,8 +246,7 @@ def _declaration_problems(
             found.append(f"{flag} must be a bool")
     for listed in ("cpu_friendly_versions", "ranking_versions"):
         unknown_versions = sorted(
-            set(getattr(cls, listed))
-            - set(_hub.list_versions(cls.backend or ""))
+            set(getattr(cls, listed)) - set(pins(cls, name)[0])
         )
         if unknown_versions:
             found.append(f"{listed} names unknown {unknown_versions}")

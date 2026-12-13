@@ -864,7 +864,8 @@ DIAMOND_ROWS = {
 OPENML_NAMES = [
     name
     for name, row in datasets.list_datasets().iterrows()
-    if row["source"].startswith("OpenML")
+    if row["source"].startswith("OpenML ")
+    and not row["source"].startswith("OpenML task ")
 ]
 
 
@@ -887,8 +888,7 @@ def fake_openml(monkeypatch):
     table = datasets.list_datasets()
     by_id = {
         int(row["source"].split()[1]): (name, row)
-        for name, row in table.iterrows()
-        if row["source"].startswith("OpenML")
+        for name, row in table.loc[OPENML_NAMES].iterrows()
     }
     calls = []
 
