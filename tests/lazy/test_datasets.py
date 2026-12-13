@@ -1215,19 +1215,6 @@ def catalog_file(tmp_path, monkeypatch):
     return path, digest
 
 
-def _hashes(monkeypatch):
-    """Counts the files that datasets hashes."""
-    hashed = []
-    real = hashlib.file_digest
-
-    def counted(stream, name):
-        hashed.append(stream.name)
-        return real(stream, name)
-
-    monkeypatch.setattr(datasets.hashlib, "file_digest", counted)
-    return hashed
-
-
 def test_a_file_rewritten_just_after_its_check_is_hashed_again(
     catalog_file, monkeypatch
 ):
@@ -1242,28 +1229,29 @@ def test_a_file_rewritten_just_after_its_check_is_hashed_again(
         datasets._check_checksum(stream, "trainz_test.npz")
 
 
-def test_a_settled_file_is_hashed_once(catalog_file, monkeypatch):
-    path, digest = catalog_file
-    monkeypatch.setitem(datasets._SHA256, "trainz_test.npz", digest)
-    monkeypatch.setattr(datasets, "_SETTLED_NS", 0)
-    hashed = _hashes(monkeypatch)
-    for _ in range(3):
-        with open(path, "rb") as stream:
-            datasets._check_checksum(stream, "trainz_test.npz")
-    assert hashed == [str(path)]
-
-
-def test_a_file_changed_within_the_settling_time_is_hashed_each_time(
-    catalog_file, monkeypatch
+@pytest.mark.parametrize(
+    ("settled_ns", "n_hashes"),
+    [(0, 1), (10**18, 3)],
+    ids=["settled_file_hashed_once", "fresh_file_hashed_each_time"],
+)
+def test_a_file_is_remembered_only_once_it_has_settled(
+    catalog_file, monkeypatch, settled_ns, n_hashes
 ):
     path, digest = catalog_file
     monkeypatch.setitem(datasets._SHA256, "trainz_test.npz", digest)
-    monkeypatch.setattr(datasets, "_SETTLED_NS", 10**18)
-    hashed = _hashes(monkeypatch)
+    monkeypatch.setattr(datasets, "_SETTLED_NS", settled_ns)
+    hashed = []
+    real = hashlib.file_digest
+
+    def counted(stream, name):
+        hashed.append(stream.name)
+        return real(stream, name)
+
+    monkeypatch.setattr(hashlib, "file_digest", counted)
     for _ in range(3):
         with open(path, "rb") as stream:
             datasets._check_checksum(stream, "trainz_test.npz")
-    assert hashed == [str(path)] * 3
+    assert hashed == [str(path)] * n_hashes
 
 
 def test_a_changed_catalogue_is_refused_before_it_is_unpickled(

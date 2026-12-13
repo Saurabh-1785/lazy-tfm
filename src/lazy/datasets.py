@@ -799,7 +799,7 @@ def _check_checksum(stream: io.BufferedReader, filename: str) -> None:
     Raises:
         OSError: If the file's SHA-256 is not the published one.
     """
-    key = _identity(stream)
+    key = _identity(os.fstat(stream.fileno()))
     if key in _CHECKED:
         return
     digest = hashlib.file_digest(stream, "sha256")
@@ -810,21 +810,21 @@ def _check_checksum(stream: io.BufferedReader, filename: str) -> None:
         )
     # A file written while it was hashed has new times: what was hashed
     # may not be what the key names.
-    settled = time.time_ns() - key[-1] >= _SETTLED_NS
-    if settled and _identity(stream) == key:
+    after = os.fstat(stream.fileno())
+    settled = time.time_ns() - after.st_ctime_ns >= _SETTLED_NS
+    if settled and _identity(after) == key:
         _CHECKED.add(key)
 
 
-def _identity(stream: io.BufferedReader) -> tuple[int, ...]:
-    """An open file's device, inode, size, and modification and change times.
+def _identity(stat: os.stat_result) -> tuple[int, ...]:
+    """A file's device, inode, size, and modification and change times.
 
     Args:
-        stream: The file, open for reading.
+        stat: The file's status, from ``os.fstat``.
 
     Returns:
-        The five numbers, the change time last, in nanoseconds.
+        The five numbers; the times in nanoseconds.
     """
-    stat = os.fstat(stream.fileno())
     return (
         stat.st_dev,
         stat.st_ino,
