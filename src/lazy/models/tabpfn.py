@@ -489,7 +489,10 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         " unless ignore_pretraining_limits=True"
     )
     kv_cache_modes = (True, False, "int8", "fp8")
-    kv_cache_rtol = 1e-5
+    # Float rounding: the cached rows batch differently. On AMD CPUs the
+    # checks' densities agree exactly; on Intel Xeon runners one of 8,000
+    # differed by 3.1e-5 relatively, 1.7e-5 of the peak.
+    kv_cache_rtol = 1e-4
     recipes = _RECIPES
     softmax_temperature_key = "SOFTMAX_TEMPERATURE"
     outlier_threshold_key = "OUTLIER_REMOVAL_STD"
