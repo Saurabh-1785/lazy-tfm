@@ -355,6 +355,11 @@ def test_an_8_bit_stack_moves_as_bytes_and_embeds_as_in_float64(
     np.testing.assert_array_equal(as_bytes, encoder.fit_transform(images))
 
 
+def test_an_8_bit_image_without_pixels_is_refused():
+    with pytest.raises(ValueError, match="must have pixels"):
+        lazy.image._native(np.zeros((0, 4, 3), dtype=np.uint8))
+
+
 def test_an_augmentation_shows_the_network_another_view(fakes):
     rng = np.random.default_rng(2)
     images = [rng.integers(0, 256, (5, 4, 3), dtype=np.uint8) for _ in range(3)]

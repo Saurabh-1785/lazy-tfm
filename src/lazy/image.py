@@ -1293,7 +1293,8 @@ def _native(item: Any) -> tuple[npt.NDArray[Any], bool]:
             f" width) or (height, width, 3); got {array.shape}"
         )
     deep = array.dtype != np.uint8
-    return _finite(array).astype(float) if deep else array, deep
+    _finite(array)
+    return array.astype(float) if deep else array, deep
 
 
 def _context_bounds(
