@@ -959,7 +959,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
             if not _base._is_missing(item)  # noqa: SLF001 - as above.
         )
         first = next(items, None)
-        stretched = first is not None and _raw(first)[1]
+        stretched = first is not None and _native(first)[1]
         bounds = clipped = None
         if self.stretch == "context" and first is not None:
             bounds, clipped = _context_bounds(
@@ -1268,7 +1268,7 @@ def _raw(item: Any) -> tuple[_typing.FloatArray, bool]:
             8-bit RGBA), no pixel, or a value that is not finite.
     """
     pixels, deep = _native(item)
-    return pixels.astype(float), deep
+    return pixels.astype(float, copy=False), deep
 
 
 def _native(item: Any) -> tuple[npt.NDArray[Any], bool]:
@@ -1318,7 +1318,7 @@ def _context_bounds(
     """
     pixels = []
     for item in items:
-        image, deep = _raw(item)
+        image, deep = _native(item)  # A deep image is float64 already.
         if deep:
             pixels.append(image.reshape(image.shape[0] * image.shape[1], -1))
     if not pixels:
@@ -1406,9 +1406,9 @@ def _band_statistics(
 
 _STACK_BYTES = 2**28
 """The most bytes of full-size float64 images that ``Pretrained`` stretches
-and resamples together. The host holds about twice that while it stacks
-deep images, the images as read and the stack, and an eighth of that for
-8-bit images, which it stacks as ``uint8``."""
+and resamples together. While it stacks deep images, the host holds about
+twice that: the images as read, and the stack. It stacks 8-bit images as
+``uint8``, which take an eighth of the bytes."""
 
 
 def _stacks(items: list[Any]) -> Iterator[tuple[list[int], Any, bool]]:
@@ -1433,7 +1433,8 @@ def _stacks(items: list[Any]) -> Iterator[tuple[list[int], Any, bool]]:
     for row, item in enumerate(items):
         image, deep = _native(item)
         # In float64 bytes, which the stack takes on the device.
-        full = (len(images) + 1) * image.size * 8 > _STACK_BYTES
+        full = (len(images) + 1) * image.size * np.dtype(float).itemsize
+        full = full > _STACK_BYTES
         if images and ((image.shape, deep) != kind or full):
             yield rows, torch.from_numpy(np.stack(images)), kind[1]
             rows, images = [], []
