@@ -9,6 +9,10 @@ change the API.
 
 ### Added
 
+- `lazy.datasets.load_dataset("tabarena_<name>")` loads TabArena's 13
+  regression tasks from OpenML, and `split=True, fold=k` gives TabArena's
+  split `k` of each, from the task's own split file
+  ([#583](https://github.com/biprateep/lazy-tfm/issues/583)).
 - `lazy.image.Pretrained(stretch="context")` stretches every image that is
   not 8-bit with one set of bounds per band, the 1st and 99th percentiles of
   all the pixels of the images that `fit` gets. Brightness and colour then

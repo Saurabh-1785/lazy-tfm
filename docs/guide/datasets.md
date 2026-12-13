@@ -56,7 +56,8 @@ is returned as two {class}`~lazy.datasets.Dataset` objects, or with
 `return_X_y=True` as four arrays in the order of
 {func}`sklearn.model_selection.train_test_split`. Without `split`, the
 training and test rows are concatenated, in that order. The OpenML datasets
-have no split of their own, and `split=True` raises a `ValueError` for them.
+other than TabArena's have no split of their own, and `split=True` raises a
+`ValueError` for them.
 
 ```python
 train, test = datasets.load_dataset("dc1", split=True)
@@ -64,6 +65,50 @@ X_train, X_test, y_train, y_test = datasets.load_dataset(
     "chirp", split=True, return_X_y=True, random_state=0
 )
 ```
+
+## TabArena
+
+[TabArena](https://arxiv.org/abs/2506.16791) is a living benchmark of tabular
+models. Its 13 regression tasks load by name, as `"tabarena_<name>"`. Each is
+an OpenML dataset pinned to its id, together with the OpenML task that fixes
+its splits:
+
+| Name | Rows | Features | Repeats | OpenML task |
+|---|---:|---:|---:|---:|
+| `tabarena_airfoil_self_noise` | 1,503 | 5 | 10 | [363612](https://www.openml.org/t/363612) |
+| `tabarena_used_fiat_500` | 1,538 | 7 | 10 | [363615](https://www.openml.org/t/363615) |
+| `tabarena_concrete_compressive_strength` | 1,030 | 8 | 10 | [363625](https://www.openml.org/t/363625) |
+| `tabarena_diamonds` | 53,940 | 9 | 3 | [363631](https://www.openml.org/t/363631) |
+| `tabarena_food_delivery_time` | 45,451 | 9 | 3 | [363672](https://www.openml.org/t/363672) |
+| `tabarena_healthcare_insurance_expenses` | 1,338 | 6 | 10 | [363675](https://www.openml.org/t/363675) |
+| `tabarena_houses` | 20,640 | 8 | 3 | [363678](https://www.openml.org/t/363678) |
+| `tabarena_miami_housing` | 13,776 | 15 | 3 | [363686](https://www.openml.org/t/363686) |
+| `tabarena_physiochemical_protein` | 45,730 | 9 | 3 | [363693](https://www.openml.org/t/363693) |
+| `tabarena_qsar_tid_11` | 5,742 | 1,024 | 3 | [363697](https://www.openml.org/t/363697) |
+| `tabarena_qsar_fish_toxicity` | 907 | 6 | 10 | [363698](https://www.openml.org/t/363698) |
+| `tabarena_superconductivity` | 21,263 | 81 | 3 | [363705](https://www.openml.org/t/363705) |
+| `tabarena_wine_quality` | 6,497 | 12 | 3 | [363708](https://www.openml.org/t/363708) |
+
+`split=True` gives TabArena's split `fold`, default 0: fold `fold % 3` of
+repeat `fold // 3` of the task's three-fold splits. TabArena uses 10 repeats
+of a task under 2,500 rows and 3 otherwise, so `fold` runs from 0 to 29, or
+from 0 to 8. The task's split file, 0.4 to 25 MB, is downloaded once,
+checked against its checksum and cached under
+{func}`~lazy.datasets.data_home`. The rows keep their labels in the whole
+table. TabArena scores regression by the RMSE on each split.
+
+```python
+train, test = datasets.load_dataset("tabarena_houses", split=True, fold=4)
+model = lazy.LazyModel().fit(train.X, train.y)
+model.score(test.X, test.y)
+```
+
+The datasets load as OpenML gives them, so the grades of
+`tabarena_diamonds` are not ordered as those of `diamonds` are. Each dataset
+keeps the license that TabArena states for it, which the `license` column
+gives. If you use them, cite TabArena: Erickson et al. 2025, *TabArena: A
+Living Benchmark for Machine Learning on Tabular Data*, NeurIPS,
+arXiv:2506.16791.
 
 ## MulTaBench
 
