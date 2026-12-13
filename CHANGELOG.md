@@ -880,7 +880,7 @@ and two defaults that change in 0.8.0 warn now.
 - A negative `random_state` works with `bag_size`, where numpy refused it.
 - A `Tabularizer` keeps no principal component that its context spans only by
   rounding. Each source keeps the components whose singular value exceeds the
-  largest times `max(n_rows, n_columns)` times the machine epsilon of its
+  largest times the source's width times the machine epsilon of its
   precision: float32 for a pretrained encoder, float64 for a classical encoder
   and the table. A column whose standard deviation is at most 10 epsilons of
   its mean is constant, and is no longer standardized to unit variance. A

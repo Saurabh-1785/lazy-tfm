@@ -425,6 +425,17 @@ def test_the_principal_components_are_scikit_learns_full_pca():
         np.testing.assert_array_equal(got_array, want_array)
 
 
+def test_more_rows_never_drop_a_direction_above_rounding():
+    rng = np.random.default_rng(0)
+    # A second direction at 1e-4 of the first: a thousand times float32's
+    # rounding, which a threshold that grew with the 5,000 rows would cut.
+    rows = rng.normal(size=(5000, 4)) * [1.0, 1e-4, 0.0, 0.0]
+    _, components, _ = tabularizer._principal_components(
+        rows, 3, np.finfo(np.float32).eps
+    )
+    assert len(components) == 2
+
+
 def test_a_constant_source_keeps_its_first_component():
     _, components, variances = tabularizer._principal_components(
         np.zeros((10, 4)), 3, np.finfo(float).eps

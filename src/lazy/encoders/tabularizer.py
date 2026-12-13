@@ -1476,8 +1476,9 @@ def _principal_components(
     ``gesvd`` driver.
 
     Unlike scikit-learn's, it keeps only the components that the rows
-    span, as :func:`numpy.linalg.matrix_rank` counts them at ``eps``, and
-    always the first.
+    span, as :func:`numpy.linalg.matrix_rank` counts them at ``eps`` but
+    with ``n_columns`` in place of ``max(n_rows, n_columns)``, so that more
+    rows never drop more components; and always the first.
 
     Args:
         standardized: Standardized rows of one source, shape
@@ -1505,7 +1506,7 @@ def _principal_components(
         )
     _, vt = extmath.svd_flip(u, vt, u_based_decision=False)
     variances = singular**2 / (len(standardized) - 1)
-    tolerance = singular[0] * max(standardized.shape) * eps
+    tolerance = singular[0] * standardized.shape[1] * eps
     # A constant source keeps its first component, so a Tabularizer always
     # has a column.
     n_kept = min(n_components, max(1, int((singular > tolerance).sum())))

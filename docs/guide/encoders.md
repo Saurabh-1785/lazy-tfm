@@ -358,10 +358,13 @@ These are at most $n_k - 1$, and only those whose singular value
 $\sqrt{(n_k - 1)\lambda_{ki}}$ exceeds
 
 $$
-\sqrt{(n_k - 1)\lambda_{k1}}\;\max(n_k, w_k)\;\epsilon_k,
+\sqrt{(n_k - 1)\lambda_{k1}}\;w_k\;\epsilon_k,
 $$
 
-the threshold of {func}`numpy.linalg.matrix_rank` at that precision. A
+the threshold of {func}`numpy.linalg.matrix_rank` at that precision, with
+the width $w_k$ in place of $\max(n_k, w_k)$: with $n_k$, a large context
+would drop real directions, such as those of a float32 embedding below
+about $10^{-4}$ of the leading variance at 100,000 rows. A
 component below it holds only rounding, as would a column constant up to
 rounding if it were scaled to unit variance. A model that ranks its inputs,
 such as TabPFN v3.5, would read that rounding as signal. When the sources
