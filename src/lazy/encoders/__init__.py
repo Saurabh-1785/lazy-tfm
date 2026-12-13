@@ -20,6 +20,7 @@ from lazy.encoders._adaptive import AdaptiveReducer
 from lazy.encoders._base import BaseEncoder
 from lazy.encoders._base import MODALITIES
 from lazy.encoders._cache import clear_embedding_cache
+from lazy.encoders._network import Network
 from lazy.encoders.registry import DEFAULT_ENCODERS
 from lazy.encoders.registry import ENCODERS
 from lazy.encoders.registry import get_encoder
@@ -37,6 +38,7 @@ __all__ = [
     "MODALITIES",
     "AdaptiveReducer",
     "BaseEncoder",
+    "Network",
     "Tabularizer",
     "clear_embedding_cache",
     "get_encoder",

@@ -516,6 +516,35 @@ encoder stays frozen. A method that learns its vocabulary from the data, such
 as TF-IDF, is not an encoder; use scikit-learn's transformer as a pipeline
 step for that.
 
+## Your own network
+
+{class}`lazy.encoders.Network` makes an encoder of any `torch.nn.Module`, such
+as a network trained elsewhere on images like yours, without a subclass. It
+runs the module frozen, in evaluation mode, and gives its output on each item
+as the embedding.
+
+```python
+encoder = lazy.encoders.Network(cnn)  # cnn: (n, bands, height, width) -> (n, d)
+lazy.Tabularizer({"cutout": encoder})
+```
+
+- **Items.** `modality` says what the module reads: `"image"` (the default),
+  `"time"` or `"text"`. An image is read as its array, with any number of
+  bands, such as five bands of fluxes, with no stretch and no resizing.
+  `preprocess` maps a batch to the module's input, and `output` picks the
+  embedding from its output; the class's reference gives their defaults.
+- **Gradients.** If `preprocess`, the module and `output` are written in
+  torch, a gradient reaches the pixels or the values of a series, and
+  {func}`lazy.interp.explain` attributes them. Otherwise the encoder is a
+  barrier.
+- **Cache.** The key holds the module's class, a digest of its weights, and
+  the names of `preprocess` and `output`, which must then be functions of a
+  module. An edit of a function that keeps its name keeps the key, so `cache`
+  is off by default.
+
+`Network` does not train the module. Training it on the context, in `fit`, is
+issue [#578](https://github.com/biprateep/lazy-tfm/issues/578).
+
 ## The cache
 
 Every encoder takes `cache`. With `cache=True`, the row of each item is filed

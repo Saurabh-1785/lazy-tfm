@@ -29,7 +29,7 @@ Typical usage example:
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import json
 import os
 from typing import Any, ClassVar
@@ -225,6 +225,28 @@ class BaseEncoder(
         """
         del item  # Unused: by default, the order of the column.
         return 0
+
+    def _in_passes(self, items: Any, embed: Callable[[Any], Any]) -> Any:
+        """``embed`` of items in passes of at most ``batch_size`` items.
+
+        Args:
+            items: The items, a sequence or a torch tensor of shape (n,
+                ...).
+            embed: What gives the embeddings of a slice of ``items``, a
+                torch tensor of shape (len(slice), width).
+
+        Returns:
+            The embeddings of all the items, shape (n, width).
+        """
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        size = positive_integer("batch_size", self.batch_size)
+        return torch.cat(
+            [
+                embed(items[start : start + size])
+                for start in range(0, len(items), size)
+            ]
+        )
 
     def _read_item(self, item: Any) -> Any:
         """An item as a step that transforms items before this encoder takes it.
