@@ -1011,7 +1011,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
                 bounds[rows] = kept.flatten(1).cpu().numpy()
         embeddings = np.empty((len(items), recipe.width), dtype=np.float32)
         for stacks in groups.values():
-            rows = [row for part, _ in stacks for row in part]
+            rows: list[int] = []
+            for part, _ in stacks:
+                rows.extend(part)
             group = torch.cat([read for _, read in stacks])
             embedded = self._embedded(network, group)
             embeddings[rows] = embedded.float().cpu().numpy()
