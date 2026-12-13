@@ -9,6 +9,14 @@ change the API.
 
 ### Added
 
+- `lazy.image.Pretrained` takes `append`, the statistics of each band
+  appended to the embedding (`"low"`, `"high"`, `"mean"`, `"std"` and
+  `"clipped"`), and `stretch_percentiles` and `stretch_softening`, which set
+  the stretch of an image that is not 8-bit. After `fit` at
+  `stretch="context"`, `clipped_` gives the fraction of each band's flux that
+  the stretch saturates
+  ([#575](https://github.com/biprateep/lazy-tfm/issues/575),
+  [#577](https://github.com/biprateep/lazy-tfm/issues/577)).
 - `lazy.datasets.load_dataset("tabarena_<name>")` loads TabArena's 13
   regression tasks from OpenML, and `split=True, fold=k` gives TabArena's
   split `k` of each, from the task's own split file
@@ -24,6 +32,13 @@ change the API.
 
 ### Changed
 
+- `lazy.image.Pretrained(stretch="context")` appends each band's mean,
+  standard deviation and fraction of its flux clipped by the stretch
+  (`mean0` to `clipped2`), computed on the image before the stretch. Before,
+  it appended nothing, so the brightness of the cores that the clip
+  saturates reached the model nowhere. `stretch="item"` is unchanged
+  ([#575](https://github.com/biprateep/lazy-tfm/issues/575),
+  [#577](https://github.com/biprateep/lazy-tfm/issues/577)).
 - `image.Pretrained` stretches and resamples images on its network's
   device, consecutive images of one shape at a time. On an NVIDIA RTX 5080,
   DINOv2-small embeds 64 by 64 flux cutouts 2.4 to 2.7 times as fast, and

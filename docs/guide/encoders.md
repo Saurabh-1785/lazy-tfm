@@ -186,30 +186,47 @@ band's values $v$,
 $$
 x = \frac{v - a}{b - a}, \qquad
 u = \min\!\left(1, \max\!\left(0,
-    \frac{\operatorname{asinh}(20 x)}{\operatorname{asinh}(20)}\right)\right),
+    \frac{\operatorname{asinh}(s x)}{\operatorname{asinh}(s)}\right)\right),
 $$
 
 and the network reads $255\,u$. This is the stretch that studies of galaxy
-images with general networks use. A network reads one band (grey) or three.
-`stretch` sets the bounds, and so what the stretch keeps:
+images with general networks use, with the softening $s = 20$
+(`stretch_softening`) and the bounds at the 1st and 99th percentiles
+(`stretch_percentiles=(1, 99)`). A network reads one band (grey) or three.
+`stretch` sets where the percentiles are taken, and so what the stretch keeps:
 
-| `stretch` | Bounds $a$, $b$ | The network reads | Extra columns |
-| --------- | --------------- | ----------------- | ------------- |
-| `"item"` (default) | the 1st and 99th percentiles of the image's own band | each image's contrast, but not its brightness or its colour | the bounds `low0`, `low1`, `low2`, `high0`, `high1`, `high2` |
-| `"context"` | the 1st and 99th percentiles of all the band's pixels in the images that `fit` gets | brightness and colour, on one scale for every image, up to the clipping at $b$ | none |
+| `stretch` | Bounds $a$, $b$ | The network reads | Columns appended by default |
+| --------- | --------------- | ----------------- | --------------------------- |
+| `"item"` (default) | the percentiles of the image's own band | each image's contrast, but not its brightness or its colour | the bounds `low0`, `low1`, `low2`, `high0`, `high1`, `high2` |
+| `"context"` | the percentiles of all the band's pixels in the images that `fit` gets | brightness and colour, on one scale for every image, up to the clip at $b$ | `mean0` to `mean2`, `std0` to `std2`, `clipped0` to `clipped2` |
 
-With `"item"`, the bounds keep what the stretch removes: an image twice as
-bright has twice the bounds, and a redder one a higher ratio of the red
-band's bounds to the others. Each column is one band of RGB; a grey image's
-band is repeated. An 8-bit image is not stretched, and its bounds are 0 and
-255. With `"context"`, `fit` reads every image and holds its pixels in memory,
-and the images that are not 8-bit must all be grey or all RGB. Several
-single-band columns of one object, each with an encoder of its own, keep the
-ratios between them under either stretch: through the bounds with `"item"`,
-and through a fixed scale per column with `"context"`.
+The appended columns keep what the stretch removes. They are statistics of
+each band of the image before the stretch, one column per band of RGB; a grey
+image's band is repeated. `append` chooses them, in order, from:
+
+- `"low"` and `"high"`: the bounds $a$ and $b$. With `"item"`, an image twice
+  as bright has twice the bounds, and a redder one a higher ratio of the red
+  band's bounds to the others.
+- `"mean"` and `"std"`: the mean and the standard deviation of the band's
+  pixels.
+- `"clipped"`: the fraction of the band's flux above $a$ that lies above $b$,
+  $\sum_p \max(v_p - b, 0) / \sum_p \max(v_p - a, 0)$, which the stretch
+  saturates. With `"context"`, the cores of compact sources often lie above
+  $b$; this column, the mean and the standard deviation carry the brightness
+  that the clip removes.
+
+An 8-bit image is not stretched: its bounds are 0 and 255, and nothing is
+clipped. With `"context"`, `fit` reads every image and holds its pixels in
+memory, and the images that are not 8-bit must all be grey or all RGB. After
+`fit`, `bounds_` holds the bounds and `clipped_` the fraction of each band's
+flux in those images that the stretch saturates. Several single-band columns
+of one object, each with an encoder of its own, keep the ratios between them
+under either stretch: through the bounds with `"item"`, and through a fixed
+scale per column with `"context"`.
 
 ```python
-lazy.image.Pretrained(stretch="context")
+encoder = lazy.image.Pretrained(stretch="context", stretch_percentiles=(1, 99.9))
+encoder.fit(images).clipped_  # the fraction of each band's flux saturated
 ```
 
 ### How a network reads an image
