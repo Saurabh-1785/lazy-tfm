@@ -319,7 +319,12 @@ The budget is shared by the *sources*: each embedding, and *the table*, the
 other columns as `remainder` gives them. Let source $k$ have the columns
 $e_k \in \mathbb{R}^{w_k}$ of a row. Each column $j$ of each source is
 standardized with its mean $\mu_{kj}$ and standard deviation $\sigma_{kj}$
-over the context, $z_k = (e_k - \mu_k) / \sigma_k$. Each source then gets
+over the context, $z_k = (e_k - \mu_k) / \sigma_k$. Source $k$ is computed
+in a precision of machine epsilon $\epsilon_k$: float32's, $2^{-23}$, for the
+pretrained encoders, whose networks compute in float32, and float64's,
+$2^{-52}$, for the classical encoders and the table. A column with
+$\sigma_{kj} \le 10\,\epsilon_k |\mu_{kj}|$ is constant up to
+rounding, and gets $\sigma_{kj} = 1$. Each source then gets
 principal components of its own: component $i$ of source $k$ has the loadings
 $c_{ki}$ and explains the variance $\lambda_{ki}$ of $z_k$ in the context.
 
@@ -346,9 +351,25 @@ $v_k$:
 Each reduced column of an embedding belongs to one column of items, and is
 named after it, as `notes__pc0`. So a missing item is `NaN` in its own columns
 alone: the model reads those as missing, and the row keeps what its other
-items say. A missing item is left out of the fit of its embedding. An
-embedding with fewer rows that have an item than it would keep components
-keeps one fewer than it has such rows, with a warning.
+items say. A missing item is left out of the fit of its embedding.
+
+A source keeps only the components that its $n_k$ rows in the context span.
+These are at most $n_k - 1$, and only those whose singular value
+$\sqrt{(n_k - 1)\lambda_{ki}}$ exceeds
+
+$$
+\sqrt{(n_k - 1)\lambda_{k1}}\;w_k\;\epsilon_k,
+$$
+
+the threshold of {func}`numpy.linalg.matrix_rank` at that precision, with
+the width $w_k$ in place of $\max(n_k, w_k)$: with $n_k$, a large context
+would drop real directions, such as those of a float32 embedding below
+about $10^{-4}$ of the leading variance at 100,000 rows. A
+component below it holds only rounding, as would a column constant up to
+rounding if it were scaled to unit variance. A model that ranks its inputs,
+such as TabPFN v3.5, would read that rounding as signal. When the sources
+have fewer components in all than `n_columns`, they keep them all, and fewer
+columns, with a warning.
 
 The reduced columns of the table are named `table__pc0` onwards, so a column
 of items named `table` is refused at `fit` when the table is reduced. Each
@@ -494,6 +515,35 @@ variants; `analyzer="word"` hashes words. Hashing keeps no vocabulary, so the
 encoder stays frozen. A method that learns its vocabulary from the data, such
 as TF-IDF, is not an encoder; use scikit-learn's transformer as a pipeline
 step for that.
+
+## Your own network
+
+{class}`lazy.encoders.Network` makes an encoder of any `torch.nn.Module`, such
+as a network trained elsewhere on images like yours, without a subclass. It
+runs the module frozen, in evaluation mode, and gives its output on each item
+as the embedding.
+
+```python
+encoder = lazy.encoders.Network(cnn)  # cnn: (n, bands, height, width) -> (n, d)
+lazy.Tabularizer({"cutout": encoder})
+```
+
+- **Items.** `modality` says what the module reads: `"image"` (the default),
+  `"time"` or `"text"`. An image is read as its array, with any number of
+  bands, such as five bands of fluxes, with no stretch and no resizing.
+  `preprocess` maps a batch to the module's input, and `output` picks the
+  embedding from its output; the class's reference gives their defaults.
+- **Gradients.** If `preprocess`, the module and `output` are written in
+  torch, a gradient reaches the pixels or the values of a series, and
+  {func}`lazy.interp.explain` attributes them. Otherwise the encoder is a
+  barrier.
+- **Cache.** The key holds the module's class, a digest of its weights, and
+  the names of `preprocess` and `output`, which must then be functions of a
+  module. An edit of a function that keeps its name keeps the key, so `cache`
+  is off by default.
+
+`Network` does not train the module. Training it on the context, in `fit`, is
+issue [#578](https://github.com/biprateep/lazy-tfm/issues/578).
 
 ## The cache
 

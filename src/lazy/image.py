@@ -27,7 +27,7 @@ Typical usage example:
 from __future__ import annotations
 
 import abc
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import dataclasses
 import functools
 import itertools
@@ -477,7 +477,7 @@ def _sparse_resampling(
 
     Returns:
         A COO tensor of shape (n_out, n_in) on the CPU, which no caller
-        changes.
+        changes; a caller moves it to its images' device.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
@@ -601,9 +601,9 @@ class _Recipe:
     def pixels(self, images: Any, framing: str = "crop") -> Any:
         """What the network reads of images, on torch's autograd graph.
 
-        ``torch.sparse.mm`` may not run on every device, such as Apple's
-        MPS, so the images are resampled on the CPU; the gradient follows
-        them there and back.
+        The images are resampled on their own device, by a product with
+        each axis's sparse weights; on Apple's MPS, which has no sparse
+        product, on the CPU, and the gradient follows them there and back.
 
         Args:
             images: Images of one size, a float torch tensor of shape (n,
@@ -613,14 +613,16 @@ class _Recipe:
 
         Returns:
             The pixels, a tensor of shape (n, 3, side, side), or (n, 3,
-            rows, columns) at the framing ``"native"``, of the type of
-            ``images``, on the CPU. A pixel of the padding is a constant,
+            rows, columns) at the framing ``"native"``, of the type and on
+            the device of ``images``. A pixel of the padding is a constant,
             which no gradient reaches.
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
+        device = images.device
+        if device.type == "mps":
+            images = images.cpu()
         grey = images.ndim == 3
-        images = images.cpu()
         if grey:
             images = images[..., None]
         n, height, width, channels = images.shape
@@ -629,7 +631,9 @@ class _Recipe:
             self.axis(axis, short, long, framing) for axis in (height, width)
         ]
         rows, columns = (
-            _sparse_resampling(axis, *span, self.resample, images.dtype)
+            _sparse_resampling(axis, *span, self.resample, images.dtype).to(
+                images.device
+            )
             for axis, span in zip((height, width), spans, strict=True)
         )
         n_rows, n_columns = (span[2] for span in spans)
@@ -642,6 +646,7 @@ class _Recipe:
         resized = resized.clamp(0, 255).unflatten(1, (n, n_columns, channels))
         # (rows, n, columns, channels) -> (n, channels, rows, columns).
         resized = resized.permute(1, 3, 0, 2)
+        resized = resized.to(device)
         if grey:
             resized = resized.expand(-1, 3, -1, -1)
         mean, std = (
@@ -979,34 +984,42 @@ class Pretrained(_pretrained.PretrainedEncoder):
     def _embed(self, network: Any, items: list[Any]) -> _typing.FloatArray:
         """The embedding of each image, as the recipe names it.
 
-        Each image is stretched and resampled as it is read, so that one
-        image at a time is held at its full size in float64. The images
-        that the network reads at one size, all of them but at the framing
+        Consecutive images of one shape and kind are stretched and
+        resampled together, on the network's device (on the CPU for Apple's
+        MPS, which has no float64), at most :data:`_STACK_BYTES` of them at
+        their full size in float64 (:func:`_stacks`); the stretch and the
+        resampling take a few times that while they run. The stacks that
+        the network reads at one size, all of them but at the framing
         ``"native"``, pass it together; the base class gives this at most
         ``batch_size`` images.
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         recipe = self._recipe()
-        pixels, bounds = [], []
-        for item in items:
-            image, deep = _raw(item)
-            stretched, kept = self._stretched(
-                torch.from_numpy(image)[None], deep
-            )
-            pixels.append(recipe.pixels(stretched, self.framing))
-            bounds.append(kept.flatten(1).numpy())
-        groups: dict[tuple[int, ...], list[int]] = {}
-        for row, read in enumerate(pixels):
-            groups.setdefault(tuple(read.shape), []).append(row)
+        device = network.device
+        if device.type == "mps":
+            device = torch.device("cpu")
+        bounded = self._bounded()
+        bounds = np.empty((len(items), len(_BOUNDS)))
+        groups: dict[tuple[int, ...], list[tuple[list[int], Any]]] = {}
+        for rows, images, deep in _stacks(items):
+            stretched, kept = self._stretched(images.to(device), deep)
+            # As the network reads them (_embedded): float32.
+            read = recipe.pixels(stretched, self.framing).float()
+            groups.setdefault(tuple(read.shape[1:]), []).append((rows, read))
+            if bounded:
+                bounds[rows] = kept.flatten(1).cpu().numpy()
         embeddings = np.empty((len(items), recipe.width), dtype=np.float32)
-        for rows in groups.values():
-            group = torch.cat([pixels[row] for row in rows])
+        for stacks in groups.values():
+            rows = []
+            for part, _ in stacks:
+                rows.extend(part)
+            group = torch.cat([read for _, read in stacks])
             embedded = self._embedded(network, group)
             embeddings[rows] = embedded.float().cpu().numpy()
-        if not self._bounded():
+        if not bounded:
             return embeddings
-        return np.hstack([embeddings, np.concatenate(bounds)])
+        return np.hstack([embeddings, bounds])
 
     def forward(self, items: Any) -> Any:
         """The embeddings of stacked images, on torch's autograd graph.
@@ -1184,6 +1197,43 @@ def _context_bounds(items: list[Any]) -> _typing.FloatArray | None:
     pooled = np.concatenate(pixels)
     pixels.clear()  # One copy of the pixels at a time.
     return np.percentile(pooled, (_LOW, _HIGH), axis=0, overwrite_input=True)
+
+
+_STACK_BYTES = 2**28
+"""The most bytes of full-size float64 images that ``Pretrained`` stretches
+and resamples together. The host holds about twice that while it stacks
+them: the images as read, and the stack."""
+
+
+def _stacks(items: list[Any]) -> Iterator[tuple[list[int], Any, bool]]:
+    """Consecutive images of one shape and kind, stacked.
+
+    Args:
+        items: Images, none of them missing.
+
+    Yields:
+        Tuples (rows, images, deep): the positions of the images in
+        ``items``; the images as they are read (:func:`_raw`), a float64
+        torch tensor of shape (n, height, width) or (n, height, width, 3)
+        on the CPU, of at most :data:`_STACK_BYTES` but for one image; and
+        whether they are not 8-bit.
+    """
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    rows: list[int] = []
+    images: list[_typing.FloatArray] = []
+    kind: tuple[tuple[int, ...], bool] = ((), False)
+    for row, item in enumerate(items):
+        image, deep = _raw(item)
+        full = (len(images) + 1) * image.nbytes > _STACK_BYTES
+        if images and ((image.shape, deep) != kind or full):
+            yield rows, torch.from_numpy(np.stack(images)), kind[1]
+            rows, images = [], []
+        kind = image.shape, deep
+        rows.append(row)
+        images.append(image)
+    if images:
+        yield rows, torch.from_numpy(np.stack(images)), kind[1]
 
 
 def _percentiles(values: Any, percentiles: tuple[float, ...]) -> Any:

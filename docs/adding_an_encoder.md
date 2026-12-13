@@ -10,6 +10,10 @@ batches, gives a missing item a row of `NaN`, checks each answer, files
 embeddings in the cache and names the output columns. This page describes the
 contract of a subclass and gives a skeleton.
 
+To run a torch module that you already have, such as a network trained
+elsewhere, no subclass is needed: {class}`lazy.encoders.Network` wraps it
+({doc}`guide/encoders`).
+
 ## The contract
 
 `BaseEncoder` is a scikit-learn transformer, so an encoder is a step of a
@@ -40,6 +44,9 @@ A subclass does the following.
 - Each row of an answer depends on its own item alone, whatever else the
   batch holds, and an encoding changes neither the encoder's parameters nor
   its later answers.
+- An encoder that computes in a precision lower than float64 sets
+  `precision` to it, such as `np.float32`. A `Tabularizer` then reads a
+  variation below that precision's rounding as none.
 
 {func}`lazy.encoders.register` refuses a class that falls short of the first
 three points, and `transform` checks the shape and the values of every answer.

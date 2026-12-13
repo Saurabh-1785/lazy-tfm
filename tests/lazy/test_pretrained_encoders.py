@@ -295,6 +295,36 @@ def test_an_image_file_pillow_image_and_array_give_the_same_row(
     np.testing.assert_allclose(rows, rows[:1].repeat(4, axis=0))
 
 
+def test_images_stacked_together_embed_as_one_at_a_time(fakes, monkeypatch):
+    rng = np.random.default_rng(3)
+    # Two flux images of one shape, an 8-bit one, a grey one, a flux one.
+    images = [
+        rng.gamma(2.0, size=(9, 7, 3)),
+        rng.gamma(2.0, size=(9, 7, 3)),
+        rng.integers(0, 256, (9, 7, 3), dtype=np.uint8),
+        rng.gamma(2.0, size=(6, 8)),
+        rng.gamma(2.0, size=(9, 7, 3)),
+    ]
+    stacks = []
+    stacked = lazy.image._stacks
+
+    def spy(items):
+        """The stacks, recording the rows of each."""
+        for rows, *rest in stacked(items):
+            stacks.append(rows)
+            yield rows, *rest
+
+    monkeypatch.setattr(lazy.image, "_stacks", spy)
+    encoder = lazy.image.Pretrained(device="cpu", cache=False)
+    together = encoder.fit_transform(images)
+    assert stacks == [[0, 1], [2], [3], [4]]
+    monkeypatch.setattr(lazy.image, "_STACK_BYTES", 1)
+    alone = encoder.fit_transform(images)
+    assert stacks[4:] == [[0], [1], [2], [3], [4]]
+    # The matrix products batch differently: float rounding at most.
+    np.testing.assert_allclose(together, alone, rtol=1e-6)
+
+
 def test_an_augmentation_shows_the_network_another_view(fakes):
     rng = np.random.default_rng(2)
     images = [rng.integers(0, 256, (5, 4, 3), dtype=np.uint8) for _ in range(3)]
@@ -1044,11 +1074,7 @@ def test_integrated_gradients_reach_series_of_other_lengths_with_gaps(
     curves[-1] = generator.normal(size=50).cumsum()
     X = pd.DataFrame({"curve": curves})
     y = np.array([np.nanmean(curve) for curve in curves])
-    model = _series_pipeline(monkeypatch, tmp_path)
-    # The fake's embeddings span 3 directions; more columns would be float
-    # noise, which TabPFN v3.5 ranks as any other column.
-    model[0].set_params(n_columns=3)
-    model.fit(X[:24], y[:24])
+    model = _series_pipeline(monkeypatch, tmp_path).fit(X[:24], y[:24])
     explanation = lazy.interp.explain(
         model,
         X[24:],
@@ -1174,7 +1200,8 @@ def test_chronos_normalizes_as_its_instance_norm_without_nan_gradients():
 def _series_pipeline(monkeypatch, tmp_path, **params):
     """A Tabularizer of Chronos-Bolt's fake before TabPFN's fake, unfitted.
 
-    ``params`` are more parameters of the backend's fake.
+    The Tabularizer keeps 3 columns, all the directions that the fake's
+    embeddings span. ``params`` are more parameters of the backend's fake.
     """
     pytest.importorskip("torch")
     backend = backend_fakes.install("tabpfn", monkeypatch)(
@@ -1189,7 +1216,7 @@ def _series_pipeline(monkeypatch, tmp_path, **params):
     fake_encoders.install(monkeypatch, tmp_path)
     tab = lazy.Tabularizer(
         {"curve": _encoder("time:chronos-bolt-small")},
-        n_columns=8,
+        n_columns=3,
         remainder="drop",
     )
     return lazy.make_pipeline(tab, backend)
