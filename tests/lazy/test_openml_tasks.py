@@ -152,6 +152,21 @@ def test_every_regression_task_of_a_suite_is_listed(prefix, count):
     assert len(names) == count
 
 
+@pytest.mark.parametrize(
+    ("name", "n_splits"),
+    [
+        ("tabarena_qsar_fish_toxicity", 30),
+        ("tabarena_houses", 9),
+        ("ctr23_cars", 100),
+        ("ctr23_moneyball", 10),
+    ],
+)
+def test_each_suite_uses_the_splits_its_openml_tasks_hold(name, n_splits):
+    # The repeats each suite's rule gives, read from the OpenML task
+    # records and TabArena's metadata, on each side of the threshold.
+    assert datasets._REGISTRY[name].openml_task.n_splits == n_splits
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_every_task_loads_its_pinned_dataset(monkeypatch, name):
     entry = datasets._REGISTRY[name]
