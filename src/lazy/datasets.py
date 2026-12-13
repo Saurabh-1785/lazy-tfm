@@ -169,7 +169,7 @@ _SHA256 = {
         "9621f9e30baeb87c53a2a8e803043f7c598479f93785a3707954e133074328de"
     ),
     **_plasticc.SHA256,
-    **_tabarena.SHA256,
+    **{task.filename: task.sha256 for task in _tabarena.TASKS.values()},
 }
 # Their sizes in bytes: a cached copy of another size is incomplete or
 # corrupted, a check cheap enough to make on every load, as hashing the
@@ -179,7 +179,7 @@ _SIZES = {
     "trainz_test.npz": 694_374_957,
     _HSC_FILE: 13_823_712,
     **_plasticc.SIZES,
-    **_tabarena.SIZES,
+    **{task.filename: task.size for task in _tabarena.TASKS.values()},
 }
 
 # Seconds a download may wait on the server before giving up, and the size of
@@ -1895,12 +1895,7 @@ def load_dataset(
 
     The datasets named ``"tabarena_<name>"`` are TabArena's 13 regression
     tasks, OpenML datasets pinned to their ids and to the OpenML tasks that
-    fix their splits. With ``split``, split ``fold`` is fold ``fold % 3`` of
-    repeat ``fold // 3`` of the task's splits, from the task's split file,
-    which is checksummed and cached under ``data_home()``. TabArena uses 10
-    repeats of a task under 2,500 rows and 3 otherwise, so ``fold`` runs to
-    29 or to 8. They load as OpenML gives them, without the ordering of
-    ``"diamonds"``.
+    fix their splits; the user guide's page on datasets describes them.
 
     ``"plasticc_ddf"`` is PLAsTiCC's simulated LSST light curves of the
     extragalactic objects in the Deep Drilling Fields, from Zenodo record
@@ -2182,7 +2177,7 @@ def _load_tabarena(
         return [(X, y)]
     path = _checked_file(task.filename, task.url, root, name)
     return [
-        (X.iloc[rows], y[rows]) for rows in _tabarena.split(path, task, fold)
+        (X.iloc[rows], y[rows]) for rows in _tabarena.split(path, len(y), fold)
     ]
 
 

@@ -3,12 +3,8 @@
 """TabArena's regression tasks: their pins and their splits.
 
 TabArena (Erickson et al. 2025, arXiv:2506.16791) is a living benchmark of
-tabular models. Its v0.1 suite is OpenML study 457, of which 13 tasks are
-regression. Each task fixes its splits on OpenML, in a file that assigns
-every row to the training or test rows of each fold of each repeat: 3 folds,
-repeated 10 times. TabArena uses the first 10 repeats of a task under 2,500
-rows and the first 3 otherwise. :data:`TASKS` pins the 13 tasks, with the
-size and the repeats that TabArena's curated metadata states.
+tabular models. :data:`TASKS` pins the 13 regression tasks of its v0.1
+suite, OpenML study 457, and :func:`split` reads a task's split file.
 :func:`lazy.datasets.load_dataset` loads their data from OpenML; this module
 holds what is TabArena's own.
 """
@@ -23,8 +19,9 @@ import numpy as np
 import pandas as pd
 
 from lazy import _typing
+from lazy.models import _ensemble
 
-__all__ = ["FOLDS", "SHA256", "SIZES", "TASKS", "Task", "check", "split"]
+__all__ = ["FOLDS", "TASKS", "Task", "check", "split"]
 
 FOLDS = 3
 """The folds of each repeat of a task's splits."""
@@ -40,7 +37,6 @@ class Task:
         target: The target column.
         n_rows: The number of rows.
         n_features: The number of feature columns, the target excluded.
-        repeats: How many repeats of the splits TabArena uses.
         description: What the dataset is, in one line.
         license: The license TabArena's metadata states.
         sha256: The SHA-256 checksum of the split file, as hex.
@@ -56,7 +52,6 @@ class Task:
     target: str
     n_rows: int
     n_features: int
-    repeats: int
     description: str
     license: str
     sha256: str
@@ -78,13 +73,18 @@ class Task:
 
     @property
     def n_splits(self) -> int:
-        """The splits TabArena uses: 3 folds of each repeat."""
-        return FOLDS * self.repeats
+        """The splits TabArena uses: 3 folds of each of the first repeats.
+
+        OpenML holds 10 repeats of each task; TabArena uses all 10 for a
+        task under 2,500 rows and the first 3 otherwise.
+        """
+        return FOLDS * (10 if self.n_rows < 2_500 else 3)
 
 
 # Read from TabArena's curated metadata at autogluon/tabarena ec893f4
-# (curated_tabarena_dataset_metadata.csv) and checked against each task's
-# OpenML record; the checksums and sizes are those of the split files.
+# (curated_tabarena_dataset_metadata.csv), whose repeats per task follow
+# n_splits' rule, and checked against each task's OpenML record; the
+# checksums and sizes are those of the split files.
 TASKS: dict[str, Task] = {
     "airfoil_self_noise": Task(
         task_id=363612,
@@ -92,7 +92,6 @@ TASKS: dict[str, Task] = {
         target="scaled-sound-pressure",
         n_rows=1_503,
         n_features=5,
-        repeats=10,
         description="Sound pressure of NACA airfoils in a wind tunnel",
         license="CC BY 4.0",
         sha256=(
@@ -107,7 +106,6 @@ TASKS: dict[str, Task] = {
         target="price",
         n_rows=1_538,
         n_features=7,
-        repeats=10,
         description="Prices of used Fiat 500 cars in Italy",
         license="CC0",
         sha256=(
@@ -121,7 +119,6 @@ TASKS: dict[str, Task] = {
         target="ConcreteCompressiveStrength",
         n_rows=1_030,
         n_features=8,
-        repeats=10,
         description="Compressive strength of concrete from its mixture and age",
         license="CC BY 4.0",
         sha256=(
@@ -135,7 +132,6 @@ TASKS: dict[str, Task] = {
         target="price",
         n_rows=53_940,
         n_features=9,
-        repeats=3,
         description="Prices of round-cut diamonds, from ggplot2",
         license="MIT",
         sha256=(
@@ -149,7 +145,6 @@ TASKS: dict[str, Task] = {
         target="Time_taken(min)",
         n_rows=45_451,
         n_features=9,
-        repeats=3,
         description="Times taken to deliver food orders in India",
         license="DbCL v1.0",
         sha256=(
@@ -163,7 +158,6 @@ TASKS: dict[str, Task] = {
         target="charges",
         n_rows=1_338,
         n_features=6,
-        repeats=10,
         description="Medical insurance charges of US individuals",
         license="DbCL v1.0",
         sha256=(
@@ -177,7 +171,6 @@ TASKS: dict[str, Task] = {
         target="LnMedianHouseValue",
         n_rows=20_640,
         n_features=8,
-        repeats=3,
         description="Log median house values of California block groups",
         license="Public",
         sha256=(
@@ -191,7 +184,6 @@ TASKS: dict[str, Task] = {
         target="SALE_PRC",
         n_rows=13_776,
         n_features=15,
-        repeats=3,
         description="Sale prices of single-family homes in Miami, 2016",
         license="CC BY-NC-SA",
         sha256=(
@@ -206,7 +198,6 @@ TASKS: dict[str, Task] = {
         target="ResidualSize",
         n_rows=45_730,
         n_features=9,
-        repeats=3,
         description="Deviation of protein tertiary structures, from CASP 5-9",
         license="CC BY 4.0",
         sha256=(
@@ -220,7 +211,6 @@ TASKS: dict[str, Task] = {
         target="MEDIAN_PXC50",
         n_rows=5_742,
         n_features=1_024,
-        repeats=3,
         description="Bioactivity of molecules against one target, from ChEMBL",
         license="Public",
         sha256=(
@@ -234,7 +224,6 @@ TASKS: dict[str, Task] = {
         target="LC50",
         n_rows=907,
         n_features=6,
-        repeats=10,
         description="Acute toxicity of chemicals to fathead minnows",
         license="CC BY 4.0",
         sha256=(
@@ -248,7 +237,6 @@ TASKS: dict[str, Task] = {
         target="critical_temp",
         n_rows=21_263,
         n_features=81,
-        repeats=3,
         description="Critical temperatures of superconductors",
         license="CC BY 4.0",
         sha256=(
@@ -262,7 +250,6 @@ TASKS: dict[str, Task] = {
         target="median_wine_quality",
         n_rows=6_497,
         n_features=12,
-        repeats=3,
         description="Quality scores of red and white Portuguese wines",
         license="CC BY 4.0",
         sha256=(
@@ -273,11 +260,6 @@ TASKS: dict[str, Task] = {
 }
 """TabArena's 13 regression tasks, by the name lazy gives them."""
 
-SHA256 = {task.filename: task.sha256 for task in TASKS.values()}
-"""The SHA-256 checksum of each split file, as hex."""
-SIZES = {task.filename: task.size for task in TASKS.values()}
-"""The size in bytes of each split file."""
-
 
 def check(task: Task, fold: object) -> None:
     """Checks a split's option.
@@ -286,11 +268,7 @@ def check(task: Task, fold: object) -> None:
         ValueError: If ``fold`` is not an integer from 0 to
             ``task.n_splits - 1``.
     """
-    if (
-        isinstance(fold, bool)
-        or not isinstance(fold, (int, np.integer))
-        or not 0 <= fold < task.n_splits
-    ):
+    if not _ensemble.is_integer(fold) or not 0 <= fold < task.n_splits:
         raise ValueError(
             f"fold must be an integer from 0 to {task.n_splits - 1}, the"
             f" splits TabArena uses for this task: {fold=}"
@@ -298,7 +276,7 @@ def check(task: Task, fold: object) -> None:
 
 
 def split(
-    path: pathlib.Path, task: Task, fold: int
+    path: pathlib.Path, n_rows: int, fold: int
 ) -> tuple[_typing.IntArray, _typing.IntArray]:
     """TabArena's split ``fold`` of a task, as row positions.
 
@@ -307,8 +285,8 @@ def split(
 
     Args:
         path: The task's split file.
-        task: The task.
-        fold: The split, from 0 to ``task.n_splits - 1``.
+        n_rows: The rows of the task's dataset.
+        fold: The split, from 0 to the task's ``n_splits - 1``.
 
     Returns:
         The sorted positions of the training rows and of the test rows.
@@ -323,10 +301,10 @@ def split(
     train = np.sort(rows.loc[rows["type"] == "TRAIN", "rowid"].to_numpy())
     test = np.sort(rows.loc[rows["type"] == "TEST", "rowid"].to_numpy())
     covered = np.sort(np.concatenate([train, test]))
-    if not np.array_equal(covered, np.arange(task.n_rows)):
+    if not np.array_equal(covered, np.arange(n_rows)):
         raise OSError(
-            f"{path} does not split the {task.n_rows} rows of task"
-            f" {task.task_id} into training and test rows in fold {fold}"
+            f"{path} does not split the {n_rows} rows of its dataset into"
+            f" training and test rows in fold {fold}"
         )
     return train, test
 
@@ -341,5 +319,10 @@ def _read(path: pathlib.Path) -> pd.DataFrame:
             stream,
             header=None,
             names=["type", "rowid", "repeat", "fold"],
-            dtype={"type": str, "rowid": np.int64},
+            dtype={
+                "type": "category",
+                "rowid": "int64",
+                "repeat": "int8",
+                "fold": "int8",
+            },
         )

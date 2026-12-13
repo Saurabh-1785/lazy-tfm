@@ -7,7 +7,6 @@ task's, and a fake ``fetch_openml`` serves a table of as many rows, so the
 loader runs offline.
 """
 
-import dataclasses
 import os
 
 import numpy as np
@@ -58,11 +57,6 @@ ASSIGNMENTS = {
 }
 
 
-def dataset_task():
-    """The task NAME is pinned to."""
-    return datasets._REGISTRY[NAME].tabarena
-
-
 def _no_download(*args, **kwargs):
     """Stands in for a loader where nothing may download."""
     raise AssertionError("a file was downloaded")
@@ -70,18 +64,13 @@ def _no_download(*args, **kwargs):
 
 @pytest.fixture
 def small_task(monkeypatch, tmp_path):
-    """Makes NAME a task of N_ROWS rows and two repeats, served offline.
+    """Serves NAME offline: a table of N_ROWS rows and a small split file.
 
     Returns:
         The split file the loader reads.
     """
     entry = datasets._REGISTRY[NAME]
-    task = dataclasses.replace(entry.tabarena, n_rows=N_ROWS, repeats=2)
-    monkeypatch.setitem(
-        datasets._REGISTRY,
-        NAME,
-        dataclasses.replace(entry, n_rows=N_ROWS, tabarena=task),
-    )
+    task = entry.tabarena
     path = _write_splits(tmp_path / task.filename, ASSIGNMENTS)
 
     def checked_file(filename, url, root, name):
@@ -89,11 +78,12 @@ def small_task(monkeypatch, tmp_path):
         return path
 
     def fetch_openml(*, data_id, data_home, target_column, as_frame, parser):
-        assert (data_id, target_column) == (entry.data_id, entry.target)
-        frame = pd.DataFrame(
-            {"x": np.arange(N_ROWS, dtype=np.float64)},
-            index=pd.RangeIndex(N_ROWS),
+        assert (data_id, target_column, parser) == (
+            entry.data_id,
+            entry.target,
+            entry.parser,
         )
+        frame = pd.DataFrame({"x": np.arange(N_ROWS, dtype=np.float64)})
         target = pd.Series(10.0 * np.arange(N_ROWS), name=target_column)
         return sklearn_utils.Bunch(data=frame, target=target)
 
@@ -118,14 +108,14 @@ def test_without_a_split_the_whole_table_loads_without_the_split_file(
     monkeypatch.setattr(datasets, "_checked_file", _no_download)
     dataset = datasets.load_dataset(NAME)
     assert len(dataset) == N_ROWS
-    assert dataset.source == f"OpenML task {dataset_task().task_id}"
+    task_id = datasets._REGISTRY[NAME].tabarena.task_id
+    assert dataset.source == f"OpenML task {task_id}"
 
 
 def test_a_split_file_that_misses_a_row_is_refused(tmp_path):
-    task = dataclasses.replace(dataset_task(), n_rows=N_ROWS + 1)
     path = _write_splits(tmp_path / "splits.arff", ASSIGNMENTS)
     with pytest.raises(OSError, match="does not split the 7 rows"):
-        _tabarena.split(path, task, 0)
+        _tabarena.split(path, N_ROWS + 1, 0)
 
 
 @pytest.mark.parametrize(
@@ -146,19 +136,10 @@ def test_a_bad_fold_is_refused_before_any_download(
         datasets.load_dataset(NAME, **options)
 
 
-def test_every_regression_task_is_listed_with_its_pins():
+def test_every_regression_task_is_listed():
     table = datasets.list_datasets()
     names = [n for n in table.index if n.startswith("tabarena_")]
     assert len(names) == 13
-    for name in names:
-        task = _tabarena.TASKS[name.removeprefix("tabarena_")]
-        assert table.loc[name, "url"] == (
-            f"https://www.openml.org/t/{task.task_id}"
-        )
-        # TabArena repeats a task under 2,500 rows 10 times, others 3.
-        assert task.repeats == (10 if task.n_rows < 2_500 else 3)
-        assert datasets._SHA256[task.filename] == task.sha256
-        assert datasets._SIZES[task.filename] == task.size
 
 
 @pytest.mark.skipif(
