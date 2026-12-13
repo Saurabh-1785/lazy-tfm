@@ -1,0 +1,488 @@
+"""An encoder from any torch module that a user brings.
+
+:class:`Network` wraps a :class:`torch.nn.Module`, such as a network
+trained elsewhere, as an encoder of images, series or texts, without a
+subclass. It runs the module frozen, in evaluation mode, on the items as
+they are read, and gives its output as the embedding.
+
+Typical usage example:
+
+  encoder = lazy.encoders.Network(cnn)
+  pipe = lazy.LazyPipeline([("tabularize", lazy.Tabularizer()), ...])
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import copy
+import hashlib
+from typing import Any, ClassVar
+
+import numpy as np
+
+from lazy import _steps
+from lazy import _typing
+from lazy.encoders import _base
+from lazy.models import _device
+from lazy.models import _differentiable
+
+
+class Network(_base.BaseEncoder):
+    """The output of a user's torch module on each item, frozen.
+
+    The module runs in evaluation mode, without training: an item's
+    embedding does not depend on the items that ``fit`` got. ``fit``
+    copies the module to ``device`` and runs it on the first item, which
+    sets the width of the embedding; the module the caller passed is not
+    changed.
+
+    An item is read by its ``modality``:
+
+    - ``"image"``: an array of shape (height, width) or (height, width,
+      bands), with any number of bands, such as a cutout of five bands of
+      fluxes; or a file or a Pillow image, read as its array. The values
+      are as read: no stretch, no resizing, and 8-bit values from 0 to
+      255.
+    - ``"time"``: an array of shape (length,) or (length, channels).
+    - ``"text"``: a string.
+
+    ``preprocess`` maps a batch of items to the module's input. For an
+    image or a series, it takes a float torch tensor of the items' shape
+    with a first axis of n items, in the module's float type and on its
+    device. By default an image becomes channels first, (n, bands, height,
+    width), a grey image one band, and a series is passed as it is. A
+    text has no default: ``preprocess`` takes the list of strings, and
+    returns what the module takes, such as a tokenizer's tensors, which
+    are moved to the module's device. The module is called with the
+    result: with a dict as keywords, with a tuple as positional
+    arguments, and with anything else as its one argument.
+
+    ``output`` maps the module's output to the embeddings, a tensor of
+    shape (n, ...) whose later axes are flattened, such as
+    ``lambda out: out.pooler_output``. By default the output is that
+    tensor.
+
+    Items of one shape pass the module together, at most ``batch_size``
+    of them. The module runs outside any autocast that the caller opened,
+    at its own precision.
+
+    A gradient reaches the items of an image or a series, as attribution
+    needs, when ``preprocess``, the module and ``output`` are written in
+    torch: ``fit`` checks that the gradient reaches the first item.
+    Otherwise, and for texts, the encoder is a barrier to gradients
+    (``gradient_kind``).
+
+    The cache keys an embedding by the module's class, a digest of its
+    weights and buffers, and the qualified names of ``preprocess`` and
+    ``output``. With a cache, these must be functions of a module, not
+    lambdas, local functions or functions of a script, whose names may
+    not tell them apart. An edit of a function that keeps its name keeps
+    the key, so ``cache`` is off by default; clear the cache
+    (:func:`lazy.encoders.clear_embedding_cache`) after such an edit.
+
+    Attributes:
+        module: The torch module.
+        modality: What the module reads: ``"image"`` (the default),
+            ``"time"`` or ``"text"``.
+        preprocess: What maps a batch of items to the module's input;
+            ``None`` for the default of ``modality``.
+        output: What maps the module's output to the embeddings; ``None``
+            for the output itself.
+        device: ``"auto"``, or a torch device such as ``"cpu"``.
+        batch_size: The most items in one pass of the module.
+        cache: Whether, or where, to file the embeddings on disk; see
+            :class:`~lazy.encoders.BaseEncoder`. ``False`` by default.
+        module_: The frozen copy of ``module`` on ``device``.
+        differentiable_: Whether a gradient reaches the items.
+    """
+
+    pads_items: ClassVar[str] = ""
+    # The device changes an embedding only by rounding. The module and the
+    # functions are keyed by _unkeyed_parameter, by digest and by name.
+    _UNKEYED: ClassVar[tuple[str, ...]] = (*_base.BASE_PARAMS, "device")
+
+    def __init__(
+        self,
+        module: Any = None,
+        *,
+        modality: str = "image",
+        preprocess: Callable[[Any], Any] | None = None,
+        output: Callable[[Any], Any] | None = None,
+        device: str = "auto",
+        batch_size: int = 64,
+        cache: bool | str | Any = False,
+    ) -> None:
+        self.module = module
+        # An instance chooses its modality, which other encoders fix.
+        self.modality = modality  # type: ignore[misc]
+        self.preprocess = preprocess
+        self.output = output
+        self.device = device
+        self.batch_size = batch_size
+        self.cache = cache
+
+    @property
+    def gradient_kind(self) -> str:  # type: ignore[override]  # By fit.
+        """``"differentiable"`` if a gradient reaches the items."""
+        differentiable = getattr(self, "differentiable_", True)
+        return "differentiable" if differentiable else "barrier"
+
+    @property
+    def barrier_reason(self) -> str:  # type: ignore[override]  # By fit.
+        """Why no gradient reaches the items."""
+        if self.modality == "text":
+            return "a Network of texts reads strings, which have no gradient"
+        return (
+            "no gradient reaches the items through this Network's"
+            " preprocess, module and output; write them in torch"
+        )
+
+    @property
+    def precision(self) -> type[np.floating[Any]]:  # type: ignore[override]  # By module.
+        """The float type of the module's weights, float64 before ``fit``.
+
+        bfloat16, which numpy lacks, reads as float16, whose rounding is
+        finer.
+        """
+        dtype = str(getattr(self, "dtype_", "torch.float64"))
+        if dtype in ("torch.float16", "torch.bfloat16"):
+            return np.float16
+        return np.float32 if dtype == "torch.float32" else np.float64
+
+    def __sklearn_clone__(self) -> Network:
+        """An unfitted copy that shares the module, which ``fit`` copies."""
+        params = self.get_params(deep=False)
+        module = params.pop("module")
+        clone = type(self)(module, **copy.deepcopy(params))
+        # As scikit-learn's clone: set_output's and routing's settings.
+        for name in ("_sklearn_output_config", "_metadata_request"):
+            if name in self.__dict__:
+                setattr(clone, name, copy.deepcopy(self.__dict__[name]))
+        return clone
+
+    # -- scikit-learn's interface --------------------------------------------
+
+    def fit(self, X: Any, y: Any = None) -> Network:  # noqa: GS030 - scikit-learn's X, y.
+        """Copies the module to ``device``, and runs it on the first item.
+
+        Args:
+            X: One column of items; see the class docstring. One at least
+                is not missing.
+            y: Ignored; scikit-learn passes it.
+
+        Returns:
+            The encoder itself.
+
+        Raises:
+            TypeError: If ``module`` is not a torch module, ``preprocess``
+                or ``output`` is not callable, or ``X`` is not a column of
+                items.
+            ValueError: If ``modality`` is not one of
+                :data:`~lazy.encoders.MODALITIES`; if it is ``"text"`` and
+                ``preprocess`` is ``None``; if every item is missing; if
+                the first item cannot be read; if the module's output is
+                not a tensor of one row per item; or if ``device``,
+                ``batch_size`` or ``cache`` is not valid.
+            RuntimeError: If ``device`` names an accelerator that is not
+                there.
+        """
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        if not isinstance(self.module, torch.nn.Module):
+            raise TypeError(
+                "module must be a torch.nn.Module; got"
+                f" {type(self.module).__name__}"
+            )
+        if self.modality not in _base.MODALITIES:
+            raise ValueError(
+                "modality must be one of"
+                f" {', '.join(map(repr, _base.MODALITIES))}:"
+                f" modality={self.modality!r}"
+            )
+        if self.modality == "text" and self.preprocess is None:
+            raise ValueError(
+                "a Network of texts needs preprocess, which maps a list of"
+                " strings to the module's input, such as a tokenizer's"
+            )
+        for name, value in (
+            ("preprocess", self.preprocess),
+            ("output", self.output),
+        ):
+            if value is not None and not callable(value):
+                raise TypeError(f"{name} must be callable or None")
+        device = _device.resolve_device(self.device)
+        first = next(
+            (
+                item
+                for item in _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
+                if not _base._is_missing(item)  # noqa: SLF001 - as above.
+            ),
+            None,
+        )
+        if first is None:
+            raise ValueError(
+                "a Network sets its width from the first item that is not"
+                " missing, and every item that fit got is missing"
+            )
+        module = copy.deepcopy(self.module).to(device).eval()
+        _differentiable.frozen(module)
+        self.module_, self.device_ = module, torch.device(device)
+        self.dtype_ = next(
+            (
+                value.dtype
+                for value in (*module.parameters(), *module.buffers())
+                if value.is_floating_point()
+            ),
+            torch.float32,
+        )
+        self.digest_: str | None = None  # Taken when the cache needs it.
+        with torch.enable_grad():
+            if self.modality == "text":
+                probe = self._embedded([self._text(first)])
+                differentiable = False
+            else:
+                items = torch.from_numpy(self._read(first)[None])
+                items.requires_grad_(True)
+                probe = self._embedded(items)
+                differentiable = bool(probe.requires_grad)
+        self.width_ = int(probe.shape[1])
+        self.differentiable_ = differentiable
+        super().fit(X, y)
+        return self
+
+    def forward(self, items: Any) -> Any:
+        """The embeddings of stacked items, on torch's autograd graph.
+
+        It runs the module without the cache, in passes of at most
+        ``batch_size`` items.
+
+        Args:
+            items: Images or series of one shape, as they are read
+                (:meth:`_array`), a float torch tensor of shape (n, ...).
+
+        Returns:
+            What ``transform`` gives, shape (n, width), of the type and on
+            the device of ``items``.
+
+        Raises:
+            lazy._steps.BarrierError: If no gradient reaches the items.
+        """
+        if self.gradient_kind == "barrier":
+            raise _steps.BarrierError(self.barrier_reason)
+        return self._in_passes(items, self._embedded).to(items)
+
+    # -- the per-encoder interface -------------------------------------------
+
+    def _width(self) -> int:
+        """The width of the module's output on the first item."""
+        return self.width_
+
+    def _encode(self, items: list[Any]) -> _typing.FloatArray:
+        """The embeddings of a batch, items of one shape passing together."""
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        with torch.inference_mode():
+            if self.modality == "text":
+                texts = [self._text(item) for item in items]
+                return self._embedded(texts).double().cpu().numpy()
+            embeddings = np.empty((len(items), self.width_))
+            arrays = [self._read(item) for item in items]
+            groups: dict[tuple[int, ...], list[int]] = {}
+            for row, array in enumerate(arrays):
+                groups.setdefault(array.shape, []).append(row)
+            for rows in groups.values():
+                stack = torch.from_numpy(np.stack([arrays[i] for i in rows]))
+                embedded = self._embedded(stack)
+                embeddings[rows] = embedded.double().cpu().numpy()
+        return embeddings
+
+    def _array(self, item: Any) -> _typing.FloatArray | None:
+        """One image or series as it is read; ``None`` for a text."""
+        if self.modality == "text":
+            return None
+        try:
+            return self._read(item)
+        except ValueError:
+            return None
+
+    def _read_item(self, item: Any) -> Any:
+        """A file or a Pillow image as its array; other items as they are."""
+        if self.modality != "image":
+            return item
+        from lazy import image  # noqa: PLC0415 - lazy.image imports this.
+
+        return image._read(item, image._rgb)  # noqa: SLF001 - one reading of images.
+
+    def _item_bytes(self, item: Any) -> bytes:
+        """The content of an image's file or Pillow image, else the base's."""
+        if self.modality == "image":
+            from lazy import image  # noqa: PLC0415 - lazy.image imports this.
+
+            # As read: a Pillow image's own bytes may leave out its palette.
+            if isinstance(item, image.Image.Image):
+                item = image._rgb(item)  # noqa: SLF001 - as above.
+            content = image._image_bytes(item)  # noqa: SLF001 - as above.
+            if content is not None:
+                return content
+        return super()._item_bytes(item)
+
+    def _unkeyed_parameter(self, value: object) -> Any:
+        """The module by its class and digest, a function by its name.
+
+        Raises:
+            TypeError: If ``value`` is another object the base refuses, or
+                a callable whose name may not identify it: a lambda, a
+                function defined in a function or in a script
+                (``__main__``), or an object, such as a tokenizer.
+        """
+        if value is self.module:
+            if self.digest_ is None:
+                self.digest_ = _digest(self.module_)
+            return f"{_qualname(type(value))} {self.digest_}"
+        if callable(value):
+            name = _qualname(value)
+            # An object, such as a tokenizer, is named by its class alone.
+            if (
+                "<" in name
+                or name.startswith("__main__.")
+                or not hasattr(value, "__qualname__")
+            ):
+                raise TypeError(
+                    f"a Network with a cache keys preprocess and output by"
+                    f" name, and {name} may not identify its function:"
+                    " define a function in a module, or pass cache=False"
+                )
+            return name
+        return super()._unkeyed_parameter(value)
+
+    # -- the module's pass ---------------------------------------------------
+
+    def _read(self, item: Any) -> _typing.FloatArray:
+        """An image or a series as a finite float64 array.
+
+        Raises:
+            ValueError: If it has another number of axes, no value, or a
+                value that is not finite.
+        """
+        array = np.asarray(self._read_item(item), dtype=float)
+        axes = (2, 3) if self.modality == "image" else (1, 2)
+        if array.ndim not in axes or not array.size:
+            raise ValueError(
+                f"a Network of modality {self.modality!r} reads arrays of"
+                f" {' or '.join(map(str, axes))} axes; got the shape"
+                f" {array.shape}"
+            )
+        if not np.isfinite(array).all():
+            raise ValueError(
+                "a Network reads finite values; fill or drop the missing ones"
+                " first"
+            )
+        return array
+
+    def _text(self, item: Any) -> str:
+        """One text, checked to be a string."""
+        if not isinstance(item, str):
+            raise ValueError(
+                f"a Network of texts reads strings; got {type(item).__name__}"
+            )
+        return item
+
+    def _embedded(self, items: Any) -> Any:
+        """The module's output on a batch, on the autograd graph.
+
+        Args:
+            items: Images or series of one shape, a float torch tensor of
+                shape (n, ...), or a list of n texts.
+
+        Returns:
+            The embeddings, a tensor of shape (n, width) on the module's
+            device.
+
+        Raises:
+            ValueError: If the output is not a tensor of n rows, or of
+                another width than ``fit`` found.
+        """
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        if self.modality == "text":
+            assert self.preprocess is not None  # Checked by fit.
+            inputs = _to_device(self.preprocess(items), self.device_)
+        else:
+            batch = items.to(self.device_, self.dtype_)
+            preprocess = self.preprocess or _DEFAULTS[self.modality]
+            inputs = preprocess(batch)
+        if isinstance(inputs, dict):
+            result = self.module_(**inputs)
+        elif isinstance(inputs, tuple):
+            result = self.module_(*inputs)
+        else:
+            result = self.module_(inputs)
+        if self.output is not None:
+            result = self.output(result)
+        n = len(items)
+        if not isinstance(result, torch.Tensor) or result.ndim < 1:
+            raise ValueError(
+                "a Network's output must be a tensor of one row per item;"
+                f" got {type(result).__name__}: pass output= to pick it"
+            )
+        if len(result) != n:
+            raise ValueError(
+                f"a Network's output has {len(result)} rows for {n} items"
+            )
+        embeddings = result.reshape(n, -1)
+        width = getattr(self, "width_", embeddings.shape[1])
+        if embeddings.shape[1] != width:
+            raise ValueError(
+                f"a Network's output has {embeddings.shape[1]} columns, and"
+                f" fit found {width}"
+            )
+        return embeddings
+
+
+def _channels_first(images: Any) -> Any:
+    """Images (n, height, width[, bands]) as (n, bands, height, width)."""
+    if images.ndim == 3:
+        return images[:, None]
+    return images.permute(0, 3, 1, 2)
+
+
+_DEFAULTS: dict[str, Callable[[Any], Any]] = {
+    "image": _channels_first,
+    "time": lambda series: series,
+}
+
+
+def _to_device(inputs: Any, device: Any) -> Any:
+    """Tensors in a dict, tuple or list, or a tensor, moved to ``device``."""
+    if isinstance(inputs, dict):
+        return {key: _to_device(value, device) for key, value in inputs.items()}
+    if isinstance(inputs, (tuple, list)):
+        return type(inputs)(_to_device(value, device) for value in inputs)
+    return inputs.to(device) if hasattr(inputs, "to") else inputs
+
+
+def _digest(module: Any) -> str:
+    """A digest of a module's weights and buffers, by name, type and value.
+
+    Args:
+        module: A torch module.
+
+    Returns:
+        The SHA-256 of its state, in hexadecimal.
+    """
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    digest = hashlib.sha256()
+    for name, value in module.state_dict().items():
+        tensor = value.detach().cpu().contiguous()
+        digest.update(f"{name}:{tensor.dtype}:{tuple(tensor.shape)}:".encode())
+        # Its bytes, whatever its type, as numpy has no bfloat16.
+        digest.update(memoryview(tensor.view(-1).view(torch.uint8).numpy()))
+    return digest.hexdigest()
+
+
+def _qualname(function: Any) -> str:
+    """The module and qualified name of a function or a class."""
+    module = getattr(function, "__module__", "")
+    name = getattr(function, "__qualname__", type(function).__qualname__)
+    return f"{module}.{name}"

@@ -17,6 +17,12 @@ change the API.
   the stretch saturates
   ([#575](https://github.com/biprateep/lazy-tfm/issues/575),
   [#577](https://github.com/biprateep/lazy-tfm/issues/577)).
+- `lazy.encoders.Network` makes an encoder of any torch module, without a
+  subclass. It reads images with any number of bands, series or texts, runs
+  the module frozen at its own precision, sets its width in `fit`, keys the
+  cache by a digest of the weights, and passes gradients to the items when
+  its `preprocess` is written in torch
+  ([#578](https://github.com/biprateep/lazy-tfm/issues/578)).
 - `BaseEncoder.precision`: the float type an encoder computes in, float64
   by default and float32 for the pretrained encoders. A `Tabularizer`
   reads a variation below its rounding as none.
