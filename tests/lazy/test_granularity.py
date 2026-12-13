@@ -208,11 +208,11 @@ def test_a_left_out_element_takes_its_fill_and_its_place():
 def test_an_8_bit_item_stays_8_bit_with_its_fill_rounded():
     names = [f"e{i}" for i in range(4)]
     step = _granularity.Assembled(
-        "image", names, (2, 2), [9.4, 8.6, 7.5, 300.0], (), np.uint8
+        "image", names, (2, 2), [9.4, 8.6, 7.5, 6.0], (), np.uint8
     ).fit()
-    out = step.transform(pd.DataFrame({"e1": [2], "e2": [255]}))
+    out = step.transform(pd.DataFrame({"e1": [2.0], "e2": [255.0]}))
     assert out["image"][0].dtype == np.uint8
-    np.testing.assert_array_equal(out["image"][0], [[9, 2], [255, 255]])
+    np.testing.assert_array_equal(out["image"][0], [[9, 2], [255, 6]])
 
 
 def test_patches_name_their_bounds_and_hold_each_element_once():

@@ -2833,23 +2833,21 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
             one.source, shape, expansion.patch
         )
         names, _, _ = _granularity.element_features(str(column), shape, None)
-        flat = [_flattened(X[column])]
-        flat.append(
-            flat[0] if X_context is None else _flattened(X_context[column])
-        )
+        items = [_flattened(table[column]) for table in tables]
+        flat = [array.astype(np.float64) for array in items]
         steps.append(
             _granularity.Assembled(
                 column,
                 names,
                 shape,
-                flat[1].mean(axis=0),
+                flat[-1].mean(axis=0),
                 list(X.columns[:position]),
-                _item_dtype([table[column] for table in tables]),
+                np.result_type(*items),
             )
         )
         X = _inputs.spread(X, position, names, flat[0])
         if X_context is not None:
-            X_context = _inputs.spread(X_context, position, names, flat[1])
+            X_context = _inputs.spread(X_context, position, names, flat[-1])
         described[position : position + 1] = [
             _granularity.Described(features[k], one.source, "elements", grid)
             for k in feature_of
@@ -2868,17 +2866,12 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
     )
 
 
-def _item_dtype(columns: Iterable[pd.Series]) -> np.dtype[Any]:
-    """The type that holds the values of every item of the columns."""
-    dtypes: set[np.dtype[Any]] = set()
-    for items in columns:
-        dtypes.update(np.asarray(item).dtype for item in items)
-    return np.result_type(*dtypes)
+def _flattened(items: pd.Series) -> npt.NDArray[Any]:
+    """Each item's elements in C order, shape (n_items, n_elements).
 
-
-def _flattened(items: pd.Series) -> _typing.FloatArray:
-    """Each item's elements in C order, shape (n_items, n_elements)."""
-    return np.stack([np.asarray(item, np.float64).ravel() for item in items])
+    The array has the type that holds every item's values.
+    """
+    return np.stack([np.asarray(item).ravel() for item in items])
 
 
 def _warn_of_fits(

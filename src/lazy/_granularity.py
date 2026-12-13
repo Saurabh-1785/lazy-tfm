@@ -834,8 +834,8 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     ``before`` that the table has. An element whose column the table
     lacks, as a coalition that leaves it out lacks it, takes its value in
     ``fill``. Each item has the type ``dtype``, so that an 8-bit image
-    stays 8-bit: an integer type rounds the values to the nearest integer
-    in its range.
+    stays 8-bit: an integer type rounds ``fill`` to the nearest integer.
+    The elements' columns hold values of that type.
 
     Attributes:
         column: The column of items.
@@ -845,6 +845,7 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             (len(names),).
         before: The columns that come before the items' column.
         dtype: The type of the items' values.
+        fill_: ``fill`` in that type, shape (len(names),).
     """
 
     def __init__(
@@ -875,6 +876,10 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         del X, y  # Unused: everything is given.
         self.n_elements_ = len(self.names)
+        fill = np.asarray(self.fill, dtype=np.float64)
+        if np.dtype(self.dtype).kind in "biu":
+            fill = np.rint(fill)
+        self.fill_ = fill.astype(self.dtype)
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
@@ -889,15 +894,9 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(self, "n_elements_")
         kept = pd.Index(self.names).isin(X.columns)
         present = [n for n, k in zip(self.names, kept, strict=True) if k]
-        values = np.tile(np.asarray(self.fill, dtype=np.float64), (len(X), 1))
+        values = np.tile(self.fill_, (len(X), 1))
         if present:
-            values[:, kept] = X[present].to_numpy(dtype=np.float64)
-        dtype = np.dtype(self.dtype)
-        if dtype.kind in "biu":
-            info = np.iinfo(np.uint8 if dtype.kind == "b" else dtype)
-            high = 1 if dtype.kind == "b" else info.max
-            values = np.clip(np.rint(values), info.min, high)
-        values = values.astype(dtype)
+            values[:, kept] = X[present].to_numpy(dtype=self.dtype)
         frame = X.drop(columns=present)
         frame.insert(
             sum(name in frame.columns for name in self.before),
