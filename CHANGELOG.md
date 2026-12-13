@@ -14,8 +14,7 @@ change the API.
   split `k` of each, from the task's own split file
   ([#583](https://github.com/biprateep/lazy-tfm/issues/583)).
 - `lazy.datasets.load_dataset("ctr23_<name>")` loads the 35 regression tasks
-  of OpenML-CTR23, with `split=True, fold=k` as for TabArena. A column that
-  OpenML stores as text loads as categories
+  of OpenML-CTR23, with `split=True, fold=k` as for TabArena
   ([#585](https://github.com/biprateep/lazy-tfm/issues/585)).
 - `lazy.image.Pretrained(stretch="context")` stretches every image that is
   not 8-bit with one set of bounds per band, the 1st and 99th percentiles of

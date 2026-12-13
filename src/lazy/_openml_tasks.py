@@ -10,6 +10,7 @@ suites that lazy loads, TabArena (``_tabarena``) and OpenML-CTR23
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import pathlib
 from typing import Literal
@@ -44,6 +45,9 @@ class Task:
             :func:`lazy.datasets.load_dataset`'s OpenML entries:
             ``"liac-arff"`` for a dataset with integer-valued nominal
             columns, ``"auto"`` otherwise.
+        ordered: The columns of categories with a natural order, each
+            mapped to its categories in that order, as on
+            :func:`lazy.datasets.load_dataset`'s OpenML entries.
     """
 
     task_id: int
@@ -58,6 +62,9 @@ class Task:
     folds: int
     repeats: int
     parser: Literal["auto", "liac-arff"] = "auto"
+    ordered: Mapping[str, tuple[str, ...]] = dataclasses.field(
+        default_factory=dict
+    )
 
     @property
     def filename(self) -> str:

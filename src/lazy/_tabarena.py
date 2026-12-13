@@ -15,7 +15,17 @@ from typing import Any
 
 from lazy import _openml_tasks
 
-__all__ = ["TASKS"]
+__all__ = ["CITATION", "NAME", "PREFIX", "TASKS"]
+
+PREFIX = "tabarena"
+"""The prefix of the suite's names in :func:`lazy.datasets.load_dataset`."""
+NAME = "TabArena"
+"""The suite's name."""
+CITATION = (
+    "Erickson et al. 2025, TabArena: A Living Benchmark for Machine Learning"
+    " on Tabular Data, NeurIPS, arXiv:2506.16791"
+)
+"""The reference to cite when using the suite."""
 
 
 def _task(**fields: Any) -> _openml_tasks.Task:

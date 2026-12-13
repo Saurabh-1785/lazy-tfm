@@ -80,6 +80,7 @@ import itertools
 import logging
 import os
 import pathlib
+import types
 import typing
 from typing import Any, Literal, TypeAlias
 import urllib.request
@@ -147,11 +148,11 @@ FEATURE_MODES: dict[str, str] = {
 }
 """Feature mode -> one-line description, for help text and documentation."""
 
-# The OpenML tasks of the suites that fix their own splits.
-_OPENML_TASKS = [
-    *_tabarena.TASKS.values(),
-    *_ctr23.TASKS.values(),
-]
+# The suites of OpenML tasks, which fix their own splits.
+_SUITES = (_tabarena, _ctr23)
+_OPENML_TASKS = list(
+    itertools.chain.from_iterable(suite.TASKS.values() for suite in _SUITES)
+)
 
 _DC1_RECORD = 10975874
 _ZENODO = f"https://zenodo.org/records/{_DC1_RECORD}/files"
@@ -1452,8 +1453,8 @@ class Dataset:
         description: What the dataset is, in one line.
         source: Where it comes from: ``"OpenML <data_id>"``,
             ``"OpenML task <task_id>"`` for a task of TabArena or
-            OpenML-CTR23, a Zenodo
-            record, or a MulTaBench repository on the Hugging Face Hub.
+            OpenML-CTR23, a Zenodo record, or a MulTaBench repository on
+            the Hugging Face Hub.
         license: The license the source states.
         url: The source's page for the dataset.
         citation: The reference to cite when using it, or ``""`` for none.
@@ -1769,50 +1770,38 @@ _REGISTRY.update(
 )
 
 
-def _suite(
-    prefix: str, suite: str, tasks: dict[str, _openml_tasks.Task], citation: str
-) -> dict[str, _Entry]:
-    """The entries of a suite's OpenML tasks, as ``"<prefix>_<name>"``.
+def _suite(suite: types.ModuleType) -> dict[str, _Entry]:
+    """The entries of a suite's OpenML tasks, as ``"<PREFIX>_<name>"``.
 
-    Each task keeps the license that its suite states for its dataset.
+    Args:
+        suite: One of ``_SUITES``.
+
+    Returns:
+        The entries by name. Each task keeps the license that its suite
+        states for its dataset.
     """
     return {
-        f"{prefix}_{name}": _Entry(
+        f"{suite.PREFIX}_{name}": _Entry(
             data_id=task.data_id,
             target=task.target,
             n_rows=task.n_rows,
             n_features=task.n_features,
-            description=f"{suite}: {task.description}",
+            description=f"{suite.NAME}: {task.description}",
             license=task.license,
-            citation=citation,
+            citation=suite.CITATION,
             parser=task.parser,
+            ordered=task.ordered,
             openml_task=task,
             options=frozenset({"fold"}),
             has_split=True,
         )
-        for name, task in tasks.items()
+        for name, task in suite.TASKS.items()
     }
 
 
 # The suites of OpenML tasks, after MulTaBench.
-_REGISTRY.update(
-    _suite(
-        "tabarena",
-        "TabArena",
-        _tabarena.TASKS,
-        "Erickson et al. 2025, TabArena: A Living Benchmark for Machine"
-        " Learning on Tabular Data, NeurIPS, arXiv:2506.16791",
-    )
-)
-_REGISTRY.update(
-    _suite(
-        "ctr23",
-        "OpenML-CTR23",
-        _ctr23.TASKS,
-        "Fischer et al. 2023, OpenML-CTR23: A curated tabular regression"
-        " benchmarking suite, AutoML Conference, workshop track",
-    )
-)
+for _entries in map(_suite, _SUITES):
+    _REGISTRY.update(_entries)
 
 
 def list_datasets() -> pd.DataFrame:
@@ -1957,7 +1946,7 @@ def load_dataset(
         name: A dataset's name, one of the index of :func:`list_datasets`.
         split: When ``True``, return the dataset's own train/test split:
             DC1's challenge split, the chirp's gaps as the test rows, or
-            or the split ``fold`` of MulTaBench, TabArena or OpenML-CTR23.
+            the split ``fold`` of MulTaBench, TabArena or OpenML-CTR23.
             The other OpenML datasets have none.
             When ``False``, the training and test rows come concatenated,
             in that order.
@@ -2143,9 +2132,9 @@ def _fetch_openml(
         root: The ``data_home`` argument.
 
     Returns:
-        The features, with ordered columns ordered as ``entry`` states and
-        string columns as categories, and the target as float64, shape
-        (n_rows,), in the dataset's order of rows.
+        The features, with ordered columns ordered as ``entry`` states, and
+        the target as float64, shape (n_rows,), in the dataset's order of
+        rows.
 
     Raises:
         ValueError: If the source's categories of an ordered column are not
@@ -2162,13 +2151,12 @@ def _fetch_openml(
     features = bunch.data
     for column, categories in entry.ordered.items():
         # Raises if the source's categories ever stop matching.
-        features[column] = features[column].cat.reorder_categories(
-            categories, ordered=True
+        # OpenML stores some as text, which becomes categories first.
+        features[column] = (
+            features[column]
+            .astype("category")
+            .cat.reorder_categories(categories, ordered=True)
         )
-    # A string column of an OpenML table holds categories, as its nominal
-    # columns do, and the models read no text.
-    text = features.select_dtypes(include=["object", "string"]).columns
-    features[text] = features[text].astype("category")
     return features, np.asarray(bunch.target, dtype=np.float64)
 
 

@@ -167,8 +167,9 @@ train, test = datasets.load_dataset("ctr23_kin8nm", split=True, fold=3)
 
 Six of these datasets also load under their plain names, from the same OpenML
 data, without a split: `california_housing`, `concrete`, `energy`,
-`kin8nm`, `kings_county` and `protein`. A column that OpenML stores as text,
-such as the month of `ctr23_forest_fires`, loads as categories. If you use
+`kin8nm`, `kings_county` and `protein`. The month and day of
+`ctr23_forest_fires`, which OpenML stores as text, load as ordered
+categories. If you use
 the suite, cite Fischer et al. 2023, *OpenML-CTR23: A curated tabular
 regression benchmarking suite*, AutoML Conference, workshop track.
 

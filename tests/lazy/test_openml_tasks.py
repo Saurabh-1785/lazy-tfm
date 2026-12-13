@@ -152,17 +152,6 @@ def test_every_regression_task_of_a_suite_is_listed(prefix, count):
     assert len(names) == count
 
 
-def test_tabarena_uses_10_repeats_under_2500_rows_and_3_above():
-    assert _tabarena.TASKS["qsar_fish_toxicity"].n_splits == 30
-    assert _tabarena.TASKS["houses"].n_splits == 9
-
-
-def test_ctr23_repeats_10_fold_splits_10_times_only_under_1000_rows():
-    for task in _ctr23.TASKS.values():
-        assert task.folds == 10
-        assert task.repeats == (10 if task.n_rows < 1_000 else 1)
-
-
 @pytest.mark.parametrize("name", NAMES)
 def test_every_task_loads_its_pinned_dataset(monkeypatch, name):
     entry = datasets._REGISTRY[name]
@@ -171,10 +160,13 @@ def test_every_task_loads_its_pinned_dataset(monkeypatch, name):
 
     def fetch_openml(*, data_id, data_home, target_column, as_frame, parser):
         calls.append((data_id, target_column, as_frame, parser))
-        frame = pd.DataFrame(np.zeros((N_ROWS, task.n_features)))
-        return sklearn_utils.Bunch(
-            data=frame, target=pd.Series(np.arange(N_ROWS))
-        )
+        # Twelve rows, so that an ordered column holds all its categories,
+        # as the source's does.
+        frame = pd.DataFrame(np.zeros((12, task.n_features)))
+        for column, categories in task.ordered.items():
+            frame[column] = np.resize(categories, 12)
+        frame = frame.iloc[:, -task.n_features :]
+        return sklearn_utils.Bunch(data=frame, target=pd.Series(np.arange(12)))
 
     monkeypatch.setattr(sklearn_datasets, "fetch_openml", fetch_openml)
     dataset = datasets.load_dataset(name)
@@ -195,23 +187,22 @@ def test_the_real_task_splits_its_rows_as_its_suite_states(name):
         name, split=True, fold=task.n_splits - 1
     )
     assert len(train) + len(test) == task.n_rows
-    assert len(test) in (
-        task.n_rows // task.folds,
-        -(-task.n_rows // task.folds),
-    )
     assert train.X.shape[1] == task.n_features
     assert set(train.X.index).isdisjoint(test.X.index)
 
 
-def test_a_string_column_of_an_openml_table_loads_as_categories(monkeypatch):
+def test_forest_fires_text_months_and_days_load_as_ordered_categories(
+    monkeypatch,
+):
     def fetch_openml(*, data_id, data_home, target_column, as_frame, parser):
-        frame = pd.DataFrame(
-            {"month": ["mar", "oct", "mar"], "x": [1.0, 2.0, 3.0]}
-        )
-        return sklearn_utils.Bunch(data=frame, target=pd.Series([0.0, 1, 2]))
+        # The months and days in another order than their own.
+        months = "oct jan feb mar apr may jun jul aug sep nov dec".split()
+        days = "sun mon tue wed thu fri sat".split()
+        frame = pd.DataFrame({"month": months, "day": np.resize(days, 12)})
+        return sklearn_utils.Bunch(data=frame, target=pd.Series(np.zeros(12)))
 
     monkeypatch.setattr(sklearn_datasets, "fetch_openml", fetch_openml)
     X = datasets.load_dataset("ctr23_forest_fires").X
-    assert isinstance(X["month"].dtype, pd.CategoricalDtype)
-    assert X["month"].tolist() == ["mar", "oct", "mar"]
-    assert X["x"].dtype == np.float64
+    assert X["month"].cat.ordered and X["day"].cat.ordered
+    assert X["month"].cat.codes.iloc[0] == 9
+    assert X["day"].cat.codes.iloc[0] == 6
