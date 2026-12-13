@@ -136,10 +136,34 @@ def test_a_bad_fold_is_refused_before_any_download(
         datasets.load_dataset(NAME, **options)
 
 
+NAMES = [f"tabarena_{name}" for name in _tabarena.TASKS]
+
+
 def test_every_regression_task_is_listed():
     table = datasets.list_datasets()
-    names = [n for n in table.index if n.startswith("tabarena_")]
-    assert len(names) == 13
+    assert [n for n in table.index if n.startswith("tabarena_")] == NAMES
+    assert len(NAMES) == 13
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_every_task_loads_its_pinned_dataset(monkeypatch, name):
+    entry = datasets._REGISTRY[name]
+    task = entry.tabarena
+    calls = []
+
+    def fetch_openml(*, data_id, data_home, target_column, as_frame, parser):
+        calls.append((data_id, target_column, as_frame, parser))
+        frame = pd.DataFrame(np.zeros((N_ROWS, task.n_features)))
+        return sklearn_utils.Bunch(
+            data=frame, target=pd.Series(np.arange(N_ROWS))
+        )
+
+    monkeypatch.setattr(sklearn_datasets, "fetch_openml", fetch_openml)
+    dataset = datasets.load_dataset(name)
+    assert calls == [(task.data_id, task.target, True, task.parser)]
+    assert dataset.source == f"OpenML task {task.task_id}"
+    assert dataset.url == f"https://www.openml.org/t/{task.task_id}"
+    assert dataset.X.shape[1] == entry.n_features == task.n_features
 
 
 @pytest.mark.skipif(
