@@ -361,6 +361,22 @@ def test_bad_arguments_are_refused_at_fit_by_name(
         lazy.Tabularizer(**params).fit(table[["number", "curve"]])
 
 
+def test_a_rank_deficient_embedding_keeps_no_rounding_columns():
+    rng = np.random.default_rng(0)
+    # Six channels that span three directions, rounded as float32 is.
+    curves = (rng.normal(size=(120, 3)) @ rng.normal(size=(3, 6))).astype(
+        np.float32
+    )
+    X = pd.DataFrame({"curve": [curve.reshape(1, 1, 6) for curve in curves]})
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)}, n_columns=5
+    )
+    with pytest.warns(lazy.LazyWarning, match="so they keep 3 columns"):
+        out = tab.fit_transform(X)
+    assert out.shape == (120, 3)
+    assert out.std().min() > 0.1
+
+
 def test_a_short_context_keeps_fewer_components_and_says_so(table):
     few = table.copy()
     few.loc[5:, "notes"] = None

@@ -781,9 +781,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         kept = np.sort(np.argsort(-np.array(scores), kind="stable")[:target])
         if len(kept) < min(target, total):
             _warnings.warn(
-                f"the sources reduced to n_columns={target} have too few"
-                f" rows for that many components, so they keep"
-                f" {len(kept)} columns",
+                f"the sources reduced to n_columns={target} span fewer"
+                " directions than that (too few rows, or embeddings of"
+                " lower rank, whose further components are float rounding),"
+                f" so they keep {len(kept)} columns",
                 _warnings.LazyWarning,
             )
         # Only the kept components get a row over all the sources.
@@ -1485,6 +1486,12 @@ def _principal_components(
     converge on some matrices and platforms; then the SVD runs again with the
     ``gesvd`` driver.
 
+    Components past the rows' numerical rank are dropped: their variance is
+    rounding, which a model that ranks values would read as signal. The
+    rank is that of ``numpy.linalg.matrix_rank``, with float32's epsilon,
+    since the encoders compute in float32. The first component is always
+    kept.
+
     Args:
         standardized: Standardized rows of one embedding, shape
             ``(n_rows, n_columns)``.
@@ -1493,8 +1500,9 @@ def _principal_components(
 
     Returns:
         The column means, shape ``(n_columns,)``; the components, shape
-        ``(n_components, n_columns)``; and the variance each explains, shape
-        ``(n_components,)``.
+        ``(n_kept, n_columns)``; and the variance each explains, shape
+        ``(n_kept,)``, where ``n_kept`` is ``n_components`` or the rank,
+        whichever is smaller.
 
     Raises:
         numpy.linalg.LinAlgError: If neither driver converges.
@@ -1509,7 +1517,9 @@ def _principal_components(
         )
     _, vt = extmath.svd_flip(u, vt, u_based_decision=False)
     variances = singular**2 / (len(standardized) - 1)
-    return mean, vt[:n_components], variances[:n_components]
+    floor = singular[:1] * max(centred.shape) * np.finfo(np.float32).eps
+    n_kept = min(n_components, max(1, int(np.sum(singular > floor))))
+    return mean, vt[:n_kept], variances[:n_kept]
 
 
 def _factors(

@@ -73,6 +73,11 @@ change the API.
 
 ### Fixed
 
+- A `Tabularizer` keeps no component past an embedding's numerical rank in
+  the context. Such components held only float rounding (context std near
+  1e-8), which TabPFN v3.5 ranks as signal. The `Tabularizer` then keeps
+  fewer than `n_columns` columns, and warns
+  ([#450](https://github.com/biprateep/lazy-tfm/issues/450)).
 - `lazy.interp.explain` with `expand={column: ("elements", ...)}` puts a
   column's items back with their own type. An 8-bit image was rebuilt as
   float, so a pretrained image encoder stretched it as a flux image: the

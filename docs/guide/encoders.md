@@ -333,7 +333,12 @@ $$
 where $m_k$ is the number of columns of $e_k$ that vary in the context, so
 that source $k$ counts for a total variance of $v_k$. The $n$ components with
 the largest $s_{ki}$ are kept (`n_columns`), after the first component of
-every source, which is always kept if there is room. The output column of a
+every source, which is always kept if there is room. A source offers no
+component past its numerical rank in the context: such a component's variance
+is float rounding (the rank uses float32's epsilon, as `numpy.linalg.matrix_rank`
+does with its own), and a model that ranks values, such as TabPFN v3.5, would
+read the rounding as signal. With fewer components than `n_columns`, the
+`Tabularizer` keeps fewer columns and warns. The output column of a
 kept component is its score, $h_{ki} = c_{ki}^\top z_k$. `weights` sets
 $v_k$:
 
