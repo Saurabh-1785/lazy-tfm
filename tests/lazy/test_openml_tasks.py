@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""TabArena's regression tasks, loaded through lazy.datasets.
+"""TabArena's and OpenML-CTR23's tasks, loaded through lazy.datasets.
 
 A small split file, written as OpenML writes them, stands in for each
 task's, and a fake ``fetch_openml`` serves a table of as many rows, so the
@@ -15,6 +15,8 @@ import pytest
 from sklearn import datasets as sklearn_datasets
 from sklearn import utils as sklearn_utils
 
+from lazy import _ctr23
+from lazy import _openml_tasks
 from lazy import _tabarena
 from lazy import datasets
 
@@ -70,7 +72,7 @@ def small_task(monkeypatch, tmp_path):
         The split file the loader reads.
     """
     entry = datasets._REGISTRY[NAME]
-    task = entry.tabarena
+    task = entry.openml_task
     path = _write_splits(tmp_path / task.filename, ASSIGNMENTS)
 
     def checked_file(filename, url, root, name):
@@ -108,14 +110,14 @@ def test_without_a_split_the_whole_table_loads_without_the_split_file(
     monkeypatch.setattr(datasets, "_checked_file", _no_download)
     dataset = datasets.load_dataset(NAME)
     assert len(dataset) == N_ROWS
-    task_id = datasets._REGISTRY[NAME].tabarena.task_id
+    task_id = datasets._REGISTRY[NAME].openml_task.task_id
     assert dataset.source == f"OpenML task {task_id}"
 
 
 def test_a_split_file_that_misses_a_row_is_refused(tmp_path):
     path = _write_splits(tmp_path / "splits.arff", ASSIGNMENTS)
     with pytest.raises(OSError, match="does not split the 7 rows"):
-        _tabarena.split(path, N_ROWS + 1, 0)
+        _openml_tasks.split(path, _tabarena.TASKS["houses"], N_ROWS + 1, 0)
 
 
 @pytest.mark.parametrize(
@@ -136,19 +138,35 @@ def test_a_bad_fold_is_refused_before_any_download(
         datasets.load_dataset(NAME, **options)
 
 
-NAMES = [f"tabarena_{name}" for name in _tabarena.TASKS]
+SUITES = {"tabarena": _tabarena.TASKS, "ctr23": _ctr23.TASKS}
+NAMES = [f"tabarena_{name}" for name in _tabarena.TASKS] + [
+    f"ctr23_{name}" for name in _ctr23.TASKS
+]
 
 
-def test_every_regression_task_is_listed():
+@pytest.mark.parametrize(("prefix", "count"), [("tabarena", 13), ("ctr23", 35)])
+def test_every_regression_task_of_a_suite_is_listed(prefix, count):
     table = datasets.list_datasets()
-    assert [n for n in table.index if n.startswith("tabarena_")] == NAMES
-    assert len(NAMES) == 13
+    names = [n for n in table.index if n.startswith(f"{prefix}_")]
+    assert names == [f"{prefix}_{name}" for name in SUITES[prefix]]
+    assert len(names) == count
+
+
+def test_tabarena_uses_10_repeats_under_2500_rows_and_3_above():
+    assert _tabarena.TASKS["qsar_fish_toxicity"].n_splits == 30
+    assert _tabarena.TASKS["houses"].n_splits == 9
+
+
+def test_ctr23_repeats_10_fold_splits_10_times_only_under_1000_rows():
+    for task in _ctr23.TASKS.values():
+        assert task.folds == 10
+        assert task.repeats == (10 if task.n_rows < 1_000 else 1)
 
 
 @pytest.mark.parametrize("name", NAMES)
 def test_every_task_loads_its_pinned_dataset(monkeypatch, name):
     entry = datasets._REGISTRY[name]
-    task = entry.tabarena
+    task = entry.openml_task
     calls = []
 
     def fetch_openml(*, data_id, data_home, target_column, as_frame, parser):
@@ -170,11 +188,30 @@ def test_every_task_loads_its_pinned_dataset(monkeypatch, name):
     os.environ.get("LAZY_RUN_NETWORK_TESTS") != "1",
     reason="set LAZY_RUN_NETWORK_TESTS=1 to run tests that download data",
 )
-def test_the_real_task_splits_its_rows_as_tabarena_states():
-    task = _tabarena.TASKS["houses"]
+@pytest.mark.parametrize("name", ["tabarena_houses", "ctr23_cars"])
+def test_the_real_task_splits_its_rows_as_its_suite_states(name):
+    task = datasets._REGISTRY[name].openml_task
     train, test = datasets.load_dataset(
-        NAME, split=True, fold=task.n_splits - 1
+        name, split=True, fold=task.n_splits - 1
     )
     assert len(train) + len(test) == task.n_rows
+    assert len(test) in (
+        task.n_rows // task.folds,
+        -(-task.n_rows // task.folds),
+    )
     assert train.X.shape[1] == task.n_features
     assert set(train.X.index).isdisjoint(test.X.index)
+
+
+def test_a_string_column_of_an_openml_table_loads_as_categories(monkeypatch):
+    def fetch_openml(*, data_id, data_home, target_column, as_frame, parser):
+        frame = pd.DataFrame(
+            {"month": ["mar", "oct", "mar"], "x": [1.0, 2.0, 3.0]}
+        )
+        return sklearn_utils.Bunch(data=frame, target=pd.Series([0.0, 1, 2]))
+
+    monkeypatch.setattr(sklearn_datasets, "fetch_openml", fetch_openml)
+    X = datasets.load_dataset("ctr23_forest_fires").X
+    assert isinstance(X["month"].dtype, pd.CategoricalDtype)
+    assert X["month"].tolist() == ["mar", "oct", "mar"]
+    assert X["x"].dtype == np.float64

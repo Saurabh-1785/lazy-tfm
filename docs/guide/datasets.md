@@ -55,9 +55,9 @@ test galaxies, and for the chirp, the chunks cut out of the curve. The split
 is returned as two {class}`~lazy.datasets.Dataset` objects, or with
 `return_X_y=True` as four arrays in the order of
 {func}`sklearn.model_selection.train_test_split`. Without `split`, the
-training and test rows are concatenated, in that order. The OpenML datasets
-other than TabArena's have no split of their own, and `split=True` raises a
-`ValueError` for them.
+training and test rows are concatenated, in that order. The other OpenML
+datasets, outside TabArena and OpenML-CTR23, have no split of their own, and
+`split=True` raises a `ValueError` for them.
 
 ```python
 train, test = datasets.load_dataset("dc1", split=True)
@@ -109,6 +109,68 @@ keeps the license that TabArena states for it, which the `license` column
 gives. If you use them, cite TabArena: Erickson et al. 2025, *TabArena: A
 Living Benchmark for Machine Learning on Tabular Data*, NeurIPS,
 arXiv:2506.16791.
+
+## OpenML-CTR23
+
+OpenML-CTR23 is a curated suite of regression tasks, [OpenML study
+353](https://www.openml.org/s/353), chosen by fixed criteria: 500 to 100,000
+rows, rows drawn independently, and a target that a linear model does not
+fit exactly. Its 35 tasks load by name, as `"ctr23_<name>"`, each pinned as
+TabArena's are:
+
+| Name | Rows | Features | Repeats | License | OpenML task |
+|---|---:|---:|---:|---|---:|
+| `ctr23_abalone` | 4,177 | 8 | 1 | CC BY 4.0 | [361234](https://www.openml.org/t/361234) |
+| `ctr23_airfoil_self_noise` | 1,503 | 5 | 1 | CC BY 4.0 | [361235](https://www.openml.org/t/361235) |
+| `ctr23_auction_verification` | 2,043 | 7 | 1 | CC BY 4.0 | [361236](https://www.openml.org/t/361236) |
+| `ctr23_brazilian_houses` | 10,692 | 9 | 1 | CC0 | [361267](https://www.openml.org/t/361267) |
+| `ctr23_california_housing` | 20,640 | 8 | 1 | Public | [361255](https://www.openml.org/t/361255) |
+| `ctr23_cars` | 804 | 17 | 10 | Public | [361622](https://www.openml.org/t/361622) |
+| `ctr23_concrete_compressive_strength` | 1,030 | 8 | 1 | CC BY 4.0 | [361237](https://www.openml.org/t/361237) |
+| `ctr23_cps88wages` | 28,155 | 6 | 1 | Public | [361261](https://www.openml.org/t/361261) |
+| `ctr23_cpu_activity` | 8,192 | 21 | 1 | Public | [361256](https://www.openml.org/t/361256) |
+| `ctr23_diamonds` | 53,940 | 9 | 1 | Public | [361257](https://www.openml.org/t/361257) |
+| `ctr23_energy_efficiency` | 768 | 8 | 10 | CC BY 4.0 | [361617](https://www.openml.org/t/361617) |
+| `ctr23_fifa` | 19,178 | 28 | 1 | CC0 | [361272](https://www.openml.org/t/361272) |
+| `ctr23_forest_fires` | 517 | 12 | 10 | CC BY 4.0 | [361618](https://www.openml.org/t/361618) |
+| `ctr23_fps_benchmark` | 24,624 | 43 | 1 | CC BY | [361268](https://www.openml.org/t/361268) |
+| `ctr23_geographical_origin_of_music` | 1,059 | 116 | 1 | CC BY 4.0 | [361243](https://www.openml.org/t/361243) |
+| `ctr23_grid_stability` | 10,000 | 12 | 1 | CC BY 4.0 | [361251](https://www.openml.org/t/361251) |
+| `ctr23_health_insurance` | 22,272 | 11 | 1 | GPL (>= 2) | [361269](https://www.openml.org/t/361269) |
+| `ctr23_kin8nm` | 8,192 | 8 | 1 | Public | [361258](https://www.openml.org/t/361258) |
+| `ctr23_kings_county` | 21,613 | 21 | 1 | CC0 | [361266](https://www.openml.org/t/361266) |
+| `ctr23_miami_housing` | 13,932 | 15 | 1 | CC0 | [361260](https://www.openml.org/t/361260) |
+| `ctr23_moneyball` | 1,232 | 14 | 1 | Public | [361616](https://www.openml.org/t/361616) |
+| `ctr23_naval_propulsion_plant` | 11,934 | 14 | 1 | CC BY 4.0 | [361247](https://www.openml.org/t/361247) |
+| `ctr23_physiochemical_protein` | 45,730 | 9 | 1 | CC BY 4.0 | [361241](https://www.openml.org/t/361241) |
+| `ctr23_pumadyn32nh` | 8,192 | 32 | 1 | Public | [361259](https://www.openml.org/t/361259) |
+| `ctr23_qsar_fish_toxicity` | 908 | 6 | 10 | CC BY 4.0 | [361621](https://www.openml.org/t/361621) |
+| `ctr23_red_wine` | 1,599 | 11 | 1 | CC BY 4.0 | [361250](https://www.openml.org/t/361250) |
+| `ctr23_sarcos` | 48,933 | 21 | 1 | Public | [361254](https://www.openml.org/t/361254) |
+| `ctr23_socmob` | 1,156 | 5 | 1 | Non-commercial scholarly and teaching purposes. | [361264](https://www.openml.org/t/361264) |
+| `ctr23_solar_flare` | 1,066 | 10 | 1 | CC BY 4.0 | [361244](https://www.openml.org/t/361244) |
+| `ctr23_space_ga` | 3,107 | 6 | 1 | Public | [361623](https://www.openml.org/t/361623) |
+| `ctr23_student_performance_por` | 649 | 30 | 10 | CC BY 4.0 | [361619](https://www.openml.org/t/361619) |
+| `ctr23_superconductivity` | 21,263 | 81 | 1 | CC BY 4.0 | [361242](https://www.openml.org/t/361242) |
+| `ctr23_video_transcoding` | 68,784 | 18 | 1 | CC BY 4.0 | [361252](https://www.openml.org/t/361252) |
+| `ctr23_wave_energy` | 72,000 | 48 | 1 | CC BY 4.0 | [361253](https://www.openml.org/t/361253) |
+| `ctr23_white_wine` | 4,898 | 11 | 1 | CC BY 4.0 | [361249](https://www.openml.org/t/361249) |
+
+`split=True` gives the task's split `fold`, default 0: fold `fold % 10` of
+repeat `fold // 10` of its ten-fold splits. A task under 1,000 rows repeats
+them 10 times, so `fold` runs from 0 to 99; the others have one repeat, and
+`fold` runs from 0 to 9. The split files are 0.1 to 11 MB.
+
+```python
+train, test = datasets.load_dataset("ctr23_kin8nm", split=True, fold=3)
+```
+
+Six of these datasets also load under their plain names, from the same OpenML
+data, without a split: `california_housing`, `concrete`, `energy`,
+`kin8nm`, `kings_county` and `protein`. A column that OpenML stores as text,
+such as the month of `ctr23_forest_fires`, loads as categories. If you use
+the suite, cite Fischer et al. 2023, *OpenML-CTR23: A curated tabular
+regression benchmarking suite*, AutoML Conference, workshop track.
 
 ## MulTaBench
 

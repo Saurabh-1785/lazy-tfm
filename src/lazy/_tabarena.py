@@ -1,92 +1,35 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""TabArena's regression tasks: their pins and their splits.
+"""TabArena's regression tasks.
 
 TabArena (Erickson et al. 2025, arXiv:2506.16791) is a living benchmark of
 tabular models. :data:`TASKS` pins the 13 regression tasks of its v0.1
-suite, OpenML study 457, and :func:`split` reads a task's split file.
-:func:`lazy.datasets.load_dataset` loads their data from OpenML; this module
-holds what is TabArena's own.
+suite, OpenML study 457. Each task's split file holds 10 repeats of 3 folds;
+TabArena uses all 10 repeats for a task under 2,500 rows and the first 3
+otherwise.
 """
 
 from __future__ import annotations
 
-import dataclasses
-import pathlib
-from typing import Literal
+from typing import Any
 
-import numpy as np
-import pandas as pd
+from lazy import _openml_tasks
 
-from lazy import _typing
-from lazy.models import _ensemble
-
-__all__ = ["FOLDS", "TASKS", "Task", "check", "split"]
-
-FOLDS = 3
-"""The folds of each repeat of a task's splits."""
+__all__ = ["TASKS"]
 
 
-@dataclasses.dataclass(frozen=True)
-class Task:
-    """One of TabArena's regression tasks.
-
-    Attributes:
-        task_id: The OpenML task, which fixes the splits.
-        data_id: The OpenML dataset the task reads.
-        target: The target column.
-        n_rows: The number of rows.
-        n_features: The number of feature columns, the target excluded.
-        description: What the dataset is, in one line.
-        license: The license TabArena's metadata states.
-        sha256: The SHA-256 checksum of the split file, as hex.
-        size: The size of the split file in bytes.
-        parser: The ARFF parser for the dataset, as on
-            :func:`lazy.datasets.load_dataset`'s OpenML entries:
-            ``"liac-arff"`` for a dataset with integer-valued nominal
-            columns, ``"auto"`` otherwise.
-    """
-
-    task_id: int
-    data_id: int
-    target: str
-    n_rows: int
-    n_features: int
-    description: str
-    license: str
-    sha256: str
-    size: int
-    parser: Literal["auto", "liac-arff"] = "auto"
-
-    @property
-    def filename(self) -> str:
-        """The split file's name, as OpenML publishes it."""
-        return f"Task_{self.task_id}_splits.arff"
-
-    @property
-    def url(self) -> str:
-        """Where OpenML publishes the split file."""
-        return (
-            f"https://api.openml.org/api_splits/get/{self.task_id}/"
-            + self.filename
-        )
-
-    @property
-    def n_splits(self) -> int:
-        """The splits TabArena uses: 3 folds of each of the first repeats.
-
-        OpenML holds 10 repeats of each task; TabArena uses all 10 for a
-        task under 2,500 rows and the first 3 otherwise.
-        """
-        return FOLDS * (10 if self.n_rows < 2_500 else 3)
+def _task(**fields: Any) -> _openml_tasks.Task:
+    """A task, with the folds and repeats that TabArena uses for it."""
+    repeats = 10 if fields["n_rows"] < 2_500 else 3
+    return _openml_tasks.Task(folds=3, repeats=repeats, **fields)
 
 
 # Read from TabArena's curated metadata at autogluon/tabarena ec893f4
 # (curated_tabarena_dataset_metadata.csv), whose repeats per task follow
-# n_splits' rule, and checked against each task's OpenML record; the
+# _task's rule, and checked against each task's OpenML record; the
 # checksums and sizes are those of the split files.
-TASKS: dict[str, Task] = {
-    "airfoil_self_noise": Task(
+TASKS: dict[str, _openml_tasks.Task] = {
+    "airfoil_self_noise": _task(
         task_id=363612,
         data_id=46904,
         target="scaled-sound-pressure",
@@ -100,7 +43,7 @@ TASKS: dict[str, Task] = {
         size=628_167,
         parser="liac-arff",
     ),
-    "used_fiat_500": Task(
+    "used_fiat_500": _task(
         task_id=363615,
         data_id=46907,
         target="price",
@@ -113,7 +56,7 @@ TASKS: dict[str, Task] = {
         ),
         size=643_581,
     ),
-    "concrete_compressive_strength": Task(
+    "concrete_compressive_strength": _task(
         task_id=363625,
         data_id=46917,
         target="ConcreteCompressiveStrength",
@@ -126,7 +69,7 @@ TASKS: dict[str, Task] = {
         ),
         size=420_058,
     ),
-    "diamonds": Task(
+    "diamonds": _task(
         task_id=363631,
         data_id=46923,
         target="price",
@@ -139,7 +82,7 @@ TASKS: dict[str, Task] = {
         ),
         size=25_018_637,
     ),
-    "food_delivery_time": Task(
+    "food_delivery_time": _task(
         task_id=363672,
         data_id=46928,
         target="Time_taken(min)",
@@ -152,7 +95,7 @@ TASKS: dict[str, Task] = {
         ),
         size=21_028_817,
     ),
-    "healthcare_insurance_expenses": Task(
+    "healthcare_insurance_expenses": _task(
         task_id=363675,
         data_id=46931,
         target="charges",
@@ -165,7 +108,7 @@ TASKS: dict[str, Task] = {
         ),
         size=555_578,
     ),
-    "houses": Task(
+    "houses": _task(
         task_id=363678,
         data_id=46934,
         target="LnMedianHouseValue",
@@ -178,7 +121,7 @@ TASKS: dict[str, Task] = {
         ),
         size=9_367_635,
     ),
-    "miami_housing": Task(
+    "miami_housing": _task(
         task_id=363686,
         data_id=46942,
         target="SALE_PRC",
@@ -192,7 +135,7 @@ TASKS: dict[str, Task] = {
         size=6_141_562,
         parser="liac-arff",
     ),
-    "physiochemical_protein": Task(
+    "physiochemical_protein": _task(
         task_id=363693,
         data_id=46949,
         target="ResidualSize",
@@ -205,7 +148,7 @@ TASKS: dict[str, Task] = {
         ),
         size=21_159_951,
     ),
-    "qsar_tid_11": Task(
+    "qsar_tid_11": _task(
         task_id=363697,
         data_id=46953,
         target="MEDIAN_PXC50",
@@ -218,7 +161,7 @@ TASKS: dict[str, Task] = {
         ),
         size=2_493_320,
     ),
-    "qsar_fish_toxicity": Task(
+    "qsar_fish_toxicity": _task(
         task_id=363698,
         data_id=46954,
         target="LC50",
@@ -231,7 +174,7 @@ TASKS: dict[str, Task] = {
         ),
         size=368_717,
     ),
-    "superconductivity": Task(
+    "superconductivity": _task(
         task_id=363705,
         data_id=46961,
         target="critical_temp",
@@ -244,7 +187,7 @@ TASKS: dict[str, Task] = {
         ),
         size=9_660_456,
     ),
-    "wine_quality": Task(
+    "wine_quality": _task(
         task_id=363708,
         data_id=46964,
         target="median_wine_quality",
@@ -259,70 +202,3 @@ TASKS: dict[str, Task] = {
     ),
 }
 """TabArena's 13 regression tasks, by the name lazy gives them."""
-
-
-def check(task: Task, fold: object) -> None:
-    """Checks a split's option.
-
-    Raises:
-        ValueError: If ``fold`` is not an integer from 0 to
-            ``task.n_splits - 1``.
-    """
-    if not _ensemble.is_integer(fold) or not 0 <= fold < task.n_splits:
-        raise ValueError(
-            f"fold must be an integer from 0 to {task.n_splits - 1}, the"
-            f" splits TabArena uses for this task: {fold=}"
-        )
-
-
-def split(
-    path: pathlib.Path, n_rows: int, fold: int
-) -> tuple[_typing.IntArray, _typing.IntArray]:
-    """TabArena's split ``fold`` of a task, as row positions.
-
-    Split ``fold`` is fold ``fold % 3`` of repeat ``fold // 3`` of the
-    task's OpenML splits, as TabArena numbers them.
-
-    Args:
-        path: The task's split file.
-        n_rows: The rows of the task's dataset.
-        fold: The split, from 0 to the task's ``n_splits - 1``.
-
-    Returns:
-        The sorted positions of the training rows and of the test rows.
-
-    Raises:
-        OSError: If the file's training and test rows do not cover every
-            row of the dataset exactly once.
-    """
-    repeat, k = divmod(fold, FOLDS)
-    rows = _read(path)
-    rows = rows[(rows["repeat"] == repeat) & (rows["fold"] == k)]
-    train = np.sort(rows.loc[rows["type"] == "TRAIN", "rowid"].to_numpy())
-    test = np.sort(rows.loc[rows["type"] == "TEST", "rowid"].to_numpy())
-    covered = np.sort(np.concatenate([train, test]))
-    if not np.array_equal(covered, np.arange(n_rows)):
-        raise OSError(
-            f"{path} does not split the {n_rows} rows of its dataset into"
-            f" training and test rows in fold {fold}"
-        )
-    return train, test
-
-
-def _read(path: pathlib.Path) -> pd.DataFrame:
-    """The rows of a split file: ``type``, ``rowid``, ``repeat``, ``fold``."""
-    with open(path, encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip().lower() == "@data":
-                break
-        return pd.read_csv(
-            stream,
-            header=None,
-            names=["type", "rowid", "repeat", "fold"],
-            dtype={
-                "type": "category",
-                "rowid": "int64",
-                "repeat": "int8",
-                "fold": "int8",
-            },
-        )
