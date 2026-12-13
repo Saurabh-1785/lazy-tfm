@@ -1199,7 +1199,8 @@ def _context_bounds(items: list[Any]) -> _typing.FloatArray | None:
 
 _STACK_BYTES = 2**28
 """The most bytes of full-size float64 images that ``Pretrained`` stretches
-and resamples together."""
+and resamples together. The host holds about twice that while it stacks
+them: the images as read, and the stack."""
 
 
 def _stacks(items: list[Any]) -> Iterator[tuple[list[int], Any, bool]]:
