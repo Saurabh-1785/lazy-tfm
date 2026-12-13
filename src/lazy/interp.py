@@ -140,8 +140,10 @@ DEFAULT_PERMUTATIONS = 32
 DEFAULT_REPEATS = 5
 """The shuffles of each feature that ``"permutation"`` averages by default."""
 
-DEFAULT_STEPS = 32
-"""The steps of ``"integrated_gradients"``'s Riemann sum by default."""
+DEFAULT_STEPS = 128
+"""The steps of ``"integrated_gradients"``'s Riemann sum by default. With
+128, the median error of the sum of TabICL's attributions of the mean was
+under 2% of the gain on two datasets, against 6% to 19% with 32."""
 
 MANY_FITS = 2048
 """The fits of ``"shapley"`` or ``"loco"`` above which :func:`explain`
@@ -4231,7 +4233,9 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         first = _pass_means(
             path, context, [leaf.queries[rows] for leaf in path.leaves]
         )
-        _check_context(label, y_context, first, predicted[rows])
+        _check_context(
+            label, y_context, first, predicted[rows], _precision_remedy(model)
+        )
     # Inside torch.no_grad() too, which would build no graph.
     with (
         torch.enable_grad(),
@@ -4270,6 +4274,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                     y_context,
                     means.reshape(n_points, -1)[-1],
                     predicted[rows],
+                    _precision_remedy(model),
                 )
             # The backward passes, one per metric, share one forward pass's
             # graph, which the last of them frees.
@@ -4753,6 +4758,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                 y_context,
                 density.mean().detach().numpy(),
                 predicted[rows],
+                _precision_remedy(model),
             )
             at_rows = torch.stack(
                 _distribution_metrics(density, y[rows], grid, attributed)
@@ -4779,6 +4785,31 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                             .numpy()
                         )
     return values, full
+
+
+def _precision_remedy(model: Any) -> str:
+    """What a context error suggests for a model that predicts in float16.
+
+    A model's forward pass computes in float32, and its ``predict`` under
+    ``mixed_precision`` in float16, whose rounding can exceed the context
+    check's tolerance.
+
+    Args:
+        model: The fitted model, or a pipeline that ends with one.
+
+    Returns:
+        The suggestion, from ``"; "``, or ``""`` if the model does not run
+        in mixed precision.
+    """
+    while hasattr(model, "steps"):
+        model = model.steps[-1][1]
+    model = getattr(model, "estimator_", model)
+    if not getattr(model, "mixed_precision_", False):
+        return ""
+    return (
+        "; the model predicts in mixed precision, whose rounding can exceed"
+        " this check: fit it with mixed_precision=False"
+    )
 
 
 def _check_context(

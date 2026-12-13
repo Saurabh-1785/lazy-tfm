@@ -248,7 +248,7 @@ plt.show()
 # differentiable forward pass, with no refit. Integrated gradients
 # ([Sundararajan et al. 2017](https://arxiv.org/abs/1703.01365)) averages the
 # gradient along the straight path from a baseline row to each row, in
-# `n_steps` steps (32 by default), and multiplies it by the row's offset from
+# `n_steps` steps (128 by default), and multiplies it by the row's offset from
 # the baseline. The baseline stands in for no feature at all; by default it is
 # the mean of the context.
 #
@@ -289,8 +289,8 @@ print(f"CRPS without transforms or clip: {smooth_crps:.2f} MPa")
 #
 # The gradient methods need the context the model was fitted on, as
 # `X_context` and `y_context`. The predicted mean bends along the path from
-# the baseline, so we take 128 steps rather than the default 32, and check the
-# error of the sum.
+# the baseline, so we keep the default 128 steps, and check the error of the
+# sum.
 
 # %%
 gradients = interp.explain(
@@ -301,7 +301,6 @@ gradients = interp.explain(
     y_train,
     metric=METRICS,
     method="integrated_gradients",
-    n_steps=128,
 )
 gap = gradients.full_values - gradients.base_values - gradients.values.sum(-1)
 mean_gap = np.abs(gap[METRICS.index("mean")])
