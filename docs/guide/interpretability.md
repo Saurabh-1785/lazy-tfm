@@ -231,7 +231,7 @@ for a metric that is linear in the features, and only a local view
 otherwise.
 
 `method="integrated_gradients"` averages the gradient along the straight path
-from the baseline to the row, in $m$ steps (`n_steps`, 32 by default):
+from the baseline to the row, in $m$ steps (`n_steps`, 128 by default):
 
 $$
 \phi_{ij} = (x_{ij} - b_j)\,\frac{1}{m}\sum_{k=1}^{m}
@@ -283,7 +283,7 @@ converge more slowly, or not at all.
   Tabular.
 - **Steep transitions.** TabFM's prediction can change within a small part
   of the path: in one row, the predicted mean rose from 2.24 to 6.33 within a
-  tenth of it. The gradient is right, but 32 steps miss most of the turn: the
+  tenth of it. The gradient is right, but 32 steps would miss most of the turn: the
   CRPS error of TabFM v1.0 was 85% of the gain at 32 steps, 10% at 128 and
   0.6% at 512; that of v1.1 was 12% at 128.
   Give TabFM several hundred steps.
