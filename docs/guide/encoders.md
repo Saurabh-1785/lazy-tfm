@@ -516,6 +516,39 @@ encoder stays frozen. A method that learns its vocabulary from the data, such
 as TF-IDF, is not an encoder; use scikit-learn's transformer as a pipeline
 step for that.
 
+## Your own network
+
+{class}`lazy.encoders.Network` makes an encoder of any `torch.nn.Module`, such
+as a network trained elsewhere on images like yours, without a subclass. It
+runs the module frozen, in evaluation mode, and gives its output on each item
+as the embedding.
+
+```python
+encoder = lazy.encoders.Network(cnn)  # cnn: (n, bands, height, width) -> (n, d)
+lazy.Tabularizer({"cutout": encoder})
+```
+
+- **Items.** `modality` says what the module reads: `"image"` (the default),
+  `"time"` or `"text"`. An image is read as its array, with any number of
+  bands, such as five bands of fluxes, with no stretch and no resizing.
+- **Input.** `preprocess` maps a batch of items to the module's input. By
+  default an image becomes channels first, `(n, bands, height, width)`, and a
+  series is passed as it is. A text needs `preprocess`, such as a tokenizer.
+- **Output.** `output` picks the embedding from the module's output, such as
+  `output=lambda out: out.pooler_output`. Later axes are flattened.
+- **Width.** `fit` runs the module on the first item, which sets the width.
+  `fit` changes a copy of the module, never the module itself.
+- **Gradients.** Written in torch, `preprocess`, the module and `output` pass
+  a gradient to the pixels or the values of a series, so
+  {func}`lazy.interp.explain` attributes them. `fit` checks this; otherwise
+  the encoder is a barrier.
+- **Cache.** The key holds the module's class, a digest of its weights, and
+  the names of `preprocess` and `output`. An edit of a function that keeps
+  its name keeps the key, so `cache` is off by default.
+
+`Network` does not train the module. Training it on the context, in `fit`, is
+issue [#578](https://github.com/biprateep/lazy-tfm/issues/578).
+
 ## The cache
 
 Every encoder takes `cache`. With `cache=True`, the row of each item is filed

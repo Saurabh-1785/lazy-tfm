@@ -10,6 +10,10 @@ batches, gives a missing item a row of `NaN`, checks each answer, files
 embeddings in the cache and names the output columns. This page describes the
 contract of a subclass and gives a skeleton.
 
+To run a torch module that you already have, such as a network trained
+elsewhere, no subclass is needed: {class}`lazy.encoders.Network` wraps it
+({doc}`guide/encoders`).
+
 ## The contract
 
 `BaseEncoder` is a scikit-learn transformer, so an encoder is a step of a

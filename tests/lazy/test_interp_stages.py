@@ -195,6 +195,25 @@ def test_gradients_reach_the_pixels_through_the_tabularizer(backend, images):
     )
 
 
+def test_gradients_reach_the_pixels_through_a_users_network(backend, images):
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+    cnn = torch.nn.Sequential(
+        torch.nn.Conv2d(1, 2, 3, padding=1),
+        torch.nn.Tanh(),
+        torch.nn.Flatten(),
+        torch.nn.Linear(32, 3),
+    )
+    columns = {"cutout": lazy.encoders.Network(cnn, device="cpu")}
+    model = lazy.make_pipeline(lazy.Tabularizer(columns), backend())
+    explanation = _integrated(model.fit(*images[:2]), images)
+    pixels = explanation.item_values["cutout"]
+    assert pixels.shape == (1, N_ROWS, 4, 4, 1)
+    np.testing.assert_allclose(
+        pixels.sum(axis=(2, 3, 4)), explanation.values[..., 0]
+    )
+
+
 @pytest.mark.parametrize("method", ["gradient", "integrated_gradients"])
 def test_a_table_of_items_alone_is_attributed_to_its_pixels(
     backend, images, method
