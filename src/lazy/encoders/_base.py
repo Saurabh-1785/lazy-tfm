@@ -143,6 +143,9 @@ class BaseEncoder(
         element_ndim: The number of trailing axes of an item's array that
             hold one element, such as the vector of a token's embedding; 0
             when each number is an element.
+        precision: The float type that the embeddings are computed in. A
+            :class:`~lazy.Tabularizer` reads a variation below its rounding
+            as none.
         batch_size: The most items one call of :meth:`_encode` gets.
         cache: ``False`` for no cache, ``True`` for the default one, under
             :func:`lazy.datasets.data_home`, or the directory to use.
@@ -153,6 +156,7 @@ class BaseEncoder(
     barrier_reason: ClassVar[str] = ""
     pads_items: ClassVar[str] = ""
     element_ndim: ClassVar[int] = 0
+    precision: ClassVar[type[np.floating[Any]]] = np.float64
 
     # The parameters that do not change an embedding, left out of the
     # identity of the cache.

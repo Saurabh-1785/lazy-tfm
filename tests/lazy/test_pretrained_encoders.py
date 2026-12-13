@@ -1217,11 +1217,7 @@ def test_integrated_gradients_reach_series_of_other_lengths_with_gaps(
     curves[-1] = generator.normal(size=50).cumsum()
     X = pd.DataFrame({"curve": curves})
     y = np.array([np.nanmean(curve) for curve in curves])
-    model = _series_pipeline(monkeypatch, tmp_path)
-    # The fake's embeddings span 3 directions; more columns would be float
-    # noise, which TabPFN v3.5 ranks as any other column.
-    model[0].set_params(n_columns=3)
-    model.fit(X[:24], y[:24])
+    model = _series_pipeline(monkeypatch, tmp_path).fit(X[:24], y[:24])
     explanation = lazy.interp.explain(
         model,
         X[24:],
@@ -1347,7 +1343,8 @@ def test_chronos_normalizes_as_its_instance_norm_without_nan_gradients():
 def _series_pipeline(monkeypatch, tmp_path, **params):
     """A Tabularizer of Chronos-Bolt's fake before TabPFN's fake, unfitted.
 
-    ``params`` are more parameters of the backend's fake.
+    The Tabularizer keeps 3 columns, all the directions that the fake's
+    embeddings span. ``params`` are more parameters of the backend's fake.
     """
     pytest.importorskip("torch")
     backend = backend_fakes.install("tabpfn", monkeypatch)(
@@ -1362,7 +1359,7 @@ def _series_pipeline(monkeypatch, tmp_path, **params):
     fake_encoders.install(monkeypatch, tmp_path)
     tab = lazy.Tabularizer(
         {"curve": _encoder("time:chronos-bolt-small")},
-        n_columns=8,
+        n_columns=3,
         remainder="drop",
     )
     return lazy.make_pipeline(tab, backend)

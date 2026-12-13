@@ -17,6 +17,9 @@ change the API.
   the stretch saturates
   ([#575](https://github.com/biprateep/lazy-tfm/issues/575),
   [#577](https://github.com/biprateep/lazy-tfm/issues/577)).
+- `BaseEncoder.precision`: the float type an encoder computes in, float64
+  by default and float32 for the pretrained encoders. A `Tabularizer`
+  reads a variation below its rounding as none.
 - `lazy.datasets.load_dataset("tabarena_<name>")` loads TabArena's 13
   regression tasks from OpenML, and `split=True, fold=k` gives TabArena's
   split `k` of each, from the task's own split file
@@ -900,6 +903,20 @@ and two defaults that change in 0.8.0 warn now.
 - A model pickled before a backend parameter existed takes its default when
   loaded, so `get_params` and `clone` work on it.
 - A negative `random_state` works with `bag_size`, where numpy refused it.
+- A `Tabularizer` keeps no principal component that its context spans only by
+  rounding. Each source keeps the components whose singular value exceeds the
+  largest times the source's width times the machine epsilon of its
+  precision: float32 for a pretrained encoder, float64 for a classical encoder
+  and the table. A column whose standard deviation is at most 10 epsilons of
+  its mean is constant, and is no longer standardized to unit variance. A
+  column of the table in small units, such as fluxes near 1e-17, is no longer
+  read as constant. Before, a source of lower rank than `n_columns` filled the
+  rest with columns of float noise, which a model that ranks its inputs, such
+  as TabPFN v3.5, reads as signal. Such a `Tabularizer` now gives fewer
+  columns than `n_columns`, with a `LazyWarning`, so its pipeline's
+  predictions change. A constant source keeps one constant column, where it
+  kept up to `n_columns`. A source of full rank keeps the same components, to
+  float rounding.
 
 ## [0.6.3] - 2026-12-07
 

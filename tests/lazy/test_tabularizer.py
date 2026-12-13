@@ -364,6 +364,8 @@ def test_bad_arguments_are_refused_at_fit_by_name(
 def test_a_short_context_keeps_fewer_components_and_says_so(table):
     few = table.copy()
     few.loc[5:, "notes"] = None
+    # "frozen frozen" hashes as "frozen" does, a direction fewer.
+    few.loc[3, "notes"] = "grid"
     tab = lazy.Tabularizer({"notes": "text_hashing"}, remainder="drop")
     with pytest.warns(lazy.LazyWarning, match="so they keep 4 columns"):
         out = tab.fit_transform(few)
@@ -373,20 +375,80 @@ def test_a_short_context_keeps_fewer_components_and_says_so(table):
         tab.fit(table.assign(notes=[*table["notes"][:1], *[None] * 39]))
 
 
+class _ThreeDirections(lazy.time.Statistics):
+    """A float32 network's embedding: 3 directions and a near-constant."""
+
+    precision = np.float32
+
+    def _encode(self, items):
+        """Statistics times fixed loadings, the last column 5 ± 1 ulp."""
+        loadings = np.random.default_rng(0).normal(size=(3, self._width()))
+        rows = super()._encode(items)[:, :3] @ loadings
+        ulp = np.spacing(np.float32(5.0))
+        rows[:, -1] = 5.0 + (np.floor(rows[:, 0]) % 3 - 1) * ulp
+        return rows.astype(np.float32)
+
+
+def test_a_rank_deficient_embedding_keeps_no_columns_of_rounding(table):
+    tab = lazy.Tabularizer(
+        {"curve": _ThreeDirections()}, n_columns=6, remainder="drop"
+    )
+    with pytest.warns(lazy.LazyWarning, match="span only 3 directions"):
+        out = tab.fit_transform(table)
+    assert list(out.columns) == ["curve__pc0", "curve__pc1", "curve__pc2"]
+
+
+def test_the_table_keeps_a_direction_below_float32_rounding(table):
+    x = table["number"].to_numpy()
+    z = np.random.default_rng(2).normal(size=N_ROWS)
+    near = table[["curve"]].assign(a=x, b=x + 1e-7 * z)
+    width = len(lazy.time.STATISTICS)
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics"}, n_columns=width + 1, weights=[1, 1e12]
+    )
+    assert "table__pc1" in tab.fit_transform(near).columns
+
+
+def test_a_column_in_small_units_varies():
+    values = np.random.default_rng(0).normal(size=(40, 2)) * 1e-17
+    _, scale, varies = tabularizer._finite_moments(values, np.finfo(float).eps)
+    assert varies.all()
+    np.testing.assert_allclose(scale, values.std(axis=0))
+
+
 def test_the_principal_components_are_scikit_learns_full_pca():
     rows = np.random.default_rng(0).normal(size=(60, 8)) * np.arange(1, 9)
     pca = decomposition.PCA(5, svd_solver="full").fit(rows)
-    got = tabularizer._principal_components(rows, 5)
+    got = tabularizer._principal_components(rows, 5, np.finfo(float).eps)
     want = (pca.mean_, pca.components_, pca.explained_variance_)
     for got_array, want_array in zip(got, want, strict=True):
         np.testing.assert_array_equal(got_array, want_array)
+
+
+def test_more_rows_never_drop_a_direction_above_rounding():
+    rng = np.random.default_rng(0)
+    # A second direction at 1e-4 of the first: a thousand times float32's
+    # rounding, which a threshold that grew with the 5,000 rows would cut.
+    rows = rng.normal(size=(5000, 4)) * [1.0, 1e-4, 0.0, 0.0]
+    _, components, _ = tabularizer._principal_components(
+        rows, 3, np.finfo(np.float32).eps
+    )
+    assert len(components) == 2
+
+
+def test_a_constant_source_keeps_its_first_component():
+    _, components, variances = tabularizer._principal_components(
+        np.zeros((10, 4)), 3, np.finfo(float).eps
+    )
+    assert components.shape == (1, 4)
+    np.testing.assert_array_equal(variances, [0.0])
 
 
 def test_a_failed_svd_driver_falls_back_to_gesvd_and_reduces_the_same(
     monkeypatch,
 ):
     rows = np.random.default_rng(0).normal(size=(60, 8)) * np.arange(1, 9)
-    expected = tabularizer._principal_components(rows, 5)
+    expected = tabularizer._principal_components(rows, 5, np.finfo(float).eps)
     default_svd = linalg.svd
     drivers = []
 
@@ -397,7 +459,7 @@ def test_a_failed_svd_driver_falls_back_to_gesvd_and_reduces_the_same(
         return default_svd(*args, lapack_driver=lapack_driver, **kwargs)
 
     monkeypatch.setattr(linalg, "svd", gesdd_fails)
-    fallback = tabularizer._principal_components(rows, 5)
+    fallback = tabularizer._principal_components(rows, 5, np.finfo(float).eps)
     assert drivers == ["gesdd", "gesvd"]
     for got, want in zip(fallback, expected, strict=True):
         np.testing.assert_allclose(got, want, rtol=1e-10, atol=1e-12)
