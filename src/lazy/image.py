@@ -692,6 +692,10 @@ _STRETCHES = ("item", "context")
 _STATISTICS = ("low", "high", "mean", "std", "clipped")
 _APPENDED = {"item": ("low", "high"), "context": ("mean", "std", "clipped")}
 
+# The default stretch of an image that is not 8-bit: the percentiles of each
+# band that map to 0 and 1, and the softening of the asinh that follows.
+_PERCENTILES, _SOFTENING = (1.0, 99.0), 20.0
+
 
 class Pretrained(_pretrained.PretrainedEncoder):
     r"""The embedding of each image, from a frozen vision network.
@@ -812,13 +816,13 @@ class Pretrained(_pretrained.PretrainedEncoder):
     package = "transformers"
     gradient_kind = "differentiable"
     # Left out of the key at the values they had before they existed, so
-    # that the caches filed then are still read; a change of the default
-    # columns of "context" is keyed in _identity_head.
+    # that the caches filed then are still read. The cache misses a row of
+    # another width, such as one of "context" filed before it appended.
     _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
         "framing": "crop",
         "append": None,
-        "stretch_percentiles": (1.0, 99.0),
-        "stretch_softening": 20.0,
+        "stretch_percentiles": _PERCENTILES,
+        "stretch_softening": _SOFTENING,
     }
     # Each processor's settings, from its preprocessor_config.json at the
     # pinned commit. CLIP's omits the scale, whose default is 1 / 255.
@@ -877,8 +881,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
         framing: str = "crop",
         stretch: str = "item",
         append: tuple[str, ...] | None = None,
-        stretch_percentiles: tuple[float, float] = (1.0, 99.0),
-        stretch_softening: float = 20.0,
+        stretch_percentiles: tuple[float, float] = _PERCENTILES,
+        stretch_softening: float = _SOFTENING,
         device: str = "auto",
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = True,
@@ -962,11 +966,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
                 [first, *items], tuple(self.stretch_percentiles)
             )
         super().fit(X, y)
-        self.stretched_, self.bounds_, self.clipped_ = (
-            stretched,
-            bounds,
-            clipped,
-        )
+        self.stretched_ = stretched
+        self.bounds_ = bounds
+        self.clipped_ = clipped
         return self
 
     def _check_stretch(self) -> None:
@@ -1024,16 +1026,12 @@ class Pretrained(_pretrained.PretrainedEncoder):
         return tuple(self.append)
 
     def _identity_head(self) -> list[str]:
-        """The base's, the preprocessing's version, the fitted bounds.
-
-        At ``"context"``, also the appended statistics, whose default
-        changed after caches were filed without them.
-        """
+        """The base's, the preprocessing's version, the fitted bounds."""
         head = [*super()._identity_head(), f"preprocessing {_PREPROCESSING}"]
         if self.stretch != "context":
             return head
         bounds = None if self.bounds_ is None else self.bounds_.tolist()
-        return [*head, f"bounds {bounds}", f"appended {list(self._appended())}"]
+        return [*head, f"bounds {bounds}"]
 
     def _array(self, item: Any) -> _typing.FloatArray | None:
         """One image as it is read, before any stretch.
@@ -1061,13 +1059,10 @@ class Pretrained(_pretrained.PretrainedEncoder):
         """
         # An unfitted encoder does not know whether its images are stretched.
         stretched = getattr(self, "stretched_", False)
-        whole = set(self._appended()) - {"low", "high"}
-        if (
-            self.framing != "crop"
-            or stretched
-            and self.stretch == "item"
-            or whole
-        ):
+        every_pixel = (stretched and self.stretch == "item") or not set(
+            self._appended()
+        ) <= {"low", "high"}
+        if self.framing != "crop" or every_pixel:
             return None
         recipe = self._recipe()
         height, width = shape[:2]
@@ -1105,13 +1100,14 @@ class Pretrained(_pretrained.PretrainedEncoder):
         for rows, images, deep in _stacks(items):
             on_device = images.to(device)
             stretched, bounds = self._stretched(on_device, deep)
-            # As the network reads them (_embedded): float32.
-            read = recipe.pixels(stretched, self.framing).float()
-            groups.setdefault(tuple(read.shape[1:]), []).append((rows, read))
             if appended:
                 columns[rows] = (
                     _band_statistics(on_device, bounds, appended).cpu().numpy()
                 )
+            del on_device  # Not held while the stack is resampled.
+            # As the network reads them (_embedded): float32.
+            read = recipe.pixels(stretched, self.framing).float()
+            groups.setdefault(tuple(read.shape[1:]), []).append((rows, read))
         embeddings = np.empty((len(items), recipe.width), dtype=np.float32)
         for stacks in groups.values():
             rows = [row for part, _ in stacks for row in part]
@@ -1309,31 +1305,38 @@ def _context_bounds(
     pooled = np.concatenate(pixels)
     pixels.clear()  # One copy of the pixels at a time.
     bounds = np.percentile(pooled, percentiles, axis=0, overwrite_input=True)
-    # Band by band, so that a third of the pixels' size is held on top.
-    above_low, above_high = (
-        np.array(
-            [
-                np.maximum(pooled[:, band] - bound[band], 0.0).sum()
-                for band in range(pooled.shape[1])
-            ]
-        )
-        for bound in bounds
+    # Band by band, so that at most two of a band's copies are held on top.
+    clipped = np.array(
+        [
+            _clipped(pooled[:, band], bounds[0, band], bounds[1, band], axis=0)
+            for band in range(pooled.shape[1])
+        ]
     )
-    return bounds, _fraction(above_high, above_low)
+    return bounds, clipped
 
 
-def _fraction(part: Any, whole: Any) -> Any:
-    """``part / whole``, and 0 where ``whole`` is 0, where ``part`` is too.
+def _clipped(pixels: Any, low: Any, high: Any, axis: int) -> Any:
+    """The fraction of the flux above ``low`` that lies above ``high``.
 
     Args:
-        part: A numpy array or a torch tensor, at most ``whole``.
-        whole: One of the same shape, at least 0.
+        pixels: Values of one or more bands, a numpy array or a torch
+            tensor.
+        low: The low bound, broadcastable to ``pixels``.
+        high: The high bound, at least ``low``, broadcastable likewise.
+        axis: The axis of ``pixels`` to sum over.
 
     Returns:
-        The fraction, on the autograd graph of both for tensors.
+        The fraction, from 0 to 1, with ``axis`` summed away; 0 where no
+        flux lies above ``low``, so none above ``high``. On the autograd
+        graph of a tensor.
     """
-    xp = array_api_compat.array_namespace(part, whole)
-    return part / xp.where(whole > 0, whole, xp.ones_like(whole))
+    xp = array_api_compat.array_namespace(pixels)
+    above_low, above_high = (
+        xp.sum(xp.clip(pixels - bound, min=0.0), axis=axis)
+        for bound in (low, high)
+    )
+    whole = xp.where(above_low > 0, above_low, xp.ones_like(above_low))
+    return above_high / whole
 
 
 def _band_statistics(
@@ -1357,19 +1360,19 @@ def _band_statistics(
 
     bands = images if images.ndim == 4 else images[..., None]
     pixels = bands.flatten(1, 2)  # (n, height * width, n_bands)
-    low, high = bounds[:, None, 0], bounds[:, None, 1]
 
     def statistic(name: str) -> Any:
-        if name in ("low", "high"):
-            return (low if name == "low" else high)[:, 0]
+        if name == "low":
+            return bounds[:, 0]
+        if name == "high":
+            return bounds[:, 1]
         if name == "mean":
             return pixels.mean(1)
         if name == "std":
+            # torch's std, unlike a root of the variance, gives a band of
+            # one value a gradient of 0, not NaN.
             return pixels.std(1, correction=0)
-        return _fraction(
-            (pixels - high).clamp(min=0).sum(1),
-            (pixels - low).clamp(min=0).sum(1),
-        )
+        return _clipped(pixels, bounds[:, None, 0], bounds[:, None, 1], axis=1)
 
     columns = [statistic(name).expand(len(images), 3) for name in statistics]
     return torch.stack(columns, dim=1).flatten(1)

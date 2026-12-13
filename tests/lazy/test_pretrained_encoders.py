@@ -589,6 +589,16 @@ def test_an_8_bit_image_appends_its_statistics_and_nothing_clipped(fakes):
     )
 
 
+def test_a_band_of_one_value_gets_a_finite_gradient_through_its_std():
+    torch = pytest.importorskip("torch")
+    images = torch.ones((2, 6, 5, 3), dtype=torch.float64, requires_grad=True)
+    bounds = torch.zeros((2, 2, 3), dtype=torch.float64)
+    columns = lazy.image._band_statistics(images, bounds, ("std", "clipped"))
+    columns.sum().backward()
+    np.testing.assert_array_equal(columns[:, :3].detach(), 0)
+    assert torch.isfinite(images.grad).all()
+
+
 def test_the_percentiles_and_the_softening_set_the_stretch():
     torch = pytest.importorskip("torch")
     ramp = np.linspace(-1.0, 3.0, 101)
@@ -636,9 +646,6 @@ def test_the_stretchs_defaults_keep_the_caches_filed_before_them(fakes):
     assert "append" not in default._cache_identity()
     other = sklearn_base.clone(default).set_params(stretch_percentiles=(2, 98))
     assert other.fit([image])._cache_identity() != default._cache_identity()
-    # The default columns of "context" changed, so its old caches are not read.
-    context = _encoder("image:dinov2-with-registers-small", stretch="context")
-    assert "'mean', 'std', 'clipped'" in context.fit([image])._cache_identity()
 
 
 def test_a_failed_context_fit_leaves_the_encoder_unfitted(fakes):
