@@ -470,11 +470,10 @@ def test_brightness_and_colour_reach_the_embedding_under_each_stretch(
         )
         assert np.all(brighter[width + 6 :] > plain[width + 6 :])
         statistics = ("mean", "std", "clipped")
-        assert list(encoder.get_feature_names_out()[width:]) == [
-            f"image_pretrained_{name}{band}"
-            for name in statistics
-            for band in range(3)
-        ]
+        names = []
+        for name in statistics:
+            names.extend(f"image_pretrained_{name}{band}" for band in range(3))
+        assert list(encoder.get_feature_names_out()[width:]) == names
         return
     # The network reads one stretched image; the bounds tell them apart.
     np.testing.assert_allclose(redder[:width], plain[:width], atol=1e-6)

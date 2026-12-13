@@ -1020,10 +1020,10 @@ class Pretrained(_pretrained.PretrainedEncoder):
         appended = self._appended()
         if not appended:
             return None
-        return [
-            *(str(i) for i in range(self._recipe().width)),
-            *(f"{name}{band}" for name in appended for band in range(3)),
-        ]
+        names = [str(i) for i in range(self._recipe().width)]
+        for name in appended:
+            names.extend(f"{name}{band}" for band in range(3))
+        return names
 
     def _appended(self) -> tuple[str, ...]:
         """The statistics of each band that the embedding ends with."""
