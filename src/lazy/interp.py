@@ -2844,6 +2844,7 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
                 shape,
                 flat[1].mean(axis=0),
                 list(X.columns[:position]),
+                _item_dtype([table[column] for table in tables]),
             )
         )
         X = _inputs.spread(X, position, names, flat[0])
@@ -2865,6 +2866,14 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
         X_context,
         described,
     )
+
+
+def _item_dtype(columns: Iterable[pd.Series]) -> np.dtype[Any]:
+    """The type that holds the values of every item of the columns."""
+    dtypes: set[np.dtype[Any]] = set()
+    for items in columns:
+        dtypes.update(np.asarray(item).dtype for item in items)
+    return np.result_type(*dtypes)
 
 
 def _flattened(items: pd.Series) -> _typing.FloatArray:

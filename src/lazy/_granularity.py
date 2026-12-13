@@ -833,7 +833,9 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     to one column of items, ``column``, placed after the columns
     ``before`` that the table has. An element whose column the table
     lacks, as a coalition that leaves it out lacks it, takes its value in
-    ``fill``.
+    ``fill``. Each item has the type ``dtype``, so that an 8-bit image
+    stays 8-bit: an integer type rounds the values to the nearest integer
+    in its range.
 
     Attributes:
         column: The column of items.
@@ -842,6 +844,7 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         fill: The value of each element that is left out, shape
             (len(names),).
         before: The columns that come before the items' column.
+        dtype: The type of the items' values.
     """
 
     def __init__(
@@ -851,12 +854,14 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         shape: tuple[int, ...] = (),
         fill: npt.ArrayLike = (),
         before: Sequence[Hashable] = (),
+        dtype: npt.DTypeLike = np.float64,
     ) -> None:
         self.column = column
         self.names = names
         self.shape = shape
         self.fill = fill
         self.before = before
+        self.dtype = dtype
 
     def fit(self, X: Any = None, y: Any = None) -> Assembled:  # noqa: GS030 - scikit-learn's X, y.
         """Learns nothing.
@@ -887,6 +892,12 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         values = np.tile(np.asarray(self.fill, dtype=np.float64), (len(X), 1))
         if present:
             values[:, kept] = X[present].to_numpy(dtype=np.float64)
+        dtype = np.dtype(self.dtype)
+        if dtype.kind in "biu":
+            info = np.iinfo(np.uint8 if dtype.kind == "b" else dtype)
+            high = 1 if dtype.kind == "b" else info.max
+            values = np.clip(np.rint(values), info.min, high)
+        values = values.astype(dtype)
         frame = X.drop(columns=present)
         frame.insert(
             sum(name in frame.columns for name in self.before),

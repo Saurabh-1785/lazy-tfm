@@ -68,6 +68,16 @@ change the API.
   `lazy.image.Pretrained`, `lazy.time.Spectrum` or `lazy.text.Hashing` must
   be fitted again, since those embeddings have new columns.
 
+### Fixed
+
+- `lazy.interp.explain` with `expand={column: ("elements", ...)}` puts a
+  column's items back with their own type. An 8-bit image was rebuilt as
+  float, so a pretrained image encoder stretched it as a flux image: the
+  attributions of its elements were those of other embeddings, and
+  `stretch="context"` refused it. A left-out element of an 8-bit image now
+  takes its mean rounded to an integer. The attributions of the elements of
+  8-bit images change ([#565](https://github.com/biprateep/lazy-tfm/issues/565)).
+
 ## [0.7.0] - 2026-12-09
 
 A release that explains predictions, reads tables with columns of images,
