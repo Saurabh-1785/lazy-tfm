@@ -4801,8 +4801,8 @@ def _precision_remedy(model: Any) -> str:
         The suggestion, from ``"; "``, or ``""`` if the model does not run
         in mixed precision.
     """
-    while hasattr(model, "steps"):
-        model = model.steps[-1][1]
+    if isinstance(model, pipeline.LazyPipeline):
+        model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
     model = getattr(model, "estimator_", model)
     if not getattr(model, "mixed_precision_", False):
         return ""
