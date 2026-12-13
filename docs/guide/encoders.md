@@ -335,8 +335,9 @@ that source $k$ counts for a total variance of $v_k$. The $n$ components with
 the largest $s_{ki}$ are kept (`n_columns`), after the first component of
 every source, which is always kept if there is room. A source offers no
 component past its numerical rank in the context: such a component's variance
-is float rounding (the rank uses float32's epsilon, as `numpy.linalg.matrix_rank`
-does with its own), and a model that ranks values, such as TabPFN v3.5, would
+is float rounding. The rank counts the singular values above the first times
+the source's width times float32's epsilon, and does not grow with the
+context. A model that ranks values, such as TabPFN v3.5, would
 read the rounding as signal. The table's standardized columns are a source
 too, where the rank drops only directions in which columns are collinear to
 float32 rounding. With fewer components than `n_columns`, the

@@ -1481,16 +1481,18 @@ def _principal_components(
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """The leading principal components of standardized embedding rows.
 
-    This is scikit-learn's ``PCA(svd_solver="full")``: the same SVD, sign
-    convention and variances. LAPACK's default driver, ``gesdd``, fails to
-    converge on some matrices and platforms; then the SVD runs again with the
-    ``gesvd`` driver.
+    Up to the rank, this is scikit-learn's ``PCA(svd_solver="full")``: the
+    same SVD, sign convention and variances. LAPACK's default driver,
+    ``gesdd``, fails to converge on some matrices and platforms; then the
+    SVD runs again with the ``gesvd`` driver.
 
     Components past the rows' numerical rank are dropped: their variance is
     rounding, which a model that ranks values would read as signal. The
-    rank is that of ``numpy.linalg.matrix_rank``, with float32's epsilon,
-    since the encoders compute in float32. The first component is always
-    kept.
+    rank counts the singular values above the first times ``n_columns``
+    times float32's epsilon, since the encoders compute in float32. This is
+    ``numpy.linalg.matrix_rank``'s rule with ``n_columns`` in place of
+    ``max(n_rows, n_columns)``, so that more rows never drop more
+    components. The first component is always kept.
 
     Args:
         standardized: Standardized rows of one embedding, shape
@@ -1517,7 +1519,7 @@ def _principal_components(
         )
     _, vt = extmath.svd_flip(u, vt, u_based_decision=False)
     variances = singular**2 / (len(standardized) - 1)
-    floor = singular[:1] * max(centred.shape) * np.finfo(np.float32).eps
+    floor = singular[:1] * centred.shape[1] * np.finfo(np.float32).eps
     n_kept = min(n_components, max(1, int(np.sum(singular > floor))))
     return mean, vt[:n_kept], variances[:n_kept]
 
