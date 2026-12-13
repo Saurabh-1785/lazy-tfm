@@ -680,6 +680,21 @@ def test_a_pretrained_encoder_needs_a_package_device_and_pinned_models(
 
 
 @pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    "key", ["image:dinov2-with-registers-small", "text:all-MiniLM-L6-v2"]
+)
+def test_a_callers_bfloat16_autocast_leaves_the_real_embeddings_as_they_are(
+    key,
+):
+    torch = pytest.importorskip("torch")
+    with golden_data.pinned_threads():
+        plain = golden_data.embed(key)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            cast = golden_data.embed(key)
+    np.testing.assert_array_equal(cast, plain)
+
+
+@pytest.mark.checkpoint
 @pytest.mark.parametrize("key", MODELS)
 def test_the_real_weights_give_the_golden_embeddings(key):
     with (

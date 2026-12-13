@@ -41,6 +41,7 @@ from lazy.encoders import _adaptive
 from lazy.encoders import _base
 from lazy.encoders import registry
 from lazy.models import _differentiable as differentiable
+from lazy.models import _ensemble
 from lazy.models import _members
 
 __all__ = ["Tabularizer"]
@@ -340,6 +341,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(self, "encoders_")
         return self._map.sources(list(self.encoders_))
 
+    @_ensemble.own_precision()
     def fit(self, X: Any, y: Any = None) -> Tabularizer:  # noqa: GS030 - scikit-learn's X, y.
         """Builds the encoders, and fits the reduction on the context.
 
@@ -373,6 +375,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.__dict__.pop("_context", None)
         return self
 
+    @_ensemble.own_precision()
     def fit_transform(self, X: Any, y: Any = None) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """Fits as :meth:`fit` does, and returns the table it encoded.
 
@@ -852,6 +855,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         return dataclasses.replace(copied, width=width)
 
+    @_ensemble.own_precision()
     def transform(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """The reduced columns of the embeddings and the table.
 
@@ -934,6 +938,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             self.remainder_scale_,
         )
 
+    @_ensemble.own_precision()
     def _fit_through(  # noqa: GS030 - scikit-learn's X, y.
         self, X: Any, y: Any, later: Sequence[Any], model: Any
     ) -> pd.DataFrame:

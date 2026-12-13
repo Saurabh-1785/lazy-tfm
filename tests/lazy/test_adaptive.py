@@ -19,6 +19,7 @@ import lazy
 from lazy import _stages
 from lazy import encoders
 from lazy import interp
+from lazy.encoders import _adaptive
 from lazy.encoders import tabularizer
 
 torch = pytest.importorskip("torch")
@@ -242,6 +243,28 @@ def test_training_after_a_step_encodes_what_the_step_transform_gives(
     monkeypatch.setattr(lazy.Tabularizer, "_encoded", spy)
     pipe.fit(X, y)
     pd.testing.assert_frame_equal(seen[0], pipe[0].transform(X))
+
+
+def test_the_reducer_trains_and_reduces_outside_the_callers_autocast(
+    model, data, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    seen = []
+    train = _adaptive.train
+
+    def spy(*args, **kwargs):
+        """The reducer's training, recording whether an autocast is on."""
+        seen.append(torch.is_autocast_enabled("cpu"))
+        return train(*args, **kwargs)
+
+    monkeypatch.setattr(_adaptive, "train", spy)
+    plain = _pipeline(model, n_steps=2).fit(X, y)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        cast = _pipeline(model, n_steps=2).fit(X, y)
+        tables = [pipe[0].transform(X_test) for pipe in (plain, cast)]
+    assert seen == [False, False]
+    pd.testing.assert_frame_equal(*tables)
 
 
 def test_a_bad_target_is_refused_before_any_training(model, data, monkeypatch):
