@@ -204,8 +204,11 @@ keep it there:
   device gives the same ensemble for one seed.
 - Autocast and reduced precision run only where `mixed_precision_` is set.
   `_fit` and `_predict_chunk` run inside `_ensemble.own_precision`, which
-  turns off the caller's autocast and sets float16 as the type of an
-  autocast opened without one on CUDA.
+  turns off the caller's autocast and gives each device torch's default
+  autocast type. An autocast that the backend opens itself names its type
+  (`dtype=torch.float16` on CUDA), since one without a type takes the type
+  of the autocast around it, as in a differentiable pass under the caller's
+  autocast.
 - Where upstream fails on a device, `_device_problem` names it; where it may
   run but give wrong answers there, `_device_problem` rules that out too,
   as Kumo Tabular does on MPS before macOS 26.6.2.

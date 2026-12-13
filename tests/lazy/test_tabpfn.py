@@ -322,27 +322,6 @@ def test_no_regressor_argument_is_left_to_upstream(monkeypatch, kv_cache):
     assert set(est.regressor_.kwargs) == set(accepted)
 
 
-def test_upstream_runs_outside_the_callers_autocast(monkeypatch):
-    torch = pytest.importorskip("torch")
-    seen = []
-    for name in ("fit", "predict"):
-        method = getattr(fake_tabpfn.Regressor, name)
-
-        def spied(self, *args, _method=method, _name=name, **kwargs):
-            """The fake's method, recording the autocast it runs under."""
-            seen.append((_name, torch.is_autocast_enabled("cpu")))
-            return _method(self, *args, **kwargs)
-
-        monkeypatch.setattr(fake_tabpfn.Regressor, name, spied)
-    X = np.random.default_rng(0).normal(size=(40, 3))
-    est = fakes.install("tabpfn", monkeypatch)(
-        n_estimators=1, device="cpu", progress=False
-    )
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        est.fit(X, X[:, 0]).predict_proba(X)
-    assert seen == [("fit", False), ("predict", False)]
-
-
 @pytest.mark.checkpoint
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_a_bfloat16_autocast_leaves_fit_and_prediction_as_they_are(

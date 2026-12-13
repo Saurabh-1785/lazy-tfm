@@ -11,6 +11,8 @@ and runs only with ``LAZY_RUN_CHECKPOINT_TESTS=1``.
 import pickle
 import warnings
 
+import fakes
+from fakes import tabpfn as fake_tabpfn
 import numpy as np
 import pandas as pd
 import pytest
@@ -25,7 +27,6 @@ import lazy
 from lazy import base
 from lazy import distributions
 from lazy import grid as grid_lib
-from lazy.models import _ensemble
 from lazy.models import _members
 from lazy.models import ensemble
 
@@ -821,13 +822,37 @@ def test_a_model_member_is_fitted_on_codes_beside_a_pipeline(
     assert list(model.estimators_[0][-1].categories_[-1]) == ["p", "q", "r"]
 
 
-def test_own_precision_turns_off_the_callers_autocast_and_gives_it_back():
+def test_a_backend_fits_and_predicts_outside_the_callers_autocast(
+    monkeypatch,
+):
     torch = pytest.importorskip("torch")
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        with _ensemble.own_precision():
-            assert not torch.is_autocast_enabled("cpu")
-            # A backend's own autocast on CUDA takes float16, as without
-            # the caller's autocast.
-            assert torch.get_autocast_dtype("cuda") == torch.float16
+    seen = []
+
+    def recorded(method):
+        """The fake's method, recording the autocast it runs under."""
+
+        def run(self, *args, **kwargs):
+            seen.append(
+                (
+                    torch.is_autocast_enabled("cpu"),
+                    torch.get_autocast_dtype("cpu"),
+                    torch.get_autocast_dtype("cuda"),
+                )
+            )
+            return method(self, *args, **kwargs)
+
+        return run
+
+    for name in ("fit", "predict"):
+        method = getattr(fake_tabpfn.Regressor, name)
+        monkeypatch.setattr(fake_tabpfn.Regressor, name, recorded(method))
+    X = np.random.default_rng(0).normal(size=(40, 3))
+    est = fakes.install("tabpfn", monkeypatch)(
+        n_estimators=1, device="cpu", progress=False
+    )
+    with torch.autocast("cpu", dtype=torch.float16):
+        est.fit(X, X[:, 0]).predict_proba(X)
         assert torch.is_autocast_enabled("cpu")
-        assert torch.get_autocast_dtype("cpu") == torch.bfloat16
+        assert torch.get_autocast_dtype("cpu") == torch.float16
+    # Inside, torch's defaults, as outside any autocast.
+    assert seen == [(False, torch.bfloat16, torch.float16)] * 2

@@ -584,6 +584,7 @@ class TabICLQuantile(
                 try:
                     with torch.autocast(
                         torch.device(self.device_).type,
+                        dtype=torch.float16,
                         enabled=self.mixed_precision_,
                     ):
                         out = model.quantile_dist(

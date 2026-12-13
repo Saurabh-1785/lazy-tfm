@@ -700,7 +700,7 @@ def _cache_dtype(network: Any, *, mixed_precision: bool) -> Any:
 
     device = next(network.parameters()).device
     if mixed_precision and device.type == "cuda":
-        return torch.get_autocast_dtype("cuda")
+        return torch.float16
     return torch.float32
 
 
