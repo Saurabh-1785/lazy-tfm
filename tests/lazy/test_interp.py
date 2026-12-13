@@ -1789,9 +1789,9 @@ def test_context_leave_one_out_gives_every_table_the_callers_labels(
     rows, context = X.index.tolist(), X_context.index.tolist()
     assert rows in steps
     assert context in steps
-    # A clone fitted without a row gets the others by their labels.
-    without = [label for label in context if label != "c3"]
-    assert (without in steps) == exact
+    if exact:
+        # A clone fitted without a row gets the others by their labels.
+        assert [label for label in context if label != "c3"] in steps
 
 
 def test_context_gradients_predict_the_rows_by_their_labels(

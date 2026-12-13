@@ -1526,7 +1526,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
 class _Labels(typing.NamedTuple):
     """The caller's row labels of the context and of the explained rows.
 
-    Inside :func:`explain`, a table's index holds its rows' positions
+    Inside :func:`explain` and :func:`explain_context`, a table's index
+    holds its rows' positions
     (:func:`_noise` reads them); a frame takes these labels in their place
     where it reaches the model (:func:`_table`).
 
@@ -3914,9 +3915,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             "method='loo'",
             y_context,
             distribution.mean()[:_QUERY_BUDGET],
-            model.predict_distribution(
-                _table(X.iloc[:_QUERY_BUDGET], named, labels.rows)
-            ).mean(),
+            model.predict_distribution(queries[:_QUERY_BUDGET]).mean(),
             "; pass exact=True to refit the whole pipeline",
         )
     values = np.empty((*full.shape, len(chosen)))
