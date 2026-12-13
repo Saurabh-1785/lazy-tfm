@@ -1760,6 +1760,50 @@ def test_a_gradient_method_predicts_the_rows_by_their_labels(
     assert seen == [X.index.tolist()]
 
 
+@pytest.mark.parametrize("exact", [True, False], ids=["refit", "frozen"])
+def test_context_leave_one_out_gives_every_table_the_callers_labels(
+    data, model, monkeypatch, exact
+):
+    X_context, y_context, X, y = data
+
+    def explained(context, rows):
+        """Context leave one out of two rows, on a fresh pipeline."""
+        return interp.explain_context(
+            _scaled(model).fit(context, y_context),
+            rows,
+            y,
+            context,
+            y_context,
+            method="loo",
+            rows=[0, 3],
+            exact=exact,
+        )
+
+    unlabelled = explained(X_context, X)
+    X_context, X = _with_labels(X_context, "c"), _with_labels(X, "r")
+    steps = _spy_on_index(
+        monkeypatch, preprocessing.StandardScaler, "transform"
+    )
+    labelled = explained(X_context, X)
+    np.testing.assert_array_equal(labelled.values, unlabelled.values)
+    rows, context = X.index.tolist(), X_context.index.tolist()
+    assert rows in steps
+    assert context in steps
+    if exact:
+        # A clone fitted without a row gets the others by their labels.
+        assert [label for label in context if label != "c3"] in steps
+
+
+def test_context_gradients_predict_the_rows_by_their_labels(
+    differentiable, monkeypatch
+):
+    model, X_context, y_context, X, y = differentiable
+    X = _with_labels(X, "r")
+    seen = _spy_on_index(monkeypatch, type(model), "predict_distribution")
+    interp.explain_context(model, X, y, _with_labels(X_context, "c"), y_context)
+    assert seen == [X.index.tolist()]
+
+
 def test_exact_false_is_refused_where_only_the_whole_model_refits(data, model):
     X_context, y_context, X, y = data
     pipe = _scaled(model).fit(X_context, y_context)

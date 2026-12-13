@@ -19,7 +19,8 @@ The table keeps the index of `X_test`. When the columns of `X_test` have
 names, the tables that `explain` passes to the model, and to the steps of a
 pipeline, keep the labels of their rows too, those of `X_test` and of
 `X_train`, so a step can look a row up by its label. A shuffled or masked copy of a row keeps that row's label, so the
-labels of such a table can repeat.
+labels of such a table can repeat. `explain_context` passes its tables with
+the labels of their rows in the same way.
 
 The rows to explain should not be rows of the context. A model recognizes its
 context rows and predicts their targets whatever the features, so every
@@ -611,7 +612,8 @@ an embedding's stage.
 
 A removal method sets a left-out element to its mean over the context's
 items, or over the explained rows for `"permutation"`, and refits on the
-elements that are present. The number of features grows with the elements, and
+elements that are present. An item keeps its type: an 8-bit image stays
+8-bit, its mean rounded to the nearest integer. The number of features grows with the elements, and
 so does the cost of Shapley values and leave one out. `explain` warns when
 they would fit the model more than 2,048 times, the fits of exact values of 11
 features. A gradient method sums each element's attribution into its patch.

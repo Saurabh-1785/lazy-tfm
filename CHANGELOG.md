@@ -30,6 +30,9 @@ change the API.
   passes to the model and to a pipeline's steps carry the labels of their
   rows as well, so a step can find a row by its label. A shuffled or masked copy of a row keeps that
   row's label ([#580](https://github.com/biprateep/lazy-tfm/issues/580)).
+  `lazy.interp.explain_context` does the same: a clone fitted without a
+  context row gets the other rows by their labels
+  ([#590](https://github.com/biprateep/lazy-tfm/issues/590)).
 - The adaptive reducer trains episodically, as a network trains in
   mini-batches: each step draws its own training queries,
   `AdaptiveReducer(query_size=256)` by default, and reads them against the
@@ -70,6 +73,13 @@ change the API.
 
 ### Fixed
 
+- `lazy.interp.explain` with `expand={column: ("elements", ...)}` puts a
+  column's items back with their own type. An 8-bit image was rebuilt as
+  float, so a pretrained image encoder stretched it as a flux image: the
+  attributions of its elements were those of other embeddings, and
+  `stretch="context"` refused it. A left-out element of an 8-bit image now
+  takes its mean rounded to an integer. The attributions of the elements of
+  8-bit images change ([#565](https://github.com/biprateep/lazy-tfm/issues/565)).
 - A foundation model fits and predicts outside any `torch.autocast` that the
   caller opened, at the precision `mixed_precision` sets. Under a bfloat16
   autocast, TabPFN's `predict_proba` failed with
