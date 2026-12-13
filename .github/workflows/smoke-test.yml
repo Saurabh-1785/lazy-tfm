@@ -34,7 +34,7 @@ jobs:
       with:
         persist-credentials: false
     - name: Install uv
-      uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
     - name: Install the newest resolvable environment
       run: uv sync --upgrade --python ${{ matrix.python-version }}
     - name: List dependencies
@@ -52,7 +52,7 @@ jobs:
       with:
         persist-credentials: false
     - name: Install uv
-      uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
     - name: Install the newest backend packages with CPU-only PyTorch
       run: .github/scripts/install-backends-cpu.sh --upgrade
     - name: List dependencies
@@ -70,7 +70,7 @@ jobs:
       with:
         persist-credentials: false
     - name: Install uv
-      uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
     - name: Install the newest Seldon side with CPU-only PyTorch
       run: .github/scripts/install-backends-cpu.sh --upgrade --seldon
     - name: List dependencies
