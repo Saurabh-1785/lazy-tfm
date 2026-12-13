@@ -341,7 +341,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(self, "encoders_")
         return self._map.sources(list(self.encoders_))
 
-    @_ensemble.own_precision()
     def fit(self, X: Any, y: Any = None) -> Tabularizer:  # noqa: GS030 - scikit-learn's X, y.
         """Builds the encoders, and fits the reduction on the context.
 
@@ -375,7 +374,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.__dict__.pop("_context", None)
         return self
 
-    @_ensemble.own_precision()
     def fit_transform(self, X: Any, y: Any = None) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """Fits as :meth:`fit` does, and returns the table it encoded.
 
@@ -855,7 +853,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         return dataclasses.replace(copied, width=width)
 
-    @_ensemble.own_precision()
     def transform(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """The reduced columns of the embeddings and the table.
 
@@ -1842,7 +1839,8 @@ def _through_module(module: Any, standardized: Any) -> Any:
     dtype = standardized.dtype if weight is None else weight.dtype
     if array_api_compat.is_torch_array(standardized):
         return module(standardized.to(dtype)).to(standardized.dtype)
-    with torch.no_grad():
+    # Numbers, not a differentiable pass: at the module's own precision.
+    with torch.no_grad(), _ensemble.own_precision():
         out = module(torch.as_tensor(standardized, dtype=dtype))
     return out.double().numpy()
 

@@ -454,7 +454,6 @@ class BaseEncoder(
 
     # -- scikit-learn's interface --------------------------------------------
 
-    @_ensemble.own_precision()
     def fit(self, X: Any, y: Any = None) -> BaseEncoder:  # noqa: GS030 - scikit-learn's X, y.
         """Validates the parameters and the column; learns nothing.
 

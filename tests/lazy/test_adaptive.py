@@ -248,7 +248,6 @@ def test_training_after_a_step_encodes_what_the_step_transform_gives(
 def test_the_reducer_trains_and_reduces_outside_the_callers_autocast(
     model, data, monkeypatch
 ):
-    torch = pytest.importorskip("torch")
     X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
     seen = []
     train = _adaptive.train
