@@ -61,6 +61,30 @@ def backend(model: Any, label: str) -> Any:
     return model
 
 
+def reads_missing(model: Any) -> bool:
+    """Whether a model's differentiable pass reads ``NaN`` as ``predict`` does.
+
+    Its backend's ``differentiable_missing``, read before any fit.
+
+    Args:
+        model: A backend, or a ``LazyModel`` that names one, fitted or not.
+
+    Returns:
+        Whether the pass takes a missing value.
+    """
+    from lazy.models import lazy_model  # noqa: PLC0415 - avoids a cycle.
+    from lazy.models import registry  # noqa: PLC0415 - avoids a cycle.
+
+    if isinstance(model, lazy_model.LazyModel):
+        fitted = model.__dict__.get("estimator_")
+        model = (
+            fitted
+            if fitted is not None
+            else registry.ESTIMATORS.get(model.model)
+        )
+    return bool(getattr(model, "differentiable_missing", False))
+
+
 def refuse_inference_mode(label: str) -> None:
     """Refuses to take gradients while torch's inference mode is on.
 
@@ -540,6 +564,21 @@ class _OnGrid:
         return metrics._normalized(  # noqa: SLF001 - Grid.normalize's code.
             grid.centers, grid.histogram_edges, self._bin_densities(grid)
         )
+
+    def crps(self, y: Any, grid: grid_lib.Grid) -> Any:
+        """Each row's CRPS on ``grid``, as :func:`lazy.metrics.crps` gives it.
+
+        Args:
+            y: One finite value per row, shape (n_rows,).
+            grid: The grid the densities are put on.
+
+        Returns:
+            The CRPS of each row, in the target's units, a float64 torch
+            tensor on the CPU of shape (n_rows,), on the autograd graph.
+        """
+        return metrics._row_terms(  # noqa: SLF001 - the metric registry, for torch too.
+            np.asarray(y, dtype=np.float64), grid, self.on_grid(grid), ["crps"]
+        )[1]["crps"]
 
 
 @dataclasses.dataclass(frozen=True)
