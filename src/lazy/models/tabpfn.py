@@ -874,17 +874,22 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         cached = (
             _differentiable.caches_constant_context()
             and self.kv_cache is not False
-            and smoothing is None
             and not (torch.is_grad_enabled() and X.requires_grad)
         )
+        # A smoothed rank's bandwidth reads every point of its cell's path,
+        # so the queries then go against the cache in one chunk.
+        chunk = None
+        if cached:
+            chunk = (
+                int(self.chunk_size)
+                if smoothing is None and self.chunk_size
+                else max(len(query), 1)
+            )
         # use_inference_mode picks upstream's standard path; with
         # differentiable_input it keeps the graph.
         with (
             _soft_query_ranks(smoothing),
-            _cached_context(
-                regressor.models_,
-                int(self.chunk_size) or max(len(query), 1) if cached else None,
-            ),
+            _cached_context(regressor.models_, chunk),
         ):
             _, outputs, _ = regressor.forward(
                 query.to(device, torch.float32), use_inference_mode=True
@@ -977,8 +982,11 @@ def _install_cache(architecture: Any) -> None:
     the context rows into upstream's cache of keys and values under
     ``torch.no_grad()``, then reads the query rows against it, a chunk at
     a time, so that autograd holds the query rows only. Upstream's pass
-    needs a query row, so the cache is built with the first. Elsewhere,
-    and for an architecture without the cache, upstream's forward runs.
+    needs a query row, so the cache is built with the first, whose ranks
+    are exact: its output is dropped. The query rows' smoothed ranks
+    (:func:`_ranked`) read the context through the cache's edges, as
+    upstream's exact ranks do. Elsewhere, and for an architecture without
+    the cache, upstream's forward runs.
 
     Args:
         architecture: The class of an upstream network.
@@ -1003,7 +1011,7 @@ def _install_cache(architecture: Any) -> None:
         if chunk is None or not isinstance(x, torch.Tensor):
             return forward(network, x, y, *args, **kwargs)
         n_context = y.shape[0]
-        with torch.no_grad():
+        with torch.no_grad(), _soft_query_ranks(None):
             _, cache = forward(
                 network,
                 x[: n_context + 1],
@@ -1151,8 +1159,9 @@ def _ranked(upstream: Callable[..., Any], cells: Any, ecdf_context: Any) -> Any:
 
     Args:
         upstream: Upstream's ``_in_context_ecdf``.
-        cells: Every cell, shape (batch, rows, columns), the context rows
-            first.
+        cells: Every cell, shape (batch, rows, columns): the context rows
+            first, then the query rows; or, against a cached context, the
+            query rows alone.
         ecdf_context: Upstream's edges, and the context rows below and at
             most at each, stacked, shape (3, batch, columns, n_edges).
 
@@ -1169,17 +1178,20 @@ def _ranked(upstream: Callable[..., Any], cells: Any, ecdf_context: Any) -> Any:
     if smoothing is None:
         return ranks
     n_context, n_queries, n_points = smoothing
-    if cells.shape[1] != n_context + n_queries:
+    # Against a cached context, the query rows come alone.
+    rows = cells.shape[1]
+    first_query = rows - n_queries
+    if first_query not in (0, n_context):
         raise RuntimeError(
             "TabPFN ranked other rows than the context's and the queries':"
-            f" {cells.shape[1]} rows for {n_context} + {n_queries}"
+            f" {rows} rows for {n_context} + {n_queries}"
         )
     edges, below, at_most = ecdf_context
     first, last = edges[..., :1], edges[..., -1:]
     beyond = torch.cat([first - first.abs() - 1, last + last.abs() + 1], -1)
     held = upstream(beyond.transpose(1, 2), ecdf_context).transpose(1, 2)
-    values = cells[:, n_context:].transpose(1, 2).to(edges.dtype)
-    exact = ranks[:, n_context:].transpose(1, 2).to(edges.dtype)
+    values = cells[:, first_query:].transpose(1, 2).to(edges.dtype)
+    exact = ranks[:, first_query:].transpose(1, 2).to(edges.dtype)
     unheld = torch.where(
         values < first, 0.0, torch.where(values > last, 1.0, exact)
     )
@@ -1190,7 +1202,7 @@ def _ranked(upstream: Callable[..., Any], cells: Any, ecdf_context: Any) -> Any:
         unheld + offsets / n_context, held[..., :1], held[..., 1:]
     )
     return torch.cat(
-        [ranks[:, :n_context], soft.transpose(1, 2).to(ranks.dtype)], dim=1
+        [ranks[:, :first_query], soft.transpose(1, 2).to(ranks.dtype)], dim=1
     )
 
 

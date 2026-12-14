@@ -132,6 +132,12 @@ change the API.
 
 ### Fixed
 
+- The gradient methods of `lazy.interp.explain` encode a constant context
+  once on TabPFN, without autograd, so their memory no longer grows with the
+  context's graph: one row's gradient against 3,000 context rows peaks at
+  10 GiB on a 16 GB GPU, where 2,000 rows did not fit in 59 GiB. TabPFN v3.5
+  keeps the cache under the smoothed ranks of the gradient methods
+  ([#616](https://github.com/biprateep/lazy-tfm/issues/616)).
 - An adaptive reducer in front of TabICL never trained: a few queries of each
   step fell beyond the tails of its quantile density, so the step's NLL was
   infinite and made no update. Under the new default objective it trains on

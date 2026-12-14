@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Biprateep Dey
 """lazy.interp: the Shapley arithmetic on known games, and explain itself."""
 
+import contextlib
 import dataclasses
 import itertools
 import warnings
@@ -1148,6 +1149,49 @@ def test_integrated_gradients_find_tabpfns_signal():
     # importance is near 2 and the others' near 0 (measured: 1.92 against
     # below 0.002), and a factor of 5 leaves room for a different seed.
     assert importance.loc["x0", "mean"] > 5 * importance["mean"][1:].max()
+
+
+@pytest.mark.checkpoint
+def test_explain_on_a_cached_context_gives_a_whole_passs_attributions(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    from lazy.models import _differentiable  # noqa: PLC0415 - one test.
+
+    X, y = _lognormal_problem()
+    model = lazy.TabPFNBarDistribution(
+        n_estimators=1,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+        version="v3.5-fast",
+    ).fit(X[:200], y[:200])
+
+    def explained():
+        return interp.explain(
+            model,
+            X[200:],
+            y[200:],
+            X[:200],
+            y[:200],
+            metric=("crps", "mean"),
+            method="integrated_gradients",
+            n_steps=8,
+        )
+
+    cached = explained()
+    monkeypatch.setattr(
+        _differentiable, "constant_context", contextlib.nullcontext
+    )
+    whole = explained()
+    # Float32 attention in another order, as the cache's own tests allow.
+    np.testing.assert_allclose(
+        cached.values, whole.values, rtol=1e-3, atol=1e-4
+    )
+    np.testing.assert_allclose(
+        cached.full_values, whole.full_values, rtol=1e-4, atol=1e-5
+    )
 
 
 def _lognormal_problem():

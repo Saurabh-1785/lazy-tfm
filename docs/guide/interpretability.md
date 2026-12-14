@@ -257,6 +257,17 @@ $\sum_j \phi_{ij} \approx s(x_i) - s(b)$, with an error that falls as $1/m$.
 and `explanation.sum_error` their difference from the sum, which shows whether
 `n_steps` is enough. The cost is $m$ times that of `"gradient"`.
 
+The context takes no gradient in either method, so a backend that can encode
+the context once does so, without autograd, and the graph of a pass holds the
+points of the rows explained alone. TabPFN does, through upstream's cache of
+attention keys and values; the other backends still hold the whole context on
+the graph ([#568](https://github.com/biprateep/lazy-tfm/issues/568)). On a
+16 GB GPU, one row's `method="gradient"` through a `Tabularizer` of images and
+text then TabPFN v3.5 peaks at 4.3 GiB of GPU memory against 250 context rows,
+7.3 GiB against 1,000 and 10.0 GiB against 3,000; without the cache, 2,000
+context rows did not fit in 59 GiB. `explain_context` differentiates with
+respect to the context, so it holds the context on the graph.
+
 For an even $m$, the gradients at the points of odd $k$ and those at the
 points of even $k$ each make the sum with $m/2$ steps, $\phi^{\mathrm{odd}}_{ij}$
 and $\phi^{\mathrm{even}}_{ij}$, at no extra pass, and `explanation.draws`
