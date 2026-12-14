@@ -542,19 +542,44 @@ class KumoQuantile(
             )
         network = self._network()
         _differentiable.frozen(network)
+        # A context that needs no gradient is fitted into upstream's cache
+        # without autograd, as predict does, and the queries' features are
+        # handed to its predict on the graph.
+        cached = _differentiable.caches_constant_context() and not (
+            torch.is_grad_enabled() and X.requires_grad
+        )
         with _lending(network), self._autocast():
-            outs = network._forward_members(  # noqa: SLF001 - upstream's.
-                contexts=contexts,
-                queries=queries,
-                estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
-                callbacks=(_keep_graph()(),),
-                generator=generator,
-            )
-        # Upstream inverts the target and sorts the quantiles without
-        # autocast.
-        quantiles = recipe.transform_output(
-            list(recipe.inverse_transform_target(outs))
-        ).numerical
+            if cached:
+                network.fit(
+                    x=self._features(X.detach().numpy(), None),
+                    y=self._tensors(target)[0],
+                    recipe=handle.recipe,
+                    num_estimators=handle.n_members,
+                    estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
+                    generator=self._generator(handle),
+                )
+                quantiles = network.predict(
+                    self._features(query.detach().numpy(), None),
+                    callbacks=(
+                        _graph_queries()(
+                            [member.x.numerical for member in queries]
+                        ),
+                    ),
+                ).numerical
+            else:
+                outs = network._forward_members(  # noqa: SLF001 - upstream's.
+                    contexts=contexts,
+                    queries=queries,
+                    estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
+                    callbacks=(_keep_graph()(),),
+                    generator=generator,
+                )
+        if not cached:
+            # Upstream inverts the target and sorts the quantiles without
+            # autocast, as its predict does.
+            quantiles = recipe.transform_output(
+                list(recipe.inverse_transform_target(outs))
+            ).numerical
         if quantiles.shape[-1] != self.n_quantiles_:
             raise RuntimeError(
                 f"{self.display_name} returned {quantiles.shape[-1]} "
@@ -876,6 +901,35 @@ def _keep_graph() -> type:
         requires_grad = True
 
     return KeepGraph
+
+
+@functools.cache
+def _graph_queries() -> type:
+    """A callback that hands upstream's predict lazy's query features."""
+    from sdm import models  # noqa: PLC0415 - optional extra.
+
+    class GraphQueries(models.Callback):
+        """Puts each member's features on the graph in its own in turn.
+
+        Upstream's predict makes the queries' features without autograd;
+        this replaces each member's numerical block, in member order, with
+        the one lazy made on the graph, and asks for gradients.
+        """
+
+        requires_grad = True
+
+        def __init__(self, features: list[Any]) -> None:
+            self._features = iter(features)
+
+        def on_query_preprocessing_end(
+            self, model: Any, x: Any, related_tables: Any
+        ) -> tuple[Any, Any]:
+            del model  # Unused: the features are the member's.
+            return x.replace_blocks(numerical=next(self._features)), (
+                related_tables
+            )
+
+    return GraphQueries
 
 
 def _scaled_target(
