@@ -123,10 +123,10 @@ each item of each row as missing with the probability `block_dropout` (0.1 by
 default); a row that would lose every item it has loses none. A missing or
 dropped item's own columns are `NaN` during training, as at prediction, for a
 model whose differentiable pass reads a missing value as its `predict` does
-(TabPFN, TabICL and TabFM). For another model they are 0 during training, their
-mean, and `NaN` at prediction. The validation loss drops nothing. It reads
-one support of $|S|$ rows, the first episode's, on which the model is fitted
-for the training.
+(TabPFN, TabICL, TabFM, LimiX and Kumo). For another model they are 0 during
+training, their mean, and `NaN` at prediction. The validation loss drops
+nothing. It reads one support of $|S|$ rows, the first episode's, on which the
+model is fitted for the training.
 
 Validation runs at step 0, every `validate_every` steps (10 by default) and at
 the last step. The reducer keeps the validated step with the lowest validation

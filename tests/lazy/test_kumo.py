@@ -795,6 +795,8 @@ def test_kumo_with_a_constant_context_gives_the_quantiles_of_a_whole_pass():
     rng = np.random.default_rng(0)
     X = rng.normal(size=(120, 3))
     y = 2.0 + X[:, 0] + 0.1 * rng.normal(size=120)
+    # Gaps, which the network fills itself, in the context and the queries.
+    X[::7, 1] = np.nan
     model = lazy.KumoQuantile(
         n_estimators=3,
         device="cpu",
@@ -813,3 +815,4 @@ def test_kumo_with_a_constant_context_gives_the_quantiles_of_a_whole_pass():
     )
     torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-5 * y.std())
     torch.testing.assert_close(cached[1], whole[1], rtol=1e-4, atol=1e-5)
+    fakes.assert_no_gradient_in_gaps(cached[1], X[100:])

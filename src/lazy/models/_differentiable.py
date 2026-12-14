@@ -208,24 +208,36 @@ def standardized(context: Any, query: Any, eps: float) -> tuple[Any, Any]:
     The standard deviation is the population one, plus ``eps``, as the
     models' own scalers compute it; a column constant in the context is
     scaled by ``eps`` alone, with a finite gradient, since the square root
-    of a zero variance has none.
+    of a zero variance has none. A missing value, ``NaN``, stays missing,
+    and the mean and deviation are over each column's present values, as
+    Kumo's ``Standardize`` computes them; no ``NaN`` reaches the
+    arithmetic, so a missing value's gradient is 0 and no other is ``NaN``.
 
     Args:
         context: Context features, a torch tensor of shape (n_rows,
-            n_features).
-        query: Query features, shape (n_queries, n_features).
+            n_features), ``NaN`` where a value is missing, and with no
+            infinite value, which Kumo's ``Standardize`` would skip and
+            the caller refuses.
+        query: Query features, shape (n_queries, n_features), the same.
         eps: Added to each standard deviation.
 
     Returns:
-        A tuple (context, query), standardized.
+        A tuple (context, query), standardized, ``NaN`` where a value is
+        missing.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    mean = context.mean(dim=0)
-    var = context.var(dim=0, correction=0)
+    present, count, mean = observed_mean(context)
+    deviation = torch.where(present, context, mean) - mean
+    var = deviation.square().sum(dim=0) / count.clamp(min=1)
     std = torch.where(var > 0, torch.where(var > 0, var, 1.0).sqrt(), 0.0)
     std = std + eps
-    return (context - mean) / std, (query - mean) / std
+    seen = ~query.isnan()
+    shifted = torch.where(seen, query, mean.to(query.dtype)) - mean
+    return (
+        torch.where(present, deviation / std, torch.nan),
+        torch.where(seen, shifted / std, torch.nan),
+    )
 
 
 def observed_mean(x: Any, keepdim: bool = False) -> tuple[Any, Any, Any]:

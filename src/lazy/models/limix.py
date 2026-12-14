@@ -196,6 +196,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     method_note = "Bucket masses of LimiX-2's 5,000-bucket head."
     extra = "limix"
     native_output = "histogram"
+    # The network reads NaN itself, with a mask, as predict gives it.
+    differentiable_missing = True
     native_transforms = _limix_preprocess.NATIVE_TRANSFORMS
     # None: the recipe depends on the ensemble's size (whole blocks of
     # upstream's eight, then a balanced remainder), so _fit_group picks each

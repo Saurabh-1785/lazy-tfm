@@ -108,13 +108,23 @@ def _logits(network, member, queries, **kwargs):
 
 
 def _logits_graph(network, x_context, y, x_query, *, seed, mixed_precision):
-    """:func:`_logits` on torch's graph, for the same features."""
+    """:func:`_logits` on torch's graph, for the same features.
+
+    A missing value is skipped as :func:`fakes.response` skips it, and no
+    ``NaN`` reaches the arithmetic, so its gradient is 0.
+    """
     del y, seed, mixed_precision  # Unused, as in _logits.
     import torch  # noqa: PLC0415 - optional extra.
 
-    spread = x_context.std(correction=0)
+    present = ~x_context.isnan()
+    centre = torch.where(present, x_context, 0.0).sum() / present.sum()
+    deviation = torch.where(present, x_context, centre) - centre
+    spread = (deviation.square().sum() / present.sum()).sqrt()
     spread = torch.where(spread > 0, spread, 1.0)
-    signal = torch.tanh((x_query.mean(dim=1) - x_context.mean()) / spread)
+    observed = ~x_query.isnan()
+    count = observed.sum(dim=1)
+    mean = torch.where(observed, x_query, 0.0).sum(dim=1) / count.clamp(min=1)
+    signal = torch.tanh(torch.where(count > 0, (mean - centre) / spread, 0.0))
     n_buckets = network._reg_borders.values.size - 1
     centres = torch.linspace(-1.0, 1.0, n_buckets, dtype=signal.dtype)
     return (-4.0 * (centres - signal[:, None]) ** 2).float()

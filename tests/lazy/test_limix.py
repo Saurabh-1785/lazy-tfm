@@ -590,12 +590,6 @@ def test_a_broken_torch_install_is_not_reworded(monkeypatch, data):
 # -- the differentiable forward pass -----------------------------------------
 
 
-def _finite(data):
-    """The data without its missing values, which the pass refuses."""
-    X, z, X_test = data
-    return np.nan_to_num(X), z, np.nan_to_num(X_test)
-
-
 def _fit_plain(model, X, z, **params):
     """A LimiX model fitted without a transform or a clip."""
     return model(
@@ -610,7 +604,7 @@ def test_the_differentiable_pass_matches_predict_and_has_gradients(
     monkeypatch, data, params
 ):
     torch = pytest.importorskip("torch")
-    X, z, X_test = _finite(data)
+    X, z, X_test = data
     model = _fit_plain(fakes.install("limix", monkeypatch), X, z, **params)
     query = torch.tensor(X_test, requires_grad=True)
     context = torch.tensor(X, requires_grad=True)
@@ -627,12 +621,15 @@ def test_the_differentiable_pass_matches_predict_and_has_gradients(
 
 
 @pytest.mark.checkpoint
+@pytest.mark.parametrize("gaps", [True, False])
 @pytest.mark.parametrize("params", [{}, {"bag_size": 120, "n_estimators": 3}])
 def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
-    data, params
+    data, params, gaps
 ):
     torch = pytest.importorskip("torch")
-    X, z, X_test = _finite(data)
+    X, z, X_test = data
+    if not gaps:
+        X, X_test = np.nan_to_num(X), np.nan_to_num(X_test)
     model = _fit_plain(limix.LimiXBarDistribution, X, z, **params)
     values = z[: len(X_test)]
     expected = np.diag(model.predict_distribution(X_test).pdf(values))
@@ -655,7 +652,7 @@ def test_a_constant_context_takes_the_cached_pass_with_the_queries_graph(
     monkeypatch, data
 ):
     torch = pytest.importorskip("torch")
-    X, z, X_test = _finite(data)
+    X, z, X_test = data
     model = _fit_plain(fakes.install("limix", monkeypatch), X, z)
     args = (
         model,
@@ -683,7 +680,7 @@ def test_kv_cache_false_keeps_the_whole_pass_in_a_constant_context(
     monkeypatch, data
 ):
     pytest.importorskip("torch")
-    X, z, X_test = _finite(data)
+    X, z, X_test = data
     model = _fit_plain(
         fakes.install("limix", monkeypatch), X, z, kv_cache=False
     )
@@ -708,7 +705,34 @@ def test_limix_with_a_constant_context_gives_the_densities_of_a_whole_pass(
     data,
 ):
     torch = pytest.importorskip("torch")
-    X, z, X_test = _finite(data)
+    X, z, X_test = data
+    X, X_test = np.nan_to_num(X), np.nan_to_num(X_test)
+    whole, cached = _whole_and_cached(X, z, X_test)
+    # The cache and the whole pass round differently in float32, as
+    # predict's cache and forward do.
+    torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-4)
+    torch.testing.assert_close(cached[1], whole[1], rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.checkpoint
+def test_limix_with_a_constant_context_reads_a_gap_as_a_whole_pass_does(data):
+    torch = pytest.importorskip("torch")
+    X, z, X_test = data
+    assert np.isnan(X).any()
+    whole, cached = _whole_and_cached(X, z, X_test)
+    torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-4)
+    # float32 rounds each gradient in proportion to the largest: on a
+    # 4-core x86 CPU, these data differ by 1.4e-4 of the largest gradient,
+    # and by 6e-5 with each gap filled by its context column's mean (not
+    # the zeros of the test above), so the gaps add rounding, not error.
+    scale = float(whole[1].abs().max())
+    torch.testing.assert_close(cached[1], whole[1], rtol=0, atol=1e-3 * scale)
+    # The network fills a gap itself; the gap reads no gradient.
+    fakes.assert_no_gradient_in_gaps(cached[1], X_test)
+
+
+def _whole_and_cached(X, z, X_test):
+    """The pass's log densities and their gradients, whole and cached."""
     model = _fit_plain(limix.LimiXBarDistribution, X, z)
     args = (
         model,
@@ -717,9 +741,7 @@ def test_limix_with_a_constant_context_gives_the_densities_of_a_whole_pass(
         X_test,
         lambda density: density.log_prob(z[: len(X_test)]),
     )
-    whole = fakes.query_pass(*args, constant=False)
-    cached = fakes.query_pass(*args, constant=True)
-    # The cache and the whole pass round differently in float32, as
-    # predict's cache and forward do.
-    torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-4)
-    torch.testing.assert_close(cached[1], whole[1], rtol=1e-3, atol=1e-4)
+    return (
+        fakes.query_pass(*args, constant=False),
+        fakes.query_pass(*args, constant=True),
+    )

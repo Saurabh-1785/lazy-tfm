@@ -165,6 +165,15 @@ change the API.
   still refuse a missing value. A backend states that its pass reads one
   with `differentiable_missing`, and `lazy.testing` checks the claim
   ([#612](https://github.com/biprateep/lazy-tfm/issues/612)).
+- The differentiable passes of LimiX and Kumo now read a missing value, `NaN`,
+  as their `predict` does, so the gradient methods of `lazy.interp` and an
+  adaptive reducer's training take a table with gaps on every backend that has
+  a pass; a missing value's gradient is 0. Both networks fill a gap
+  themselves. Kumo's pass now standardizes each column over its present values
+  and keeps the gap, as upstream's `Standardize` does. With LimiX or Kumo, a
+  missing item's columns are now `NaN` during an adaptive reducer's training,
+  as at prediction, not 0
+  ([#617](https://github.com/biprateep/lazy-tfm/issues/617)).
 - A cached dataset file rewritten in place, at its size, within one tick of
   the file system's clock after its checksum was confirmed is checked again.
   Such a file could be read without its checksum
