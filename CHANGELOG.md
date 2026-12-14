@@ -9,6 +9,11 @@ change the API.
 
 ### Added
 
+- `lazy.encoders.AdaptiveReducer` takes `objective`: `"nll"`, `"crps"` or
+  `"auto"`, the default, which trains a model that predicts quantiles, such as
+  TabICL, on the CRPS and another on the NLL. `history_` names its columns
+  after the objective
+  ([#613](https://github.com/biprateep/lazy-tfm/issues/613)).
 - `lazy.encoders.Network` takes `train` and `random_state`: `fit` trains its
   copy of the module on the items and their targets, then freezes it.
   `lazy.encoders.Supervised` is a trainer through a temporary head that
@@ -127,6 +132,12 @@ change the API.
 
 ### Fixed
 
+- An adaptive reducer in front of TabICL never trained: a few queries of each
+  step fell beyond the tails of its quantile density, so the step's NLL was
+  infinite and made no update. Under the new default objective it trains on
+  the CRPS. With TabPFN, TabICL or TabFM, a missing item's columns are now
+  `NaN` during training, as at prediction, not 0
+  ([#613](https://github.com/biprateep/lazy-tfm/issues/613)).
 - The gradient methods of `lazy.interp.explain` and `explain_context`
   accept a missing value, `NaN`, in the rows or the context, on TabPFN,
   TabICL and TabFM. The differentiable pass reads it as `predict` does, and

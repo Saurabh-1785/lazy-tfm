@@ -15,7 +15,7 @@ network's, never the model's), so it is opt-in::
                             outlier_threshold=None)
     )
     model.fit(table, y)
-    model[0].history_  # The training and validation NLL at each step.
+    model[0].history_  # The training and validation loss at each step.
 
 A scikit-learn step never sees the model after it, so
 :meth:`lazy.pipeline.LazyPipeline.fit` trains the reducer, through the
@@ -37,12 +37,17 @@ from sklearn import base as sklearn_base
 from sklearn.utils import validation
 
 from lazy import _typing
+from lazy import grid as grid_lib
+from lazy import metrics
 from lazy.models import _differentiable as differentiable
 
 __all__ = ["AdaptiveReducer"]
 
 LABEL = "an adaptive reducer"
 """What the errors of training call the reducer."""
+
+OBJECTIVES = ("auto", "nll", "crps")
+"""The values of :attr:`AdaptiveReducer.objective`."""
 
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
@@ -53,10 +58,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     ``AdaptiveReducer(network=module)``.
 
     The context is split once into support rows, training queries and
-    validation queries. Each step of Adam lowers the mean negative
-    log-likelihood (NLL) of the training queries under the model given the
-    support rows, both mapped by the network. The step with the lowest
-    validation NLL is kept, step 0 included.
+    validation queries. Each step of Adam lowers the mean loss of the
+    training queries under the model given the support rows, both mapped by
+    the network: the negative log-likelihood (NLL), or the CRPS for a model
+    that predicts quantiles (``objective``). The step with the lowest
+    validation loss is kept, step 0 included.
 
     The training is episodic, as a network is trained in mini-batches:
     each step draws its own training queries (``query_size``) and support
@@ -91,9 +97,18 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         validate_every: The steps between two validations, a positive
             integer. Step 0 and the last step are validated too, and only
             a validated step can be kept.
-        patience: The validations in a row without a lower validation NLL
+        patience: The validations in a row without a lower validation loss
             after which training stops, a positive integer, or ``None`` to
             run every step.
+        objective: The loss of the queries, a mean over them: ``"nll"``,
+            the negative log-likelihood, in nats; ``"crps"``, the
+            continuous ranked probability score of the density on the
+            model's grid, in the target's units, as
+            :func:`lazy.metrics.crps` gives it; or ``"auto"``, the CRPS for
+            a model that predicts quantiles and the NLL otherwise. A
+            quantile model's density is 0 beyond its tails, so a query
+            there has an infinite NLL and would stop the step's update;
+            its CRPS is finite everywhere.
         validation_fraction: The share of the context's rows held out as
             validation queries, in (0, 1).
         query_fraction: The share of them used as training queries, in
@@ -130,6 +145,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         learning_rate: float = 1e-3,
         validate_every: int = 10,
         patience: int | None = 10,
+        objective: str = "auto",
         validation_fraction: float = 0.2,
         query_fraction: float = 0.2,
         support_size: int | None = None,
@@ -143,6 +159,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.learning_rate = learning_rate
         self.validate_every = validate_every
         self.patience = patience
+        self.objective = objective
         self.validation_fraction = validation_fraction
         self.query_fraction = query_fraction
         self.support_size = support_size
@@ -154,10 +171,16 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         """Refuses a setting that is not as the class documents it.
 
         Raises:
-            ValueError: If a setting is out of its range, or ``network`` is
-                neither ``"mlp"`` nor a module.
+            ValueError: If a setting is out of its range, ``network`` is
+                neither ``"mlp"`` nor a module, or ``objective`` is not one
+                of :data:`OBJECTIVES`.
             TypeError: If a count is not an integer or a rate not a number.
         """
+        if self.objective not in OBJECTIVES:
+            raise ValueError(
+                f"objective must be one of {OBJECTIVES}:"
+                f" objective={self.objective!r}"
+            )
         if not (is_module(self.network) or self.network == "mlp"):
             raise ValueError(
                 "network must be 'mlp' or a torch.nn.Module:"
@@ -207,6 +230,20 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 f" validation_fraction={self.validation_fraction},"
                 f" query_fraction={self.query_fraction}"
             )
+
+    def loss_for(self, backend: Any) -> str:
+        """The objective that ``"auto"`` resolves to for a backend.
+
+        Args:
+            backend: The fitted backend, with ``native_output``.
+
+        Returns:
+            ``"nll"`` or ``"crps"``.
+        """
+        if self.objective != "auto":
+            return str(self.objective)
+        quantiles = getattr(backend, "native_output", None) == "quantiles"
+        return "crps" if quantiles else "nll"
 
     def split(
         self, n_rows: int, rng: np.random.Generator
@@ -352,19 +389,21 @@ def train(  # noqa: GS030 - scikit-learn's y.
     snapshot: Callable[[], Any],
     rng: np.random.Generator,
     askable: _typing.BoolArray,
+    objective: str,
+    grid: grid_lib.Grid,
 ) -> tuple[Any, list[tuple[float, float]], int]:
     """Trains a network's weights by Adam, through a frozen backend.
 
     Each step draws as many support rows and training queries as ``parts``
     has, from the rows that are not validation queries, and maps them
-    alone; then, for the validation NLL, the support rows of ``parts`` and
-    the validation queries, before the training pass holds its graph. The
-    support's columns are constants of each pass, inside
+    alone; then, for the validation loss, the support rows of ``parts``
+    and the validation queries, before the training pass holds its graph.
+    The support's columns are constants of each pass, inside
     :func:`lazy.models._differentiable.constant_context`, so a backend
-    that can encode them once without autograd does. A step whose training NLL
-    is not finite makes no update. Validation runs every
+    that can encode them once without autograd does. A step whose training
+    loss is not finite makes no update. Validation runs every
     ``validate_every`` steps and at the last, and training stops after
-    ``patience`` validations in a row without a lower validation NLL.
+    ``patience`` validations in a row without a lower validation loss.
 
     Args:
         reducer: The settings.
@@ -383,11 +422,14 @@ def train(  # noqa: GS030 - scikit-learn's y.
         askable: Whether each row is preferred as a training query, shape
             (n_rows,): a row whose target is outside the model's buckets
             has no density there, and no gradient.
+        objective: ``"nll"`` or ``"crps"``, as
+            :meth:`AdaptiveReducer.loss_for` resolves it.
+        grid: The model's grid, on which the CRPS is computed.
 
     Returns:
         A tuple (kept, history, step): the snapshot of the step with the
-        lowest finite validation NLL, or of step 0 if none is finite; the
-        (training, validation) NLL of each step run, the validation NLL
+        lowest finite validation loss, or of step 0 if none is finite; the
+        (training, validation) loss of each step run, the validation loss
         ``NaN`` where none ran; and the kept step.
 
     Raises:
@@ -402,10 +444,10 @@ def train(  # noqa: GS030 - scikit-learn's y.
     pool = np.setdiff1d(np.arange(len(y)), held_out)
     sizes = (len(support), len(queries))
 
-    def nll(
+    def loss(
         columns: Any, context: _typing.IntArray, rows: _typing.IntArray
     ) -> Any:
-        """The mean NLL of some rows, whose columns follow the context's."""
+        """The mean loss of some rows, whose columns follow the context's."""
         # The network moves the context's columns at every step; the
         # gradient reaches it through the queries' columns alone.
         n_context = len(context)
@@ -417,6 +459,11 @@ def train(  # noqa: GS030 - scikit-learn's y.
             y[context],
             context_moves=True,
         )
+        if objective == "crps":
+            terms = metrics._row_terms(  # noqa: SLF001 - the metric registry, for torch too.
+                y[rows], grid, density.on_grid(grid), ["crps"]
+            )[1]["crps"]
+            return terms.mean()
         return -density.log_prob(y[rows]).mean()
 
     optimizer = torch.optim.Adam(weights, lr=reducer.learning_rate)
@@ -428,17 +475,17 @@ def train(  # noqa: GS030 - scikit-learn's y.
         for step in range(reducer.n_steps + 1):
             episode = _episode(pool, *sizes, rng, askable)
             columns = features(True, np.concatenate(episode))
-            if not bool(columns.isfinite().all()):
+            if bool(columns.isinf().any()):
                 break
             held = math.nan
             if step % reducer.validate_every == 0 or step == reducer.n_steps:
                 with torch.no_grad():
                     checked = features(False, checking)
-                    if not bool(checked.isfinite().all()):
+                    if bool(checked.isinf().any()):
                         break
-                    held = float(nll(checked, support, held_out))
-            loss = nll(columns, *episode)
-            history.append((float(loss.detach()), held))
+                    held = float(loss(checked, support, held_out))
+            value = loss(columns, *episode)
+            history.append((float(value.detach()), held))
             if held < best:
                 kept, best, best_step = snapshot(), held, step
             # Validation runs every validate_every steps, so this counts
@@ -447,8 +494,8 @@ def train(  # noqa: GS030 - scikit-learn's y.
                 step - best_step >= reducer.patience * reducer.validate_every
             ):
                 break
-            if step < reducer.n_steps and bool(loss.isfinite()):
+            if step < reducer.n_steps and bool(value.isfinite()):
                 optimizer.zero_grad()
-                loss.backward()
+                value.backward()
                 optimizer.step()
     return kept, history, best_step

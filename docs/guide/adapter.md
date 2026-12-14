@@ -19,7 +19,7 @@ model = lazy.make_pipeline(
 )
 model.fit(X_train, y_train)
 model.predict_proba(X_test)
-model[0].history_   # the training and validation NLL at each step
+model[0].history_   # the training and validation loss at each step
 ```
 
 `reducer="mlp"` uses the default settings.
@@ -87,6 +87,14 @@ L_Q(\theta) = -\frac{1}{|Q|} \sum_{q \in Q}
 $$
 
 where $\theta = (W, A, a, B, b)$ and $p$ is the model's predicted density.
+That is the loss under `objective="nll"`. Under `objective="crps"`, $L_Q$ is
+the mean continuous ranked probability score of the same densities on the
+model's grid, as {func}`lazy.metrics.crps` gives it, in the target's units.
+The default, `"auto"`, takes the CRPS for a model that predicts quantiles, such
+as TabICL, and the NLL otherwise. A quantile model's density is 0 beyond one
+quantile spacing past its outermost quantiles, so a query there has an infinite
+NLL, and in an episode of a few hundred queries one usually is: no step would
+update. The CRPS of such a query is finite.
 Each step reads the network's support columns as constants, so the gradient
 reaches $\theta$ through the queries' columns alone, and each step draws other
 queries. The model reads its support once without autograd where it can: TabPFN
@@ -107,20 +115,24 @@ pass, which {doc}`interpretability` also uses, to $\theta$ alone. Each of the
 
 So that the network learns to map a row that lacks an item, each step treats
 each item of each row as missing with the probability `block_dropout` (0.1 by
-default); a row that would lose every item it has loses none. A missing or dropped item's own
-columns are 0 during training, since the model's differentiable pass takes no
-`NaN`; at prediction they are `NaN`. The validation NLL drops nothing. It reads
+default); a row that would lose every item it has loses none. A missing or
+dropped item's own columns are `NaN` during training, as at prediction, for a
+model whose differentiable pass reads a missing value as its `predict` does
+(TabPFN, TabICL and TabFM). For another model they are 0 during training, their
+mean, and `NaN` at prediction. The validation loss drops nothing. It reads
 one support of $|S|$ rows, the first episode's, on which the model is fitted
 for the training.
 
 Validation runs at step 0, every `validate_every` steps (10 by default) and at
 the last step. The reducer keeps the validated step with the lowest validation
-NLL $L_V(\theta_t)$. Step 0 is a candidate, so the reducer falls back to PCA
+loss $L_V(\theta_t)$. Step 0 is a candidate, so the reducer falls back to PCA
 when training does not help. Training stops early after `patience` validations
 in a row (10 by default) without a lower $L_V$, so `n_steps` is a cap. If the
 kept step is the last of `n_steps`, $L_V$ was still falling, and `fit` warns
 that the training may not have converged. `history_` holds $L_Q$ at each step
-run and $L_V$ where it ran (`NaN` elsewhere), and `best_step_` the step kept.
+run and $L_V$ where it ran (`NaN` elsewhere), in the columns `train_nll` and
+`validation_nll`, or `train_crps` and `validation_crps`, and `best_step_` the
+step kept.
 
 ## Cost and limits
 
@@ -146,8 +158,8 @@ run and $L_V$ where it ran (`NaN` elsewhere), and `best_step_` the step kept.
   `outlier_threshold=None` qualify.
 - The columns of the table must be numeric. A missing or infinite value is
   read as its column's mean, and an item may be missing.
-- A query whose target falls outside the model's buckets has an infinite NLL.
-  A step whose validation NLL is infinite is never kept.
+- Under the NLL, a query whose target falls outside the model's buckets has an
+  infinite NLL. A step whose validation loss is infinite is never kept.
 - The model's own limits hold for the new columns too. TabPFN, for example,
   refuses a differentiable pass over more columns than it reads per member.
 - TabPFN v3.5 also reads each value's rank among the support rows' values of

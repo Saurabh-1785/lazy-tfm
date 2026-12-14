@@ -185,15 +185,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         table_block_: The table's place among the sources, as
             ``weights_`` and ``blocks_`` number them: after the columns of
             items, ``len(encoders_)``.
-        history_: Set when a pipeline trains the reducer: the mean NLL, in
-            nats, of the training queries (``"train_nll"``) and of the
-            validation queries (``"validation_nll"``) before each step's
-            update, one row per step from 0 to the last step run;
-            ``"validation_nll"`` is ``NaN`` at a step that ran no
-            validation.
+        history_: Set when a pipeline trains the reducer: the mean loss of
+            the training queries and of the validation queries before each
+            step's update, one row per step from 0 to the last step run, in
+            the columns ``"train_nll"`` and ``"validation_nll"``, or
+            ``"train_crps"`` and ``"validation_crps"``, by the reducer's
+            ``objective``; the validation loss is ``NaN`` at a step that ran
+            no validation.
         best_step_: Set with ``history_``: the kept step, the row of
-            ``history_`` with the lowest ``"validation_nll"``; 0 if none
-            is finite.
+            ``history_`` with the lowest validation loss; 0 if none is
+            finite.
         remainder_: The fitted transformer of the other columns, or
             ``remainder`` itself for ``"passthrough"`` and ``"drop"``.
         modalities_: The modality of each column of items, such as
@@ -944,7 +945,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         :meth:`fit_transform` was given, its embeddings, which that kept,
         are taken and no item is encoded again; otherwise ``X`` is
         encoded. A clone of ``model`` is fitted on the support rows, and
-        Adam lowers the NLL of the training queries through the forward of
+        Adam lowers the loss of the training queries through the forward of
         each later step and the clone's differentiable pass
         (:class:`~lazy.encoders.AdaptiveReducer`). It sets the reduction,
         ``_map``, and through it ``network_``, then ``history_`` and
@@ -999,6 +1000,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         training, weights = self._map.trainable()
         generator = torch.Generator().manual_seed(int(rng.integers(2**31 - 1)))
         drops = n_blocks > 1 and reducer.block_dropout > 0
+        # A missing item's columns, as predict gives them, if the model's
+        # pass reads NaN; else 0, their mean.
+        fill = np.nan if differentiable.reads_missing(model) else 0.0
 
         def features(drop: bool, rows: _typing.IntArray) -> Any:
             """Some rows' features as the model reads them, on the graph.
@@ -1006,8 +1010,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             With ``drop``, each item is treated as missing with the
             probability ``block_dropout``; a row that would lose every
             item it has loses none. A module is in training mode only
-            then. A missing item's columns are 0, their mean, since a
-            differentiable pass takes no ``NaN``.
+            then. A missing item's columns are ``NaN``, as ``predict``
+            gives them, if the model's differentiable pass reads a missing
+            value; else 0, their mean.
             """
             training.train(drop)
             # A reduction whose rows depend on each other, such as a
@@ -1024,7 +1029,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 never = torch.zeros((len(mapped), 1), dtype=torch.bool)
                 gone = torch.cat([dropped, never], dim=1)[:, owner]
                 inputs = torch.where(gone, 0.0, inputs)
-            columns = training(inputs, absent, 0.0)
+            columns = training(inputs, absent, fill)
             for step in later:
                 columns = _steps.forward(step, columns)
             return columns if training.rowwise else columns[rows]
@@ -1032,47 +1037,50 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         label = _adaptive.LABEL
         with torch.no_grad():
             start = features(False, np.arange(len(y))).numpy()
-        if not np.isfinite(start).all():
+        if np.isinf(start).any():
             raise ValueError(
-                f"{label} needs finite features, and the model's features"
-                " at the start of training are not all finite"
+                f"{label} needs features without infinite values, and the"
+                " model's features at the start of training have one"
             )
         support = parts[0]
         try:
             fitted = sklearn_base.clone(model).fit(start[support], y[support])
             # The model's buckets, which the output grid need not span.
             buckets = fitted.native_grid
+            backend = differentiable.backend(fitted, label)
+            objective = reducer.loss_for(backend)
             self._map, history, self.best_step_ = _adaptive.train(
                 reducer,
                 weights,
                 features,
                 y,
                 parts,
-                differentiable.backend(fitted, label),
+                backend,
                 training.snapshot,
                 rng,
                 (y >= buckets.y_min) & (y <= buckets.y_max),
+                objective,
+                fitted.grid,
             )
         finally:
             training.train(False)
         self.history_ = pd.DataFrame(
-            history, columns=["train_nll", "validation_nll"]
+            history, columns=[f"train_{objective}", f"validation_{objective}"]
         ).rename_axis("step")
-        if (
-            reducer.n_steps
-            and not np.isfinite(self.history_["validation_nll"]).any()
-        ):
+        name = objective.upper()
+        if reducer.n_steps and not np.isfinite(self.history_.iloc[:, 1]).any():
             _warnings.warn(
-                "no step had a finite validation NLL, so the reducer stays"
-                " as it started: a validation query's target is outside the"
-                " model's buckets, which the support rows' targets set;"
-                " another random_state splits the rows differently",
+                f"no step had a finite validation {name}, so the reducer"
+                " stays as it started: a validation query's target is"
+                " outside the model's buckets, which the support rows'"
+                " targets set; another random_state splits the rows"
+                " differently",
                 _warnings.LazyWarning,
             )
         elif reducer.n_steps and self.best_step_ == reducer.n_steps:
             _warnings.warn(
-                f"the reducer's validation NLL was still falling at its last"
-                f" step, {reducer.n_steps}, so the training may not have"
+                f"the reducer's validation {name} was still falling at its"
+                f" last step, {reducer.n_steps}, so the training may not have"
                 " converged; more n_steps or a higher learning_rate may"
                 " lower it further",
                 _warnings.LazyWarning,
@@ -1991,8 +1999,8 @@ class _Standardizing(abc.ABC):
             absent: Which items a row lacks, as :func:`_standardized`
                 gives them.
             fill: The value of a column whose item is missing: ``NaN``,
-                which the model reads as missing, or 0 in training, since
-                a differentiable pass takes no ``NaN``.
+                which the model reads as missing, or 0 in training for a
+                model whose differentiable pass takes no ``NaN``.
 
         Returns:
             The columns, of the kind of ``joined`` and of shape (n_rows,

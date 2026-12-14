@@ -61,6 +61,25 @@ def backend(model: Any, label: str) -> Any:
     return model
 
 
+def reads_missing(model: Any) -> bool:
+    """Whether a model's differentiable pass reads ``NaN`` as ``predict`` does.
+
+    Its backend's ``differentiable_missing``, read before any fit.
+
+    Args:
+        model: A backend, or a ``LazyModel`` that names one, fitted or not.
+
+    Returns:
+        Whether the pass takes a missing value.
+    """
+    from lazy.models import lazy_model  # noqa: PLC0415 - avoids a cycle.
+    from lazy.models import registry  # noqa: PLC0415 - avoids a cycle.
+
+    if isinstance(model, lazy_model.LazyModel):
+        model = registry.ESTIMATORS.get(model.model)
+    return bool(getattr(model, "differentiable_missing", False))
+
+
 def refuse_inference_mode(label: str) -> None:
     """Refuses to take gradients while torch's inference mode is on.
 

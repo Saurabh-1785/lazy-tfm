@@ -534,7 +534,8 @@ def test_block_dropout_leaves_a_row_an_item_that_it_has(
     reduce = tabularizer._Components.__call__
 
     def spy(self, joined, absent, fill=np.nan):
-        if fill == 0:
+        # Every call, training's and predict's: no row lacks every item.
+        if not isinstance(absent, np.ndarray):
             seen.append(absent.all(dim=1))
         return reduce(self, joined, absent, fill)
 
@@ -759,3 +760,103 @@ def test_a_reducer_still_improving_at_its_last_step_warns(
     monkeypatch.setattr(encoders._adaptive, "train", improving)
     with pytest.warns(lazy.LazyWarning, match="still falling at its last"):
         _pipeline(model, n_steps=2).fit(X, y)
+
+
+def test_an_unknown_objective_is_refused():
+    with pytest.raises(ValueError, match="objective must be one of"):
+        encoders.AdaptiveReducer(objective="mae").check()
+
+
+@pytest.mark.parametrize(
+    ("backend", "objective", "expected"),
+    [
+        ("tabicl", "auto", "crps"),
+        ("tabpfn", "auto", "nll"),
+        ("tabpfn", "crps", "crps"),
+    ],
+)
+def test_the_validation_loss_at_step_zero_is_lazys_metric_of_the_model(
+    monkeypatch, data, backend, objective, expected
+):
+    # The CRPS is lazy.metrics.crps, and the NLL the mean of -log p, of the
+    # model fitted on the support rows reading the validation rows, both
+    # mapped by the reducer at step 0. The model's differentiable density is
+    # the one compared: the fake TabICL's predict is another function.
+    model = fakes.install(backend, monkeypatch)(
+        n_estimators=2, device="cpu", progress=False, **DIFFERENTIABLE
+    )
+    X, y = _as_images(data[0]), data[1]
+    reducer = {"n_steps": 0, "objective": objective, "random_state": 3}
+    fitted = _pipeline(model, **reducer).fit(X, y)
+    history = fitted[0].history_
+    assert list(history.columns) == [
+        f"train_{expected}",
+        f"validation_{expected}",
+    ]
+    settings = encoders.AdaptiveReducer(**reducer)
+    support, _, held = settings.split(
+        len(y), np.random.default_rng(settings.random_state)
+    )
+    columns = np.asarray(fitted[0].transform(X))
+    alone = sklearn_base.clone(model).fit(columns[support], y[support])
+    with torch.no_grad():
+        density = alone._differentiable_density(
+            torch.tensor(columns[held]),
+            torch.tensor(columns[support]),
+            y[support],
+            context_moves=True,
+        )
+        if expected == "crps":
+            oracle = lazy.metrics.crps(
+                y[held], alone.grid, density.on_grid(alone.grid).numpy()
+            )
+        else:
+            oracle = -density.log_prob(y[held]).mean().item()
+    np.testing.assert_allclose(history.iloc[0, 1], oracle, rtol=1e-10)
+
+
+def test_a_quantile_model_whose_queries_leave_its_support_still_learns(
+    monkeypatch, data
+):
+    # A query beyond a quantile model's tails has an infinite NLL, which
+    # stops every step's update; its CRPS is finite.
+    model = fakes.install("tabicl", monkeypatch)(
+        n_estimators=2, device="cpu", progress=False, **DIFFERENTIABLE
+    )
+    X, y = _as_images(data[0]), data[1].copy()
+    y[::7] += 50.0
+    fitted = _pipeline(model, n_steps=20, validate_every=1, patience=None).fit(
+        X, y
+    )
+    history = fitted[0].history_
+    assert np.isfinite(history.to_numpy()).all()
+    assert history["train_crps"].iloc[-1] < history["train_crps"].iloc[0]
+
+
+@pytest.mark.parametrize("reads", [True, False])
+def test_a_missing_item_trains_as_predict_reads_it_if_the_model_can(
+    model, data, monkeypatch, reads
+):
+    # A model whose pass reads NaN trains on the columns predict gives a
+    # row that lacks an item; another reads them as 0, their mean.
+    monkeypatch.setattr(
+        lazy.models.TabPFNBarDistribution, "differentiable_missing", reads
+    )
+    X, _ = _two_items(data)
+    X.loc[[4, 11, 30], "right"] = None
+    queries = []
+    density = encoders._adaptive.differentiable.density
+
+    def recorded(backend, label, query, context, y_context, **kwargs):
+        queries.append(query.detach().numpy().copy())
+        return density(backend, label, query, context, y_context, **kwargs)
+
+    monkeypatch.setattr(encoders._adaptive.differentiable, "density", recorded)
+    pixels = lazy.image.Pixels(size=1, n_channels=3)
+    tab = lazy.Tabularizer(
+        {"left": pixels, "right": pixels},
+        n_columns=4,
+        reducer=encoders.AdaptiveReducer(n_steps=3, validate_every=1),
+    )
+    lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, data[1])
+    assert np.isnan(np.concatenate(queries)).any() == reads
