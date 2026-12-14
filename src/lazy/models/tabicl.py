@@ -175,7 +175,9 @@ class TabICLQuantile(
             or ``False``. Exact on a CPU, to float32 rounding; on a GPU with
             ``mixed_precision=True`` the cache is stored in float16, and the
             cached and uncached answers agree to float16 rounding (about
-            1e-3 of the quantiles' spread).
+            1e-3 of the quantiles' spread). Unless ``False``, the gradient
+            methods of :func:`lazy.interp.explain` and an adapter's training
+            also read a constant context from a ``"kv"`` cache.
         y_grid: Default output grid; the native grid has equal-width bins,
             1,000 across the training targets' range, which extend a quarter
             of that range beyond it on each side. Densities on a grid carry
@@ -569,11 +571,7 @@ class TabICLQuantile(
         # float32, and so are these.
         scale32 = np.float32(y_scaler.scale_[0])
         mean32 = np.float32(y_scaler.mean_[0])
-        # A context that needs no gradient goes into upstream's cache once,
-        # without autograd, and the graph holds the queries alone.
-        cached = _differentiable.caches_constant_context() and not (
-            torch.is_grad_enabled() and getattr(X, "requires_grad", False)
-        )
+        cached = self._caches_context(X)
         answers = []
         for regressor in handle.regressors:
             self._attach_network(regressor)
@@ -900,13 +898,14 @@ class _DirectInference:
 def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
     """The queries' outputs against a cache of the context, on the graph.
 
-    The context rows go into upstream's key/value cache once, under
-    ``torch.no_grad()``; the query rows are read against it with
-    :class:`_DirectInference` in place of each module's manager, so the
-    graph holds the queries alone. The outputs agree with
-    :func:`_training_forward` to float rounding, and the context takes no
-    gradient. The caller holds the network (``_lending``), which drops the
-    cache on exit.
+    :class:`_DirectInference` takes the place of every module's manager for
+    both passes, so the cache stays on the network's device (upstream's
+    managers may offload it to the CPU). The context rows go into the
+    key/value cache once, under ``no_grad``; the query rows are read against
+    it with autograd on, so the graph holds the queries alone. The outputs
+    agree with :func:`_training_forward` to float rounding, and the context
+    takes no gradient. The caller holds the network (``_lending``), which
+    drops the cache on exit.
 
     Args:
         model: Upstream's network, frozen, in evaluation mode.
@@ -921,7 +920,7 @@ def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     n_context = len(y_train)
-    parts = (model.col_embedder, model.row_interactor, model.icl_predictor)
+    parts = [part for part in model.modules() if hasattr(part, "inference_mgr")]
     managers = [part.inference_mgr for part in parts]
     for part in parts:
         part.inference_mgr = _DirectInference()

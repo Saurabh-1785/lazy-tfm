@@ -209,13 +209,9 @@ def decode(
     """
     device = _device_of(network)
     with _inference(device, mixed_precision=mixed_precision):
+        tokens = _encode(network, member, x_query)
         return _numpy(
-            _decoded(
-                network,
-                *_encode(network, member, x_query),
-                cache,
-                len(member.y),
-            )
+            _decoded(network, *_query_rows(len(member.y), *tokens), cache)
         )
 
 
@@ -297,8 +293,11 @@ def forward_graph_cached(
     """:func:`forward_graph`, the context prefilled once without autograd.
 
     As :func:`prefill` and :func:`decode`, but the queries stay on torch's
-    graph: the graph holds the query rows' layers alone, and no gradient
-    reaches the context. The network must pass :func:`cache_supported`.
+    graph, and no gradient reaches the context. The whole pass is recomputed
+    in the backward pass rather than kept, so that a caller looping over
+    members holds one member's cache at a time; the encoder, which reads
+    context and queries together, runs over both. The network must pass
+    :func:`cache_supported`.
 
     Args:
         network: The loaded network.
@@ -315,19 +314,27 @@ def forward_graph_cached(
         (n_queries, n_buckets) that keeps the queries' gradients.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
+    from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
 
     device = _device_of(network)
-    context = x_context.detach().to(device, torch.float32)
-    x = torch.cat([context, x_query.to(device, torch.float32)])
+    n_context = len(y)
+    x = torch.cat([x_context.detach(), x_query.to(x_context.device)]).to(
+        device, torch.float32
+    )
     targets = _tensor(y, device)
-    with _autocast(device, mixed_precision=mixed_precision):
+
+    def logits(rows: Any) -> Any:
+        """The queries' logits against a cache of the context."""
         with torch.no_grad():
             cache = _context_cache(
-                network, *_encode_rows(network, context, targets, seed)
+                network,
+                *_encode_rows(network, rows[:n_context], targets, seed),
             )
-        return _decoded(
-            network, *_encode_rows(network, x, targets, seed), cache, len(y)
-        )[0]
+        tokens = _encode_rows(network, rows, targets, seed)
+        return _decoded(network, *_query_rows(n_context, *tokens), cache)[0]
+
+    with _autocast(device, mixed_precision=mixed_precision):
+        return checkpoint.checkpoint(logits, x, use_reentrant=False)
 
 
 def _reg_output(network: Any, x: Any, y: Any, seed: int) -> Any:
@@ -429,32 +436,43 @@ def _context_cache(
     return cache
 
 
+def _query_rows(
+    n_context: int, tokens: Any, feature_mask: Any, y_type: Any
+) -> tuple[Any, Any, Any]:
+    """The query rows of :func:`_encode_rows`' outputs.
+
+    Args:
+        n_context: The context's rows, which come first.
+        tokens: The tokens, shape (1, n_rows, n_tokens, embed_dim).
+        feature_mask: The feature mask, or None.
+        y_type: The task types, shape (1, n_rows).
+
+    Returns:
+        The same three, of the query rows alone.
+    """
+    return (
+        tokens[:, n_context:],
+        None if feature_mask is None else feature_mask[:, n_context:],
+        y_type[:, n_context:],
+    )
+
+
 def _decoded(
-    network: Any,
-    tokens: Any,
-    feature_mask: Any,
-    y_type: Any,
-    cache: list[Any],
-    n_context: int,
+    network: Any, hidden: Any, feature_mask: Any, y_type: Any, cache: list[Any]
 ) -> Any:
     """The query rows' logits, attending to a context's cache.
 
     Args:
         network: The loaded network.
-        tokens: The context's then the queries' tokens, from
-            :func:`_encode_rows`.
+        hidden: The queries' tokens, from :func:`_query_rows`.
         feature_mask: Their feature mask, or None.
         y_type: Their task types.
         cache: The context's, from :func:`_context_cache`.
-        n_context: The context's rows.
 
     Returns:
         Logits over the network's buckets, shape (1, n_queries, n_buckets).
     """
     stack = network.transformer_encoder
-    hidden = tokens[:, n_context:]
-    feature_mask = None if feature_mask is None else feature_mask[:, n_context:]
-    y_type = y_type[:, n_context:]
     target_tokens = None
     for index, (layer, context) in enumerate(
         zip(stack.layers, cache, strict=True)

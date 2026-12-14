@@ -412,40 +412,41 @@ def test_the_differentiable_pass_has_gradients(monkeypatch, data, params):
     assert not model.handles_[0].regressors[0].model_.training
 
 
-def _quantiles_and_gradients(model, X, y, X_test, constant):
-    """The pass's quantiles and their gradient in the queries."""
-    import contextlib  # noqa: PLC0415 - two tests.
-
-    import torch  # noqa: PLC0415 - optional extra.
-
-    from lazy.models import _differentiable  # noqa: PLC0415 - two tests.
-
-    query = torch.tensor(X_test, requires_grad=True)
-    block = (
-        _differentiable.constant_context()
-        if constant
-        else contextlib.nullcontext()
-    )
-    with torch.enable_grad(), block:
-        density = model._differentiable_density(query, torch.tensor(X), y)
-        (gradient,) = torch.autograd.grad(density.locs.sum(), query)
-    return density.locs.detach(), gradient
-
-
 def test_a_constant_context_is_read_from_upstreams_cache_with_the_queries_graph(
     monkeypatch, data
 ):
     torch = pytest.importorskip("torch")
     X, y, X_test = data
     model = _fit_plain(monkeypatch, X, y)
-    whole = _quantiles_and_gradients(model, X, y, X_test, constant=False)
-    cached = _quantiles_and_gradients(model, X, y, X_test, constant=True)
+    whole = fakes.query_pass(
+        model, X, y, X_test, lambda density: density.locs, constant=False
+    )
+    cached = fakes.query_pass(
+        model, X, y, X_test, lambda density: density.locs, constant=True
+    )
     # Upstream's managers turn autograd off; the queries keep their graph.
     torch.testing.assert_close(cached, whole)
     assert whole[1].abs().sum() > 0
     network = model.handles_[0].regressors[0].model_
     assert network._cache is None
     assert isinstance(network.icl_predictor.inference_mgr, fake_tabicl._Manager)
+
+
+def test_kv_cache_false_keeps_the_whole_pass_in_a_constant_context(
+    monkeypatch, data
+):
+    pytest.importorskip("torch")
+    X, y, X_test = data
+    model = _fit_plain(monkeypatch, X, y, kv_cache=False)
+    monkeypatch.setattr("lazy.models.tabicl._cached_forward", _refuse)
+    value, gradient = fakes.query_pass(
+        model, X, y, X_test, lambda density: density.locs, constant=True
+    )
+    assert gradient.abs().sum() > 0
+
+
+def _refuse(*args, **kwargs):
+    raise AssertionError("the cached pass ran with kv_cache=False")
 
 
 def test_a_missing_value_gets_no_gradient(monkeypatch, data):
@@ -510,8 +511,22 @@ def test_tabicl_with_a_constant_context_gives_the_quantiles_of_a_whole_pass():
         transforms=("none",),
         outlier_threshold=None,
     ).fit(X[:200], y[:200])
-    whole = _quantiles_and_gradients(model, X[:200], y[:200], X[200:], False)
-    cached = _quantiles_and_gradients(model, X[:200], y[:200], X[200:], True)
+    whole = fakes.query_pass(
+        model,
+        X[:200],
+        y[:200],
+        X[200:],
+        lambda density: density.locs,
+        constant=False,
+    )
+    cached = fakes.query_pass(
+        model,
+        X[:200],
+        y[:200],
+        X[200:],
+        lambda density: density.locs,
+        constant=True,
+    )
     # Float32 attention in another order: measured 7e-7 of the quantiles'
     # scale and 5e-7 of the gradients'.
     torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-5)

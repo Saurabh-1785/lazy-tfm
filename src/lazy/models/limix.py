@@ -141,7 +141,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             rounding of the precision in use; costs about 3 GB of GPU memory
             per member at 20,000 rows of DC1 (12 features). The caches may
             take 0.6 of the GPU memory free at fit; members whose caches do
-            not fit run uncached, with a warning.
+            not fit run uncached, with a warning. Unless ``False``, the
+            gradient methods of :func:`lazy.interp.explain` and an adapter's
+            training also read a constant context from a cache, one member
+            at a time.
         y_grid: Default output grid; the native grid is the 5,000 buckets,
             in full.
         device: Where to run. A CUDA device needs triton, which PyTorch
@@ -431,9 +434,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         # without autograd, and the graph holds the queries alone.
         forward = (
             _limix_stream.forward_graph_cached
-            if _differentiable.caches_constant_context()
+            if self._caches_context(X)
             and _limix_stream.cache_supported(network)
-            and not (torch.is_grad_enabled() and X.requires_grad)
             else _limix_stream.forward_graph
         )
         log_probabilities = []

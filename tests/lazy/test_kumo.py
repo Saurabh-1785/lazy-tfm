@@ -8,7 +8,6 @@ with the one upstream ships, and, with the checkpoint, the backend's answer
 with upstream's own default path.
 """
 
-import contextlib
 import dataclasses
 import pathlib
 import pickle
@@ -746,23 +745,6 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(params):
     assert all(p.grad is None for p in model._network().parameters())
 
 
-def _quantiles_and_gradient(model, X, y, X_test, constant):
-    """The pass's quantiles and the gradient of their sum in the queries."""
-    torch = pytest.importorskip("torch")
-    from lazy.models import _differentiable  # noqa: PLC0415 - two tests.
-
-    query = torch.tensor(X_test, requires_grad=True)
-    block = (
-        _differentiable.constant_context()
-        if constant
-        else contextlib.nullcontext()
-    )
-    with torch.enable_grad(), block:
-        locs = model._differentiable_density(query, torch.tensor(X), y).locs
-        (gradient,) = torch.autograd.grad(locs.sum(), query)
-    return locs.detach(), gradient
-
-
 @pytest.mark.parametrize("params", [{}, {"bag_size": 30, "n_estimators": 4}])
 def test_a_constant_context_is_read_from_upstreams_cache_with_the_queries_graph(
     monkeypatch, params
@@ -770,15 +752,41 @@ def test_a_constant_context_is_read_from_upstreams_cache_with_the_queries_graph(
     torch = pytest.importorskip("torch")
     X, y, X_test = _plain_data()
     model = fakes.Backend("kumo", monkeypatch)(
-        **{"n_estimators": 3, "kv_cache": False, **params},
+        **{"n_estimators": 3, "kv_cache": True, **params},
         transforms=("none",),
         outlier_threshold=None,
     ).fit(X, y)
-    whole = _quantiles_and_gradient(model, X, y, X_test, constant=False)
-    cached = _quantiles_and_gradient(model, X, y, X_test, constant=True)
+    whole = fakes.query_pass(
+        model, X, y, X_test, lambda density: density.locs, constant=False
+    )
+    cached = fakes.query_pass(
+        model, X, y, X_test, lambda density: density.locs, constant=True
+    )
     torch.testing.assert_close(cached, whole)
     assert whole[1].abs().sum() > 0
     assert model._network()._cache is None
+
+
+def test_kv_cache_false_keeps_the_whole_pass_in_a_constant_context(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    X, y, X_test = _plain_data()
+    model = fakes.Backend("kumo", monkeypatch)(
+        n_estimators=3,
+        kv_cache=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X, y)
+    monkeypatch.setattr("lazy.models.kumo._graph_queries", _refuse)
+    value, gradient = fakes.query_pass(
+        model, X, y, X_test, lambda density: density.locs, constant=True
+    )
+    assert gradient.abs().sum() > 0
+
+
+def _refuse(*args, **kwargs):
+    raise AssertionError("the cached pass ran with kv_cache=False")
 
 
 @pytest.mark.checkpoint
@@ -792,12 +800,16 @@ def test_kumo_with_a_constant_context_gives_the_quantiles_of_a_whole_pass():
         device="cpu",
         progress=False,
         version="v1-small",
-        kv_cache=False,
+        kv_cache=True,
         transforms=("none",),
         outlier_threshold=None,
     ).fit(X[:100], y[:100])
     args = (model, X[:100], y[:100], X[100:])
-    whole = _quantiles_and_gradient(*args, constant=False)
-    cached = _quantiles_and_gradient(*args, constant=True)
+    whole = fakes.query_pass(
+        *args, lambda density: density.locs, constant=False
+    )
+    cached = fakes.query_pass(
+        *args, lambda density: density.locs, constant=True
+    )
     torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-5 * y.std())
     torch.testing.assert_close(cached[1], whole[1], rtol=1e-4, atol=1e-5)

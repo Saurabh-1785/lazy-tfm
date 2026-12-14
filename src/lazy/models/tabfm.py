@@ -375,7 +375,9 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             batch shapes, they differ as any two bfloat16 runs do, each as
             far from a float32 run: a row's density by a few percent of its
             peak, and single bins by more. ``mixed_precision=False``
-            removes the difference at a higher cost in time.
+            removes the difference at a higher cost in time. Unless
+            ``False``, the gradient methods of :func:`lazy.interp.explain`
+            and an adapter's training also prefill a constant context.
         y_grid: Default output grid; the native grid is the union of every
             dither's bin edges. A constructor grid also sets the range the
             bins span; without one they span the training values. With
@@ -1008,13 +1010,15 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         The classifier is fitted on the detached context, for its kept
         columns, column orders and class shifts; the members' features are
         then made again from ``X`` and ``query`` on the graph, and run
-        through the backbone as upstream's ``predict_proba`` runs them, all
-        members in one batch. The backbone's activations are recomputed in
-        the backward pass rather than kept, since every level's graph lives
-        until then and each would hold about a gigabyte on a CPU. Inside
-        :func:`lazy.models._differentiable.constant_context`, a context that
-        needs no gradient is prefilled once without autograd, as ``predict``
-        does, and the queries are decoded against it on the graph.
+        through the backbone as upstream's ``predict_proba`` runs them, the
+        members in batches of ``member_batch_size``. The backbone's
+        activations are recomputed in the backward pass rather than kept,
+        one member batch at a time, since every level's graph lives until
+        then and each would hold about a gigabyte on a CPU. Where
+        :meth:`_caches_context` allows, each member batch's context is
+        prefilled without autograd, as ``predict`` does, and the queries are
+        decoded against it on the graph; the backward pass prefills it again,
+        so that one member batch's cache is held at a time.
 
         Args:
             model: The loaded TabFM backbone.
@@ -1060,60 +1064,36 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         )
         batch = self.member_batch_size
 
-        def forward(context: Any, queries: Any) -> Any:
-            members = _differentiable.standardized_members(
-                context,
-                queries,
-                generator.unique_filter_.features_to_keep_,
-                generator.feature_shuffle_patterns_["none"],
-            ).to(self.device_)
-            # In batches of members, as predict runs them.
-            logits = [
-                model(
-                    members[start : start + batch],
-                    targets[start : start + batch],
-                    torch.full(
-                        (len(members[start : start + batch]),),
-                        n_rows,
-                        device=self.device_,
-                    ),
-                )
-                for start in range(0, len(members), batch)
-            ]
-            return torch.cat(logits)[:, n_rows:, :n_present]
+        cached = self._caches_context(X) and hasattr(model, "prefill")
 
-        def decoded(context: Any, queries: Any) -> Any:
-            """The queries' logits against each member batch's prefill."""
-            members = _differentiable.standardized_members(
-                context,
-                queries,
-                generator.unique_filter_.features_to_keep_,
-                generator.feature_shuffle_patterns_["none"],
+        keep = generator.unique_filter_.features_to_keep_
+        shuffles = generator.feature_shuffle_patterns_["none"]
+
+        def forward(context: Any, queries: Any, start: int) -> Any:
+            part = _differentiable.standardized_members(
+                context, queries, keep, shuffles[start : start + batch]
             ).to(self.device_)
-            logits = []
-            for start in range(0, len(members), batch):
-                part = members[start : start + batch]
+            labels = targets[start : start + batch]
+            if cached:
                 with torch.no_grad():
                     _, cache = model.prefill(
-                        part[:, :n_rows],
-                        targets[start : start + batch, :n_rows],
+                        part[:, :n_rows], labels[:, :n_rows]
                     )
-                logits.append(model.decode(part[:, n_rows:], cache))
-            return torch.cat(logits)[..., :n_present]
+                return model.decode(part[:, n_rows:], cache)
+            sizes = torch.full((len(part),), n_rows, device=self.device_)
+            return model(part, labels, sizes)[:, n_rows:]
 
-        # A context that needs no gradient is prefilled once per member
-        # batch, without autograd, and the graph holds the queries alone, so
-        # it needs no recomputation in the backward pass.
-        cached = (
-            _differentiable.caches_constant_context()
-            and hasattr(model, "prefill")
-            and not (torch.is_grad_enabled() and X.requires_grad)
-        )
-        logits = (
-            decoded(X, query)
-            if cached
-            else checkpoint.checkpoint(forward, X, query, use_reentrant=False)
-        )
+        # In batches of members, as predict runs them, each checkpointed on
+        # its own: a level keeps only X and query, and the backward pass
+        # holds one batch's activations.
+        logits = torch.cat(
+            [
+                checkpoint.checkpoint(
+                    forward, X, query, start, use_reentrant=False
+                )
+                for start in range(0, len(targets), batch)
+            ]
+        )[..., :n_present]
         # On the CPU for float64, which an Apple GPU lacks.
         mean = torch.stack(
             [

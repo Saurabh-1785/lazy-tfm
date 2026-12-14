@@ -49,6 +49,24 @@ class _Manager:
             return forward_fn(**inputs)
 
 
+def _quantiles(queries, context_mean):
+    """The fake's quantiles: :data:`SPREAD` about a signal of each query.
+
+    Args:
+        queries: The members' query rows, shape (n_members, n_queries,
+            n_features).
+        context_mean: Each member's mean context feature, shape
+            (n_members,).
+
+    Returns:
+        The quantiles, shape (n_members, n_queries, n_quantiles).
+    """
+    import torch  # noqa: PLC0415 - optional extra.
+
+    signal = torch.tanh(queries.mean(dim=-1) - context_mean[:, None])
+    return signal[..., None] + torch.as_tensor(SPREAD, dtype=queries.dtype)
+
+
 class Network:
     """Stands in for upstream's ``TabICL`` network.
 
@@ -101,16 +119,9 @@ class Network:
             Quantiles at :data:`SPREAD` about a signal of each query, shape
             (n_members, n_queries, n_quantiles).
         """
-        import torch  # noqa: PLC0415 - optional extra.
-
         assert self.training
         n_context = y_train.shape[1]
-        context, queries = X[:, :n_context], X[:, n_context:]
-        signal = torch.tanh(
-            queries.mean(dim=-1) - context.mean(dim=(1, 2))[:, None]
-        )
-        spread = torch.as_tensor(SPREAD, dtype=X.dtype)
-        return signal[..., None] + spread
+        return _quantiles(X[:, n_context:], X[:, :n_context].mean(dim=(1, 2)))
 
     def forward_with_cache(
         self,
@@ -126,25 +137,19 @@ class Network:
         ``store_cache=True`` keeps the context rows' mean; ``use_cache=True``
         reads the query rows against it, through the predictor's manager.
         """
-        import torch  # noqa: PLC0415 - optional extra.
-
         assert not self.training and cache_mode == "kv"
         if use_cache == store_cache:
             raise ValueError("Exactly one of use_cache or store_cache")
         if store_cache:
             self._cache = X_train.mean(dim=(1, 2))
             return None
-        context_mean = self._cache
-
-        def predictions(queries):
-            signal = torch.tanh(queries.mean(dim=-1) - context_mean[:, None])
-            return signal[..., None] + torch.as_tensor(
-                SPREAD, dtype=queries.dtype
-            )
-
         return self.icl_predictor.inference_mgr(
-            predictions, inputs={"queries": X_test}
+            _quantiles, inputs={"queries": X_test, "context_mean": self._cache}
         )
+
+    def modules(self):
+        """Upstream's modules that run through a manager."""
+        return [self.col_embedder, self.row_interactor, self.icl_predictor]
 
     def cached_context(self):
         """The context a cached call answers from: the network's own."""
