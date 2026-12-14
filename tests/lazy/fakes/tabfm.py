@@ -80,20 +80,41 @@ def _network_class(torch):
                 The logits, shape (n_members, n_rows, max_classes).
             """
             del cat_mask, d  # Unused: see above.
-            place = torch.linspace(1.0, 2.0, x.shape[-1], device=x.device)
-            signal = (x * place).mean(dim=-1)
             # Upstream batches members of one context size. The sums run
             # over the context alone, so a query's answer rounds alike
             # whatever the other queries.
             n_context = int(train_size[0])
+            means = self._means(x[:, :n_context], y[:, :n_context])
+            return self._logits(x, means)
+
+        def prefill(self, x, y, cat_mask=None, d=None):
+            """The context's logits and cache, as upstream's ``prefill``."""
+            del cat_mask, d  # Unused: as in forward.
+            means = self._means(x, y)
+            return self._logits(x, means), {"means": means}
+
+        def decode(self, x, cache, cat_mask=None, d=None):
+            """The queries' logits against a prefilled cache."""
+            del cat_mask, d  # Unused: as in forward.
+            return self._logits(x, cache["means"])
+
+        def _signal(self, x):
+            place = torch.linspace(1.0, 2.0, x.shape[-1], device=x.device)
+            return (x * place).mean(dim=-1)
+
+        def _means(self, x, y):
+            """Each class's mean signal over the context rows given."""
             member = (
-                y[:, :n_context, None]
-                == torch.arange(self.max_classes, device=x.device)
-            ).to(signal.dtype)
-            means = (member * signal[:, :n_context, None]).sum(
+                y[..., None] == torch.arange(self.max_classes, device=x.device)
+            ).to(x.dtype)
+            return (member * self._signal(x)[..., None]).sum(
                 dim=1
             ) / member.sum(dim=1).clamp(min=1)
-            return -self.scale * (signal[..., None] - means[:, None]) ** 2
+
+        def _logits(self, x, means):
+            return (
+                -self.scale * (self._signal(x)[..., None] - means[:, None]) ** 2
+            )
 
     return Network
 

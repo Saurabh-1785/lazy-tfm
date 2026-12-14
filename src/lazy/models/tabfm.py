@@ -1011,7 +1011,10 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         through the backbone as upstream's ``predict_proba`` runs them, all
         members in one batch. The backbone's activations are recomputed in
         the backward pass rather than kept, since every level's graph lives
-        until then and each would hold about a gigabyte on a CPU.
+        until then and each would hold about a gigabyte on a CPU. Inside
+        :func:`lazy.models._differentiable.constant_context`, a context that
+        needs no gradient is prefilled once without autograd, as ``predict``
+        does, and the queries are decoded against it on the graph.
 
         Args:
             model: The loaded TabFM backbone.
@@ -1079,7 +1082,38 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             ]
             return torch.cat(logits)[:, n_rows:, :n_present]
 
-        logits = checkpoint.checkpoint(forward, X, query, use_reentrant=False)
+        def decoded(context: Any, queries: Any) -> Any:
+            """The queries' logits against each member batch's prefill."""
+            members = _differentiable.standardized_members(
+                context,
+                queries,
+                generator.unique_filter_.features_to_keep_,
+                generator.feature_shuffle_patterns_["none"],
+            ).to(self.device_)
+            logits = []
+            for start in range(0, len(members), batch):
+                part = members[start : start + batch]
+                with torch.no_grad():
+                    _, cache = model.prefill(
+                        part[:, :n_rows],
+                        targets[start : start + batch, :n_rows],
+                    )
+                logits.append(model.decode(part[:, n_rows:], cache))
+            return torch.cat(logits)[..., :n_present]
+
+        # A context that needs no gradient is prefilled once per member
+        # batch, without autograd, and the graph holds the queries alone, so
+        # it needs no recomputation in the backward pass.
+        cached = (
+            _differentiable.caches_constant_context()
+            and hasattr(model, "prefill")
+            and not (torch.is_grad_enabled() and X.requires_grad)
+        )
+        logits = (
+            decoded(X, query)
+            if cached
+            else checkpoint.checkpoint(forward, X, query, use_reentrant=False)
+        )
         # On the CPU for float64, which an Apple GPU lacks.
         mean = torch.stack(
             [
