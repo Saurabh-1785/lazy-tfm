@@ -257,16 +257,23 @@ $\sum_j \phi_{ij} \approx s(x_i) - s(b)$, with an error that falls as $1/m$.
 and `explanation.sum_error` their difference from the sum, which shows whether
 `n_steps` is enough. The cost is $m$ times that of `"gradient"`.
 
-The context takes no gradient in either method, so a backend that can encode
-the context once does so, without autograd, and the graph of a pass holds the
-points of the rows explained alone. TabPFN does, through upstream's cache of
-attention keys and values; the other backends still hold the whole context on
-the graph ([#568](https://github.com/biprateep/lazy-tfm/issues/568)). On a
-16 GB GPU, one row's `method="gradient"` through a `Tabularizer` of images and
-text then TabPFN v3.5 peaks at 4.3 GiB of GPU memory against 250 context rows,
-7.3 GiB against 1,000 and 10.0 GiB against 3,000; without the cache, 2,000
-context rows did not fit in 59 GiB. `explain_context` differentiates with
-respect to the context, so it holds the context on the graph.
+The context takes no gradient in either method, so every backend encodes the
+context once, without autograd, and the graph of a pass holds the points of
+the rows explained alone: TabPFN, TabICL and Kumo through upstream's cache of
+attention keys and values, TabFM through upstream's prefill and decode, and
+LimiX through lazy's own cache of its layers. `kv_cache=False` turns this off.
+On a 16 GB GPU, one row's `method="gradient"` through a `Tabularizer` of
+images and text then TabPFN v3.5 peaks at 4.3 GiB of GPU memory against 250
+context rows, 7.3 GiB against 1,000 and 10.0 GiB against 3,000; without the
+cache, 2,000 context rows did not fit in 59 GiB. TabICL peaks at 6.9 GiB
+against 1,000 context rows and 13.4 GiB against 3,000; without the cache,
+1,000 did not fit in the GPU's memory. On a table of 10 numeric columns, with
+GPU memory capped at 13.5 GiB, one row's gradient against 3,000 context rows
+peaks at 8.3 GiB with TabFM in float32, 8.6 GiB with LimiX, 6.5 GiB of it the
+cache its fit keeps, and 1.7 GiB with Kumo; without the cache, 1,000 rows did
+not fit with TabFM or Kumo, nor 250 with LimiX. `explain_context`
+differentiates with respect to the context, so it holds the context on the
+graph.
 
 For an even $m$, the gradients at the points of odd $k$ and those at the
 points of even $k$ each make the sum with $m/2$ steps, $\phi^{\mathrm{odd}}_{ij}$

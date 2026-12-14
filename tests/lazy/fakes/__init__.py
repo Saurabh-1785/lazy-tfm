@@ -80,6 +80,43 @@ def assert_no_gradient_in_gaps(grad, X):
     assert np.abs(grad[~missing]).sum() > 0
 
 
+def query_pass(model, X, y, X_test, statistic, *, constant):
+    """A statistic of the differentiable pass, and its gradient in the queries.
+
+    Args:
+        model: A fitted backend.
+        X: The context features, shape (n_rows, n_features).
+        y: Their targets, shape (n_rows,).
+        X_test: The query features, shape (n_queries, n_features).
+        statistic: Maps the queries' densities to a torch tensor, such as
+            ``lambda density: density.locs``.
+        constant: Run inside ``constant_context()``, where a backend may
+            encode the context once.
+
+    Returns:
+        A tuple (value, gradient): the statistic, detached, and the gradient
+        of its sum in the queries.
+    """
+    import contextlib  # noqa: PLC0415 - only the pass's tests need it.
+
+    import torch  # noqa: PLC0415 - optional extra.
+
+    from lazy.models import _differentiable  # noqa: PLC0415 - as torch.
+
+    query = torch.tensor(X_test, requires_grad=True)
+    block = (
+        _differentiable.constant_context()
+        if constant
+        else contextlib.nullcontext()
+    )
+    with torch.enable_grad(), block:
+        value = statistic(
+            model._differentiable_density(query, torch.tensor(X), y)
+        )
+        (gradient,) = torch.autograd.grad(value.sum(), query)
+    return value.detach(), gradient
+
+
 def row_ids(features):
     """The rows some prepared features came from, in their order.
 

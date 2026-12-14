@@ -36,15 +36,52 @@ N_WEIGHTS = 500_000
 """Float64 weights in the fake network, so that a pickled one shows (4 MB)."""
 
 
+class _Manager:
+    """Upstream's ``InferenceManager``, in small: it turns autograd off."""
+
+    def configure(self, **_):
+        """Takes upstream's settings."""
+
+    def __call__(self, forward_fn, inputs, **_):
+        import torch  # noqa: PLC0415 - optional extra.
+
+        with torch.no_grad():
+            return forward_fn(**inputs)
+
+
+def _quantiles(queries, context_mean):
+    """The fake's quantiles: :data:`SPREAD` about a signal of each query.
+
+    Args:
+        queries: The members' query rows, shape (n_members, n_queries,
+            n_features).
+        context_mean: Each member's mean context feature, shape
+            (n_members,).
+
+    Returns:
+        The quantiles, shape (n_members, n_queries, n_quantiles).
+    """
+    import torch  # noqa: PLC0415 - optional extra.
+
+    signal = torch.tanh(queries.mean(dim=-1) - context_mean[:, None])
+    return signal[..., None] + torch.as_tensor(SPREAD, dtype=queries.dtype)
+
+
 class Network:
     """Stands in for upstream's ``TabICL`` network.
 
     Like upstream's, it keeps the cache of its last call on itself
-    (``_cache``) until ``clear_cache``.
+    (``_cache``) until ``clear_cache``, and its cached forward runs each
+    module through a manager that turns autograd off.
     """
 
     def __init__(self):
         self._cache = None
+        # Upstream's is a module, in evaluation mode once loaded.
+        self.training = False
+        self.col_embedder = types.SimpleNamespace(inference_mgr=_Manager())
+        self.row_interactor = types.SimpleNamespace(inference_mgr=_Manager())
+        self.icl_predictor = types.SimpleNamespace(inference_mgr=_Manager())
         self.weights = np.zeros(N_WEIGHTS)
         self.num_quantiles = SPREAD.size
         # Upstream's is a module that makes the quantiles monotone; the
@@ -82,16 +119,37 @@ class Network:
             Quantiles at :data:`SPREAD` about a signal of each query, shape
             (n_members, n_queries, n_quantiles).
         """
-        import torch  # noqa: PLC0415 - optional extra.
-
         assert self.training
         n_context = y_train.shape[1]
-        context, queries = X[:, :n_context], X[:, n_context:]
-        signal = torch.tanh(
-            queries.mean(dim=-1) - context.mean(dim=(1, 2))[:, None]
+        return _quantiles(X[:, n_context:], X[:, :n_context].mean(dim=(1, 2)))
+
+    def forward_with_cache(
+        self,
+        X_train=None,
+        y_train=None,
+        X_test=None,
+        use_cache=False,
+        store_cache=True,
+        cache_mode="kv",
+    ):
+        """Upstream's cached forward, in small: what _train_forward gives.
+
+        ``store_cache=True`` keeps the context rows' mean; ``use_cache=True``
+        reads the query rows against it, through the predictor's manager.
+        """
+        assert not self.training and cache_mode == "kv"
+        if use_cache == store_cache:
+            raise ValueError("Exactly one of use_cache or store_cache")
+        if store_cache:
+            self._cache = X_train.mean(dim=(1, 2))
+            return None
+        return self.icl_predictor.inference_mgr(
+            _quantiles, inputs={"queries": X_test, "context_mean": self._cache}
         )
-        spread = torch.as_tensor(SPREAD, dtype=X.dtype)
-        return signal[..., None] + spread
+
+    def modules(self):
+        """Upstream's modules that run through a manager."""
+        return [self.col_embedder, self.row_interactor, self.icl_predictor]
 
     def cached_context(self):
         """The context a cached call answers from: the network's own."""

@@ -63,6 +63,8 @@ __all__ = [
     "cache_supported",
     "decode",
     "forward",
+    "forward_graph",
+    "forward_graph_cached",
     "load_network",
     "prefill",
 ]
@@ -182,16 +184,7 @@ def prefill(
     """
     device = _device_of(network)
     with _inference(device, mixed_precision=mixed_precision):
-        tokens, feature_mask, y_type = _encode(network, member, None)
-        cache = []
-        hidden = tokens
-        for layer in network.transformer_encoder.layers:
-            captured: list[Any] = []
-            hidden = _run_layer(
-                layer, hidden, feature_mask, y_type, capture=captured
-            )
-            cache.append(captured[0].to(tokens.dtype))
-        return cache
+        return _context_cache(network, *_encode(network, member, None))
 
 
 def decode(
@@ -215,32 +208,11 @@ def decode(
         Logits over the network's buckets, shape (n_queries, n_buckets).
     """
     device = _device_of(network)
-    n_context = len(member.y)
-    stack = network.transformer_encoder
     with _inference(device, mixed_precision=mixed_precision):
-        tokens, feature_mask, y_type = _encode(network, member, x_query)
-        hidden = tokens[:, n_context:]
-        feature_mask = (
-            None if feature_mask is None else feature_mask[:, n_context:]
+        tokens = _encode(network, member, x_query)
+        return _numpy(
+            _decoded(network, *_query_rows(len(member.y), *tokens), cache)
         )
-        y_type = y_type[:, n_context:]
-        target_tokens = None
-        for index, (layer, context) in enumerate(
-            zip(stack.layers, cache, strict=True)
-        ):
-            hidden = _run_layer(
-                layer, hidden, feature_mask, y_type, context=context
-            )
-            if index == stack.reg_y_emb_layer:
-                target_tokens = hidden[:, :, -network.y_token_k :].clone()
-        if target_tokens is None:  # the embedding is the last layer's
-            target_tokens = hidden[:, :, -network.y_token_k :]
-        target_tokens = network.reg_y_encoder_out_norm(target_tokens)
-        target_tokens = network.flatten_y_tokens(target_tokens)
-        logits = network.decoder_for_regression_task(
-            target_tokens, 0, y_type, None
-        )["reg_output"][0]
-        return _numpy(logits)
 
 
 def forward(
@@ -309,6 +281,62 @@ def forward_graph(
         return _reg_output(network, x, _tensor(y, device), seed)[0]
 
 
+def forward_graph_cached(
+    network: Any,
+    x_context: Any,
+    y: _typing.FloatArray,
+    x_query: Any,
+    *,
+    seed: int,
+    mixed_precision: bool,
+) -> Any:
+    """:func:`forward_graph`, the context prefilled once without autograd.
+
+    As :func:`prefill` and :func:`decode`, but the queries stay on torch's
+    graph, and no gradient reaches the context. The whole pass is recomputed
+    in the backward pass rather than kept, so that a caller looping over
+    members holds one member's cache at a time; the encoder, which reads
+    context and queries together, runs over both. The network must pass
+    :func:`cache_supported`.
+
+    Args:
+        network: The loaded network.
+        x_context: Preprocessed context features, a torch tensor of shape
+            (n_rows, n_features).
+        y: The context's standardized targets, shape (n_rows,).
+        x_query: Preprocessed query features, a torch tensor of shape
+            (n_queries, n_features).
+        seed: The member's seed.
+        mixed_precision: Run under autocast (CUDA only).
+
+    Returns:
+        Logits over the network's buckets, a torch tensor of shape
+        (n_queries, n_buckets) that keeps the queries' gradients.
+    """
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+    from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
+
+    device = _device_of(network)
+    n_context = len(y)
+    x = torch.cat([x_context.detach(), x_query.to(x_context.device)]).to(
+        device, torch.float32
+    )
+    targets = _tensor(y, device)
+
+    def logits(rows: Any) -> Any:
+        """The queries' logits against a cache of the context."""
+        with torch.no_grad():
+            cache = _context_cache(
+                network,
+                *_encode_rows(network, rows[:n_context], targets, seed),
+            )
+        tokens = _encode_rows(network, rows, targets, seed)
+        return _decoded(network, *_query_rows(n_context, *tokens), cache)[0]
+
+    with _autocast(device, mixed_precision=mixed_precision):
+        return checkpoint.checkpoint(logits, x, use_reentrant=False)
+
+
 def _reg_output(network: Any, x: Any, y: Any, seed: int) -> Any:
     """Upstream's regression output for a context and its queries.
 
@@ -341,30 +369,125 @@ def _encode(
         The tokens (1, n_rows, n_tokens, embed_dim), the feature mask (or
         None) and the task types (1, n_rows), as a tuple.
     """
-    import torch  # noqa: PLC0415 - an optional, heavy extra.
-
     device = _device_of(network)
     x = member.x if x_query is None else np.concatenate([member.x, x_query])
-    x_tensor = torch.from_numpy(x.astype(np.float32)).to(device)[None]
-    features = {
-        "data": x_tensor,
-        "mask": torch.isnan(x_tensor).to(torch.int32),
-    }
-    targets = {"data": _tensor(member.y, device)[None]}
+    return _encode_rows(
+        network, _tensor(x, device), _tensor(member.y, device), member.seed
+    )
+
+
+def _encode_rows(
+    network: Any, x: Any, y: Any, seed: int
+) -> tuple[Any, Any, Any]:
+    """Upstream's encoder over context rows, then any query rows.
+
+    Args:
+        network: The loaded network.
+        x: The rows, float32 on the network's device, shape (n_rows,
+            n_features); the first ``len(y)`` are the context.
+        y: The context's standardized targets, float32, shape (n_context,).
+        seed: The member's seed, for its feature positional embedding.
+
+    Returns:
+        The tokens (1, n_rows, n_tokens, embed_dim), the feature mask (or
+        None) and the task types (1, n_rows), as a tuple.
+    """
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    features = {"data": x[None], "mask": torch.isnan(x[None]).to(torch.int32)}
     # With no queries upstream prints a warning that this is self-attention;
     # it is, by design.
     with _silenced():
         tokens, feature_mask, y_type, *_ = network._encoder(  # noqa: SLF001 - upstream exposes no encoder API.
             features,
-            targets,
-            len(member.y),
+            {"data": y[None]},
+            len(y),
             None,
             None,
             None,
             "Regression",
-            _generator(member.seed),
+            _generator(seed),
         )
     return tokens, feature_mask, y_type
+
+
+def _context_cache(
+    network: Any, tokens: Any, feature_mask: Any, y_type: Any
+) -> list[Any]:
+    """Each layer's context input to its sample attention.
+
+    Args:
+        network: The loaded network.
+        tokens: The context's tokens, from :func:`_encode_rows`.
+        feature_mask: Its feature mask, or None.
+        y_type: Its task types.
+
+    Returns:
+        One tensor per layer, shape (1, n_rows, n_tokens, embed_dim).
+    """
+    cache = []
+    hidden = tokens
+    for layer in network.transformer_encoder.layers:
+        captured: list[Any] = []
+        hidden = _run_layer(
+            layer, hidden, feature_mask, y_type, capture=captured
+        )
+        cache.append(captured[0].to(tokens.dtype))
+    return cache
+
+
+def _query_rows(
+    n_context: int, tokens: Any, feature_mask: Any, y_type: Any
+) -> tuple[Any, Any, Any]:
+    """The query rows of :func:`_encode_rows`' outputs.
+
+    Args:
+        n_context: The context's rows, which come first.
+        tokens: The tokens, shape (1, n_rows, n_tokens, embed_dim).
+        feature_mask: The feature mask, or None.
+        y_type: The task types, shape (1, n_rows).
+
+    Returns:
+        The same three, of the query rows alone.
+    """
+    return (
+        tokens[:, n_context:],
+        None if feature_mask is None else feature_mask[:, n_context:],
+        y_type[:, n_context:],
+    )
+
+
+def _decoded(
+    network: Any, hidden: Any, feature_mask: Any, y_type: Any, cache: list[Any]
+) -> Any:
+    """The query rows' logits, attending to a context's cache.
+
+    Args:
+        network: The loaded network.
+        hidden: The queries' tokens, from :func:`_query_rows`.
+        feature_mask: Their feature mask, or None.
+        y_type: Their task types.
+        cache: The context's, from :func:`_context_cache`.
+
+    Returns:
+        Logits over the network's buckets, shape (1, n_queries, n_buckets).
+    """
+    stack = network.transformer_encoder
+    target_tokens = None
+    for index, (layer, context) in enumerate(
+        zip(stack.layers, cache, strict=True)
+    ):
+        hidden = _run_layer(
+            layer, hidden, feature_mask, y_type, context=context
+        )
+        if index == stack.reg_y_emb_layer:
+            target_tokens = hidden[:, :, -network.y_token_k :].clone()
+    if target_tokens is None:  # the embedding is the last layer's
+        target_tokens = hidden[:, :, -network.y_token_k :]
+    target_tokens = network.reg_y_encoder_out_norm(target_tokens)
+    target_tokens = network.flatten_y_tokens(target_tokens)
+    output = network.decoder_for_regression_task(target_tokens, 0, y_type, None)
+    return output["reg_output"][0]
 
 
 def _run_layer(

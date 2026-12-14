@@ -138,6 +138,17 @@ change the API.
   10 GiB on a 16 GB GPU, where 2,000 rows did not fit in 59 GiB. TabPFN v3.5
   keeps the cache under the smoothed ranks of the gradient methods
   ([#616](https://github.com/biprateep/lazy-tfm/issues/616)).
+- TabICL, TabFM, LimiX and Kumo now encode a constant context once in their
+  differentiable pass, as TabPFN does, so the gradient methods of
+  `lazy.interp.explain` and an adapter's training no longer hold the context
+  on the graph. On a 16 GB GPU, one row's gradient against 3,000 context rows
+  peaks at 13.4 GiB with TabICL, where 1,000 rows did not fit in the GPU's
+  memory before; on a table of 10 columns, with GPU memory capped at 13.5 GiB,
+  TabFM peaks at 8.3 GiB, LimiX at 8.6 GiB and Kumo at 1.7 GiB against 3,000
+  rows, where none fitted 1,000 before. The backward passes of TabFM and LimiX
+  recompute one member batch, or one member, at a time. `kv_cache=False` turns
+  the cache off on every backend
+  ([#568](https://github.com/biprateep/lazy-tfm/issues/568)).
 - An adaptive reducer in front of TabICL never trained: a few queries of each
   step fell beyond the tails of its quantile density, so the step's NLL was
   infinite and made no update. Under the new default objective it trains on

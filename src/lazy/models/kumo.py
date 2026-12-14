@@ -213,7 +213,10 @@ class KumoQuantile(
             standardization fitted on the bag.
         kv_cache: Fit upstream's context cache (``fit`` then ``predict``);
             False runs the whole forward pass, recipe included, for every
-            chunk. On a CPU the two agree to float rounding.
+            chunk. On a CPU the two agree to float rounding. Unless
+            ``False``, the gradient methods of :func:`lazy.interp.explain`
+            and an adapter's training also read a constant context from
+            upstream's cache.
         y_grid: Default output grid; the native grid has 1,000 equal bins
             across the training targets' range, extended by a quarter of
             that range on each side. Tabulating a row that puts more than 1%
@@ -437,17 +440,29 @@ class KumoQuantile(
                 always sets.
         """
         network = self._network()
-        x, target = self._context(handle)
         with _lending(network), self._autocast():
-            network.fit(
-                x=x,
-                y=target,
-                recipe=handle.recipe,
-                num_estimators=handle.n_members,
-                estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
-                generator=self._generator(handle),
-            )
+            self._fit_context(network, handle, *self._context(handle))
             return network._cache  # noqa: SLF001 - upstream's cache.
+
+    def _fit_context(
+        self, network: Any, handle: _KumoGroup, x: Any, target: Any
+    ) -> None:
+        """Fits upstream's cache of a group's context on the lent network.
+
+        Args:
+            network: The shared network, lent by the caller (``_lending``).
+            handle: The group.
+            x: The context features, as :meth:`_features` gives them.
+            target: The standardized targets, a column tensor.
+        """
+        network.fit(
+            x=x,
+            y=target,
+            recipe=handle.recipe,
+            num_estimators=handle.n_members,
+            estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
+            generator=self._generator(handle),
+        )
 
     def _predict_members(
         self, handle: _KumoGroup, X: _typing.FloatArray
@@ -527,34 +542,67 @@ class KumoQuantile(
                 x=self._features(query.detach().cpu().numpy(), None),
                 related_tables=None,
             )
+        cached = self._caches_context(X)
         # On the CPU for float64, which an Apple GPU lacks.
         X, query = X.cpu().double(), query.cpu().double()
-        contexts, queries = list(contexts), list(queries)
-        for k, (context, member_query) in enumerate(
-            zip(contexts, queries, strict=True)
-        ):
-            c, q = _member_features(recipe, k, X, query)
-            contexts[k] = context._replace(
-                x=context.x.replace_blocks(numerical=c.to(self.device_))
-            )
-            queries[k] = member_query._replace(
-                x=member_query.x.replace_blocks(numerical=q.to(self.device_))
-            )
+        features = [
+            _member_features(recipe, k, X, query) for k in range(len(contexts))
+        ]
         network = self._network()
         _differentiable.frozen(network)
-        with _lending(network), self._autocast():
-            outs = network._forward_members(  # noqa: SLF001 - upstream's.
-                contexts=contexts,
-                queries=queries,
-                estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
-                callbacks=(_keep_graph()(),),
-                generator=generator,
-            )
-        # Upstream inverts the target and sorts the quantiles without
-        # autocast.
-        quantiles = recipe.transform_output(
-            list(recipe.inverse_transform_target(outs))
-        ).numerical
+        with _lending(network):
+            if cached:
+                # Upstream fits the context into its cache without autograd,
+                # as predict does, and its predict reads lazy's features of
+                # the queries, on the graph.
+                with self._autocast():
+                    self._fit_context(
+                        network,
+                        handle,
+                        self._features(X.detach().numpy(), None),
+                        self._tensors(target)[0],
+                    )
+                    quantiles = network.predict(
+                        self._features(query.detach().numpy(), None),
+                        callbacks=(
+                            _graph_queries()(
+                                [q.to(self.device_) for _, q in features]
+                            ),
+                        ),
+                    ).numerical
+            else:
+                members = [
+                    (
+                        context._replace(
+                            x=context.x.replace_blocks(
+                                numerical=c.to(self.device_)
+                            )
+                        ),
+                        member_query._replace(
+                            x=member_query.x.replace_blocks(
+                                numerical=q.to(self.device_)
+                            )
+                        ),
+                    )
+                    for context, member_query, (c, q) in zip(
+                        contexts, queries, features, strict=True
+                    )
+                ]
+                with self._autocast():
+                    outs = network._forward_members(  # noqa: SLF001 - upstream's.
+                        contexts=[context for context, _ in members],
+                        queries=[member_query for _, member_query in members],
+                        estimator_batch_size=_PINNED_RECIPE[
+                            "estimator_batch_size"
+                        ],
+                        callbacks=(_keep_graph()(),),
+                        generator=generator,
+                    )
+                # Upstream inverts the target and sorts the quantiles without
+                # autocast, as its predict does.
+                quantiles = recipe.transform_output(
+                    list(recipe.inverse_transform_target(outs))
+                ).numerical
         if quantiles.shape[-1] != self.n_quantiles_:
             raise RuntimeError(
                 f"{self.display_name} returned {quantiles.shape[-1]} "
@@ -876,6 +924,34 @@ def _keep_graph() -> type:
         requires_grad = True
 
     return KeepGraph
+
+
+@functools.cache
+def _graph_queries() -> type:
+    """A callback that hands upstream's predict lazy's query features."""
+    from sdm import models  # noqa: PLC0415 - optional extra.
+
+    class GraphQueries(models.Callback):
+        """Puts each member's features on the graph in its own in turn.
+
+        Upstream's predict makes the queries' features without autograd;
+        this replaces each member's numerical block, in member order, with
+        the one lazy made on the graph, and asks for gradients.
+        """
+
+        requires_grad = True
+
+        def __init__(self, features: list[Any]) -> None:
+            self._features = iter(features)
+
+        def on_query_preprocessing_end(
+            self, model: Any, x: Any, related_tables: Any
+        ) -> tuple[Any, Any]:
+            del model  # Unused: the features are the member's.
+            features = next(self._features)
+            return x.replace_blocks(numerical=features), related_tables
+
+    return GraphQueries
 
 
 def _scaled_target(

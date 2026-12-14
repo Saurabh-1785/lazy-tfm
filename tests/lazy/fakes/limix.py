@@ -29,6 +29,7 @@ LAZY_SEAMS = (
     "lazy.models._limix_stream.prefill",
     "lazy.models._limix_stream.forward",
     "lazy.models._limix_stream.forward_graph",
+    "lazy.models._limix_stream.forward_graph_cached",
     "lazy.models._limix_stream.decode",
     "lazy.models.limix._cache_dtype",
     "lazy.models.limix._free_device_memory",
@@ -119,6 +120,11 @@ def _logits_graph(network, x_context, y, x_query, *, seed, mixed_precision):
     return (-4.0 * (centres - signal[:, None]) ** 2).float()
 
 
+def _logits_graph_cached(network, x_context, y, x_query, **kwargs):
+    """:func:`_logits_graph` against a context that keeps no gradient."""
+    return _logits_graph(network, x_context.detach(), y, x_query, **kwargs)
+
+
 def _decode(network, member, cache, queries, **kwargs):
     assert cache == "cache", cache  # A decode always gets its prefill.
     return _logits(network, member, queries, **kwargs)
@@ -160,6 +166,9 @@ def install(monkeypatch, recorder):
             ),
             "lazy.models._limix_stream.forward": _logits,
             "lazy.models._limix_stream.forward_graph": _logits_graph,
+            "lazy.models._limix_stream.forward_graph_cached": (
+                _logits_graph_cached
+            ),
             "lazy.models._limix_stream.decode": _decode,
             "lazy.models.limix._cache_dtype": lambda net, **kw: None,
             "lazy.models.limix._free_device_memory": lambda net: None,

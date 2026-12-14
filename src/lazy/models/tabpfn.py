@@ -409,7 +409,9 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             smaller, not exact; v3 and later only), or ``False``.
             ``"fp8"`` cannot run on MPS: there ``device="auto"`` runs on
             the CPU with a warning, and ``device="mps"`` raises
-            ValueError.
+            ValueError. Unless ``False``, the gradient methods of
+            :func:`lazy.interp.explain` and an adapter's training also read
+            a constant context from a cache.
         y_grid: Default output grid; the native grid is the bar
             distribution's own buckets, in full.
         categorical_features: TabPFN encodes the columns marked categorical
@@ -871,11 +873,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             if n_points is None or not self._ranks_queries()
             else (len(X), len(query), n_points)
         )
-        cached = (
-            _differentiable.caches_constant_context()
-            and self.kv_cache is not False
-            and not (torch.is_grad_enabled() and X.requires_grad)
-        )
+        cached = self._caches_context(X)
         # A smoothed rank's bandwidth reads every point of its cell's path,
         # so the queries then go against the cache in one chunk.
         chunk = None

@@ -97,11 +97,15 @@ NLL, and in an episode of a few hundred queries one usually is: no step would
 update. The CRPS of such a query is finite.
 Each step reads the network's support columns as constants, so the gradient
 reaches $\theta$ through the queries' columns alone, and each step draws other
-queries. The model reads its support once without autograd where it can: TabPFN
-encodes the support rows into upstream's cache of attention keys and values,
-then reads the queries against it, exactly. The graph of a step then holds its
-$|Q|$ queries, and the cache costs about what a prediction on the same context
-does.
+queries. The model reads its support once without autograd: every backend
+encodes the support rows into a cache (upstream's cache of attention keys and
+values for TabPFN, TabICL and Kumo, upstream's prefill for TabFM, and lazy's
+own for LimiX), then reads the queries against it, to float rounding. The graph
+of a step then holds its $|Q|$ queries, and the cache costs about what a
+prediction on the same context does. With TabICL on 3,000 support rows of the
+Letterboxd table, a reducer's training peaks at 2.0 GiB of GPU memory, against
+10.8 GiB when the support is on the graph. `kv_cache=False` turns the cache
+off.
 
 Each size is capped by the rows: $|Q|$ by `query_fraction` of them, and $|S|$
 by the rest of those that are not validation queries; `None` sets no other

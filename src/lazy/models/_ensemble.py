@@ -602,6 +602,29 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             f"{type(self).__name__} has no differentiable forward pass"
         )
 
+    def _caches_context(self, X: Any) -> bool:
+        """Whether a differentiable pass may encode its context once.
+
+        Inside :func:`lazy.models._differentiable.constant_context`, a
+        context that needs no gradient may be encoded once without autograd,
+        so that the graph holds the queries alone; ``kv_cache=False`` turns
+        this off, as it does the cache of a prediction. A backend adds what
+        its own cache needs.
+
+        Args:
+            X: The context features, a torch tensor.
+
+        Returns:
+            Whether the pass may encode the context once.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        return (
+            _differentiable.caches_constant_context()
+            and self.kv_cache is not False
+            and not (torch.is_grad_enabled() and X.requires_grad)
+        )
+
     def _ranks_queries(self) -> bool:
         """Whether the network ranks each query cell in the context.
 
