@@ -4249,10 +4249,12 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         _check_context(
             label, y_context, first, predicted[rows], _precision_remedy(model)
         )
-    # Inside torch.no_grad() too, which would build no graph.
+    # Inside torch.no_grad() too, which would build no graph. The context
+    # takes no gradient, so a backend may encode it once, without autograd.
     with (
         torch.enable_grad(),
         differentiable.smoothed_ranks(n_points),
+        differentiable.constant_context(),
     ):
         for start in range(0, len(y), chunk):
             rows = slice(start, start + chunk)

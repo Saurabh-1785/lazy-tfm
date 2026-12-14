@@ -1024,6 +1024,31 @@ def test_soft_ranks_are_continuous_across_the_contexts_tied_extremes():
     np.testing.assert_allclose(soft, exact, atol=1e-5)
 
 
+def test_queries_ranked_against_a_cache_get_the_whole_passs_soft_ranks():
+    torch = pytest.importorskip("torch")
+    architecture = pytest.importorskip("tabpfn.architectures.tabpfn_v3_5")
+    rng = np.random.default_rng(0)
+    context = np.round(rng.normal(size=50), 1)
+    # Three paths of 4 points, point by point, as explain lays them out.
+    values = np.linspace(-2, 2, 4)[:, None] * rng.normal(size=3) + 0.3
+    values = values.ravel()
+    whole = torch.tensor(np.concatenate([context, values]), dtype=torch.float32)
+    whole = whole[None, :, None]
+    ecdf = architecture._build_ecdf_context(whole, len(context), 8192)
+    queries = slice(len(context), None)
+    exact = architecture._in_context_ecdf(whole, ecdf)[0, queries]
+    with tabpfn._soft_query_ranks((len(context), len(values), 4)):
+        expected = architecture._in_context_ecdf(whole, ecdf)[0, queries]
+        # Against a cache, upstream ranks the query rows alone.
+        token = tabpfn._QUERIES_ONLY.set(True)
+        try:
+            alone = architecture._in_context_ecdf(whole[:, queries], ecdf)[0]
+        finally:
+            tabpfn._QUERIES_ONLY.reset(token)
+    torch.testing.assert_close(alone, expected, rtol=0, atol=0)
+    assert not torch.equal(expected, exact)
+
+
 class _CachingNetwork:
     """Upstream's cache, in small: a query row reads the context's mean."""
 
@@ -1081,7 +1106,11 @@ def test_a_cached_context_gives_the_queries_and_gradients_of_a_whole_pass():
 
 
 @pytest.mark.checkpoint
-def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass():
+# Smoothed: the 40 queries are 5 paths of 8 points.
+@pytest.mark.parametrize("n_points", [None, 8], ids=["exact", "smoothed"])
+def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass(
+    n_points,
+):
     torch = pytest.importorskip("torch")
     from lazy.models import _differentiable  # noqa: PLC0415 - one test.
 
@@ -1109,7 +1138,12 @@ def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass():
             if constant
             else contextlib.nullcontext()
         )
-        with torch.enable_grad(), block:
+        # Smoothed ranks read the context through the cache's edges.
+        with (
+            torch.enable_grad(),
+            _differentiable.smoothed_ranks(n_points),
+            block,
+        ):
             density = backend._differentiable_density(
                 query, context, y[:200], context_moves=True
             )
