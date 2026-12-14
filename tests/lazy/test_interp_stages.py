@@ -195,6 +195,39 @@ def test_gradients_reach_the_pixels_through_the_tabularizer(backend, images):
     )
 
 
+@pytest.mark.parametrize("n_columns", [3, None])
+def test_a_missing_item_or_number_gets_zero_through_the_tabularizer(
+    backend, images, n_columns
+):
+    # A missing image in a third of the rows, the context's and the
+    # explained ones', and a missing number in some others.
+    parts = [part.copy() for part in images]
+    for X in parts[0::2]:
+        X["cutout"] = X["cutout"].astype(object)
+        X.loc[X.index[::3], "cutout"] = None
+        X.loc[X.index[1::4], "number"] = np.nan
+    # TabPFN v3, which does not rank: on v3.5 the filled values tie a
+    # third of the context rows at the baseline, where smoothed ranks
+    # depart from the exact ones whatever n_steps.
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
+            n_columns=n_columns,
+        ),
+        backend(version="v3"),
+    ).fit(*parts[:2])
+    # A missing image makes the items of different shapes, a barrier.
+    with pytest.warns(lazy.LazyWarning, match="barrier"):
+        explanation = _integrated(model, parts)
+    assert explanation.feature_names == ("cutout", "number")
+    X = parts[2]
+    gone = np.column_stack([X["cutout"].isna(), X["number"].isna()])
+    assert np.isfinite(explanation.values).all()
+    assert gone.any(axis=0).all() and (explanation.values[:, gone] == 0).all()
+    context = interp.explain_context(model, X, parts[3], *parts[:2])
+    assert np.isfinite(context.values).all()
+
+
 def test_gradients_reach_the_pixels_through_a_users_network(backend, images):
     torch = pytest.importorskip("torch")
     torch.manual_seed(0)
@@ -558,22 +591,28 @@ def test_a_pipelines_gradient_reads_named_columns_as_predict_does(
     )
 
 
-def test_a_missing_value_before_an_imputer_names_the_stage_to_start_at(
+def test_a_missing_value_before_an_imputer_gets_zero_at_the_raw_columns(
     backend, numbers
 ):
     from sklearn import impute  # noqa: PLC0415 - used here alone.
 
     X_context, y_context, X, y = numbers
-    holed = X_context.copy()
+    holed, X = X_context.copy(), X.copy()
     holed.iloc[0, 1] = np.nan
+    X.iloc[2, 0] = np.nan
     model = lazy.make_pipeline(impute.SimpleImputer(), backend())
     model.fit(holed, y_context)
-    with pytest.raises(ValueError, match="at='simpleimputer' starts after"):
-        interp.explain(model, X, y, holed, y_context, method="gradient")
-    staged = interp.explain(
-        model, X, y, holed, y_context, method="gradient", at="simpleimputer"
-    )
-    assert np.isfinite(staged.values).all()
+    for at in (None, "simpleimputer"):
+        explanation = interp.explain(
+            model, X, y, holed, y_context, method="gradient", at=at
+        )
+        assert np.isfinite(explanation.values).all()
+    # The imputer fills the row's missing value before the model, so at
+    # the raw columns it has no gradient, and at the imputer's output the
+    # filled value is a value like any other.
+    raw = interp.explain(model, X, y, holed, y_context, method="gradient")
+    assert raw.values[0, 2, 0] == 0
+    assert np.abs(raw.values[0, 2, 1:]).sum() > 0
 
 
 def test_only_the_barrier_that_ends_the_attribution_is_reported(

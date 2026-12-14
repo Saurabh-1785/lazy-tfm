@@ -36,6 +36,46 @@ def test_a_torch_histogram_has_the_log_density_of_its_numpy_twin():
         np.testing.assert_allclose(histogram.log_prob(y).numpy(), expected)
 
 
+def test_the_mean_fill_is_scikit_learns_imputer_with_no_gradient_in_a_gap():
+    impute = pytest.importorskip("sklearn.impute")
+    nan = np.nan
+    # The last column has no value in the context.
+    context = np.array(
+        [[1.0, nan, nan], [3.0, 2.0, nan], [nan, 4.0, nan], [5.0, 6.0, nan]]
+    )
+    query = np.array([[nan, 1.0, 7.0], [2.0, nan, nan]])
+    imputer = impute.SimpleImputer(keep_empty_features=True).fit(context)
+    context_t = torch.tensor(context, requires_grad=True)
+    query_t = torch.tensor(query, requires_grad=True)
+    filled = _differentiable.mean_filled(context_t, query_t)
+    for got, part in zip(filled, (context, query), strict=True):
+        np.testing.assert_array_equal(
+            got.detach().numpy(), imputer.transform(part)
+        )
+    sum(part.sum() for part in filled).backward()
+    # A missing cell reads nothing. A present context cell counts once
+    # itself, and 1/3 for each of the two cells its column's mean fills.
+    np.testing.assert_array_equal(query_t.grad.numpy(), ~np.isnan(query))
+    np.testing.assert_allclose(
+        context_t.grad.numpy(),
+        np.where(np.isnan(context), 0.0, [[1 + 2 / 3, 1 + 2 / 3, 0.0]]),
+        rtol=1e-15,
+    )
+
+
+def test_a_backend_without_a_rule_for_missing_values_refuses_them(
+    monkeypatch,
+):
+    model, X, y, queries = _fake(
+        "tabpfn", monkeypatch, transforms=("none",), outlier_threshold=None
+    )
+    monkeypatch.setattr(type(model), "differentiable_missing", False)
+    context = torch.tensor(X)
+    context[0, 1] = float("nan")
+    with pytest.raises(ValueError, match="no rule for a missing value"):
+        model._differentiable_density(torch.tensor(queries), context, y)
+
+
 def test_a_value_in_an_empty_bucket_leaves_finite_gradients():
     log_masses = torch.log(torch.tensor([[0.5, 0.0, 0.5]])).requires_grad_()
     histogram = _differentiable.TorchHistogram(

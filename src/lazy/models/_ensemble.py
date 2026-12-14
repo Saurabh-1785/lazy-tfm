@@ -346,6 +346,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             smooths those ranks while
             :func:`lazy.models._differentiable.smoothed_ranks` is in
             effect, and computes them exactly otherwise.
+        differentiable_missing: Whether :meth:`_forward_group` reads a
+            missing value, ``NaN``, as :meth:`predict` reads it, with a
+            gradient of 0 in it. If not, :meth:`_differentiable_density`
+            refuses a ``NaN``.
         cpu_note: What the CPU warning adds after "runs slowly on CPU", as a
             clause starting with a space; empty for nothing.
         method_note: How the model gives a distribution, in one sentence,
@@ -389,6 +393,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     cpu_friendly: ClassVar[bool] = False
     cpu_friendly_versions: ClassVar[tuple[str, ...]] = ()
     ranking_versions: ClassVar[tuple[str, ...]] = ()
+    differentiable_missing: ClassVar[bool] = False
     cpu_note: ClassVar[str] = ""
     method_note: ClassVar[str] = ""
     upstream_package: ClassVar[str] = ""
@@ -671,9 +676,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             sklearn.exceptions.NotFittedError: If the model is not fitted.
             NotImplementedError: If the backend has no differentiable
                 forward pass.
-            ValueError: If a shape does not match the fit, a feature is not
-                finite, or the fit is not differentiable
-                (:meth:`_check_differentiable`).
+            ValueError: If a shape does not match the fit, a feature is
+                infinite, a feature is missing and the backend is not
+                ``differentiable_missing``, or the fit is not
+                differentiable (:meth:`_check_differentiable`).
         """
         validation.check_is_fitted(self)
         self._check_differentiable(context_moves)
@@ -691,11 +697,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"{expected}; got {shapes}"
             )
         for name, tensor in (("query", query), ("X", X)):
-            # The differentiable preprocessing has no rule for a missing
-            # value, which would make every density NaN.
-            if not bool(tensor.isfinite().all()):
+            if bool(tensor.isinf().any()):
+                raise ValueError(f"{name} must have no inf")
+            if not self.differentiable_missing and bool(tensor.isnan().any()):
                 raise ValueError(
-                    f"{name} must be finite: {name} has NaN or inf"
+                    f"{name} must have no NaN: {type(self).__name__}'s"
+                    " differentiable pass has no rule for a missing value"
                 )
         trimmed = self.member_combination == "quantile_trimmed_average"
         # Histograms, or quantiles under "quantile_average"; each member's

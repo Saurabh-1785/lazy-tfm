@@ -170,9 +170,20 @@ class Regressor:
         import torch  # noqa: PLC0415 - optional extra.
 
         assert use_inference_mode and self.kwargs["differentiable_input"]
+        # fakes.response on the graph: a missing value is skipped, and its
+        # gradient is 0.
         context = self.context_
-        spread = context.std(correction=0)
-        signal = torch.tanh((X.mean(dim=1) - context.mean()) / spread)
+        present = ~context.isnan()
+        centre = torch.where(present, context, 0.0).sum() / present.sum()
+        deviation = torch.where(present, context - centre, 0.0)
+        spread = (deviation.square().sum() / present.sum()).sqrt()
+        spread = torch.where(spread > 0, spread, 1.0)
+        seen = ~X.isnan()
+        count = seen.sum(dim=1)
+        mean = torch.where(seen, X, 0.0).sum(dim=1) / count.clamp(min=1)
+        signal = torch.where(
+            count > 0, torch.tanh((mean - centre) / spread), 0.0
+        )
         signal = signal + _ranks(self.models_[0], X, context)
         centres = torch.linspace(-1.0, 1.0, N_BUCKETS, dtype=X.dtype)
         logits = -4.0 * (centres - signal[:, None]) ** 2

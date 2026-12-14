@@ -484,6 +484,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
     # The v3.5 architecture feeds the network each cell's midrank among the
     # context's values of its column (upstream's `_in_context_ecdf`).
     ranking_versions = ("v3.5", "v3.5-fast")
+    differentiable_missing = True
     cpu_note = (
         " and refuses more than 5,000 context rows there (1,000 before v3)"
         " unless ignore_pretraining_limits=True"
@@ -847,6 +848,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                 f"constant in any bag; group {group.index}'s is constant"
             )
         tabpfn = self._import_backend()
+        _install_observed_znorm()
         regressor = tabpfn.TabPFNRegressor(
             **{
                 **handle.get_params(),
@@ -1026,6 +1028,94 @@ def _install_cache(architecture: Any) -> None:
         )
 
     architecture.forward = cached
+
+
+@functools.cache
+def _install_observed_znorm() -> None:
+    """Makes upstream's differentiable z-normalization skip missing values.
+
+    Upstream's ``DifferentiableZNormStep`` (tabpfn 10.3) fits each column's
+    mean and standard deviation with ``mean`` and ``std``, which a single
+    ``NaN`` makes ``NaN``. Every value of that column, in the context and
+    in the queries, then reads as missing, and every gradient is ``NaN``.
+    :func:`_observed_fit` and :func:`_observed_transform` replace its fit
+    and transform, once, and keep upstream's own on a table with no
+    ``NaN``.
+    """
+    from tabpfn.preprocessing.steps import (  # noqa: PLC0415 - optional extra.
+        differentiable_z_norm_step,
+    )
+
+    step = differentiable_z_norm_step.DifferentiableZNormStep
+    fit, transform = step._fit, step._transform  # noqa: SLF001 - see above.
+    step._fit = functools.partialmethod(_observed_fit, fit)  # noqa: SLF001 - see above.
+    step._transform = functools.partialmethod(_observed_transform, transform)  # noqa: SLF001 - see above.
+
+
+def _observed_fit(
+    step: Any, upstream: Callable[..., Any], X: Any, feature_schema: Any
+) -> Any:
+    """Fits a z-normalization on the values that are present.
+
+    The mean and the standard deviation (``torch.std``'s, with Bessel's
+    correction) of each column's present values, as upstream fits them on
+    a column with no ``NaN``. The deviations of a missing value are 0
+    before they are squared, so its gradient is 0, not ``NaN``.
+
+    Args:
+        step: Upstream's ``DifferentiableZNormStep``.
+        upstream: Its own ``_fit``.
+        X: The context's features, a torch tensor of shape (n_rows,
+            n_features), ``NaN`` where a value is missing.
+        feature_schema: Upstream's schema, returned unchanged.
+
+    Returns:
+        ``feature_schema``.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    present = ~X.isnan()
+    if bool(present.all()):
+        return upstream(step, X, feature_schema)
+    count = present.sum(dim=0, keepdim=True)
+    mean = torch.where(present, X, 0.0).sum(dim=0, keepdim=True) / count
+    deviation = torch.where(present, X - mean, 0.0)
+    step.means = mean
+    step.stds = (
+        deviation.square().sum(dim=0, keepdim=True) / (count - 1)
+    ).sqrt()
+    return feature_schema
+
+
+def _observed_transform(
+    step: Any, upstream: Callable[..., Any], X: Any, *, is_test: bool = False
+) -> tuple[Any, None, None]:
+    """Z-normalizes the present values, and keeps a missing one ``NaN``.
+
+    Upstream's network then reads the ``NaN``, as its ``predict`` does: it
+    marks the value missing and fills its mean. A missing value enters no
+    arithmetic, so its gradient is 0, not ``NaN``.
+
+    Args:
+        step: Upstream's ``DifferentiableZNormStep``, fitted.
+        upstream: Its own ``_transform``.
+        X: Features, a torch tensor of shape (n_rows, n_features).
+        is_test: Upstream's flag, passed on.
+
+    Returns:
+        Upstream's tuple: the features, then ``None`` twice.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    missing = X.isnan()
+    if not bool(missing.any()):
+        return upstream(step, X, is_test=is_test)
+    filled = torch.where(missing, 0.0, X)
+    return (
+        torch.where(missing, X, (filled - step.means) / step.stds),
+        None,
+        None,
+    )
 
 
 @functools.cache

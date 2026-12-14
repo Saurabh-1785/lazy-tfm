@@ -39,15 +39,19 @@ def _has_gradients(*tensors):
     )
 
 
-@pytest.mark.parametrize("n_dither", [1, 2])
+@pytest.mark.parametrize(
+    ("n_dither", "gaps"), [(1, False), (2, False), (1, True)]
+)
 def test_the_differentiable_pass_matches_predict_and_has_gradients(
-    monkeypatch, n_dither
+    monkeypatch, n_dither, gaps
 ):
     # Three classes per level, so that a class shift undone the wrong way
     # shows, and three members, each with its own column order.
     rng = np.random.default_rng(4)
     X = rng.normal(size=(70, 3))
-    y = X[:, 0] + 0.3 * rng.normal(size=70)
+    if gaps:
+        X = fakes.with_gaps(np.random.default_rng(11), X)
+    y = np.nan_to_num(X[:, 0]) + 0.3 * rng.normal(size=70)
     model = fakes.install("tabfm", monkeypatch)(
         n_estimators=3,
         n_coarse_bins=3,
@@ -68,6 +72,8 @@ def test_the_differentiable_pass_matches_predict_and_has_gradients(
     log_density.sum().backward()
     assert _has_gradients(query, context)
     assert model._network().scale.grad is None
+    if gaps:
+        assert (query.grad.numpy()[np.isnan(X[60:])] == 0).all()
 
 
 @pytest.mark.checkpoint

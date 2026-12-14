@@ -369,9 +369,15 @@ def _fit_plain(monkeypatch, X, y, **params):
     ).fit(X, y)
 
 
-def test_the_members_features_are_upstreams_ensemble_view(monkeypatch, data):
+@pytest.mark.parametrize("gaps", [False, True])
+def test_the_members_features_are_upstreams_ensemble_view(
+    monkeypatch, data, gaps
+):
     torch = pytest.importorskip("torch")
     X, y, X_test = data
+    if gaps:
+        rng = np.random.default_rng(8)
+        X, X_test = fakes.with_gaps(rng, X), fakes.with_gaps(rng, X_test)
     model = _fit_plain(monkeypatch, X, y, n_estimators=3)
     regressor = model.handles_[0].regressors[0]
     expected = regressor.ensemble_generator_.transform(
@@ -380,7 +386,11 @@ def test_the_members_features_are_upstreams_ensemble_view(monkeypatch, data):
     features = tabicl._members_features(
         regressor, torch.tensor(X), torch.tensor(X_test)
     )
-    np.testing.assert_array_equal(features.numpy(), expected.astype(np.float32))
+    # A filled value standardizes to 0, which upstream reaches through a
+    # mean that counts the filled values too: they differ by 3e-17.
+    np.testing.assert_allclose(
+        features.numpy(), expected.astype(np.float32), rtol=0, atol=1e-12 * gaps
+    )
 
 
 @pytest.mark.parametrize("params", [{}, {"bag_size": 40, "n_estimators": 3}])
@@ -399,13 +409,38 @@ def test_the_differentiable_pass_has_gradients(monkeypatch, data, params):
     assert not model.handles_[0].regressors[0].model_.training
 
 
+def test_a_missing_value_gets_no_gradient(monkeypatch, data):
+    torch = pytest.importorskip("torch")
+    X, y, X_test = data
+    rng = np.random.default_rng(9)
+    X, X_test = fakes.with_gaps(rng, X), fakes.with_gaps(rng, X_test)
+    model = _fit_plain(monkeypatch, X, y)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(query, context, y)
+    assert density.locs.isfinite().all()
+    density.locs.sum().backward()
+    missing = np.isnan(X_test)
+    assert missing.any() and (query.grad.numpy()[missing] == 0).all()
+    assert query.grad[~missing].abs().sum() > 0
+    assert context.grad.isfinite().all()
+    assert (context.grad.numpy()[np.isnan(X)] == 0).all()
+
+
 @pytest.mark.checkpoint
-@pytest.mark.parametrize("params", [{}, {"bag_size": 60, "n_estimators": 3}])
-def test_the_differentiable_pass_matches_predict_on_the_checkpoint(params):
+@pytest.mark.parametrize(
+    ("params", "gaps"),
+    [({}, False), ({"bag_size": 60, "n_estimators": 3}, False), ({}, True)],
+)
+def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
+    params, gaps
+):
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(0)
     X = rng.normal(size=(120, 3))
-    y = 2.0 + X[:, 0] + 0.1 * rng.normal(size=120)
+    if gaps:
+        X = fakes.with_gaps(np.random.default_rng(10), X)
+    y = 2.0 + np.nan_to_num(X[:, 0]) + 0.1 * rng.normal(size=120)
     model = lazy.TabICLQuantile(
         **{"n_estimators": 4, "device": "cpu", "progress": False, **params},
         transforms=("none",),

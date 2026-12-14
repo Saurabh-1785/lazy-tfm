@@ -127,6 +127,15 @@ change the API.
 
 ### Fixed
 
+- The gradient methods of `lazy.interp.explain` and `explain_context`
+  accept a missing value, `NaN`, in the rows or the context, on TabPFN,
+  TabICL and TabFM. The differentiable pass reads it as `predict` does, and
+  its attribution is 0. Before, they refused it. On TabPFN, lazy works
+  around upstream's differentiable z-normalization, whose statistics a single
+  `NaN` made `NaN`; TabICL's and TabFM's pass now fill a missing value with
+  its context column's mean, as their `predict` does. The other backends
+  still refuse a missing value
+  ([#612](https://github.com/biprateep/lazy-tfm/issues/612)).
 - A cached dataset file rewritten in place, at its size, within one tick of
   the file system's clock after its checksum was confirmed is checked again.
   Such a file could be read without its checksum

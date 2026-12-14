@@ -46,13 +46,35 @@ class Recorder:
         self.calls[key].append(types.SimpleNamespace(**seen))
 
 
+def with_gaps(rng, X):
+    """``X`` with missing values, ``NaN``, and a value in every row.
+
+    A third of the rows miss every column but the first, and a tenth of
+    the other rows miss the first.
+
+    Args:
+        rng: The generator that draws the gaps.
+        X: Features, shape (n_rows, n_features), at least 2 features.
+
+    Returns:
+        A copy of ``X`` with the gaps.
+    """
+    X = np.array(X, dtype=np.float64)
+    gap = rng.random(len(X)) < 1 / 3
+    X[gap, 1:] = np.nan
+    X[~gap & (rng.random(len(X)) < 0.1), 0] = np.nan
+    return X
+
+
 def row_ids(features):
     """The rows some prepared features came from, in their order.
 
     The bagging tests' features are ``row + 1000 * column``, so a row's
-    smallest value names it whatever order its columns arrive in.
+    smallest value names it whatever order its columns arrive in. A
+    missing value is skipped, and a row with none is -1.
     """
-    return np.asarray(features, dtype=float).min(axis=1).round().astype(int)
+    smallest = np.fmin.reduce(np.asarray(features, dtype=float), axis=1)
+    return np.nan_to_num(smallest, nan=-1).round().astype(int)
 
 
 def response(queries, context):
