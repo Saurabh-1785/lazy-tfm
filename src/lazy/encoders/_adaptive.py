@@ -171,8 +171,8 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
 
         Raises:
             ValueError: If a setting is out of its range, ``network`` is
-                neither ``"mlp"`` nor a module, or ``objective`` is not one
-                of :data:`OBJECTIVES`.
+                neither ``"mlp"`` nor a module, or ``objective`` is not
+                ``"auto"``, ``"nll"`` or ``"crps"``.
             TypeError: If a count is not an integer or a rate not a number.
         """
         if self.objective not in OBJECTIVES:
