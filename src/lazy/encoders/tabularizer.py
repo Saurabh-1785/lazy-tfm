@@ -37,6 +37,7 @@ from sklearn.utils import validation
 from lazy import _steps
 from lazy import _typing
 from lazy import _warnings
+from lazy import metrics
 from lazy.encoders import _adaptive
 from lazy.encoders import _base
 from lazy.encoders import registry
@@ -1037,7 +1038,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         label = _adaptive.LABEL
         with torch.no_grad():
             start = features(False, np.arange(len(y))).numpy()
-        if np.isinf(start).any():
+        if np.isinf(start).any() or (fill == 0 and np.isnan(start).any()):
             raise ValueError(
                 f"{label} needs features without infinite values, and the"
                 " model's features at the start of training have one"
@@ -1048,7 +1049,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             # The model's buckets, which the output grid need not span.
             buckets = fitted.native_grid
             backend = differentiable.backend(fitted, label)
-            objective = reducer.loss_for(backend)
+            objective = reducer.objective_for(backend)
             self._map, history, self.best_step_ = _adaptive.train(
                 reducer,
                 weights,
@@ -1058,23 +1059,33 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 backend,
                 training.snapshot,
                 rng,
-                (y >= buckets.y_min) & (y <= buckets.y_max),
+                # Under the CRPS, a target outside the buckets has a
+                # finite loss and a gradient, so no row is preferred.
+                None
+                if objective == "crps"
+                else (y >= buckets.y_min) & (y <= buckets.y_max),
                 objective,
                 fitted.grid,
+                bool(np.isnan(fill)),
             )
         finally:
             training.train(False)
         self.history_ = pd.DataFrame(
             history, columns=[f"train_{objective}", f"validation_{objective}"]
         ).rename_axis("step")
-        name = objective.upper()
-        if reducer.n_steps and not np.isfinite(self.history_.iloc[:, 1]).any():
+        name = metrics._METRICS[objective].label  # noqa: SLF001 - the score's prose name.
+        validation = self.history_[f"validation_{objective}"]
+        if reducer.n_steps and not np.isfinite(validation).any():
+            reason = (
+                "a validation query's target is outside the model's buckets,"
+                " which the support rows' targets set; another random_state"
+                " splits the rows differently"
+                if objective == "nll"
+                else "the network's columns were not finite"
+            )
             _warnings.warn(
                 f"no step had a finite validation {name}, so the reducer"
-                " stays as it started: a validation query's target is"
-                " outside the model's buckets, which the support rows'"
-                " targets set; another random_state splits the rows"
-                " differently",
+                f" stays as it started: {reason}",
                 _warnings.LazyWarning,
             )
         elif reducer.n_steps and self.best_step_ == reducer.n_steps:

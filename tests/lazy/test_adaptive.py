@@ -534,7 +534,7 @@ def test_block_dropout_leaves_a_row_an_item_that_it_has(
     reduce = tabularizer._Components.__call__
 
     def spy(self, joined, absent, fill=np.nan):
-        # Every call, training's and predict's: no row lacks every item.
+        # Training's calls, on torch: no row lacks every item.
         if not isinstance(absent, np.ndarray):
             seen.append(absent.all(dim=1))
         return reduce(self, joined, absent, fill)

@@ -38,7 +38,6 @@ from sklearn.utils import validation
 
 from lazy import _typing
 from lazy import grid as grid_lib
-from lazy import metrics
 from lazy.models import _differentiable as differentiable
 
 __all__ = ["AdaptiveReducer"]
@@ -231,7 +230,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 f" query_fraction={self.query_fraction}"
             )
 
-    def loss_for(self, backend: Any) -> str:
+    def objective_for(self, backend: Any) -> str:
         """The objective that ``"auto"`` resolves to for a backend.
 
         Args:
@@ -242,8 +241,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         """
         if self.objective != "auto":
             return str(self.objective)
-        quantiles = getattr(backend, "native_output", None) == "quantiles"
-        return "crps" if quantiles else "nll"
+        return "crps" if backend.native_output == "quantiles" else "nll"
 
     def split(
         self, n_rows: int, rng: np.random.Generator
@@ -388,9 +386,10 @@ def train(  # noqa: GS030 - scikit-learn's y.
     backend: Any,
     snapshot: Callable[[], Any],
     rng: np.random.Generator,
-    askable: _typing.BoolArray,
+    askable: _typing.BoolArray | None,
     objective: str,
     grid: grid_lib.Grid,
+    takes_nan: bool,
 ) -> tuple[Any, list[tuple[float, float]], int]:
     """Trains a network's weights by Adam, through a frozen backend.
 
@@ -420,11 +419,15 @@ def train(  # noqa: GS030 - scikit-learn's y.
         snapshot: Gives a copy of the network at its current weights.
         rng: The generator that draws the episodes.
         askable: Whether each row is preferred as a training query, shape
-            (n_rows,): a row whose target is outside the model's buckets
-            has no density there, and no gradient.
+            (n_rows,), or None for no preference: under the NLL, a row
+            whose target is outside the model's buckets has no density
+            there, and no gradient.
         objective: ``"nll"`` or ``"crps"``, as
-            :meth:`AdaptiveReducer.loss_for` resolves it.
+            :meth:`AdaptiveReducer.objective_for` resolves it.
         grid: The model's grid, on which the CRPS is computed.
+        takes_nan: Whether the features hold ``NaN`` for a missing item,
+            which the model reads; if not, a ``NaN`` is a diverged network,
+            as an infinite value is, and stops the training.
 
     Returns:
         A tuple (kept, history, step): the snapshot of the step with the
@@ -460,11 +463,13 @@ def train(  # noqa: GS030 - scikit-learn's y.
             context_moves=True,
         )
         if objective == "crps":
-            terms = metrics._row_terms(  # noqa: SLF001 - the metric registry, for torch too.
-                y[rows], grid, density.on_grid(grid), ["crps"]
-            )[1]["crps"]
-            return terms.mean()
+            return density.crps(y[rows], grid).mean()
         return -density.log_prob(y[rows]).mean()
+
+    def diverged(columns: Any) -> bool:
+        """Whether some features hold a value that the model cannot read."""
+        bad = columns.isinf() if takes_nan else ~columns.isfinite()
+        return bool(bad.any())
 
     optimizer = torch.optim.Adam(weights, lr=reducer.learning_rate)
     kept, best, best_step = snapshot(), math.inf, 0
@@ -475,13 +480,13 @@ def train(  # noqa: GS030 - scikit-learn's y.
         for step in range(reducer.n_steps + 1):
             episode = _episode(pool, *sizes, rng, askable)
             columns = features(True, np.concatenate(episode))
-            if bool(columns.isinf().any()):
+            if diverged(columns):
                 break
             held = math.nan
             if step % reducer.validate_every == 0 or step == reducer.n_steps:
                 with torch.no_grad():
                     checked = features(False, checking)
-                    if bool(checked.isinf().any()):
+                    if diverged(checked):
                         break
                     held = float(loss(checked, support, held_out))
             value = loss(columns, *episode)
