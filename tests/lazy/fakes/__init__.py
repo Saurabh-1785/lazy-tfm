@@ -66,6 +66,20 @@ def with_gaps(rng, X):
     return X
 
 
+def assert_no_gradient_in_gaps(grad, X):
+    """``grad`` is finite, 0 where ``X`` misses a value, and not 0 elsewhere.
+
+    Args:
+        grad: A gradient, of the shape of ``X``: a torch tensor or an array.
+        X: The features it is with respect to, ``NaN`` where missing.
+    """
+    grad, missing = np.asarray(grad), np.isnan(X)
+    assert missing.any()
+    assert np.isfinite(grad).all()
+    assert (grad[missing] == 0).all()
+    assert np.abs(grad[~missing]).sum() > 0
+
+
 def row_ids(features):
     """The rows some prepared features came from, in their order.
 

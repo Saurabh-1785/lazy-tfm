@@ -116,6 +116,12 @@ are then `n_points` blocks of the same rows, one point of each row's path per
 block, from which `soft_rank_offsets` sizes each row's bandwidth. The
 interpretability guide gives the smoothed rank and its bandwidth.
 
+A backend whose pass reads a missing value, `NaN`, as its `predict` reads
+it, with a gradient of 0 in that value, sets `differentiable_missing = True`.
+TabPFN's, TabICL's and TabFM's do: TabICL's and TabFM's fill it with its
+context column's mean (`_differentiable.mean_filled`), as upstream's imputer
+does. Without the flag, `_differentiable_density` refuses a `NaN`.
+
 Every prediction reaches the model through those two methods. The base class
 cuts the queries into chunks, under one progress bar per call, and works
 every prediction method from the distributions that `_distribution_chunks`
@@ -506,8 +512,9 @@ class passed to `register`. It is `None` for lazy's own backends.
 their real weights: the registration and scikit-learn's rules for a
 constructor, the common API, the uniform features (the cache, chunking,
 bagging, the transforms, missing values) and, for a backend with a
-differentiable forward pass, gradients through {func}`lazy.interp.explain`. A
-backend without that pass skips the last two. In the package's tests:
+differentiable forward pass, gradients through {func}`lazy.interp.explain`
+and its reading of a missing value. A backend without that pass skips the
+last three. In the package's tests:
 
 ```python
 import pytest

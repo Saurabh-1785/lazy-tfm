@@ -384,9 +384,14 @@ def _check_missing_values_run(name: str, params: Mapping[str, Any]) -> None:
 
 
 def _differentiable_fit(
-    name: str, params: Mapping[str, Any]
+    name: str,
+    params: Mapping[str, Any],
+    X: npt.NDArray[np.float64] | None = None,
 ) -> _ensemble.ContextEnsembleEstimator:
-    """A fit whose prediction is differentiable; skips if there is none."""
+    """A fit whose prediction is differentiable; skips if there is none.
+
+    ``X`` replaces the checks' context features, as in :func:`_fit`.
+    """
     cls = registry.ESTIMATORS[name]
     hooks = ("_forward_group", "_forward_members", "_differentiable_density")
     if not any(_conformance.overrides(cls, hook) for hook in hooks):
@@ -398,6 +403,7 @@ def _differentiable_fit(
     model = _fit(
         name,
         params,
+        X=X,
         transforms=("none",),
         outlier_threshold=None,
         kv_cache=False,
@@ -447,6 +453,52 @@ def _check_the_gradient_pass_matches_predict(
         )
 
 
+def _check_the_gradient_pass_reads_missing_values(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """The pass reads a missing value as ``predict`` does, or refuses it.
+
+    With ``differentiable_missing``, a context and queries with missing
+    values give the means of :meth:`predict_distribution`, to the tolerance
+    of :func:`_check_the_gradient_pass_matches_predict`, and a missing query
+    value a gradient of exactly 0. Without it, a missing value is refused.
+    """
+    X, y, X_test, y_test = _data()
+    X, X_test = X.copy(), X_test.copy()
+    X[::5, 1] = np.nan
+    X_test[::3, 1] = np.nan
+    model = _differentiable_fit(name, params, X=X)
+    import torch  # noqa: PLC0415 - optional; the fit checked it is installed.
+
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X)
+    if not model.differentiable_missing:
+        try:
+            model._differentiable_density(query, context, y)  # noqa: SLF001
+        except ValueError:
+            return
+        raise AssertionError(
+            "the pass takes a missing value, but the backend does not set"
+            " differentiable_missing"
+        )
+    density = model._differentiable_density(query, context, y)  # noqa: SLF001
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        model.predict_distribution(X_test).mean(),
+        rtol=0,
+        atol=1e-4 * y.std(),
+    )
+    density.log_prob(torch.tensor(y_test)).sum().backward()
+    grad = query.grad
+    _require(
+        grad is not None
+        and bool(grad.isfinite().all())
+        and bool((grad[torch.from_numpy(np.isnan(X_test))] == 0).all()),
+        "a missing query value's gradient is not 0, or a gradient is not"
+        " finite",
+    )
+
+
 def _check_explain_gives_gradients(
     name: str, params: Mapping[str, Any]
 ) -> None:
@@ -479,6 +531,7 @@ _CHECKS: tuple[_Check, ...] = (
     _check_the_auto_recipe_is_the_default,
     _check_missing_values_run,
     _check_the_gradient_pass_matches_predict,
+    _check_the_gradient_pass_reads_missing_values,
     _check_explain_gives_gradients,
 )
 """Every check, in the order :func:`backend_checks` lists them."""

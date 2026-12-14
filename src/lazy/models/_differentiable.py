@@ -204,6 +204,29 @@ def standardized(context: Any, query: Any, eps: float) -> tuple[Any, Any]:
     return (context - mean) / std, (query - mean) / std
 
 
+def observed_mean(x: Any, keepdim: bool = False) -> tuple[Any, Any, Any]:
+    """Each column's mean over its present values, on the graph.
+
+    A missing value, ``NaN``, enters no arithmetic, so its gradient is 0.
+
+    Args:
+        x: A torch tensor of shape (n_rows, n_columns), ``NaN`` where a value
+            is missing.
+        keepdim: Whether the counts and means keep the row axis, of size 1.
+
+    Returns:
+        A tuple (present, count, mean): which values are present, of the
+        shape of ``x``; each column's number of present values; and their
+        mean, 0 for a column with none.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    present = ~x.isnan()
+    count = present.sum(dim=0, keepdim=keepdim)
+    total = torch.where(present, x, 0.0).sum(dim=0, keepdim=keepdim)
+    return present, count, total / count.clamp(min=1)
+
+
 def mean_filled(context: Any, query: Any) -> tuple[Any, Any]:
     """Both tables, each missing value filled by its context column's mean.
 
@@ -222,10 +245,7 @@ def mean_filled(context: Any, query: Any) -> tuple[Any, Any]:
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    present = ~context.isnan()
-    count = present.sum(dim=0)
-    total = torch.where(present, context, 0.0).sum(dim=0)
-    mean = torch.where(count > 0, total / count.clamp(min=1), 0.0)
+    present, _, mean = observed_mean(context)
     return (
         torch.where(present, context, mean),
         torch.where(query.isnan(), mean.to(query.dtype), query),

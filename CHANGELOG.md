@@ -134,7 +134,8 @@ change the API.
   around upstream's differentiable z-normalization, whose statistics a single
   `NaN` made `NaN`; TabICL's and TabFM's pass now fill a missing value with
   its context column's mean, as their `predict` does. The other backends
-  still refuse a missing value
+  still refuse a missing value. A backend states that its pass reads one
+  with `differentiable_missing`, and `lazy.testing` checks the claim
   ([#612](https://github.com/biprateep/lazy-tfm/issues/612)).
 - A cached dataset file rewritten in place, at its size, within one tick of
   the file system's clock after its checksum was confirmed is checked again.

@@ -389,7 +389,10 @@ def test_the_members_features_are_upstreams_ensemble_view(
     # A filled value standardizes to 0, which upstream reaches through a
     # mean that counts the filled values too: they differ by 3e-17.
     np.testing.assert_allclose(
-        features.numpy(), expected.astype(np.float32), rtol=0, atol=1e-12 * gaps
+        features.numpy(),
+        expected.astype(np.float32),
+        rtol=0,
+        atol=1e-12 if gaps else 0,
     )
 
 
@@ -420,11 +423,8 @@ def test_a_missing_value_gets_no_gradient(monkeypatch, data):
     density = model._differentiable_density(query, context, y)
     assert density.locs.isfinite().all()
     density.locs.sum().backward()
-    missing = np.isnan(X_test)
-    assert missing.any() and (query.grad.numpy()[missing] == 0).all()
-    assert query.grad[~missing].abs().sum() > 0
-    assert context.grad.isfinite().all()
-    assert (context.grad.numpy()[np.isnan(X)] == 0).all()
+    fakes.assert_no_gradient_in_gaps(query.grad, X_test)
+    fakes.assert_no_gradient_in_gaps(context.grad, X)
 
 
 @pytest.mark.checkpoint

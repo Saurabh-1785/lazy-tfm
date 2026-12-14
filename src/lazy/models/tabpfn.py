@@ -1059,8 +1059,9 @@ def _observed_fit(
 
     The mean and the standard deviation (``torch.std``'s, with Bessel's
     correction) of each column's present values, as upstream fits them on
-    a column with no ``NaN``. The deviations of a missing value are 0
-    before they are squared, so its gradient is 0, not ``NaN``.
+    a column with no ``NaN``; a standard deviation of 1 for a column with
+    fewer than 2. The deviations of a missing value are 0 before they are
+    squared, so its gradient is 0, not ``NaN``.
 
     Args:
         step: Upstream's ``DifferentiableZNormStep``.
@@ -1074,16 +1075,20 @@ def _observed_fit(
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    present = ~X.isnan()
-    if bool(present.all()):
+    if not bool(X.isnan().any()):
         return upstream(step, X, feature_schema)
-    count = present.sum(dim=0, keepdim=True)
-    mean = torch.where(present, X, 0.0).sum(dim=0, keepdim=True) / count
+    present, count, mean = _differentiable.observed_mean(X, keepdim=True)
     deviation = torch.where(present, X - mean, 0.0)
+    # The clamp keeps 0 / 0 out of the branch that torch.where drops, whose
+    # gradient would otherwise be NaN.
+    variance = deviation.square().sum(dim=0, keepdim=True) / (count - 1).clamp(
+        min=1
+    )
     step.means = mean
-    step.stds = (
-        deviation.square().sum(dim=0, keepdim=True) / (count - 1)
-    ).sqrt()
+    # A column with fewer than 2 present values has no spread: 1, which
+    # matches predict on v2.5 (v3.5 departs by about 2e-3 of the targets'
+    # standard deviation there).
+    step.stds = torch.where(count > 1, variance, 1.0).sqrt()
     return feature_schema
 
 

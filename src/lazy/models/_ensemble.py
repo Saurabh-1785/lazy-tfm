@@ -697,9 +697,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"{expected}; got {shapes}"
             )
         for name, tensor in (("query", query), ("X", X)):
+            if bool(tensor.isfinite().all()):
+                continue
             if bool(tensor.isinf().any()):
                 raise ValueError(f"{name} must have no inf")
-            if not self.differentiable_missing and bool(tensor.isnan().any()):
+            if not self.differentiable_missing:
                 raise ValueError(
                     f"{name} must have no NaN: {type(self).__name__}'s"
                     " differentiable pass has no rule for a missing value"

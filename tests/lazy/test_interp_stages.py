@@ -602,15 +602,14 @@ def test_a_missing_value_before_an_imputer_gets_zero_at_the_raw_columns(
     X.iloc[2, 0] = np.nan
     model = lazy.make_pipeline(impute.SimpleImputer(), backend())
     model.fit(holed, y_context)
-    for at in (None, "simpleimputer"):
-        explanation = interp.explain(
-            model, X, y, holed, y_context, method="gradient", at=at
-        )
-        assert np.isfinite(explanation.values).all()
     # The imputer fills the row's missing value before the model, so at
     # the raw columns it has no gradient, and at the imputer's output the
     # filled value is a value like any other.
     raw = interp.explain(model, X, y, holed, y_context, method="gradient")
+    staged = interp.explain(
+        model, X, y, holed, y_context, method="gradient", at="simpleimputer"
+    )
+    assert np.isfinite(raw.values).all() and np.isfinite(staged.values).all()
     assert raw.values[0, 2, 0] == 0
     assert np.abs(raw.values[0, 2, 1:]).sum() > 0
 

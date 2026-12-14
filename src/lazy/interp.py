@@ -4268,8 +4268,11 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 points.append(torch.from_numpy(line).requires_grad_())
             # A missing element, NaN on the line, gets 0, whatever gradient
             # a step leaves in it.
-            filled = [np.nan_to_num(delta[rows]) for delta in deltas]
             missing = [np.isnan(delta[rows]) for delta in deltas]
+            filled = [
+                np.where(gone, 0.0, delta[rows])
+                for gone, delta in zip(missing, deltas, strict=True)
+            ]
             gap_parts = (
                 [np.zeros_like(h[:, rows]) for h in gradients] if halved else []
             )
@@ -4314,8 +4317,11 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                         along = gradient.numpy().reshape(
                             n_points, *offset.shape
                         )[n_baseline:]
-                        along = np.where(gone, 0.0, along)
-                        summed = np.tensordot(weights, along, axes=1) * offset
+                        summed = np.where(
+                            gone,
+                            0.0,
+                            np.tensordot(weights, along, axes=1) * offset,
+                        )
                         if axes:
                             summed = summed.sum(axis=tuple(a + 1 for a in axes))
                         held[index, rows] = summed[0]
@@ -4806,7 +4812,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                 ):
                     if gradient is not None:
                         values[which, start + row] += (
-                            (torch.where(gone, 0.0, gradient) * offset)
+                            (gradient.masked_fill_(gone, 0.0) * offset)
                             .reshape(n_context, -1)
                             .sum(dim=1)
                             .numpy()

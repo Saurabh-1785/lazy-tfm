@@ -438,7 +438,7 @@ def _floats(frame: pd.DataFrame, name: str, label: str) -> _typing.FloatArray:
         raise ValueError(
             f"{label} needs numeric columns; {name} has others: {list(other)}"
         )
-    return _finite(frame.to_numpy(dtype=np.float64), name, label)
+    return _without_inf(frame.to_numpy(dtype=np.float64), name, label)
 
 
 def tensor(values: Any) -> Any:
@@ -465,7 +465,7 @@ def _without_gradient(function: Callable[[Any], Any], value: Any) -> Any:
         return function(value)
 
 
-def _finite(
+def _without_inf(
     values: _typing.FloatArray, name: str, label: str
 ) -> _typing.FloatArray:
     """``values``, checked to hold no infinite value.
@@ -647,9 +647,9 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
         barriers.extend(closed)
         for leaf in leaves:
             if not leaf.padded:
-                _finite(leaf.queries, "X", label)
+                _without_inf(leaf.queries, "X", label)
                 if leaf.context is not None:
-                    _finite(leaf.context, "X_context", label)
+                    _without_inf(leaf.context, "X_context", label)
         # The encoders' own transform, cached and batched, for a context
         # that takes no gradient.
         entered = None if context_rows else tensor(first.transform(context))

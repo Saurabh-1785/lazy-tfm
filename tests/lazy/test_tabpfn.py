@@ -891,9 +891,7 @@ def test_the_differentiable_pass_reads_missing_values_as_predict(
         log_density.exp().detach().numpy(), reference, rtol=1e-5
     )
     log_density.sum().backward()
-    missing = np.isnan(X[40:])
-    assert missing.any() and (query.grad.numpy()[missing] == 0).all()
-    assert query.grad[~missing].abs().sum() > 0
+    fakes.assert_no_gradient_in_gaps(query.grad, X[40:])
     assert context.grad.isfinite().all()
 
 
@@ -927,6 +925,23 @@ def test_the_z_normalization_skips_missing_values_with_no_nan_gradient(gaps):
     assert (context.grad.numpy()[np.isnan(X)] == 0).all()
 
 
+def test_a_column_with_one_present_value_has_a_spread_of_one():
+    torch = pytest.importorskip("torch")
+    steps = pytest.importorskip(
+        "tabpfn.preprocessing.steps.differentiable_z_norm_step"
+    )
+    tabpfn._install_observed_znorm()
+    X = np.random.default_rng(6).normal(size=(30, 2))
+    X[1:, 1] = np.nan
+    step = steps.DifferentiableZNormStep()
+    context = torch.tensor(X, requires_grad=True)
+    step._fit(context, None)
+    out, *_ = step._transform(context)
+    assert step.stds[0, 1] == 1 and out[0, 1] == 0
+    torch.nansum(out[:, 1] + X[0, 1] * out[:, 0]).backward()
+    assert context.grad.isfinite().all()
+
+
 @pytest.mark.checkpoint
 @pytest.mark.parametrize("version", ["v2.5", "v3", "v3.5"])
 def test_the_differentiable_pass_reads_missing_values_on_the_checkpoint(
@@ -947,9 +962,7 @@ def test_the_differentiable_pass_reads_missing_values_on_the_checkpoint(
         log_density.exp().detach().numpy(), reference, rtol=1e-4
     )
     log_density.sum().backward()
-    missing = np.isnan(X_test)
-    assert query.grad.isfinite().all()
-    assert (query.grad.numpy()[missing] == 0).all()
+    fakes.assert_no_gradient_in_gaps(query.grad, X_test)
 
 
 @pytest.mark.checkpoint
