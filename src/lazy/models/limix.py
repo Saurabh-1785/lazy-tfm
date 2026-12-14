@@ -427,6 +427,15 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         network = self._network()
         _differentiable.frozen(network)
         context = X.detach().cpu().double().numpy()
+        # A context that needs no gradient is prefilled once per member,
+        # without autograd, and the graph holds the queries alone.
+        forward = (
+            _limix_stream.forward_graph_cached
+            if _differentiable.caches_constant_context()
+            and _limix_stream.cache_supported(network)
+            and not (torch.is_grad_enabled() and X.requires_grad)
+            else _limix_stream.forward_graph
+        )
         log_probabilities = []
         for entry in handle["members"]:
             fitted = entry["pipeline"]
@@ -437,7 +446,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                 .fit(context)
                 .columns()
             )
-            logits = _limix_stream.forward_graph(
+            logits = forward(
                 network,
                 X[:, columns],
                 target,

@@ -649,3 +649,60 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
     log_density.sum().backward()
     for tensor in (query, context):
         assert tensor.grad.isfinite().all() and tensor.grad.abs().sum() > 0
+
+
+def _log_density_and_gradient(model, X, z, X_test, constant):
+    """The pass's log-density and its gradient in the queries."""
+    import contextlib  # noqa: PLC0415 - two tests.
+
+    torch = pytest.importorskip("torch")
+    from lazy.models import _differentiable  # noqa: PLC0415 - two tests.
+
+    query = torch.tensor(X_test, requires_grad=True)
+    block = (
+        _differentiable.constant_context()
+        if constant
+        else contextlib.nullcontext()
+    )
+    with torch.enable_grad(), block:
+        log_density = model._differentiable_density(
+            query, torch.tensor(X), z
+        ).log_prob(z[: len(X_test)])
+        (gradient,) = torch.autograd.grad(log_density.sum(), query)
+    return log_density.detach(), gradient
+
+
+def test_a_constant_context_takes_the_cached_pass_with_the_queries_graph(
+    monkeypatch, data
+):
+    torch = pytest.importorskip("torch")
+    X, z, X_test = _finite(data)
+    model = _fit_plain(fakes.install("limix", monkeypatch), X, z)
+    calls = []
+    cached_pass = limix._limix_stream.forward_graph_cached
+    monkeypatch.setattr(
+        limix._limix_stream,
+        "forward_graph_cached",
+        lambda *args, **kwargs: calls.append(1) or cached_pass(*args, **kwargs),
+    )
+    whole = _log_density_and_gradient(model, X, z, X_test, constant=False)
+    assert not calls
+    cached = _log_density_and_gradient(model, X, z, X_test, constant=True)
+    assert len(calls) == 2  # one per member
+    torch.testing.assert_close(cached, whole)
+    assert whole[1].abs().sum() > 0
+
+
+@pytest.mark.checkpoint
+def test_limix_with_a_constant_context_gives_the_densities_of_a_whole_pass(
+    data,
+):
+    torch = pytest.importorskip("torch")
+    X, z, X_test = _finite(data)
+    model = _fit_plain(limix.LimiXBarDistribution, X, z)
+    whole = _log_density_and_gradient(model, X, z, X_test, constant=False)
+    cached = _log_density_and_gradient(model, X, z, X_test, constant=True)
+    # The cache and the whole pass round differently in float32, as
+    # predict's cache and forward do.
+    torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-4)
+    torch.testing.assert_close(cached[1], whole[1], rtol=1e-3, atol=1e-4)
