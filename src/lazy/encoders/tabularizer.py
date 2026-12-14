@@ -1039,9 +1039,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         with torch.no_grad():
             start = features(False, np.arange(len(y))).numpy()
         if np.isinf(start).any() or (fill == 0 and np.isnan(start).any()):
+            unread = "infinite" if np.isinf(start).any() else "missing"
             raise ValueError(
-                f"{label} needs features without infinite values, and the"
-                " model's features at the start of training have one"
+                f"{label} needs features that the model's differentiable"
+                f" pass reads, and the model's features at the start of"
+                f" training have an {unread} value"
             )
         support = parts[0]
         try:

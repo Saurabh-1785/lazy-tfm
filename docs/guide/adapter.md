@@ -105,9 +105,10 @@ does.
 
 Each size is capped by the rows: $|Q|$ by `query_fraction` of them, and $|S|$
 by the rest of those that are not validation queries; `None` sets no other
-cap. The training queries are, where enough are, rows whose target is inside the
-buckets of the model fitted for the training. A step whose loss is still
-infinite, since each support moves the buckets a little, makes no update.
+cap. Under the NLL, the training queries are, where enough are, rows whose
+target is inside the buckets of the model fitted for the training. A step whose
+loss is still infinite, since each support moves the buckets a little, makes no
+update. Under the CRPS, every row's loss is finite, and no row is preferred.
 The gradient of $L_Q$ passes through the forward of each step between the
 Tabularizer and the model, and through the model's differentiable forward
 pass, which {doc}`interpretability` also uses, to $\theta$ alone. Each of the

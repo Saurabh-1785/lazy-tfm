@@ -77,7 +77,11 @@ def reads_missing(model: Any) -> bool:
 
     if isinstance(model, lazy_model.LazyModel):
         fitted = model.__dict__.get("estimator_")
-        model = fitted or registry.ESTIMATORS.get(model.model)
+        model = (
+            fitted
+            if fitted is not None
+            else registry.ESTIMATORS.get(model.model)
+        )
     return bool(getattr(model, "differentiable_missing", False))
 
 
