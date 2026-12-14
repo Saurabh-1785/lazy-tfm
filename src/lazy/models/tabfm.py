@@ -477,6 +477,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
     extra = "tabfm"
     upstream_package = "tabfm"
     native_output = "histogram"
+    differentiable_missing = True
     # Only TabFM's norm methods that are lazy's transforms: its robust scales
     # to unit variance, its quantile subsamples 10,000 rows and its
     # quantile_rtdl adds different noise, so those three are scaffolded.

@@ -776,6 +776,42 @@ def test_integrated_gradients_sum_to_what_the_features_add(
     assert errors[1] < 0.02 * np.abs(gap).max()
 
 
+def test_a_missing_value_gets_zero_and_the_rest_sum_to_the_gain(monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.setattr(interp, "_QUERY_BUDGET", 768)
+    rng = np.random.default_rng(12)
+    X = pd.DataFrame(
+        fakes.with_gaps(rng, rng.normal(size=(60, 3))), columns=["a", "b", "c"]
+    )
+    y = np.nan_to_num(X["a"].to_numpy()) + 0.1 * rng.normal(size=60)
+    model = fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+        version="v3",
+    ).fit(X[:40], y[:40])
+    missing = X[40:].isna().to_numpy()
+    for method, options in (
+        ("gradient", {}),
+        ("integrated_gradients", {"n_steps": 256}),
+    ):
+        explanation = interp.explain(
+            model, X[40:], y[40:], X[:40], y[:40], method=method, **options
+        )
+        assert np.isfinite(explanation.values).all()
+        assert missing.any() and (explanation.values[:, missing] == 0).all()
+        assert np.abs(explanation.values[:, ~missing]).sum() > 0
+    gap = explanation.full_values - explanation.base_values
+    error = np.abs(explanation.values.sum(axis=-1) - gap).max()
+    assert error < 0.02 * np.abs(gap).max()
+    context = interp.explain_context(
+        model, X[40:], y[40:], X[:40], y[:40], metric=interp.METRICS
+    )
+    assert np.isfinite(context.values).all()
+
+
 def test_two_columns_of_one_name_add_up_in_their_feature(monkeypatch):
     pytest.importorskip("torch")
     rng = np.random.default_rng(2)

@@ -204,13 +204,62 @@ def standardized(context: Any, query: Any, eps: float) -> tuple[Any, Any]:
     return (context - mean) / std, (query - mean) / std
 
 
+def observed_mean(x: Any, keepdim: bool = False) -> tuple[Any, Any, Any]:
+    """Each column's mean over its present values, on the graph.
+
+    A missing value, ``NaN``, enters no arithmetic, so its gradient is 0.
+
+    Args:
+        x: A torch tensor of shape (n_rows, n_columns), ``NaN`` where a value
+            is missing.
+        keepdim: Whether the counts and means keep the row axis, of size 1.
+
+    Returns:
+        A tuple (present, count, mean): which values are present, of the
+        shape of ``x``; each column's number of present values; and their
+        mean, 0 for a column with none.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    present = ~x.isnan()
+    count = present.sum(dim=0, keepdim=keepdim)
+    total = torch.where(present, x, 0.0).sum(dim=0, keepdim=keepdim)
+    return present, count, total / count.clamp(min=1)
+
+
+def mean_filled(context: Any, query: Any) -> tuple[Any, Any]:
+    """Both tables, each missing value filled by its context column's mean.
+
+    The fill of scikit-learn's ``SimpleImputer(keep_empty_features=True)``
+    fitted on the context: a column that no context row has is filled
+    with 0. The fill is on the graph, and a missing cell gets a gradient of
+    0: ``torch.where`` picks before any arithmetic reads a ``NaN``.
+
+    Args:
+        context: Context features, a torch tensor of shape (n_rows,
+            n_features), ``NaN`` where a value is missing.
+        query: Query features, shape (n_queries, n_features), the same.
+
+    Returns:
+        A tuple (context, query), with no ``NaN``.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    present, _, mean = observed_mean(context)
+    return (
+        torch.where(present, context, mean),
+        torch.where(query.isnan(), mean.to(query.dtype), query),
+    )
+
+
 def standardized_members(
     context: Any, query: Any, keep: Any, shuffles: list[Any]
 ) -> Any:
     """Each member's view of the features, standardized, on the graph.
 
-    The ``"none"`` view of in-context models whose members standardize
-    finite numeric features and shuffle their columns: the columns kept at
+    The ``"none"`` view of in-context models whose members fill a missing
+    numeric value with its context column's mean (:func:`mean_filled`),
+    standardize the features and shuffle their columns: the columns kept at
     fit, standardized on the context with ``eps`` 1e-6 and clipped to
     [-100, 100], then each member's column order, the context rows before
     the queries.
@@ -233,7 +282,10 @@ def standardized_members(
     keep = torch.as_tensor(keep)
     # On the CPU for float64, which an Apple GPU lacks.
     context, query = standardized(
-        context.cpu()[:, keep].double(), query.cpu()[:, keep].double(), 1e-6
+        *mean_filled(
+            context.cpu()[:, keep].double(), query.cpu()[:, keep].double()
+        ),
+        1e-6,
     )
     both = torch.cat([context, query]).clamp(-100, 100)
     return torch.stack([both[:, shuffle] for shuffle in shuffles]).float()

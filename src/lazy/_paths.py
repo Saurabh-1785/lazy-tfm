@@ -391,7 +391,6 @@ def _leaf(
     context: pd.DataFrame,
     named: bool,
     label: str,
-    hint: str = "",
 ) -> _steps.Leaf:
     """A table of numbers as one leaf, each column a feature.
 
@@ -401,14 +400,12 @@ def _leaf(
         named: Whether the table names its columns; if not, they are named
             ``x0`` onwards.
         label: What takes the gradient, for the errors.
-        hint: What to do about a missing value, to end the error.
 
     Returns:
-        The leaf.
+        The leaf, ``NaN`` where a value is missing.
 
     Raises:
-        ValueError: If a column is not numeric, or a value is missing or
-            infinite.
+        ValueError: If a column is not numeric, or a value is infinite.
     """
     names = (
         tuple(str(column) for column in queries.columns)
@@ -417,35 +414,31 @@ def _leaf(
     )
     return _steps.Leaf(
         names,
-        _floats(queries, "X", label, hint),
-        _floats(context, "X_context", label, hint),
+        _floats(queries, "X", label),
+        _floats(context, "X_context", label),
     )
 
 
-def _floats(
-    frame: pd.DataFrame, name: str, label: str, hint: str = ""
-) -> _typing.FloatArray:
-    """A table's values, which gradients need numeric and present.
+def _floats(frame: pd.DataFrame, name: str, label: str) -> _typing.FloatArray:
+    """A table's values, which gradients need numeric and not infinite.
 
     Args:
         frame: Features, shape (n, p).
         name: The argument's name, for the errors.
         label: What takes the gradient, for the errors.
-        hint: What to do about a missing value, to end the error.
 
     Returns:
-        The values, float64, shape (n, p).
+        The values, float64, shape (n, p), ``NaN`` where a value is missing.
 
     Raises:
-        ValueError: If a column is not numeric, or a value is missing or
-            infinite.
+        ValueError: If a column is not numeric, or a value is infinite.
     """
     other = frame.select_dtypes(exclude="number").columns
     if len(other):
         raise ValueError(
             f"{label} needs numeric columns; {name} has others: {list(other)}"
         )
-    return _finite(frame.to_numpy(dtype=np.float64), name, label, hint)
+    return _without_inf(frame.to_numpy(dtype=np.float64), name, label)
 
 
 def tensor(values: Any) -> Any:
@@ -472,14 +465,16 @@ def _without_gradient(function: Callable[[Any], Any], value: Any) -> Any:
         return function(value)
 
 
-def _finite(
-    values: _typing.FloatArray, name: str, label: str, hint: str = ""
+def _without_inf(
+    values: _typing.FloatArray, name: str, label: str
 ) -> _typing.FloatArray:
-    """``values``, checked to hold no missing or infinite value."""
-    if not np.isfinite(values).all():
-        raise ValueError(
-            f"{label} needs {name} without missing or infinite values{hint}"
-        )
+    """``values``, checked to hold no infinite value.
+
+    A missing value, ``NaN``, passes: the model reads it as ``predict``
+    does, or refuses it if its differentiable pass cannot.
+    """
+    if np.isinf(values).any():
+        raise ValueError(f"{label} needs {name} without infinite values")
     return values
 
 
@@ -568,11 +563,6 @@ def _described(
     return dataclasses.replace(leaf, sources=sources, kinds=kinds)
 
 
-def _fills(step: Any) -> bool:
-    """Whether a step fills missing values, so that a path may start after."""
-    return _steps.gradient_kind(step) == "mask"
-
-
 def _order(
     columns: pd.Index, named: bool, reader: Any
 ) -> npt.NDArray[np.intp] | None:
@@ -657,9 +647,9 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
         barriers.extend(closed)
         for leaf in leaves:
             if not leaf.padded:
-                _finite(leaf.queries, "X", label)
+                _without_inf(leaf.queries, "X", label)
                 if leaf.context is not None:
-                    _finite(leaf.context, "X_context", label)
+                    _without_inf(leaf.context, "X_context", label)
         # The encoders' own transform, cached and batched, for a context
         # that takes no gradient.
         entered = None if context_rows else tensor(first.transform(context))
@@ -671,13 +661,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
         (queries, named), (context, _) = (
             _inputs.to_frame(part) for part in (queries, context)
         )
-        fills = [name for name, step in steps[start:] if _fills(step)]
-        hint = (
-            f"; at={fills[0]!r} starts after the step that fills them"
-            if fills
-            else ""
-        )
-        leaves = [_leaf(queries, context, named, label, hint)]
+        leaves = [_leaf(queries, context, named, label)]
         described = _granularity.described_as(
             _granularity.describe(head, _columns(X)), leaves[0].names
         )

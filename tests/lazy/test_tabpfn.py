@@ -851,7 +851,7 @@ def test_the_recipe_has_no_differentiable_pass(monkeypatch):
         model._differentiable_density(tensor, tensor, X[:, 0])
 
 
-def test_a_constant_bag_or_a_missing_value_is_refused(monkeypatch):
+def test_a_constant_bag_or_an_infinite_value_is_refused(monkeypatch):
     torch = pytest.importorskip("torch")
     X = np.random.default_rng(3).normal(size=(30, 2))
     y = np.where(np.arange(30) < 15, 1.0, X[:, 0])
@@ -866,9 +866,103 @@ def test_a_constant_bag_or_a_missing_value_is_refused(monkeypatch):
     tensor = torch.tensor(X, dtype=torch.float32)
     with pytest.raises(ValueError, match="constant in any bag"):
         model._differentiable_density(tensor, tensor, y)
-    tensor[0, 0] = float("nan")
-    with pytest.raises(ValueError, match="X must be finite"):
+    tensor[0, 0] = float("inf")
+    with pytest.raises(ValueError, match="X must have no inf"):
         model._differentiable_density(tensor[1:], tensor, y)
+
+
+def test_the_differentiable_pass_reads_missing_values_as_predict(
+    monkeypatch,
+):
+    rng = np.random.default_rng(5)
+    X = fakes.with_gaps(rng, rng.normal(size=(50, 3)))
+    y = np.nan_to_num(X[:, 0]) + 0.1 * rng.normal(size=50)
+    model = fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X[:40], y[:40])
+    log_density, reference, query, context = _density_and_reference(
+        model, X[:40], y[:40], X[40:], y[40:]
+    )
+    np.testing.assert_allclose(
+        log_density.exp().detach().numpy(), reference, rtol=1e-5
+    )
+    log_density.sum().backward()
+    fakes.assert_no_gradient_in_gaps(query.grad, X[40:])
+    assert context.grad.isfinite().all()
+
+
+@pytest.mark.parametrize("gaps", [False, True])
+def test_the_z_normalization_skips_missing_values_with_no_nan_gradient(gaps):
+    torch = pytest.importorskip("torch")
+    steps = pytest.importorskip(
+        "tabpfn.preprocessing.steps.differentiable_z_norm_step"
+    )
+    tabpfn._install_observed_znorm()
+    rng = np.random.default_rng(6)
+    X = rng.normal(size=(30, 3))
+    if gaps:
+        X = fakes.with_gaps(rng, X)
+    step = steps.DifferentiableZNormStep()
+    context = torch.tensor(X, requires_grad=True)
+    step._fit(context, None)
+    out, *_ = step._transform(context)
+    np.testing.assert_allclose(
+        step.means.detach().numpy()[0], np.nanmean(X, axis=0), rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        step.stds.detach().numpy()[0],
+        np.nanstd(X, axis=0, ddof=1),
+        rtol=1e-12,
+    )
+    expected = (X - np.nanmean(X, axis=0)) / np.nanstd(X, axis=0, ddof=1)
+    np.testing.assert_allclose(out.detach().numpy(), expected, rtol=1e-12)
+    torch.nansum(out).backward()
+    assert context.grad.isfinite().all()
+    assert (context.grad.numpy()[np.isnan(X)] == 0).all()
+
+
+def test_a_column_with_one_present_value_has_a_spread_of_one():
+    torch = pytest.importorskip("torch")
+    steps = pytest.importorskip(
+        "tabpfn.preprocessing.steps.differentiable_z_norm_step"
+    )
+    tabpfn._install_observed_znorm()
+    X = np.random.default_rng(6).normal(size=(30, 2))
+    X[1:, 1] = np.nan
+    step = steps.DifferentiableZNormStep()
+    context = torch.tensor(X, requires_grad=True)
+    step._fit(context, None)
+    out, *_ = step._transform(context)
+    assert step.stds[0, 1] == 1 and out[0, 1] == 0
+    torch.nansum(out[:, 1] + X[0, 1] * out[:, 0]).backward()
+    assert context.grad.isfinite().all()
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("version", ["v2.5", "v3", "v3.5"])
+def test_the_differentiable_pass_reads_missing_values_on_the_checkpoint(
+    small, version
+):
+    X, y, X_test = small
+    rng = np.random.default_rng(7)
+    X, X_test = fakes.with_gaps(rng, X), fakes.with_gaps(rng, X_test)
+    model = _fit(
+        X, y, transforms=("none",), outlier_threshold=None, version=version
+    )
+    y_test = np.nan_to_num(X_test[:, 0])
+    log_density, reference, query, _ = _density_and_reference(
+        model, X, y, X_test, y_test
+    )
+    # Upstream's two paths differ by float32 rounding of the network.
+    np.testing.assert_allclose(
+        log_density.exp().detach().numpy(), reference, rtol=1e-4
+    )
+    log_density.sum().backward()
+    fakes.assert_no_gradient_in_gaps(query.grad, X_test)
 
 
 @pytest.mark.checkpoint

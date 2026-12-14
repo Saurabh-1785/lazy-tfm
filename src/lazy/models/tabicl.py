@@ -234,6 +234,7 @@ class TabICLQuantile(
     extra = "tabicl"
     upstream_package = "tabicl"
     native_output = "quantiles"
+    differentiable_missing = True
     # TabICL's other norm methods are not the uniform transforms of the same
     # names: it fits them on z-scored columns (power, robust), with sklearn's
     # defaults (quantile: 1,000 quantiles of a 10,000-row subsample), with
@@ -858,8 +859,9 @@ def _members_features(regressor: Any, X: Any, query: Any) -> Any:
 
     What ``EnsembleGenerator.transform(query, mode="both")`` gives under
     ``norm_methods=["none"]`` with no clip, on the graph
-    (:func:`lazy.models._differentiable.standardized_members`). Upstream's
-    imputer leaves finite features as they are.
+    (:func:`lazy.models._differentiable.standardized_members`), after
+    upstream's imputer, which fills a missing value with its context
+    column's mean.
 
     Args:
         regressor: A ``TabICLRegressor`` fitted on ``X``.
