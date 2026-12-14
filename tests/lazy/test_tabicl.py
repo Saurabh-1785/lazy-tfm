@@ -412,6 +412,42 @@ def test_the_differentiable_pass_has_gradients(monkeypatch, data, params):
     assert not model.handles_[0].regressors[0].model_.training
 
 
+def _quantiles_and_gradients(model, X, y, X_test, constant):
+    """The pass's quantiles and their gradient in the queries."""
+    import contextlib  # noqa: PLC0415 - two tests.
+
+    import torch  # noqa: PLC0415 - optional extra.
+
+    from lazy.models import _differentiable  # noqa: PLC0415 - two tests.
+
+    query = torch.tensor(X_test, requires_grad=True)
+    block = (
+        _differentiable.constant_context()
+        if constant
+        else contextlib.nullcontext()
+    )
+    with torch.enable_grad(), block:
+        density = model._differentiable_density(query, torch.tensor(X), y)
+        (gradient,) = torch.autograd.grad(density.locs.sum(), query)
+    return density.locs.detach(), gradient
+
+
+def test_a_constant_context_is_read_from_upstreams_cache_with_the_queries_graph(
+    monkeypatch, data
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test = data
+    model = _fit_plain(monkeypatch, X, y)
+    whole = _quantiles_and_gradients(model, X, y, X_test, constant=False)
+    cached = _quantiles_and_gradients(model, X, y, X_test, constant=True)
+    # Upstream's managers turn autograd off; the queries keep their graph.
+    torch.testing.assert_close(cached, whole)
+    assert whole[1].abs().sum() > 0
+    network = model.handles_[0].regressors[0].model_
+    assert network._cache is None
+    assert isinstance(network.icl_predictor.inference_mgr, fake_tabicl._Manager)
+
+
 def test_a_missing_value_gets_no_gradient(monkeypatch, data):
     torch = pytest.importorskip("torch")
     X, y, X_test = data
@@ -458,3 +494,25 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
     log_density = density.log_prob(y[100:])
     log_density.sum().backward()
     assert query.grad.isfinite().all()
+
+
+@pytest.mark.checkpoint
+def test_tabicl_with_a_constant_context_gives_the_quantiles_of_a_whole_pass():
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    X = fakes.with_gaps(np.random.default_rng(10), rng.normal(size=(240, 5)))
+    y = X[:, 0] - 0.5 * np.nan_to_num(X[:, 1]) ** 2 + 0.1 * rng.normal(size=240)
+    y = np.nan_to_num(y)
+    model = lazy.TabICLQuantile(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X[:200], y[:200])
+    whole = _quantiles_and_gradients(model, X[:200], y[:200], X[200:], False)
+    cached = _quantiles_and_gradients(model, X[:200], y[:200], X[200:], True)
+    # Float32 attention in another order: measured 7e-7 of the quantiles'
+    # scale and 5e-7 of the gradients'.
+    torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-5)
+    torch.testing.assert_close(cached[1], whole[1], rtol=1e-4, atol=1e-5)

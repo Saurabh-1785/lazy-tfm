@@ -569,32 +569,30 @@ class TabICLQuantile(
         # float32, and so are these.
         scale32 = np.float32(y_scaler.scale_[0])
         mean32 = np.float32(y_scaler.mean_[0])
+        # A context that needs no gradient goes into upstream's cache once,
+        # without autograd, and the graph holds the queries alone.
+        cached = _differentiable.caches_constant_context() and not (
+            torch.is_grad_enabled() and getattr(X, "requires_grad", False)
+        )
         answers = []
         for regressor in handle.regressors:
             self._attach_network(regressor)
             members = _members_features(regressor, X, query).to(self.device_)
             with _lending(regressor):
-                # The training forward keeps the graph, and gives the
-                # inference forward's quantiles exactly: the network has no
-                # dropout. Its modules take their gradient-free path in
-                # evaluation mode.
-                # Mixed precision autocasts as upstream's predict does.
+                # Both forwards keep the queries' graph. Mixed precision
+                # autocasts as upstream's predict does.
                 model = regressor.model_
                 _differentiable.frozen(model)
-                model.train()
-                try:
-                    with torch.autocast(
-                        torch.device(self.device_).type,
-                        dtype=torch.float16,
-                        enabled=self.mixed_precision_,
-                    ):
-                        out = model.quantile_dist(
-                            model._train_forward(  # noqa: SLF001 - upstream's.
-                                members, y_train.expand(len(members), -1)
-                            )
-                        ).quantiles
-                finally:
-                    model.eval()
+                with torch.autocast(
+                    torch.device(self.device_).type,
+                    dtype=torch.float16,
+                    enabled=self.mixed_precision_,
+                ):
+                    out = model.quantile_dist(
+                        _cached_forward(model, members, y_train)
+                        if cached
+                        else _training_forward(model, members, y_train)
+                    ).quantiles
             # On the CPU for float64, which an Apple GPU lacks.
             answers.append(
                 (out.float() * scale32 + mean32).mean(0).cpu().double()
@@ -852,6 +850,95 @@ def _pooled(answers: list[Any], handle: _RegressorGroup) -> Any:
         for answer, weight in zip(answers, handle.weights, strict=True)
     )
     return pooled * handle.scale + handle.offset
+
+
+def _training_forward(model: Any, members: Any, y_train: Any) -> Any:
+    """Upstream's training forward of the members, on the graph.
+
+    It gives the inference forward's outputs exactly: the network has no
+    dropout, and its modules take their gradient-free path in evaluation
+    mode.
+
+    Args:
+        model: Upstream's network, frozen.
+        members: The members' context rows then query rows, shape
+            (n_members, n_rows + n_queries, n_kept).
+        y_train: The context's standardized targets, shape (n_rows,).
+
+    Returns:
+        The queries' raw outputs, shape (n_members, n_queries,
+        n_quantiles).
+    """
+    model.train()
+    try:
+        return model._train_forward(  # noqa: SLF001 - upstream's.
+            members, y_train.expand(len(members), -1)
+        )
+    finally:
+        model.eval()
+
+
+class _DirectInference:
+    """Upstream's inference manager without its ``torch.no_grad()``.
+
+    Upstream runs each module of its cached forward through an
+    ``InferenceManager``, which batches, offloads and turns autograd off.
+    This one calls the function on its inputs, so the queries keep their
+    graph; the batching is lazy's, by the queries it passes.
+    """
+
+    def configure(self, **_: Any) -> None:
+        """Takes upstream's settings and ignores them."""
+
+    def __call__(
+        self, forward_fn: Callable[..., Any], inputs: Any, **_: Any
+    ) -> Any:
+        """Runs ``forward_fn`` on ``inputs``, with autograd as it is."""
+        return forward_fn(**inputs)
+
+
+def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
+    """The queries' outputs against a cache of the context, on the graph.
+
+    The context rows go into upstream's key/value cache once, under
+    ``torch.no_grad()``; the query rows are read against it with
+    :class:`_DirectInference` in place of each module's manager, so the
+    graph holds the queries alone. The outputs agree with
+    :func:`_training_forward` to float rounding, and the context takes no
+    gradient. The caller holds the network (``_lending``), which drops the
+    cache on exit.
+
+    Args:
+        model: Upstream's network, frozen, in evaluation mode.
+        members: The members' context rows then query rows, shape
+            (n_members, n_rows + n_queries, n_kept).
+        y_train: The context's standardized targets, shape (n_rows,).
+
+    Returns:
+        The queries' raw outputs, shape (n_members, n_queries,
+        n_quantiles).
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    n_context = len(y_train)
+    parts = (model.col_embedder, model.row_interactor, model.icl_predictor)
+    managers = [part.inference_mgr for part in parts]
+    for part in parts:
+        part.inference_mgr = _DirectInference()
+    try:
+        with torch.no_grad():
+            model.forward_with_cache(
+                X_train=members[:, :n_context],
+                y_train=y_train.expand(len(members), -1),
+                store_cache=True,
+                cache_mode="kv",
+            )
+        return model.forward_with_cache(
+            X_test=members[:, n_context:], use_cache=True, store_cache=False
+        )
+    finally:
+        for part, manager in zip(parts, managers, strict=True):
+            part.inference_mgr = manager
 
 
 def _members_features(regressor: Any, X: Any, query: Any) -> Any:
