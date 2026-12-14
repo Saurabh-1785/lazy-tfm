@@ -346,9 +346,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             smooths those ranks while
             :func:`lazy.models._differentiable.smoothed_ranks` is in
             effect, and computes them exactly otherwise.
-        differentiable_missing: Whether :meth:`_forward_group` reads a
-            missing value, ``NaN``, as :meth:`predict` reads it, with a
-            gradient of 0 in it. If not, :meth:`_differentiable_density`
+        differentiable_missing: Whether ``_forward_group`` reads a
+            missing value, ``NaN``, as ``predict`` reads it, with a
+            gradient of 0 in it. If not, ``_differentiable_density``
             refuses a ``NaN``.
         cpu_note: What the CPU warning adds after "runs slowly on CPU", as a
             clause starting with a space; empty for nothing.
