@@ -1166,7 +1166,6 @@ def test_explain_on_a_cached_context_gives_a_whole_passs_attributions(
         transforms=("none",),
         outlier_threshold=None,
         version="v3.5-fast",
-        chunk_size=4,
     ).fit(X[:200], y[:200])
 
     def explained():

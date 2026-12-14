@@ -1040,11 +1040,7 @@ def test_queries_ranked_against_a_cache_get_the_whole_passs_soft_ranks():
     with tabpfn._soft_query_ranks((len(context), len(values), 4)):
         expected = architecture._in_context_ecdf(whole, ecdf)[0, queries]
         # Against a cache, upstream ranks the query rows alone.
-        token = tabpfn._QUERIES_ONLY.set(True)
-        try:
-            alone = architecture._in_context_ecdf(whole[:, queries], ecdf)[0]
-        finally:
-            tabpfn._QUERIES_ONLY.reset(token)
+        alone = architecture._in_context_ecdf(whole[:, queries], ecdf)[0]
     torch.testing.assert_close(alone, expected, rtol=0, atol=0)
     assert not torch.equal(expected, exact)
 
@@ -1125,7 +1121,8 @@ def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass(
         progress=False,
         transforms=("none",),
         outlier_threshold=None,
-        # Three chunks of the 40 queries against one cache.
+        # Three chunks of the 40 queries against one cache when exact; one
+        # when smoothed, since a bandwidth reads its whole path.
         chunk_size=16,
     ).fit(X[:200], y[:200])
     backend = _differentiable.backend(model, "test")

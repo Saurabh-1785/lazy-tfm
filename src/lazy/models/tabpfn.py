@@ -878,14 +878,18 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         )
         # A smoothed rank's bandwidth reads every point of its cell's path,
         # so the queries then go against the cache in one chunk.
-        chunk = (int(self.chunk_size) if smoothing is None else 0) or max(
-            len(query), 1
-        )
+        chunk = None
+        if cached:
+            chunk = (
+                int(self.chunk_size)
+                if smoothing is None and self.chunk_size
+                else max(len(query), 1)
+            )
         # use_inference_mode picks upstream's standard path; with
         # differentiable_input it keeps the graph.
         with (
             _soft_query_ranks(smoothing),
-            _cached_context(regressor.models_, chunk if cached else None),
+            _cached_context(regressor.models_, chunk),
         ):
             _, outputs, _ = regressor.forward(
                 query.to(device, torch.float32), use_inference_mode=True
@@ -917,12 +921,6 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
 # context and query rows and their n_points, or None for exact ranks.
 _SOFT_RANKS: contextvars.ContextVar[tuple[int, int, int] | None] = (
     contextvars.ContextVar("lazy_tabpfn_soft_ranks", default=None)
-)
-
-# Whether the cells ranked now are query rows alone, read against a cached
-# context, in this context.
-_QUERIES_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "lazy_tabpfn_queries_only", default=False
 )
 
 
@@ -1013,37 +1011,29 @@ def _install_cache(architecture: Any) -> None:
         if chunk is None or not isinstance(x, torch.Tensor):
             return forward(network, x, y, *args, **kwargs)
         n_context = y.shape[0]
-        exact = _SOFT_RANKS.set(None)
-        try:
-            with torch.no_grad():
-                _, cache = forward(
+        with torch.no_grad(), _soft_query_ranks(None):
+            _, cache = forward(
+                network,
+                x[: n_context + 1],
+                y,
+                *args,
+                return_kv_cache=True,
+                **kwargs,
+            )
+        return torch.cat(
+            [
+                forward(
                     network,
-                    x[: n_context + 1],
+                    part,
                     y,
                     *args,
-                    return_kv_cache=True,
+                    kv_cache=cache,
+                    x_is_test_only=True,
                     **kwargs,
                 )
-        finally:
-            _SOFT_RANKS.reset(exact)
-        queries_only = _QUERIES_ONLY.set(True)
-        try:
-            return torch.cat(
-                [
-                    forward(
-                        network,
-                        part,
-                        y,
-                        *args,
-                        kv_cache=cache,
-                        x_is_test_only=True,
-                        **kwargs,
-                    )
-                    for part in torch.split(x[n_context:], chunk)
-                ]
-            )
-        finally:
-            _QUERIES_ONLY.reset(queries_only)
+                for part in torch.split(x[n_context:], chunk)
+            ]
+        )
 
     architecture.forward = cached
 
@@ -1188,9 +1178,10 @@ def _ranked(upstream: Callable[..., Any], cells: Any, ecdf_context: Any) -> Any:
     if smoothing is None:
         return ranks
     n_context, n_queries, n_points = smoothing
-    first_query = 0 if _QUERIES_ONLY.get() else n_context
+    # Against a cached context, the query rows come alone.
     rows = cells.shape[1]
-    if rows != first_query + n_queries:
+    first_query = rows - n_queries
+    if first_query not in (0, n_context):
         raise RuntimeError(
             "TabPFN ranked other rows than the context's and the queries':"
             f" {rows} rows for {n_context} + {n_queries}"
