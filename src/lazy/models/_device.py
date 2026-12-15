@@ -109,10 +109,10 @@ def release_host_memory(device: object) -> None:
     Args:
         device: The torch device the memory served, or its string form.
     """
+    if str(device).split(":", 1)[0] == "cpu":
+        return  # Nothing is pinned; and torch may not be installed.
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    if torch.device(str(device)).type == "cpu":
-        return
     empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None)
     if empty_host_cache is not None:
         empty_host_cache()
