@@ -3,6 +3,7 @@
 """The patches that let upstream packages run on newer dependencies."""
 
 import importlib
+import importlib.machinery
 import inspect
 import sys
 import types
@@ -38,6 +39,7 @@ def _upstream():
         "Current", (base,), {"_dense_fit": _current_dense_fit}
     )
     module.Inherits = type("Inherits", (base,), {})
+    module.Linear = type("Linear", (base,), {})
     module.not_a_class = 3
     return module
 
@@ -180,22 +182,47 @@ def test_an_upstream_subclass_with_its_own_fit_is_left_as_it_is():
         assert vars(module.Earlier)["_dense_fit"] is _earlier_dense_fit
 
 
-def test_a_submodule_left_unbound_by_a_failed_import_is_bound(monkeypatch):
-    package = types.ModuleType("upstream")
-    child = types.ModuleType("upstream.utils")
-    monkeypatch.setitem(sys.modules, "upstream", package)
-    monkeypatch.setitem(sys.modules, "upstream.utils", child)
+def _package(monkeypatch, root, name="upstream"):
+    """A package at ``root`` with a submodule ``utils`` loaded from it."""
+    package = types.ModuleType(name)
+    package.__path__ = [str(root)]
+    child = types.ModuleType(f"{name}.utils")
+    child.__spec__ = importlib.machinery.ModuleSpec(
+        f"{name}.utils", None, origin=str(root / "utils.py")
+    )
+    monkeypatch.setitem(sys.modules, name, package)
+    monkeypatch.setitem(sys.modules, f"{name}.utils", child)
+    return package, child
+
+
+def test_a_submodule_left_unbound_by_a_failed_import_is_bound(
+    monkeypatch, tmp_path
+):
+    package, child = _package(monkeypatch, tmp_path)
     _compat.bind_submodules(package)
     assert package.utils is child
 
 
-def test_a_bound_attribute_is_left_as_it_is(monkeypatch):
-    package = types.ModuleType("upstream")
+def test_a_bound_attribute_is_left_as_it_is(monkeypatch, tmp_path):
+    package, _ = _package(monkeypatch, tmp_path)
     package.utils = own = object()
-    monkeypatch.setitem(sys.modules, "upstream", package)
-    monkeypatch.setitem(sys.modules, "upstream.utils", types.ModuleType("x"))
     _compat.bind_submodules(package)
     assert package.utils is own
+
+
+def test_a_module_in_a_packages_place_gets_none_of_its_submodules(
+    monkeypatch, tmp_path
+):
+    _package(monkeypatch, tmp_path)
+    impostor = types.ModuleType("upstream")
+    monkeypatch.setitem(sys.modules, "upstream", impostor)
+    _compat.bind_submodules(impostor)
+    assert not hasattr(impostor, "utils")
+    elsewhere = types.ModuleType("upstream")
+    elsewhere.__path__ = [str(tmp_path / "other")]
+    monkeypatch.setitem(sys.modules, "upstream", elsewhere)
+    _compat.bind_submodules(elsewhere)
+    assert not hasattr(elsewhere, "utils")
 
 
 def test_tabpfns_quantile_step_fits_its_models_method():
@@ -212,3 +239,29 @@ def test_tabpfns_quantile_step_fits_its_models_method():
         fitted.quantiles_,
         np.nanpercentile(X, fitted.references_ * 100, axis=0, method="linear"),
     )
+
+
+def test_an_upstream_subclass_refuses_a_second_method():
+    # Only the method the installed scikit-learn lacks is patched in.
+    module = _upstream()
+    pairs = [
+        (module.Inherits, "averaged_inverted_cdf", "linear"),
+        (module.Linear, "linear", "averaged_inverted_cdf"),
+    ]
+    patched = 0
+    for cls, method, other in pairs:
+        _compat.use_quantile_method(cls, method)
+        if "_dense_fit" in vars(cls):
+            patched += 1
+            _compat.use_quantile_method(cls, method)
+            with pytest.raises(ValueError, match="already fits"):
+                _compat.use_quantile_method(cls, other)
+    assert patched == 1
+
+
+def test_lazys_quantile_transformer_refuses_a_sparse_matrix():
+    sparse = pytest.importorskip("scipy.sparse")
+    with pytest.raises(NotImplementedError, match="dense input only"):
+        _compat.QuantileTransformer(n_quantiles=3).fit(
+            sparse.csr_matrix(np.eye(4))
+        )

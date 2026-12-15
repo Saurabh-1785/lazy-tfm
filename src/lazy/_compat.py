@@ -36,9 +36,11 @@ from collections.abc import Callable
 import functools
 import importlib
 import inspect
+import os
 import sys
 import types
 from typing import Any, Literal
+import warnings
 
 import numpy as np
 from sklearn import preprocessing
@@ -101,22 +103,32 @@ def _is_pandas_df(X: Any) -> bool:
 def bind_submodules(package: types.ModuleType) -> None:
     """Binds each imported submodule of ``package`` as its parent's attribute.
 
-    After an import of a package that failed part way, as ``import tabpfn``
-    did on scikit-learn 1.10 before :func:`apply`, the submodules it had
-    imported stay in ``sys.modules``. A later import of the package then
-    finds them there and does not bind them, so ``tabpfn.utils`` fails
-    although ``tabpfn.utils`` is imported.
+    After an import of a package that failed part way, the submodules it
+    had imported stay in ``sys.modules``. A later import of the package
+    finds them there and does not bind them, so ``package.utils`` fails
+    although ``package.utils`` is imported. Only a submodule loaded from
+    the package's own directories is bound, so a module put in the
+    package's place, such as another package of the same name, gets none
+    of it; an attribute the parent already has is left as it is.
 
     Args:
         package: The imported package.
     """
+    roots = tuple(
+        os.path.join(path, "") for path in getattr(package, "__path__", ())
+    )
+    if not roots:
+        return
     prefix = package.__name__ + "."
     for name, module in list(sys.modules.items()):
+        origin = getattr(getattr(module, "__spec__", None), "origin", None)
+        if not (name.startswith(prefix) and (origin or "").startswith(roots)):
+            continue
         parent, _, child = name.rpartition(".")
-        if name.startswith(prefix) and module is not None:
-            owner = sys.modules.get(parent)
-            if owner is not None and not hasattr(owner, child):
-                setattr(owner, child, module)
+        owner = sys.modules.get(parent)
+        # vars, not hasattr, which would run a lazy module __getattr__.
+        if owner is not None and child not in vars(owner):
+            setattr(owner, child, module)
 
 
 def patch_quantile_transformers(module: types.ModuleType) -> None:
@@ -182,6 +194,12 @@ def _fit_quantiles(
         method: A method of :func:`numpy.percentile`, such as ``"linear"``.
     """
     _refuse(transformer, sample_weight)
+    if transformer.ignore_implicit_zeros:
+        warnings.warn(
+            "'ignore_implicit_zeros' takes effect only with sparse matrix."
+            " This parameter has no effect.",
+            stacklevel=2,
+        )
     n_rows = X.shape[0]
     transformer.n_quantiles_ = max(1, min(transformer.n_quantiles, n_rows))
     transformer.references_ = np.linspace(0, 1, transformer.n_quantiles_)
@@ -201,8 +219,9 @@ class QuantileTransformer(preprocessing.QuantileTransformer):
     """scikit-learn's quantile transform, its quantiles by a fixed method.
 
     Its quantiles do not change with the release of scikit-learn
-    (:func:`_fit_quantiles`); its transform is scikit-learn's. lazy's own
-    quantile transforms are this, with their backend's ``quantile_method``.
+    (:func:`_fit_quantiles`); its transform is scikit-learn's. It takes
+    dense input only, as lazy's fits pass. lazy's own quantile transforms
+    are this, with their backend's ``quantile_method``.
 
     Attributes:
         method: The method of :func:`numpy.percentile` its quantiles take.
@@ -239,6 +258,13 @@ class QuantileTransformer(preprocessing.QuantileTransformer):
         """Fits the quantiles; ``fit`` calls it, in every release."""
         _fit_quantiles(self, X, random_state, sample_weight, method=self.method)
 
+    def _sparse_fit(self, X: Any, random_state: Any) -> None:
+        """Refuses a sparse matrix, whose quantiles scikit-learn fits."""
+        del X, random_state
+        raise NotImplementedError(
+            f"{type(self).__name__} takes dense input only"
+        )
+
 
 def use_quantile_method(cls: type, method: QuantileMethod) -> None:
     """Makes an upstream quantile transformer's quantiles take ``method``.
@@ -248,13 +274,25 @@ def use_quantile_method(cls: type, method: QuantileMethod) -> None:
     the installed scikit-learn fits them by another method. A subclass with
     a fit of its own, as LimiX's ``QTx``, has chosen, and is left as it is.
     The patch holds for the process, so a direct use of the class after
-    lazy's gets the same quantiles.
+    lazy's gets the same quantiles. It covers dense input, as lazy's fits
+    pass.
 
     Args:
         cls: The upstream class, patched in place.
         method: A method of :func:`numpy.percentile`.
+
+    Raises:
+        ValueError: If an earlier call patched ``cls`` to another method.
     """
-    if "_dense_fit" in vars(cls) or _fits_quantiles_by(method):
+    own = vars(cls).get("_dense_fit")
+    if isinstance(own, functools.partialmethod):
+        if own.keywords["method"] != method:
+            raise ValueError(
+                f"{cls.__name__} already fits {own.keywords['method']!r}"
+                f" quantiles for another model, not {method!r}"
+            )
+        return
+    if own is not None or _fits_quantiles_by(method):
         return
     cls._dense_fit = functools.partialmethod(_fit_quantiles, method=method)  # type: ignore[attr-defined]
 

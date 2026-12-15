@@ -563,8 +563,9 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         """Imports ``tabpfn``, its quantiles fitted by ``quantile_method``.
 
         TabPFN's torch quantile transformer, its GPU path, computes linear
-        quantiles; its CPU path fits ``AdaptiveQuantileTransformer``, a
-        subclass of scikit-learn's, by scikit-learn's method.
+        quantiles, as scikit-learn did before 1.10, so the model expects
+        ``"linear"``; its CPU path fits ``AdaptiveQuantileTransformer``, a
+        subclass of scikit-learn's, by the installed scikit-learn's method.
         """
         tabpfn = super()._import_backend()
         steps = importlib.import_module(

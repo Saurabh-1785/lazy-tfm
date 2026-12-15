@@ -367,10 +367,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             quantiles to be computed, a method of :func:`numpy.percentile`.
             lazy's quantile transforms take it, and so do upstream's where
             the backend's :meth:`_import_backend` points them at it
-            (:func:`lazy._compat.use_quantile_method`). Every
-            backend's is ``"linear"``: scikit-learn's method before 1.10,
-            and the one the packages reproduce in their own code (TabPFN's
-            torch quantile transformer, LimiX's ``QTx``).
+            (:func:`lazy._compat.use_quantile_method`). The default,
+            ``"linear"``, is scikit-learn's method before 1.10.
         cpu_note: What the CPU warning adds after "runs slowly on CPU", as a
             clause starting with a space; empty for nothing.
         method_note: How the model gives a distribution, in one sentence,
