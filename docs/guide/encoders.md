@@ -164,12 +164,11 @@ series are not yet measured there.
   | letterboxd_movies | E5-small-v2 | -5.1% | -5.5% |
   | painting_price | E5-small-v2 | -3.7% | -3.4% |
 
-  On the two tables with text, CLIP's CRPS was the lower for each of the 12
-  pairs of seed and model. These tables hold photographs and posters. CLIP
-  has 86 million parameters in the vision tower that lazy loads, against
-  DINOv2-small's 22 million, and its download, which holds the text tower
-  too, is 0.60 GB against 0.09 GB; it took about as long to encode these
-  tables on the GPU.
+  CLIP's CRPS was the lower for each of the 24 pairs of table, model and seed,
+  by 2.5% to 19.1%. These tables hold photographs, posters and paintings; no
+  astronomical images were measured. CLIP has 86 million parameters in the
+  vision tower that lazy loads, against DINOv2-small's 22 million, and its
+  download, which holds the text tower too, is 0.60 GB against 0.09 GB.
   DINOv2-small with registers matches DINOv3-small, the MulTaBench encoder, on
   ImageNet (87.3 against 87.0 ImageNet-ReaL linear accuracy); DINOv3 requires
   a sign-up to download. SigLIP 2 base is the strongest frozen network of its
