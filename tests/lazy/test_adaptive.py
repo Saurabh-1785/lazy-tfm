@@ -881,6 +881,27 @@ def test_a_kept_table_is_read_by_the_model_beside_the_network_in_training(
         np.testing.assert_allclose(out.iloc[:, :3], fixed.iloc[:, :3])
 
 
+def test_a_pickle_from_before_table_reduces_the_table_and_explains(model, data):
+    X, y = _as_images(data[0]), data[1]
+    fitted = _pipeline(model, n_steps=1).fit(X, y)
+    expected = fitted[0].transform(X)
+    # A pickle of a Tabularizer that had no table parameter.
+    state = fitted[0].__getstate__()
+    del state["table"]
+    old = tabularizer.Tabularizer.__new__(tabularizer.Tabularizer)
+    old.__setstate__(state)
+    fitted.steps[0] = (fitted.steps[0][0], old)
+    fitted = pickle.loads(pickle.dumps(fitted))
+    assert fitted[0].get_params()["table"] == "reduce"
+    assert sklearn_base.clone(fitted[0]).table == "reduce"
+    assert "Tabularizer" in repr(fitted[0])
+    pd.testing.assert_frame_equal(fitted[0].transform(X), expected)
+    explanation = interp.explain(
+        fitted, X[:3], y[:3], X[:40], y[:40], method="shapley", exact=True
+    )
+    assert explanation.feature_names == ("curve", "number")
+
+
 def test_a_kept_table_of_an_adaptive_reducer_must_be_numeric(data):
     X = _as_images(data[0]).assign(kind=pd.Categorical(["a", "b"] * 60))
     tab = lazy.Tabularizer(

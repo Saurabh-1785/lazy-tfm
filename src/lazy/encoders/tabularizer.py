@@ -431,8 +431,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 ``remainder`` or ``categorical_encoder`` is not valid, the
                 embeddings to reduce have fewer than two rows with an item
                 that is not missing, ``reducer="pls"`` reduces and ``y`` is
-                not one finite target per row, or an adaptive reducer has
-                ``table="keep"`` and a column of the table is not numeric.
+                not one finite target per row, an adaptive reducer has
+                ``table="keep"`` and a column of the table is not numeric, or
+                two output columns would have one name.
         """
         self.fit_transform(X, y)
         # Only a pipeline's training uses it.
@@ -477,7 +478,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """Fits as :meth:`fit_transform` does, on the columns it is given.
 
         The columns of items fitted are those of :meth:`_given`. With none,
-        the table is the one source, reduced as it is beside embeddings.
+        the table is the one source, reduced as it is beside embeddings;
+        with ``table="keep"``, it passes unchanged.
 
         Args:
             X: The table, as :meth:`fit` takes it.
@@ -559,6 +561,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             self.__dict__.update(
                 self._fit_reduction(blocks, others, self._weights_of(given), y)
             )
+            names = pd.Index(self.get_feature_names_out())
+            if names.has_duplicates:
+                raise ValueError(
+                    "the output would name several columns"
+                    f" {sorted(set(names[names.duplicated()]))}; rename a"
+                    " column of items or of the table"
+                )
             table = self._table(self._reduced(blocks, others), rest)
         except Exception:
             self._reset()
@@ -716,6 +725,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         state.pop("_context", None)
         return state
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores a pickle, one from before ``table`` too.
+
+        Such a pickle lacks ``table``, which it gets as ``"reduce"``, as it
+        was fitted.
+
+        Args:
+            state: The pickled ``__dict__``.
+        """
+        state.setdefault("table", "reduce")
+        super().__setstate__(state)
+
     def _fit_reduction(
         self,
         blocks: list[_typing.FloatArray],
@@ -793,15 +814,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         adaptive = self._settings()
         if adaptive is not None:
             adaptive.check()
-            if _adaptive.is_module(adaptive.network):
-                fitted["_map"] = self._module_map(
-                    adaptive.network, blocks, others, fitted, passed
-                )
-                return fitted
         total = sum(widths) + n_tabular
         target = total if self.n_columns is None else self.n_columns
         # With no source to reduce, as when a refit of explain leaves out
-        # every column of items beside a kept table, all pass.
+        # every column of items beside a kept table, all pass, whatever the
+        # reducer.
+        if (
+            adaptive is not None
+            and total
+            and _adaptive.is_module(adaptive.network)
+        ):
+            fitted["_map"] = self._module_map(
+                adaptive.network, blocks, others, fitted, passed
+            )
+            return fitted
         if (adaptive is None or total == 0) and total <= target:
             fitted["_map"] = _Passthrough(
                 [

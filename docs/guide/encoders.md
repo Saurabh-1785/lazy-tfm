@@ -443,9 +443,9 @@ still ends with an entry for the table, which is then ignored. The table's
 columns follow the reduced columns unchanged, as `remainder` gives them and
 named `remainder__<column>`, each keeping its type: a category reaches the
 model as a category, and a missing value as `NaN`, as they would without a
-Tabularizer. The model's width is then `n_columns` and the table's columns,
-so a wide table makes a wide context. The default, `table="reduce"`, makes the
-table a source. On two of MulTaBench's tables with images, texts and a table
+Tabularizer. The model's width is then at most `n_columns` and the table's
+columns, so a wide table makes a wide context. The default, `table="reduce"`,
+makes the table a source. On two of MulTaBench's tables with images, texts and a table
 (fold 0, 5,000 training and 2,000 test rows, seeds 42 to 44, the default
 encoders, `n_columns=120`, an RTX 5080), `table="keep"` lowered the CRPS
 against the default on every seed: by 4.5% to 8.8% with TabPFN v3.5 and 3.1%

@@ -17,8 +17,11 @@ change the API.
   a Tabularizer. Every reducer takes it; an adaptive reducer's network then
   reads no column of the table, and the model reads the table beside the
   network's columns in training, so the table must be numeric. The default,
-  `table="reduce"`, reduces the table with the embeddings, as before. The
-  encoder benchmark takes `--table reduce keep`
+  `table="reduce"`, reduces the table with the embeddings, as before, and a
+  Tabularizer pickled before `table` existed loads with it. A fit whose
+  output would name two columns alike, such as a column of items
+  `remainder` beside a table's column `pc0`, raises an error. The encoder
+  benchmark takes `--table reduce keep`
   ([#670](https://github.com/biprateep/lazy-tfm/issues/670)).
 - `Tabularizer` takes `reducer="pls"` and `reducer="random"`, two reducers
   that train nothing. `"pls"` keeps the partial least squares directions of

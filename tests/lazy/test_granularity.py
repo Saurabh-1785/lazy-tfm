@@ -800,6 +800,37 @@ class TestGradients:
         staged = _explain(model, films, method, at="tabularizer[*]", **options)
         assert set(staged.feature_names) == set(SOURCES)
 
+    @pytest.mark.parametrize("method", ["shapley", "loco"])
+    def test_a_module_beside_a_kept_table_refits_without_its_items(
+        self, backend, films, method
+    ):
+        import torch  # noqa: PLC0415 - beside the class's torch check.
+
+        # The module reads the poster's 4 standardized pixels and its mask.
+        # A refit without the poster has no item for it, and passes the
+        # table, whatever the module's width.
+        reducer = lazy.encoders.AdaptiveReducer(
+            n_steps=1, network=torch.nn.Linear(5, 2).double()
+        )
+        model = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {"poster": lazy.image.Pixels(size=2, n_channels=1)},
+                n_columns=2,
+                reducer=reducer,
+                table="keep",
+            ),
+            backend(),
+        )
+        # The tables' year and poster, and the targets.
+        data = tuple(
+            part[["year", "poster"]] if k % 2 == 0 else part
+            for k, part in enumerate(films)
+        )
+        options = {"n_permutations": 2} if method == "shapley" else {}
+        for at in (None, "tabularizer[*]"):
+            explanation = _explain(model, data, method, at=at, **options)
+            assert explanation.feature_names == ("year", "poster")
+
     @pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
     @pytest.mark.filterwarnings(
         "ignore:.*barrier to gradients:lazy.LazyWarning"

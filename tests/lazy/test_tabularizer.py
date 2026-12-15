@@ -1125,6 +1125,21 @@ def test_a_column_of_items_named_table_beside_a_table_is_refused(table):
     tab.set_params(remainder="drop").fit(renamed)
 
 
+def test_two_output_columns_of_one_name_are_refused(table):
+    # A column of items "remainder", reduced to remainder__pc0, beside the
+    # table's "pc0", which passes as remainder__pc0.
+    renamed = table[["curve", "number"]].rename(
+        columns={"curve": "remainder", "number": "pc0"}
+    )
+    tab = lazy.Tabularizer(
+        {"remainder": "time_statistics"}, n_columns=1, table="keep"
+    )
+    with pytest.raises(ValueError, match=r"several columns \['remainder__pc0"):
+        tab.fit(renamed)
+    with pytest.raises(exceptions.NotFittedError):
+        tab.transform(renamed)
+
+
 def test_an_integer_label_of_a_dataframe_is_a_label_not_a_position(table):
     labelled = table[["notes", "curve"]].set_axis([1, 0], axis=1)
     tab = lazy.Tabularizer(
