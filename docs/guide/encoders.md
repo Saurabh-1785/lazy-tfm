@@ -442,7 +442,10 @@ columns of items, `"table"` for the table and `"total"` for every source
 together. An integer caps that source alone: it keeps at most that many of
 its own components, ranked within it, or passes unchanged if it has no more
 columns. `None` passes it unchanged. A source that passes counts its width
-against the total, and a source reduced its cap. The sources not named share
+against the total, and a source reduced its cap: its whole cap, even when its
+rows span fewer directions, so the columns it cannot fill go to no other
+source. The table's width is its number of columns as `remainder` gives them,
+before `categorical_encoder` encodes them. The sources not named share
 what `"total"` leaves, as above, and pass unchanged if they fit in it;
 `"total": None` sets them no cap. Without `"total"`, every source must be
 named, and the total is the sum of their budgets. So `{"total": 120}` is
@@ -469,7 +472,11 @@ type: a category reaches the model as a category, and a missing value as
 `NaN`, as they would without a Tabularizer. The model's width is then at most
 `n_columns` and the table's columns, so a wide table makes a wide context.
 `n_columns={"table": None, "total": k}` passes the table the same way within
-`k` columns. The default, `table="reduce"`, makes the table a source. On two of MulTaBench's tables with images, texts and a table
+`k` columns, and a fit of it equals one of `table="keep"` with
+`n_columns` of `k` less the table's width. The two differ in a refit of
+{func}`lazy.interp.explain` that leaves out a column of the table: the
+mapping gives that column's share of `k` to the embeddings, where
+`table="keep"` keeps their budget at `n_columns`. The default, `table="reduce"`, makes the table a source. On two of MulTaBench's tables with images, texts and a table
 (fold 0, 5,000 training and 2,000 test rows, seeds 42 to 44, the default
 encoders, `n_columns=120`, an RTX 5080), `table="keep"` lowered the CRPS
 against the default on every seed: by 4.5% to 8.8% with TabPFN v3.5 and 3.1%

@@ -714,6 +714,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     " 'table': None, which passes the table unchanged within"
                     f" the total: n_columns={dict(budgets)}"
                 )
+            if _TOTAL_KEY not in budgets:
+                raise ValueError(
+                    "an adaptive reducer takes a mapping n_columns only with"
+                    " its 'total', the most columns of its network and of a"
+                    f" table that passes: n_columns={dict(budgets)}"
+                )
         missing = [column for column in self.columns if column not in budgets]
         if _TOTAL_KEY not in budgets and missing:
             raise ValueError(
@@ -961,7 +967,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Raises:
             ValueError: If ``weights`` or ``reducer`` is not valid, an
                 embedding to reduce has fewer than two rows with an item,
-                a module gives more than ``n_columns`` columns, or
+                a module gives more columns than the budget it is left, or
                 ``"pls"`` reduces and ``y`` is not one finite target per
                 row.
         """
@@ -1124,37 +1130,28 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 ]
             )
         )
+        # The embeddings that pass unchanged, after the reduced columns.
+        raw = [index for index in range(len(blocks)) if passing[index]]
+        # Whether some column passes unchanged beside the reduced ones.
+        beside = bool(raw or passed)
         if kind == "pls":
             self._warn_unpredictive(
-                owners, scores, [int(rows.sum()) for rows in rows_of_source]
+                owners,
+                scores,
+                [int(rows.sum()) for rows in rows_of_source],
+                zeros=not beside,
             )
             # A component that predicts nothing out of fold is left out.
-            # If no source has one that does, the first source's column
-            # of zeros stands in: the model needs a column to read.
+            # If no source has one that does and no column passes, the
+            # first source's column of zeros stands in: the model needs a
+            # column to read.
             kept = (
                 kept[np.array(scores)[kept] > 0]
                 if max(scores) > 0
-                else kept[:1]
+                else kept[: int(not beside)]
             )
         else:
-            # The columns asked of each budget, as far as its sources span.
-            spans = np.diff(starts).tolist()
-            asked = min(target, sum(spans[index] for index in pooled)) + sum(
-                min(cap, spans[index]) for index, cap in plan.own.items()
-            )
-            if len(kept) < asked:
-                reason = "too few rows or linearly dependent columns"
-                label = (
-                    f"{asked} columns"
-                    if isinstance(self.n_columns, Mapping)
-                    else f"n_columns={target}"
-                )
-                _warnings.warn(
-                    f"the sources reduced to {label} span only {len(kept)}"
-                    f" directions in the context, which has {reason}, so they"
-                    f" keep {len(kept)} columns",
-                    _warnings.LazyWarning,
-                )
+            self._warn_short(kept, owners, starts, pooled, target, plan)
         # Only the kept components get a row over all the sources.
         rows_of = np.zeros((len(kept), starts[-1]))
         offsets = np.empty(len(kept))
@@ -1174,8 +1171,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 np.random.default_rng(adaptive.random_state),
             )
         )
-        # The embeddings that pass unchanged, after the reduced columns.
-        raw = [index for index in range(len(blocks)) if passing[index]]
         names = list(self.embedding_names_.values())
         fitted["_map"] = _Components(
             rows_of,
@@ -1184,18 +1179,75 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             starts,
             network,
             _FIXED[kind],
-            constant=kind == "pls" and max(scores) <= 0,
+            constant=kind == "pls" and max(scores) <= 0 and not beside,
             table_names=passed,
             raw=tuple(raw),
             raw_names=tuple(itertools.chain(*(names[i] for i in raw))),
         )
         return fitted
 
+    def _warn_short(
+        self,
+        kept: _typing.IntArray,
+        owners: Sequence[int],
+        starts: _typing.IntArray,
+        pooled: Sequence[int],
+        target: int,
+        plan: _Plan,
+    ) -> None:
+        """Warns of each budget whose sources span fewer columns than it.
+
+        Args:
+            kept: The components kept, as positions in ``owners``.
+            owners: The source of each component, as positions among the
+                columns of items fitted, then the table.
+            starts: The first column of each source, then their width.
+            pooled: The sources that share ``target``.
+            target: The budget they share.
+            plan: The plan, whose ``own`` caps the other sources.
+
+        Warns:
+            LazyWarning: If a budget keeps fewer columns than it asks of
+                its sources' columns.
+        """
+        spans = np.diff(starts).tolist()
+        got = np.array(owners, dtype=int)[kept]
+        labels = [*self.encoders_, _TABLE_KEY]
+        # Each budget: its words, the columns it asks, those it keeps.
+        budgets = [
+            (
+                f"n_columns={target}"
+                if not isinstance(self.n_columns, Mapping)
+                else f"the {target} columns that n_columns leaves to"
+                f" {[labels[index] for index in pooled]}",
+                min(target, sum(spans[index] for index in pooled)),
+                int(np.isin(got, pooled).sum()),
+            )
+        ]
+        budgets.extend(
+            (
+                f"n_columns[{labels[index]!r}]={cap}",
+                min(cap, spans[index]),
+                int((got == index).sum()),
+            )
+            for index, cap in plan.own.items()
+        )
+        reason = "too few rows or linearly dependent columns"
+        for words, asked, found in budgets:
+            if found < asked:
+                _warnings.warn(
+                    f"the sources reduced to {words} span only {found}"
+                    f" directions in the context, which has {reason}, so"
+                    f" they keep {found} columns",
+                    _warnings.LazyWarning,
+                )
+
     def _warn_unpredictive(
         self,
         owners: Sequence[int],
         scores: Sequence[float],
         n_rows: Sequence[int],
+        zeros: bool,
     ) -> None:
         """Warns of the sources of which PLS keeps no column, and why.
 
@@ -1205,6 +1257,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             scores: The score of each component; a source with none
                 positive keeps no column.
             n_rows: The number of rows each source is fitted on.
+            zeros: Whether a column of zeros stands in if no source
+                keeps one; else the columns that pass unchanged do.
 
         Warns:
             LazyWarning: If a source has no component of positive score.
@@ -1232,10 +1286,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         message = (
             f"reducer='pls' keeps no column of {', nor of '.join(reasons)}"
         )
-        if len(idle) == len(best):
+        if len(idle) == len(best) and zeros:
             message += (
                 f"; as no source keeps one, the output is a column of zeros,"
                 f" {labels[owners[0]]}__pls0"
+            )
+        elif len(idle) == len(best):
+            message += (
+                "; as no source reduced keeps one, the output is the columns"
+                " that pass unchanged"
             )
         _warnings.warn(message, _warnings.LazyWarning)
 
@@ -3027,6 +3086,9 @@ class _Components(_Standardizing):
     def __call__(self, joined: Any, absent: Any, fill: float = np.nan) -> Any:
         """The reduced columns of some rows, as the base class says."""
         xp = array_api_compat.array_namespace(joined)
+        if not self.spans:
+            # No component: the columns that pass unchanged are the output.
+            return joined[:, :0]
         loadings = _constant(
             self.components
             if self.network is None

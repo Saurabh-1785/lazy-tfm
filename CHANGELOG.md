@@ -30,14 +30,18 @@ change the API.
   The sources not named share what `"total"` leaves, by `weights`, as an
   integer `n_columns` is shared; without `"total"`, every source must be named
   and the total is their sum. `{"total": k}` gives the output of
-  `n_columns=k`, and an integer or `None` gives the same output as before.
+  `n_columns=k`, and an integer or `None` gives the same output as before,
+  but in the case fixed below.
   `table="keep"` remains the shortcut that leaves the table out of the
   budget; `n_columns={"table": None, "total": k}` passes it within `k`
   columns. An adaptive reducer takes only `"total"` and `"table": None`.
   `fit` refuses, by name, a key that names no source, a budget that is not a
   positive integer or `None`, named budgets over the total, and a column of
   items named `"table"` or `"total"` beside a mapping. The encoder benchmark's
-  `--n-columns` takes such a mapping as `table=none,total=120`
+  `--n-columns` takes such a mapping as `table=none,total=120`. With
+  `reducer="pls"`, when no source reduced keeps a column, the column of zeros
+  stands in only if no column passes unchanged, a table under
+  `table="keep"` too; beside such columns the output is those columns alone
   ([#674](https://github.com/biprateep/lazy-tfm/issues/674)).
 - `Tabularizer` takes `reducer="pls"` and `reducer="random"`, two reducers
   that train nothing. `"pls"` keeps the partial least squares directions of
@@ -341,6 +345,14 @@ change the API.
 
 ### Fixed
 
+- A `Tabularizer` with an integer `n_columns` keeps to it when its table
+  encodes to fewer columns than it has, as a category of one value does
+  under `OneHotEncoder(drop="first")`. The table's width is now its number of
+  columns as `remainder` gives them throughout, so such a fit reduces where it
+  passed every column, past the budget; for example 13 statistics of a series
+  and a table of a number and that category give 14 columns at
+  `n_columns=14`, where they gave 15. This changes the output of such fits
+  ([#674](https://github.com/biprateep/lazy-tfm/issues/674)).
 - A `Tabularizer` reads a column whose values in the context are all equal
   as constant, however its mean rounds. The rounding of a mean grows with
   the rows summed, so such a column could count as varying: a column of 0.1

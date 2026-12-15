@@ -488,6 +488,11 @@ def test_a_refit_without_some_sources_keeps_each_named_sources_cap(table):
             {"n_columns": {"table": 2, "total": 4}, "reducer": "mlp"},
             "an adaptive reducer's network reads every source",
         ),
+        (
+            {"n_columns": {"table": None}, "reducer": "mlp"},
+            "an adaptive reducer takes a mapping n_columns only with its"
+            " 'total'",
+        ),
     ],
 )
 def test_a_mapping_n_columns_that_conflicts_is_refused_at_fit_by_name(
@@ -499,6 +504,41 @@ def test_a_mapping_n_columns_that_conflicts_is_refused_at_fit_by_name(
         tab.fit(table[["number", "curve", "notes"]])
     with pytest.raises(exceptions.NotFittedError):
         tab.transform(table)
+
+
+def test_an_integer_budget_holds_when_the_table_encodes_narrower():
+    # A category of one value, which drop="first" encodes as no column:
+    # the table's two columns read as one number.
+    rng = np.random.default_rng(0)
+    typed = pd.DataFrame(
+        {
+            "number": rng.normal(size=N_ROWS),
+            "const": pd.Categorical(["z"] * N_ROWS),
+            "curve": [rng.normal(size=20).cumsum() for _ in range(N_ROWS)],
+        }
+    )
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics"},
+        n_columns=14,
+        reducer="random",
+        categorical_encoder=preprocessing.OneHotEncoder(
+            drop="first", sparse_output=False
+        ),
+    )
+    out = tab.fit_transform(typed)
+    # The 13 statistics and 2 columns of the table do not fit in 14.
+    assert out.shape == (N_ROWS, 14)
+    assert out.columns[-1] == "table__rp0"
+
+
+def test_a_budget_that_its_source_cannot_fill_is_named_in_the_warning(table):
+    # The notes' five words span fewer than 8 directions.
+    tab = lazy.Tabularizer(THREE, n_columns={"notes": 8, "total": 20})
+    with pytest.warns(
+        lazy.LazyWarning,
+        match=r"reduced to n_columns\['notes'\]=8 span only [1-7] directions",
+    ):
+        tab.fit(table)
 
 
 @pytest.mark.parametrize("name", ["table", "total"])
@@ -1238,6 +1278,41 @@ def test_pls_with_no_source_that_predicts_gives_a_column_of_zeros_and_says_so():
         [torch.as_tensor(leaf.queries) for leaf in leaves], through
     )
     np.testing.assert_array_equal(forward.detach().numpy(), 0.0)
+
+
+def test_pls_with_no_source_that_predicts_beside_a_passing_one_adds_no_zeros():
+    frame, _, columns = _signal_and_noise(100, 30)
+    y = np.random.default_rng(11).normal(size=100)
+    # The noise passes unchanged; the signal, reduced, predicts nothing.
+    tab = lazy.Tabularizer(
+        columns, n_columns={"signal": 2, "noise": None}, reducer="pls"
+    )
+    with pytest.warns(
+        lazy.LazyWarning, match="the output is the columns that pass unchanged"
+    ):
+        out = tab.fit_transform(frame, y)
+    assert out.shape == (100, 30)
+    assert tab.components_.shape == (0, 35)
+    noise = np.stack([item.ravel() for item in frame["noise"]])
+    np.testing.assert_array_equal(out.to_numpy(), noise)
+    torch = pytest.importorskip("torch")
+    leaves, through, _ = tab._leaves(frame, frame, False, "t")
+    forward = tab._forward_leaves(
+        [torch.as_tensor(leaf.queries) for leaf in leaves], through
+    )
+    np.testing.assert_array_equal(forward.detach().numpy(), noise)
+
+
+def test_pls_with_no_source_that_predicts_beside_a_kept_table_adds_no_zeros():
+    frame, _, columns = _signal_and_noise(100, 30)
+    frame["number"] = np.arange(100.0)
+    y = np.random.default_rng(11).normal(size=100)
+    tab = lazy.Tabularizer(columns, n_columns=4, reducer="pls", table="keep")
+    with pytest.warns(
+        lazy.LazyWarning, match="the output is the columns that pass unchanged"
+    ):
+        out = tab.fit_transform(frame, y)
+    assert list(out.columns) == ["remainder__number"]
 
 
 def test_pls_predicts_as_well_beside_columns_constant_in_each_fold():
