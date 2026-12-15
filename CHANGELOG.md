@@ -246,6 +246,10 @@ change the API.
 - A model saved with 0.7.0 whose pipeline encodes a column with
   `lazy.image.Pretrained`, `lazy.time.Spectrum` or `lazy.text.Hashing` must
   be fitted again, since those embeddings have new columns.
+- The "Messy inputs" tutorial fits the model on the Ames table with its
+  categorical columns as they are, and explains `categorical_features` in
+  place of encoding the categories with `OrdinalEncoder`
+  ([#386](https://github.com/biprateep/lazy-tfm/issues/386)).
 
 ### Removed
 
