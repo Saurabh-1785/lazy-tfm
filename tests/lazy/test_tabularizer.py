@@ -486,17 +486,9 @@ def test_a_refit_without_some_sources_keeps_each_sources_own_budget(table):
             r" \['table'\]",
         ),
         (
-            {"columns": {"curve": 2}, "n_columns": 4, "reducer": "mlp"},
-            r"an adaptive reducer reduces every source together, so"
-            r" \[\"columns\['curve'\]\"\] can set no method",
-        ),
-        (
-            {"table": lazy.Source(columns=2), "reducer": "mlp"},
-            r"\['table'\] can set no method and no budget of its own.*#678",
-        ),
-        (
-            {"table": "corr", "reducer": "mlp"},
-            r"\['table'\] can set no method and no budget of its own",
+            {"columns": {"curve": None}, "n_columns": 4, "reducer": "mlp"},
+            r"reducer='mlp' reads every source of the columns of items, so"
+            r" \[\"columns\['curve'\]\"\] cannot pass unchanged",
         ),
         (
             {"table": lazy.Source("image")},
@@ -526,23 +518,30 @@ def test_budgets_and_methods_that_conflict_are_refused_at_fit_by_name(
         tab.transform(table)
 
 
-def test_an_adaptive_reducer_refuses_a_method_of_a_column_naming_678(table):
-    tab = lazy.Tabularizer(
-        {"curve": lazy.Source("time_statistics", method="pls")},
-        reducer="mlp",
-    )
-    with pytest.raises(ValueError, match="#678"):
-        tab.fit(table[["number", "curve"]])
-    # The table passing unchanged, and weights, are the adaptive's own.
-    tab.set_params(
-        columns={"curve": lazy.Source("time_statistics", weight=2.0)},
-        table="keep",
-        n_columns=2,
-    ).fit(table[["number", "curve"]])
-    assert tab.methods_ == {
-        ("items", "curve"): ("mlp", 2),
-        ("table", None): ("pass", 1),
-    }
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
+@pytest.mark.parametrize(
+    "sources",
+    [
+        {"columns": {"curve": lazy.Source("time_statistics", method="pls")}},
+        {
+            "columns": {"curve": lazy.Source("time_statistics", columns=2)},
+            "table": "corr",
+        },
+        {
+            "columns": {"curve": lazy.Source("time_statistics", weight=2.0)},
+            "table": lazy.Source(columns=1),
+        },
+    ],
+)
+def test_the_mlps_default_cuts_each_source_as_pca_does(table, sources):
+    X = _mixed(table)[["number", "count", "curve"]]
+    y = _predictable(table)
+    options = {"n_columns": 4, "random_state": 3, **sources}
+    adaptive = lazy.Tabularizer(reducer="mlp", **options).fit(X, y)
+    fixed = lazy.Tabularizer(reducer="pca", **options).fit(X, y)
+    # Until a pipeline trains its network, the mlp gives its default.
+    pd.testing.assert_frame_equal(adaptive.transform(X), fixed.transform(X))
+    assert adaptive.methods_ == fixed.methods_
 
 
 def test_a_source_without_an_encoder_is_refused_for_a_column_of_items(table):
@@ -1751,6 +1750,8 @@ def _reducing(**reducer):
         ({"random_state": -1}, "random_state == -1, must be >= 0"),
         ({"block_dropout": 1.0}, "block_dropout == 1.0, must be < 1"),
         ({"network": "cnn"}, "network must be 'mlp' or a torch.nn.Module"),
+        ({"architecture": "deep"}, "architecture must be one of"),
+        ({"weight_decay": -1.0}, "weight_decay == -1.0, must be >= 0"),
     ],
 )
 def test_a_bad_setting_of_the_adaptive_reducer_is_refused_by_name(
@@ -1769,20 +1770,6 @@ def test_outside_a_pipeline_the_mlp_is_pca_and_standard_numbers_and_pickles():
     np.testing.assert_allclose(out, pca)
     again = pickle.loads(pickle.dumps(tab))
     pd.testing.assert_frame_equal(again.transform(X), tab.transform(X))
-
-
-def test_the_mlp_reads_the_tabular_columns_into_every_column():
-    X = _curves()
-    tab = _reducing().set_params(reducer="mlp").fit(X)
-    rng = np.random.default_rng(1)
-    tab.network_["output_weight"] = rng.normal(
-        size=tab.network_["output_weight"].shape
-    )
-    moved = X.assign(number=X["number"] + 1.0)
-    # A component of the curve changes with the number alone.
-    assert not np.allclose(
-        tab.transform(X)["curve__z0"], tab.transform(moved)["curve__z0"]
-    )
 
 
 class _LeftPaddedStatistics(lazy.time.Statistics):

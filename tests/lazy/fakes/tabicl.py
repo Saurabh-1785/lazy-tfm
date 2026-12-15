@@ -36,8 +36,22 @@ N_WEIGHTS = 500_000
 """Float64 weights in the fake network, so that a pickled one shows (4 MB)."""
 
 
+class _Pool:
+    """Upstream's pool of page-locked staging buffers: it counts clears."""
+
+    def __init__(self):
+        self.clears = 0
+
+    def clear(self):
+        """Drops the buffers, of which the fake has none."""
+        self.clears += 1
+
+
 class _Manager:
     """Upstream's ``InferenceManager``, in small: it turns autograd off."""
+
+    def __init__(self):
+        self._buffer_pool = _Pool()
 
     def configure(self, **_):
         """Takes upstream's settings."""
@@ -151,6 +165,14 @@ class Network:
         """Upstream's modules that run through a manager."""
         return [self.col_embedder, self.row_interactor, self.icl_predictor]
 
+    def parameters(self):
+        """Upstream's weights on the device: the fake's are not torch's."""
+        return []
+
+    def buffers(self):
+        """Upstream's other tensors on the device: none."""
+        return []
+
     def cached_context(self):
         """The context a cached call answers from: the network's own."""
         return self._cache
@@ -162,6 +184,9 @@ class Regressor:
     recorder = None
     """Set by :func:`install`."""
 
+    from_views = False
+    """Set by :func:`install`: whether ``predict`` reads the member views."""
+
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         self.random_state = kwargs["random_state"]
@@ -169,6 +194,16 @@ class Regressor:
         self.device = kwargs["device"]
         self.use_amp = kwargs["use_amp"]
         self.kv_cache = kwargs["kv_cache"]
+        self.batch_size = kwargs["batch_size"]
+        self.offload_mode = kwargs["offload_mode"]
+        self.inference_config = kwargs["inference_config"]
+
+    def set_params(self, **params):
+        """As scikit-learn's: sets the arguments, and records them."""
+        self.kwargs.update(params)
+        for name, value in params.items():
+            setattr(self, name, value)
+        return self
 
     def _resolve_device(self):
         self.device_ = str(self.device)
@@ -192,7 +227,14 @@ class Regressor:
             raise ValueError(f"Checkpoint not found at '{self.model_path}'")
         self.recorder.loads.append(self.device)
         self.model_ = Network()
-        self.model_config_ = {"embed_dim": 8}
+        # Upstream's configuration, as far as lazy reads it.
+        self.model_config_ = {
+            "embed_dim": 8,
+            "row_num_cls": 4,
+            "col_num_blocks": 3,
+            "col_num_inds": 16,
+            "icl_num_blocks": 2,
+        }
         self.model_path_ = found
 
     def fit(self, X, y):
@@ -209,6 +251,7 @@ class Regressor:
         self.X_encoder_ = preprocessing.TransformToNumerical()
         X = self.X_encoder_.fit_transform(X)
         self.context_ = np.array(X, dtype=np.float64)
+        self.n_samples_in_, self.n_features_in_ = self.context_.shape
         self.ensemble_generator_ = preprocessing.EnsembleGenerator(
             classification=False,
             n_estimators=self.kwargs["n_estimators"],
@@ -231,6 +274,8 @@ class Regressor:
 
     def predict(self, X, output_type):
         del output_type  # Unused: always the raw quantiles.
+        if self.from_views:
+            return _predicted_from_views(self, X)
         if self.model_kv_cache_ is None:
             context = self.context_
         else:
@@ -262,13 +307,46 @@ class Regressor:
             self._move_cache_to_device()
 
 
-def install(monkeypatch, recorder):
+def _predicted_from_views(regressor, X):
+    """The network's quantiles on upstream's member views, averaged.
+
+    What the differentiable pass's training forward gives, as upstream's
+    ``predict`` runs its network on the views of its preprocessing.
+
+    Args:
+        regressor: The fitted fake.
+        X: Query features, shape (n_queries, n_features).
+
+    Returns:
+        The members' average quantiles, float32, shape (n_queries,
+        n_quantiles).
+    """
+    import torch  # noqa: PLC0415 - optional extra.
+
+    views = regressor.ensemble_generator_.transform(
+        regressor.X_encoder_.transform(X), mode="both"
+    )
+    members = torch.as_tensor(
+        np.concatenate([view[0] for view in views.values()]),
+        dtype=torch.float32,
+    )
+    n_context = len(regressor.context_)
+    quantiles = _quantiles(
+        members[:, n_context:], members[:, :n_context].mean(dim=(1, 2))
+    )
+    return quantiles.mean(dim=0).numpy()
+
+
+def install(monkeypatch, recorder, *, from_views=False):
     """Installs the fake; see the module docstring.
 
     Args:
         monkeypatch: The test's ``monkeypatch`` fixture.
         recorder: Records each regressor's rows and targets, and each
             network load's device.
+        from_views: Whether ``predict`` runs the network on upstream's
+            member views, as the differentiable pass does, rather than on
+            the raw features.
 
     Returns:
         :class:`lazy.models.tabicl.TabICLQuantile`.
@@ -276,5 +354,6 @@ def install(monkeypatch, recorder):
     upstream = pytest.importorskip("tabicl")
     pytest.importorskip("tabicl._sklearn.preprocessing")
     monkeypatch.setattr(Regressor, "recorder", recorder)
+    monkeypatch.setattr(Regressor, "from_views", from_views)
     monkeypatch.setattr(upstream, "TabICLRegressor", Regressor)
     return tabicl.TabICLQuantile

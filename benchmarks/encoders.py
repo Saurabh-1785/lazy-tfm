@@ -25,8 +25,10 @@ every image as ``--image-framing`` says (``image.Pretrained``'s
 
 Each arm but ``tabular`` runs once for each reducer of ``--reducers``
 (``"mlp"`` trains through the model, in ``LazyPipeline.fit``, seeded with
-``--seed``), each column budget of ``--n-columns`` (``none`` keeps every
-column, which passes the sources unchanged with ``"pca"``), each weighting
+``--seed``, with its default design; ``"mlp:<architecture>"``, such as
+``"mlp:joint"``, with another), each column budget of ``--n-columns``
+(``none`` keeps every column, which passes the sources unchanged with
+``"pca"``), each weighting
 of ``--weights`` and each ``table`` of ``--table``, a shortcut for the
 table's ``lazy.Source`` (``corr``, the default, as the Tabularizer's,
 ``qr`` and ``leverage`` select some of the tabular columns, raw, in its share
@@ -69,8 +71,9 @@ and encoders::
 It prints the setup, then appends one row per dataset, model, fold, arm and
 setting to ``--out``: the encoder of each kind of item, the reducer, the
 column budget, the weights (empty for ``none``) and the table, the step of
-training that an adaptive reducer kept (``best_step_``), the CRPS, the CDE
-loss, the NLL and the RMSE of the mean on the test rows, all from one
+training that an adaptive reducer's network found best (``best_step_``)
+and whether it kept that network or the default (``kept_``), the CRPS, the
+CDE loss, the NLL and the RMSE of the mean on the test rows, all from one
 prediction, the seconds to fit (the first fit of a model loads its network)
 and to score, the number of columns the model saw, and the peak memory of
 the row: the process's resident memory, and the GPU memory torch allocated
@@ -161,6 +164,7 @@ COLUMNS = (
     "table",
     "statistics",
     "best_step",
+    "kept",
     "seed",
     "n_train",
     "n_test",
@@ -439,8 +443,12 @@ def _row(
         found["version"] = model.get_params().get("version")
         if arm != "tabular":
             reducer = setting["reducer"]
-            if reducer == "mlp":
-                reducer = encoders.AdaptiveReducer(random_state=args.seed)
+            if reducer == "mlp" or reducer.startswith("mlp:"):
+                design = reducer.partition(":")[2]
+                reducer = encoders.AdaptiveReducer(
+                    **({"architecture": design} if design else {}),
+                    random_state=args.seed,
+                )
             tabularizer = lazy.Tabularizer(
                 columns,
                 n_columns=setting["n_columns"],
@@ -454,6 +462,7 @@ def _row(
         found |= _run(model, *parts)
         if arm != "tabular":
             found["best_step"] = getattr(model[0], "best_step_", None)
+            found["kept"] = getattr(model[0], "kept_", None)
     except Exception as error:  # noqa: BLE001 - a benchmark records a failure and goes on.
         traceback.print_exc()
         found["error"] = _message(error)
@@ -562,7 +571,8 @@ def _parser() -> argparse.ArgumentParser:
         "--reducers",
         nargs="+",
         default=["pca"],
-        help="the Tabularizer's reducer, such as pca or mlp",
+        help="the Tabularizer's reducer, such as pca, mlp or mlp:joint (an"
+        " AdaptiveReducer's architecture)",
     )
     parser.add_argument(
         "--n-columns",

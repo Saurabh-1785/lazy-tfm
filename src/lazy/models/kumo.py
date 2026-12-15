@@ -520,8 +520,12 @@ class KumoQuantile(
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> list[_differentiable.TorchQuantiles]:
-        del group  # Unused: the handle holds the group's recipe.
+        # Unused: the handle holds the group's recipe, which is fitted again
+        # on X, moved or not.
+        del group, context_moves
         from sdm.processing import execution  # noqa: PLC0415 - optional.
         import torch  # noqa: PLC0415 - torch comes with the extra.
         from torch.utils import checkpoint  # noqa: PLC0415 - as torch.

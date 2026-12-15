@@ -369,6 +369,8 @@ class CausiloQuantile(
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> _differentiable.TorchQuantiles:
         """The group's members, on the graph; see the base class.
 
@@ -379,7 +381,10 @@ class CausiloQuantile(
         ``predict`` runs it, with upstream's own runner, frozen. Each
         member's quantiles are sorted, and the members combine as upstream
         combines them (:func:`_combined`), in float64, which then turns them
-        back into the target's units.
+        back into the target's units. For a context that moves, upstream's
+        plan of the columns (the columns it retains, their order and ties,
+        and each member's signs on them) is fitted again on it
+        (:func:`_refitted_dataset`), as a fit on it would fit it.
         """
         del group  # Unused: the regressor holds the members' plan.
         import torch  # noqa: PLC0415 - torch comes with the extra.
@@ -393,10 +398,14 @@ class CausiloQuantile(
         )
         network = self._network()
         _differentiable.frozen(network)
-        dataset = _dataset(handle.regressor)
         forward = _forward_v1_0 if self._release() == "1.0" else _forward_v1_5
         n_points = _differentiable.rank_smoothing()
         with _locks.network_lock(network):
+            dataset = (
+                _refitted_dataset(handle, X, y)
+                if context_moves
+                else _dataset(handle.regressor)
+            )
             out = forward(
                 network,
                 dataset,
@@ -567,6 +576,38 @@ def _table(X: _typing.FloatArray, categorical: npt.NDArray[np.bool_]) -> Any:
 def _dataset(regressor: Any) -> Any:
     """Upstream's fitted ``PreparedDataset`` of a ``CausiloRegressor``."""
     return regressor._engine.state.dataset  # noqa: SLF001 - upstream's.
+
+
+def _refitted_dataset(handle: _CausiloGroup, X: Any, y: Any) -> Any:
+    """Upstream's ``PreparedDataset`` of a group, fitted on another context.
+
+    Upstream's own preparation of a fit's context (its engine's
+    ``prepare_state``, with the regressor's settings), on ``X`` without a
+    gradient, and without the cache, which the pass makes itself: so the
+    columns retained, their order and ties, the members' plan and their
+    signs on the columns are those of a fit on ``X``. The regressor's own
+    fitted state is left as it is.
+
+    Args:
+        handle: The group, fitted.
+        X: The context features, a torch tensor of shape (n_rows,
+            n_features).
+        y: Their targets, shape (n_rows,).
+
+    Returns:
+        The ``PreparedDataset``.
+    """
+    from causilo import estimators  # noqa: PLC0415 - optional backend.
+
+    regressor = handle.regressor
+    engine = regressor._engine  # noqa: SLF001 - upstream's.
+    options = estimators.fit_options(regressor, engine)
+    options["use_kv_cache"] = False
+    values = X.detach().cpu().double().numpy()
+    state = engine.prepare_state(
+        _table(values, handle.categorical), y, sample_count=None, **options
+    )
+    return state.dataset
 
 
 def _combined(members: Any, signs: Any, trim: int) -> Any:

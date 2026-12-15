@@ -109,7 +109,9 @@ GPU, and every model computes in float32 on a CPU.
 ## Across machines
 
 On one machine, the same inputs, settings and seed give the same densities to
-the bit, run after run. On another machine they can differ, because the
+the bit, run after run. On a GPU, TabICL's answer does not depend on what
+other processes hold, as long as the memory its plan counts on is actually
+free at each stage (see {doc}`../models/tabicl`). On another machine they can differ, because the
 processor and the libraries' code paths round differently. For most backends
 this is float rounding; for TabPFN on a CPU, and for any backend in bfloat16,
 it is a few percent of a density's peak:

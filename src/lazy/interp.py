@@ -1257,13 +1257,15 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
       at its output.
     * ``"column"``: the source column as one feature, the default.
 
-    The reduced columns of an adaptive reducer (``reducer="mlp"`` or a
-    module) mix every input column, so at that Tabularizer's output each
-    is a feature of its own by default, and ``"column"`` raises an error.
-    A fixed reduction (``"pca"``, ``"pls"`` or ``"random"``) keeps each
-    reduced column within one column's embedding, or within the table,
-    whose reduced columns each mix every tabular column and are likewise
-    features of their own.
+    The reduced columns of a module, and of a ``reducer="mlp"`` network of
+    the designs ``"shared"``, ``"joint"`` or ``"linear"``, mix every input
+    column, so at that Tabularizer's output each is a feature of its own
+    by default, and ``"column"`` raises an error. A fixed reduction
+    (``"pca"``, ``"pls"`` or ``"random"``) keeps each reduced column within
+    one column's embedding, or within the table, whose reduced columns
+    each mix every tabular column and are likewise features of their own;
+    so do the default design of ``"mlp"``, ``"separate"``, and a
+    Tabularizer that kept its default reduction.
     ``Explanation.levels`` records each feature's granularity, and
     ``Explanation.sources`` its source column. When
     ``expand`` opens a column, ``Explanation.columns`` holds the column
@@ -1277,10 +1279,11 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     model at the end is fitted, on the steps' output: an absent feature's
     columns there are dropped, or, for a column that a reduction which
     mixes columns reads (the table of a Tabularizer, and every column
-    under ``reducer="mlp"`` or a module), it goes in as missing, in the
-    context and the rows: a column of items as missing items, a tabular
-    column as ``NaN``, which the table reads as its mean; a reduced
-    column is dropped only when every source column it reads is absent. No
+    under a module or an ``"mlp"`` network that mixes the sources), it
+    goes in as missing, in the context and the rows: a column of items as
+    missing items, a tabular column as ``NaN``, which the table reads as
+    its mean; a reduced column is dropped only when every source column
+    it reads is absent. No
     reducer trains, and the model is the one the caller fitted, so
     ``model`` must be fitted on ``X_context``. ``exact=True`` fits a clone
     of the whole pipeline on the columns present, so a step that selects

@@ -640,6 +640,13 @@ without them, outside a pipeline, reduces those sources by `"pca"` instead,
 with a warning that names `table='corr'` and the ways out: pass `y`, or set
 `table="reduce"`.
 
+With `reducer="mlp"`, the trained reducer reads every source whole, the table
+included, whether the default selects some of its columns or all of them, and
+the defaults above set its floor: the default reduction it must beat, whose
+width its output takes. Only a source passed by `columns=None`, as with
+`table="keep"`, goes beside the network (see {doc}`adapter`). A torch module
+as `reducer` has no floor, so it takes `table="reduce"` or `table="keep"`.
+
 **Changing it.** Each part has a setting:
 
 ```python
@@ -788,10 +795,12 @@ The methods of each family, in detail:
 
 `"pls"` with no targets raises an error.
 
-An adaptive reducer (`reducer="mlp"` or a module) reduces every source
-together, so it takes no source's method or budget but the table's
-`columns=None`; a reducer that reads every source at its full width is
-planned (#678).
+With `reducer="mlp"`, each source's method and budget cut the default
+reduction that the network must beat, and the network gives as many columns
+as that default (see {doc}`adapter`). A block of statistics is one more
+source of the network, as of the default. Neither a column of items nor a
+block can pass unchanged beside it. A module reads every source together, so it takes no source's
+method or budget but the table's `columns=None`.
 
 When to select or project the table: the measurements of
 [#608](https://github.com/biprateep/lazy-tfm/issues/608) compared, on

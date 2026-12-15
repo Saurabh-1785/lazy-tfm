@@ -731,6 +731,10 @@ class _MemberNetwork:
 
     num_quantiles = 3
 
+    def modules(self):
+        """Upstream's submodules: none run through a manager here."""
+        return [self]
+
 
 class _MemberRegressor:
     """TabICLRegressor without a backbone: upstream's real member plan.
@@ -743,7 +747,8 @@ class _MemberRegressor:
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
-        self.random_state = kwargs["random_state"]
+        # As a scikit-learn estimator, it keeps its arguments.
+        self.__dict__.update(kwargs)
         _MemberRegressor.created.append(self)
 
     def fit(self, X, y):

@@ -1,16 +1,91 @@
 # Adaptive reducer
 
-{class}`lazy.Tabularizer` reduces its embeddings to a few columns by principal
-component analysis (PCA), which is fitted without the target. An *adaptive
-reducer* is a small network in its place, trained for the frozen model's own
-likelihood: it starts at the principal components and learns which directions
-of the embeddings the model needs.
+{class}`lazy.Tabularizer` reduces its sources, each embedding and the table, to
+a few columns by a fixed method per source, by default principal component
+analysis (PCA), fitted without the frozen model that reads the columns. An
+*adaptive reducer* is a small network in its place, trained for the frozen
+model's own loss. It reads every source at its full width and gives as many
+columns as the default reduction does. It keeps its network only if the network
+beats that default on held-out rows; otherwise the Tabularizer keeps the
+default.
 
 It trains weights, the network's and never the model's, so it is opt-in (see
 {doc}`philosophy`): a Tabularizer reduces by PCA unless `reducer="mlp"` is
-given. Whether it beats PCA on the benchmarks is an open research question,
-[#331](https://github.com/biprateep/lazy-tfm/issues/331). On four tables of
-MulTaBench (amazon_bestseller, book_price, mango_mass and
+given. Whether a network beats the default on the benchmarks is an open
+research question, [#331](https://github.com/biprateep/lazy-tfm/issues/331),
+and the designs below have not been measured yet
+([#678](https://github.com/biprateep/lazy-tfm/issues/678)).
+
+```python
+import lazy
+
+model = lazy.make_pipeline(
+    lazy.Tabularizer({"notes": "text"}, n_columns=8, reducer="mlp"),
+    lazy.LazyModel("tabpfn"),
+)
+model.fit(X_train, y_train)
+model.predict_proba(X_test)
+model[0].history_   # the training and validation loss at each step
+model[0].kept_      # "network", or "default" if the network did not beat it
+```
+
+`reducer="mlp"` uses the default settings.
+{class}`lazy.encoders.AdaptiveReducer` holds them, and is given as `reducer`
+to change one: `reducer=AdaptiveReducer(architecture="joint", n_steps=500)`. A
+search reaches them as `tabularizer__reducer__architecture`.
+
+A scikit-learn step is fitted before the model and never sees it. So the
+training is part of {meth}`LazyPipeline.fit <lazy.pipeline.LazyPipeline.fit>`:
+it fits every step but the model, trains the reducer through the model, then
+fits the later steps again and the model on the trained reducer's columns. A
+Tabularizer fitted on its own, outside a `LazyPipeline`, gives the default
+reduction.
+
+## What the network reads
+
+The trained reducer removes no information before its network sees it, and
+choosing `reducer="mlp"` overrides no other setting: one it cannot honour, a
+column of items passed whole, is refused, not changed. The settings of a {class}`~lazy.Source` (see {doc}`encoders`)
+shape the default reduction, the floor that the network must beat, and so the
+width of the network's output; they do not cut its input:
+
+| Setting | Default reduction | Trained reducer |
+|---|---|---|
+| `method` | how the source is cut to its share | how the floor cuts it; the network reads the whole source |
+| `columns`, a budget | the source's share | the floor's share, and so the network's number of columns for that source |
+| `columns=None`, or `table="keep"` | passes whole, outside the budget | passes whole, beside the network; a table can, a column of items is refused |
+| `weight` | its claim on the budget | its claim on the budget, and its factor in the network's input (0 read as 1) |
+
+A table that the default selects from, with `table="corr"`, the default, for
+example, is read by the network whole: the network reads every column of the
+table, and gives in place of the $k$ columns that the floor keeps raw $k$
+columns of its own. So it is when the floor keeps every column of the table,
+as when the selection's share or a budget of its own covers them: only
+`columns=None` passes a source beside the network. Nothing in the Tabularizer
+selects columns before the network; to leave a column out, drop it from `X`.
+
+```{figure} ../figures/figs/adaptive_reducer.svg
+:class: lazy-figure
+:alt: Two panels over the same four sources: two embeddings, a block of statistics and a table of 10 columns. In the first, each source is cut by its own method to its share, the table by a selection of 2 of its columns, and the parts are joined into 8 columns. In the second, a network reads all four sources whole and gives 8 columns, and the default of the first panel is kept instead unless the network beats it on held-out rows.
+:width: 100%
+
+**Figure 1.** The same sources under the default reduction (a) and the trained
+reducer (b), with `n_columns=8` and the defaults otherwise: `table="corr"`, and
+a block of statistics for the image column, cut by PCA. The default cuts each source by its method to its share: PCA keeps 3, 2 and 1
+components of the two embeddings and the block of statistics, and `"corr"`
+selects 2 of the table's 10 columns, raw. The network reads all 384, 768, 12
+and 10 columns, and its output has the floor's width: 8 columns of its own
+(grey). The default is fitted alongside, as the floor, and the Tabularizer
+keeps it unless the network beats it on held-out rows. A source passed whole,
+by `columns=None` or `table="keep"`, goes beside the network instead.
+```
+
+## The previous design
+
+Until this release, `reducer="mlp"` started at the principal components and
+learned a correction to them: $f = h + B \tanh(A x + a) + b$, where $h$ is the
+components kept and the output layer starts at zero, so that step 0 was PCA.
+On four tables of MulTaBench (amazon_bestseller, book_price, mango_mass and
 chocolate_bar_ratings), with TabPFN v3.5 and TabICL v2, its CRPS was never
 more than 0.7% below PCA's. With TabPFN it kept the PCA start in 3 of the 4
 runs, and its fits took 38 to 161 s against PCA's 1.5 to 6.2 s, 12 to 71
@@ -23,70 +98,113 @@ lazy at commit c867928, with the training settings of that commit
 test rows, an NVIDIA RTX 5080, `OMP_NUM_THREADS=6`, torch 2.14.0, tabpfn
 10.3.0 and tabicl 2.2.1; it is one seed, 42.
 
-```python
-import lazy
+A Tabularizer pickled with that design loads and transforms as it did, with
+its network. A refit, or a clone, trains the design below.
 
-model = lazy.make_pipeline(
-    lazy.Tabularizer({"notes": "text"}, n_columns=8, reducer="mlp"),
-    lazy.LazyModel("tabpfn"),
-)
-model.fit(X_train, y_train)
-model.predict_proba(X_test)
-model[0].history_   # the training and validation loss at each step
-```
+## The default it must beat
 
-`reducer="mlp"` uses the default settings.
-{class}`lazy.encoders.AdaptiveReducer` holds them, and is given as `reducer`
-to change one: `reducer=AdaptiveReducer(n_steps=500)`. A search reaches them
-as `tabularizer__reducer__n_steps`.
+`reducer="mlp"` first fits the *default reduction*: each source cut by its own
+method, as `reducer="pca"` cuts it with the same {class}`~lazy.Source`
+settings (see {doc}`encoders`), with one difference: the sources that share the
+budget are reduced even when their columns fit in `n_columns`, which
+`reducer="pca"` would pass unchanged. Let $k$ be the number of the default's
+columns within `n_columns`, and $k_s$ those of source $s$; the network gives
+$k$ columns in their place. A {class}`~lazy.Source` with a method or a budget
+of its own sets the default's cut of its source, and so the $k_s$ of the
+`"separate"` design below. A column of items cannot pass unchanged beside the
+network (`columns=None`). The table can, with `table="keep"` or
+`table=lazy.Source(columns=None)`: it passes whole beside the network, and the
+network reads the embeddings alone, in every design. A table that the default
+passes whole only because a budget of its own, or the share of a selection
+(`"corr"`, `"qr"` or `"leverage"`), covers its columns is a source of the
+network as any other: the network reads it, and gives as many columns for it
+as the default keeps.
 
-A scikit-learn step is fitted before the model and never sees it. So the
-training is part of {meth}`LazyPipeline.fit <lazy.pipeline.LazyPipeline.fit>`:
-it fits every step but the model, trains the reducer through the model, then
-fits the later steps again and the model on the trained reducer's columns. A
-Tabularizer fitted on its own, outside a `LazyPipeline`, keeps the network as
-it starts, which is PCA.
+The default that the Tabularizer keeps is fitted on every row of the context.
+The default that the network is compared with is fitted again, on the rows
+that are not validation queries (see "Training" below), so that a method that
+reads the targets, `"pls"` or `"corr"`, reads none of theirs: the comparison is
+out of sample for both. The later steps of the pipeline are fitted again on
+its columns of those rows, and the model on its columns of the support rows;
+the model then predicts the validation queries as `predict` would, so a column
+that the default selects raw reaches it as it is, a category too. This refit
+costs one fit of the reduction, on fewer rows than the first, and one fit and
+prediction of the model. If the default cannot be fitted again on those
+rows, as when they hold a single item of a column that the context has two
+of, `fit` warns and keeps the default untrained: `kept_` is `"default"`,
+`default_loss_` is `NaN` and `history_` has no row.
 
-## The network
+## The networks
 
-Let $z$ be the standardized embeddings of a row, side by side, and $t$ the
-row's columns of the table, those that `remainder` gives, standardized with
-the mean and standard deviation of the context's finite values
-(`remainder_mean_` and `remainder_scale_`), a missing or infinite value set
-to 0, the mean. Let $h = W [z, t] - c$ be the $k$ components that the Tabularizer keeps
-(`n_columns`), of the embeddings and of the table, as {doc}`encoders` defines
-them. Let $m$ be the row's mask: one entry per column of items, 1 if the row
-has that item and 0 if it is missing. The network reads $x = [z, t, m]$ and
-gives every column the model reads, $k$ in all:
+Let $z_s$ be the standardized columns of source $s$ in a row: an embedding, or
+a column's block of statistics, as {doc}`encoders` standardizes it, a missing
+item's columns set to 0, or the
+row's columns of the table that `remainder` gives, standardized with the mean
+and standard deviation of the context's finite values (`remainder_mean_` and
+`remainder_scale_`), a missing or infinite value set to 0, the mean. Each
+source is multiplied by its factor $w_s$ of `weights_`, as the default ranks it,
+and all by one number $c$, so that the columns of
 
 $$
-f(z, t, m) = h + B \tanh\bigl(A\,x + a\bigr) + b,
+x = c\,[w_1 z_1, \dots, w_S z_S]
 $$
 
-where $A$, $a$, $B$ and $b$ are the weights of a multilayer perceptron (MLP)
-with one hidden layer of `hidden` units, added to $h$ as a residual. The
-columns keep the names of the components, with `z` in place of `pc`:
-`notes__z0` for a column of items, `table__z0` for the table.
+have a variance of 1 on average over the context. A source whose factor is 0
+but to which the default still gives columns, as `weight=0` beside a shared
+budget gives it the columns that no other source claims, has $w_s = 1$ here:
+its weight sets its claim on the budget, and the network still reads it. Let
+$m$ be the row's mask:
+one entry per column of items, 1 if the row has that item and 0 if it is
+missing. `AdaptiveReducer(architecture=...)` sets the design, each with
+hidden layers of `hidden` units (32 by default):
+
+- `"separate"` (the default): one network per source, of the source alone,
+  which gives its $k_s$ columns in the default's order, so that each column
+  reads one source:
+  $g_s = B_s \tanh(A_s x_s + a_s) + b_s$. A missing item's own columns are
+  `NaN` for the model, as the default's are. Its columns are named by their
+  source, `notes__z0` for a column of items, `poster__statistics__z0` for a
+  block of statistics and `table__z0` for the table.
+- `"shared"`: an encoder per source, $h_s = \tanh(A_s x_s + a_s)$, 0 where the
+  row lacks the item, whose codes and the mask feed one output layer:
+  $g = B\,[h_1, \dots, h_S, m] + b$.
+- `"joint"`: one network over every source and the mask:
+  $g = B \tanh(A\,[x, m] + a) + b$.
+- `"linear"`: one linear map, $g = W\,[x, m] + b$.
+
+The columns of `"shared"`, `"joint"` and `"linear"` read every source, and are
+named `embedding__z0` onwards. Which design, if any, should be the default is
+what the pilot of [#678](https://github.com/biprateep/lazy-tfm/issues/678)
+measures; `"separate"` is the default until then, as its columns keep the
+default's division into sources, which {doc}`interpretability` reads.
+`network_` holds the weights by name: `hidden_weight`, `hidden_bias`,
+`output_weight` and `output_bias`, with the source's place in the names of
+`"separate"` and `"shared"` (`hidden0_weight` for the first column of items;
+the table's place follows them).
 
 With `table="keep"`, which is `table=lazy.Source(columns=None)`, the table is
-no source: the network reads $x = [z, m]$, and the model reads the table's
-columns as they are, beside the network's, in training as at prediction.
+no source: the network reads the embeddings alone, and the model reads the
+table's columns as they are, beside the network's, in training as at
+prediction.
 
-Each row of $W$ is zero outside one source, an embedding or the table, at
-step 0 and through training. Where a row's item is missing, its entries of
-$z$ and $h$ are 0 inside the network, the mask says so, and its own
-components are `NaN` for the model, as without a network.
-
-At step 0, $W$ holds the principal components kept, and $B$ and $b$ are zero,
-so that $f = h$: PCA. $A$ and $a$ are drawn uniformly within
-$1 / \sqrt{d + r + K}$ of zero, for $d$ embedding columns, $r$ columns of the
-table ($r = 0$ with `table="keep"`) and $K$ columns of items. The standardizations stay as fitted.
+At step 0, each layer's weights are drawn from a normal distribution of
+variance 1 over its number of inputs, from `random_state`; then each unit is
+scaled and shifted so that its value before $\tanh$, or each output column,
+has mean 0 and variance 1 over the context (over the rows that have the item,
+for a source's own layers). No unit starts saturated, and every column starts
+standardized. Weight decay, `weight_decay` (0.01 by default), shrinks each
+weight at each step, as AdamW does: by `learning_rate * weight_decay` of
+itself. These settings are a first choice, which the pilot will revisit.
 
 `AdaptiveReducer(network=module)`, or a `torch.nn.Module` given as `reducer`,
-trains that module in place of the network above. It maps $x$, of shape
-(rows, $d + r + K$), to every column it reduces to, at most `n_columns`,
-named `embedding__z0` onwards, and it starts as it is given. A copy of the module is trained, and
-the one given is left as it is.
+trains that module instead, with no default to beat. It maps the standardized
+sources without the factors, then the mask, $[z_1, \dots, z_S, m]$, of shape
+(rows, $d + r + K$) for $d$ embedding columns, $r$ columns of the table and
+$K$ columns of items, to every column it reduces to, at most `n_columns`,
+named `embedding__z0` onwards, and it starts as it is given: step 0 is the
+module itself. A copy of the module is trained, by Adam without weight decay
+unless `weight_decay` is given, and the one given is left as it is. A
+{class}`~lazy.Source` beside a module sets no method and no budget of its own.
 
 ## Training
 
@@ -96,14 +214,15 @@ mini-batches: each step draws its own training queries $Q$ (`query_size`, 256
 by default), and its support rows $S$ are the other rows (at most
 `support_size`, no cap by default). The loss of a step is the mean negative
 log-likelihood (NLL) of its training queries under the model given its support
-rows, both mapped by the network:
+rows, both mapped by the network $g_\theta$:
 
 $$
 L_Q(\theta) = -\frac{1}{|Q|} \sum_{q \in Q}
-\log p\bigl(y_q \mid f_\theta(z_q), \{(f_\theta(z_s), y_s)\}_{s \in S}\bigr),
+\log p\bigl(y_q \mid g_\theta(x_q), \{(g_\theta(x_s), y_s)\}_{s \in S}\bigr),
 $$
 
-where $\theta = (W, A, a, B, b)$ and $p$ is the model's predicted density.
+where $\theta$ is the network's weights and $p$ is the model's predicted
+density.
 That is the loss under `objective="nll"`. Under `objective="crps"`, $L_Q$ is
 the mean continuous ranked probability score of the same densities on the
 model's grid, as {func}`lazy.metrics.crps` gives it, in the target's units.
@@ -134,11 +253,14 @@ update. Under the CRPS, every row's loss is finite, and no row is preferred.
 The gradient of $L_Q$ passes through the forward of each step between the
 Tabularizer and the model, and through the model's differentiable forward
 pass, which {doc}`interpretability` also uses, to $\theta$ alone. Each of the
-`n_steps` steps of Adam, at `learning_rate`, updates $\theta$.
+`n_steps` steps of Adam, at `learning_rate`, updates $\theta$; of AdamW when
+the weight decay is not 0.
 
 So that the network learns to map a row that lacks an item, each step treats
 each item of each row as missing with the probability `block_dropout` (0.1 by
-default); a row that would lose every item it has loses none. A missing or
+default), its embedding and its block of statistics together, as an item that
+a row lacks has neither; a row that would lose every item it has loses none,
+so a table of one column of items drops nothing. A missing or
 dropped item's own columns are `NaN` during training, as at prediction, for a
 model whose differentiable pass reads a missing value as its `predict` does
 (TabPFN, TabICL, TabFM, LimiX and Kumo). For another model they are 0 during
@@ -148,32 +270,73 @@ model is fitted for the training.
 
 Validation runs at each step from 0 through `validate_first` (20 by default),
 then at each multiple of `validate_every` (10 by default), and at the last
-step. The reducer keeps the validated step with the lowest validation loss
-$L_V(\theta_t)$. Step 0 is a candidate, so the reducer falls back to PCA when
-training does not help. Training stops early after `patience` validations in a
-row (3 by default) without a lower $L_V$, but not before step `validate_first`,
-so `n_steps` is a cap. With the defaults, a training whose $L_V$ never falls
-below step 0's stops at step 20 and keeps step 0, and a training whose $L_V$ is
-lowest at one of its first 20 steps keeps that step. If the
-kept step is the last of `n_steps`, $L_V$ was still falling, and `fit` warns
-that the training may not have converged. `history_` holds $L_Q$ at each step
-run and $L_V$ where it ran (`NaN` elsewhere), in the columns `train_nll` and
-`validation_nll`, or `train_crps` and `validation_crps`, and `best_step_` the
-step kept.
+step. The network's best step is the validated step with the lowest
+validation loss $L_V(\theta_t)$, step 0 included. Training stops early after
+`patience` validations in a row (3 by default) without a lower $L_V$ than the
+best so far, but not before step `validate_first`, so `n_steps` is a cap. With
+the defaults, a training whose $L_V$ never falls below step 0's stops at step
+20, and a training whose $L_V$ is lowest at one of its first 20 steps has that
+step as its best. If the best step is the last of `n_steps`, $L_V$ was still
+falling, and `fit` warns that the training may not have converged.
+
+The default reduction's loss on the same validation queries, $L_V^0$, given
+the same support rows, both mapped by the default fitted again without the
+validation queries, is the floor. It is the loss of the model's predicted
+distributions, the NLL or the CRPS on the model's grid, as for the network;
+the model's differentiable pass gives the network's densities, and `predict`
+the default's. The pass is told that its context moves, and fits again on
+the network's columns of the context the steps of the model's package that a
+fit fits on its context, such as the powers of TabICL's `"power"` members or
+Causilo's order of the columns. What is checked is that, for each of lazy's
+backends, the pass on a context moved nonlinearly gives the means of
+`predict` of the model fitted on that context, to 1e-5 of the targets'
+standard deviation (`lazy.testing`'s
+`the_gradient_pass_follows_a_context_that_moves`), and that the network's best
+loss is what `predict` scores on its columns, to a relative 1e-6 for TabICL's
+fake and Causilo's two versions on a random network, and to 1e-5 on TabICL's
+checkpoint. A backend whose pass cannot be told that its context moves is
+refused. Let $d_v$ be the network's loss of validation query $v$, at its
+best step, less the default's. The Tabularizer keeps the network if
+
+$$
+\bar d + \frac{s_d}{\sqrt{|V|}} < 0,
+$$
+
+where $\bar d$ is the mean of the $d_v$ and $s_d$ their standard deviation:
+the network must be better by more than one standard error of the difference.
+The best step is the lowest of many validated steps, so its loss on the
+validation queries is lower than its loss on new rows. The margin lowers the
+chance of keeping a network for that alone, but it is not calibrated for it:
+one standard error is no test of the minimum over many validations. If a loss
+is infinite, the network is kept if its mean loss is lower. With fewer than 2
+validation queries there is no standard error, and the default is kept.
+Otherwise the default is kept, so with `reducer="mlp"` the reducer is never
+worse than the default on the validation queries, up to that margin. `history_` holds $L_Q$
+at each step run and $L_V$ where it ran (`NaN` elsewhere), in the columns
+`train_nll` and `validation_nll`, or `train_crps` and `validation_crps`;
+`best_step_` the network's best step; `kept_` whether the Tabularizer kept
+the network (`"network"`) or the default (`"default"`); and `default_loss_`
+$L_V^0$. `LazyPipeline.provenance_`
+records `kept_` under `"trained"`, by the step's name. A module has no floor:
+its best step is kept, and step 0 is the module as given.
 
 ## Cost and limits
 
 - Each step runs the model's forward pass on its training queries, with their
   autograd graph, against the support rows, which TabPFN encodes once without
   one; a validated step also runs it on the validation queries, without a
-  graph. With TabPFN v3.5-fast on 10,000 rows, 120 columns and 2 members in
-  float32, the training peaked at 9.3 GB on an NVIDIA RTX 5080, about the
-  9.1 GB of fitting and predicting on the same rows, at about 7 s a step.
+  graph. With the previous design, TabPFN v3.5-fast on 10,000 rows, 120
+  columns and 2 members in float32, the training peaked at 9.3 GB on an
+  NVIDIA RTX 5080, about the 9.1 GB of fitting and predicting on the same
+  rows, at about 7 s a step.
   Another backend holds the graph of the support rows too, which grows with
   them, the columns and the members; lower `support_size` then, as one lowers
   a batch size. `fit` also fits the model twice: on
-  the support rows, for the forward pass, and on the whole context, mapped by
-  the kept network. Given parameters, as metadata routing passes them, it
+  the support rows, for the forward pass, mapped by the network at step 0
+  (by the module as given, for a module), and on the whole context, mapped
+  by the reduction kept. For `"mlp"`, it fits the default again, the later
+  steps and the model once more, and predicts the validation queries, for
+  the default's loss. Given parameters, as metadata routing passes them, it
   also fits the model with them on the whole context before the training.
 - The items are encoded once, and the network trains on their embeddings, in
   float64 on the CPU. The model's pass runs on the model's device.
@@ -186,11 +349,15 @@ step kept.
   and TabICL's: their passes compute the fingerprint, the soft clip's bounds
   and TabICL's Yeo-Johnson powers from the mapped context at each step, as
   `predict` would, with the gradient of the powers' fit.
-- The columns of the table must be numeric. A missing or infinite value is
-  read as its column's mean, and an item may be missing. When the table
-  passes unchanged, the model reads the table's values as they are, so they
-  must be finite, but for a missing value where the model's differentiable
-  pass reads one.
+- The network reads the table as the default does: its numeric columns, and
+  each other column through `categorical_encoder`, a one-hot encoding by
+  default. A missing or infinite value is read as its column's mean, and an
+  item may be missing. A column that the default selects raw, a category
+  too, reaches the model only in the default's score, which runs `predict`.
+  A table that passes whole beside the network, by `columns=None`, reaches the
+  model's differentiable pass as it is, so its columns must be numeric and
+  finite, but for a missing value where the model's pass reads one; `fit`
+  refuses another.
 - Under the NLL, a query whose target falls outside the model's buckets has an
   infinite NLL. A step whose validation loss is infinite is never kept.
 - The model's own limits hold for the new columns too. TabPFN, for example,
