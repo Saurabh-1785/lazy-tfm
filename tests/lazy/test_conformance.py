@@ -280,7 +280,8 @@ def test_a_cpu_friendly_version_does_not_warn():
 
 
 @pytest.mark.parametrize(
-    "listed", ["cpu_friendly_versions", "ranking_versions"]
+    "listed",
+    ["cpu_friendly_versions", "ranking_versions", "differentiable_versions"],
 )
 def test_listed_versions_must_be_pinned(monkeypatch, listed):
     monkeypatch.setattr(lazy.TabPFNBarDistribution, listed, ("v9",))

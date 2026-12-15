@@ -21,13 +21,14 @@ views of the columns: standardized, robust-scaled (median and interquartile
 range, soft-clipped at 3), or Gaussian ranks. Values beyond four standard
 deviations of the standardized and robust views are compressed by an
 arcsinh. The quantiles combine by a mean that drops a quarter of the members
-from each tail. In Causilo 1.0 members cycle through no normalization, a
-Gaussian rank transform, a robust scaling and a power transform, each with
-its own column order, and the quantiles combine by a plain mean. Under an
+from each tail. In Causilo 1.0 members cycle through four views: standardized
+(upstream's ``"none"``), Gaussian ranks, robust-scaled and power-transformed,
+each with its own column order and compressed by an arcsinh beyond four
+standard deviations; the quantiles combine by a plain mean. Under an
 explicit ``transforms`` the members of a group are identical, so one member
-runs for all of them: upstream's first member, the standardized view (1.5)
-or no normalization (1.0), with no sign flips and the columns in the given
-order. Only ``none`` is Causilo's own; lazy applies every other transform.
+runs for all of them: upstream's first member, the standardized view, with
+no sign flips and the columns in the given order. Only ``none`` is
+Causilo's own; lazy applies every other transform.
 Groups, which bagged members and scaffolded transforms make, combine by a
 mean of their quantile functions weighted by their members.
 
@@ -35,10 +36,15 @@ What Causilo always does: it encodes categorical columns as ordinal codes
 and adds a log-count column to a column of more than 50 categories, drops
 columns that are constant in the context, standardizes the target in
 float64, and, in 1.5, orders the columns by their content, so that their
-order in the input changes nothing. The arcsinh compression of 1.5 also
-applies under an explicit ``transforms``. On CUDA it always runs under
-float16 autocast, and 1.5 computes the output projection of each
+order in the input changes nothing. The arcsinh compression of both
+versions also applies under an explicit ``transforms``. On CUDA it always
+runs under float16 autocast, and 1.5 computes the output projection of each
 feed-forward layer in bfloat16 where the GPU supports it natively.
+
+Causilo 1.0 has a differentiable forward pass under an explicit
+``transforms`` (:meth:`CausiloQuantile._forward_group`), which runs
+upstream's network on the standardized view that it computes on the graph.
+Causilo 1.5, and Causilo's own recipe, have none yet.
 """
 
 from __future__ import annotations
@@ -51,11 +57,14 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from sklearn import preprocessing
 
+from lazy import _arrays
 from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _device
+from lazy.models import _differentiable
 from lazy.models import _ensemble
 from lazy.models import _locks
 from lazy.models import _members
@@ -158,7 +167,7 @@ class CausiloQuantile(
             under float16 autocast; on a CPU or MPS Causilo runs in float32.
         outlier_threshold: lazy's soft clip of the features, before
             Causilo sees them, when a number. ``"auto"`` is no clip of
-            lazy's; Causilo 1.5's own arcsinh compression applies anyway.
+            lazy's; Causilo's own arcsinh compression applies anyway.
         progress: A progress bar over the query rows.
         verbose: Print log messages to stdout.
 
@@ -202,6 +211,7 @@ class CausiloQuantile(
     # relatively, and the quantiles by up to 3e-6 of their spread.
     kv_cache_rtol = 1e-4
     cpu_friendly_versions = ("v1.0",)
+    differentiable_versions = ("v1.0",)
     recipes = _RECIPES
 
     def __init__(  # noqa: D107 - arguments documented on the class.
@@ -324,6 +334,69 @@ class CausiloQuantile(
                 f"per row, not {self.n_quantiles_}"
             )
         return distributions.QuantileDistribution(
+            _quantile_head.quantile_levels(self.n_quantiles_), quantiles
+        )
+
+    def _forward_group(
+        self,
+        handle: _CausiloGroup,
+        X: Any,
+        y: _typing.FloatArray,
+        query: Any,
+        group: _members.MemberGroup,
+    ) -> _differentiable.TorchQuantiles:
+        """Causilo 1.0's member, on the graph; see the base class.
+
+        The member's "none" view (:func:`_none_view`) is computed from the
+        context on the graph, so the gradients reach both tables, and the
+        targets are standardized in float64, as upstream's are. The network
+        runs as upstream's ``predict`` runs it, with upstream's own
+        ``ModelRunner``, frozen; its quantiles are sorted and turned back
+        into the target's units in float64.
+        """
+        del group  # Unused: the regressor holds the member's columns.
+        from causilo.v1_0.execution import runner  # noqa: PLC0415
+        import torch  # noqa: PLC0415 - torch comes with the extra.
+
+        dataset = _dataset(handle.regressor)
+        # Under an explicit transforms upstream runs one member, its first.
+        (member,) = dataset.members
+        columns = torch.as_tensor(
+            np.flatnonzero(dataset.encoder.retained)[
+                np.asarray(member.feature_order)
+            ]
+        )
+        # On the CPU for float64, which an Apple GPU lacks; upstream's
+        # statistics are float64, and its tables float32.
+        context, queries = (
+            part.float().to(self.device_)
+            for part in _none_view(
+                X.cpu()[:, columns].double(), query.cpu()[:, columns].double()
+            )
+        )
+        # Upstream's own target scaling, of the targets the pass is given.
+        scaler = preprocessing.StandardScaler().fit(y[:, None])
+        targets = torch.as_tensor(
+            scaler.transform(y[:, None]).T,
+            dtype=torch.float32,
+            device=self.device_,
+        )
+        network = self._network()
+        _differentiable.frozen(network)
+        model = runner.ModelRunner(network)
+        with _locks.network_lock(network):
+            if self._caches_context(X):
+                with torch.no_grad():
+                    cache = model.build_cache(context[None], targets)
+                out = model.predict_cached(queries[None], cache)
+            else:
+                out = model.predict(
+                    torch.cat([context, queries])[None], targets
+                )
+        quantiles = out[0].sort(dim=-1).values.cpu().double() * float(
+            scaler.scale_[0]
+        ) + float(scaler.mean_[0])
+        return _differentiable.TorchQuantiles(
             _quantile_head.quantile_levels(self.n_quantiles_), quantiles
         )
 
@@ -465,13 +538,122 @@ def _table(X: _typing.FloatArray, categorical: npt.NDArray[np.bool_]) -> Any:
     )
 
 
+def _dataset(regressor: Any) -> Any:
+    """Upstream's fitted ``PreparedDataset`` of a ``CausiloRegressor``."""
+    return regressor._engine.state.dataset  # noqa: SLF001 - upstream's.
+
+
+def _none_view(context: Any, query: Any) -> tuple[Any, Any]:
+    """Causilo 1.0's ``"none"`` normalization of both tables, on the graph.
+
+    As upstream's ``Normalizer`` fits it on the context and applies it: a
+    missing value filled by its column's observed mean (0 for a column
+    with none), each column standardized by the mean and population
+    standard deviation of the filled context (1 where that deviation is
+    within float64 rounding of 0), each tail beyond the bounds of
+    :func:`_outlier_bounds` compressed by an arcsinh
+    (:func:`_compressed`), and a missing value restored as ``NaN``. No
+    ``NaN`` reaches the arithmetic, so a missing value's gradient is 0. The
+    pass refuses a missing value for now (``differentiable_missing`` is
+    False), until the network's reading of one is checked on the graph.
+
+    Args:
+        context: Context features, a float64 torch tensor of shape
+            (n_rows, n_features), ``NaN`` where a value is missing.
+        query: Query features, shape (n_queries, n_features), the same.
+
+    Returns:
+        A tuple (context, query), normalized, float64.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    filled, filled_query = _differentiable.mean_filled(context, query)
+    center = filled.mean(dim=0)
+    variance = (filled - center).square().mean(dim=0)
+    spread = _arrays.deviation(variance, 0.0)
+    tolerance = float(np.finfo(np.float64).eps) * center.abs().clamp(min=1.0)
+    spread = torch.where(spread <= tolerance, 1.0, spread)
+    scaled = (filled - center) / spread
+    lower, upper = _outlier_bounds(scaled)
+    query_scaled = (filled_query - center) / spread
+    return (
+        torch.where(
+            context.isnan(), torch.nan, _compressed(scaled, lower, upper)
+        ),
+        torch.where(
+            query.isnan(), torch.nan, _compressed(query_scaled, lower, upper)
+        ),
+    )
+
+
+def _outlier_bounds(values: Any) -> tuple[Any, Any]:
+    """Causilo 1.0's two-pass four-sigma bounds of each column, on the graph.
+
+    As upstream's ``outlier_bounds``: the values more than four standard
+    deviations (the N-1 one, at least 1e-6) from their column's mean are
+    left out, and the bounds are the mean of the rest plus and minus four
+    of their standard deviations (at least 1e-6). A context of one row
+    takes no N-1 correction.
+
+    Args:
+        values: The standardized context, a torch tensor of shape (n_rows,
+            n_features), with no ``NaN``.
+
+    Returns:
+        A tuple (lower, upper), each of shape (n_features,).
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    correction = int(len(values) > 1)
+
+    def spread(deviation: Any, count: Any) -> Any:
+        """The standard deviation with the correction, at least 1e-6."""
+        variance = deviation.square().sum(dim=0) / (count - correction)
+        return _arrays.deviation(variance, 0.0).clamp(min=1e-6)
+
+    offset = values - values.mean(dim=0)
+    kept = (offset.abs() <= 4 * spread(offset, len(values))).detach()
+    # At most (n - 1) / 16 of n values lie beyond four standard deviations,
+    # so the second pass keeps two or more, or the one row of a context of
+    # one: upstream's guards for an empty column never apply.
+    count = kept.sum(dim=0)
+    center = torch.where(kept, values, 0.0).sum(dim=0) / count
+    final = spread(torch.where(kept, values - center, 0.0), count)
+    return center - 4 * final, center + 4 * final
+
+
+def _compressed(values: Any, lower: Any, upper: Any) -> Any:
+    """Each column's tails beyond its bounds compressed by an arcsinh.
+
+    Upstream's ``compress_tails``: a value below ``lower`` becomes ``lower
+    - arcsinh(lower - value)``, one above ``upper`` becomes ``upper +
+    arcsinh(value - upper)``, and the rest are unchanged.
+
+    Args:
+        values: A torch tensor of shape (n_rows, n_features).
+        lower: Each column's lower bound, shape (n_features,).
+        upper: Each column's upper bound, shape (n_features,).
+
+    Returns:
+        The values, compressed, of the shape of ``values``.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    values = torch.where(
+        values < lower, lower - torch.asinh(lower - values), values
+    )
+    return torch.where(
+        values > upper, upper + torch.asinh(values - upper), values
+    )
+
+
 def _members_run(regressor: Any) -> int:
     """How many members a fitted ``CausiloRegressor`` runs.
 
     Read from upstream's fitted state: 1.5's plan of sign flips, or 1.0's
     list of members.
     """
-    dataset = regressor._engine.state.dataset  # noqa: SLF001 - upstream's.
+    dataset = _dataset(regressor)
     plan = getattr(dataset, "ensemble", None)
     if plan is not None:
         return len(plan.feature_signs)

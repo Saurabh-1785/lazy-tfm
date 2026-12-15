@@ -41,10 +41,10 @@ LAZY's.
 | ------- | ----------------- | ------------ |
 | Model version | 1.5 | `version="v1.5"` |
 | Ensemble members | 8 | `n_estimators=8` |
-| Feature preprocessing | 1.5: per member, a sign flip of each column and one of three views (standardized, robust-scaled, Gaussian ranks); 1.0: none, Gaussian ranks, a robust scaling and a power transform, in turn | the same (`transforms="auto"`) |
+| Feature preprocessing | 1.5: per member, a sign flip of each column and one of three views (standardized, robust-scaled, Gaussian ranks); 1.0: in turn, standardized (upstream's `"none"`), Gaussian ranks, robust-scaled and power-transformed | the same (`transforms="auto"`) |
 | Feature shuffling | 1.0: a column order per member; 1.5: none, the columns are ordered by their content | the same, whatever `feature_shuffle` says |
 | Softmax temperature | none (the output is quantiles) | none (`softmax_temperature="auto"`) |
-| Outlier clipping | 1.5: an arcsinh compression beyond 4 standard deviations; 1.0: none | the same (`outlier_threshold="auto"`) |
+| Outlier clipping | an arcsinh compression beyond 4 standard deviations | the same (`outlier_threshold="auto"`) |
 | Combining the members | 1.5: mean of the quantiles, dropping a quarter of the members at each end of every level; 1.0: plain mean | the same |
 | Categorical columns | encoded as ordinal codes, with a log-count column for a column of more than 50 categories | the same, for the columns `categorical_features` marks (pandas `category` columns by default) |
 | Key/value cache | off (`use_kv_cache=False`) | on (`kv_cache=True`) |
@@ -57,9 +57,10 @@ LAZY's.
 Causilo standardizes the target on the context in double precision and maps
 the predicted quantiles back to the original units. It drops the columns that
 are constant in the context, and passes missing values to the network, which
-embeds them. In 1.5 it also flips the sign of the target for half of the
-members, standardizes every column and compresses it with an arcsinh beyond
-four standard deviations. LAZY keeps all of these.
+embeds them. It standardizes every column of the standardized view on the
+context, and compresses every view with an arcsinh beyond four standard
+deviations. In 1.5 it also flips the sign of the target for half of the
+members. LAZY keeps all of these.
 
 ## Where LAZY differs
 
@@ -69,8 +70,8 @@ every model that runs on the same device. Upstream would load a copy for each
 regressor, after hashing the whole checkpoint file. Under
 `transforms="auto"` one upstream regressor runs the whole ensemble. Under an
 explicit `transforms` each group of identical members runs as one upstream
-member, its first: the standardized view in 1.5, no normalization in 1.0,
-with no sign flips and the columns in their given order. A bagged member, or
+member, its first: the standardized view, with no sign flips and the
+columns in their given order. A bagged member, or
 one with a subset of the columns (`max_features`), also runs as upstream's
 first member, and LAZY permutes its columns when `feature_shuffle=True`. The
 groups are combined by a mean of their quantile functions, weighted by their
@@ -88,6 +89,24 @@ on CUDA `mixed_precision=False` is refused and `device="auto"` then runs on
 the CPU. A pickle leaves out each upstream regressor, whose own pickle works
 only with the same package versions and the checkpoint at the same path, and
 the first prediction refits it from the context it keeps, to the same answer.
+
+Causilo 1.0 has a differentiable forward pass, which the gradient methods of
+{func}`lazy.interp.explain` and the reducers' training use, under an explicit
+`transforms`, such as `transforms=("none",)`. LAZY computes upstream's
+standardized view on the graph, in double precision: the standardization,
+the two-pass bounds of four standard deviations and the arcsinh beyond them.
+It standardizes the targets as upstream does, and then runs upstream's
+network, as `predict` runs it. The columns are those that upstream kept at
+the fit: a column constant in the fit's context gets no gradient, even in a
+context that moves, as when a reducer trains. The view equals upstream's to the last bit of float32. On a
+CPU the pass's mean equals that of `predict` within $2\times 10^{-6}$ of the
+targets' standard deviation, the float32 rounding of upstream's key/value
+cache and of its chunks of queries. On an RTX 5080 GPU, under upstream's
+float16 autocast, they agree within $2\times 10^{-3}$ of it when the pass
+puts the context on the graph and `predict` reads it from the cache, and to
+float64 rounding when both read the cache or neither does. The pass does not
+yet read a missing value. Causilo 1.5, and Causilo's
+own recipe (`transforms="auto"`), have no differentiable pass yet.
 
 On a CPU, and on an NVIDIA GB10 GPU, our prediction equals that of
 `CausiloRegressor` loading the same checkpoint itself, bit for bit, for both

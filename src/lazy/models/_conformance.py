@@ -244,9 +244,13 @@ def _declaration_problems(
     ):
         if not isinstance(getattr(cls, flag), bool):
             found.append(f"{flag} must be a bool")
-    for listed in ("cpu_friendly_versions", "ranking_versions"):
+    for listed in (
+        "cpu_friendly_versions",
+        "ranking_versions",
+        "differentiable_versions",
+    ):
         unknown_versions = sorted(
-            set(getattr(cls, listed)) - set(pins(cls, name)[0])
+            set(getattr(cls, listed) or ()) - set(pins(cls, name)[0])
         )
         if unknown_versions:
             found.append(f"{listed} names unknown {unknown_versions}")

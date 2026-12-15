@@ -355,6 +355,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             smooths those ranks while
             :func:`lazy.models._differentiable.smoothed_ranks` is in
             effect, and computes them exactly otherwise.
+        differentiable_versions: The versions that have a differentiable
+            forward pass, or None for every version. The pass of any other
+            version raises NotImplementedError before it runs.
         differentiable_missing: Whether ``_forward_group`` reads a
             missing value, ``NaN``, as ``predict`` reads it, with a
             gradient of 0 in it. If not, ``_differentiable_density``
@@ -412,6 +415,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     cpu_friendly: ClassVar[bool] = False
     cpu_friendly_versions: ClassVar[tuple[str, ...]] = ()
     ranking_versions: ClassVar[tuple[str, ...]] = ()
+    differentiable_versions: ClassVar[tuple[str, ...] | None] = None
     differentiable_missing: ClassVar[bool] = False
     mixed_precision_dtype: ClassVar[Literal["float16", "bfloat16"]] = "float16"
     quantile_method: ClassVar[_compat.QuantileMethod] = "linear"
@@ -727,6 +731,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         """
         validation.check_is_fitted(self)
         self._check_differentiable(context_moves)
+        with own_precision():
+            self._restore_caches()
         y = np.asarray(y, dtype=np.float64)
         shapes = (tuple(query.shape[1:]), tuple(X.shape), y.shape)
         expected = (
@@ -802,6 +808,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 of lazy's would not follow.
 
         Raises:
+            NotImplementedError: If ``version`` is not one of
+                ``differentiable_versions``.
             ValueError: If the fit ran a feature transform of the model's
                 package other than its ``"none"``, or a clip of the model's
                 package, which the pass does not run
@@ -809,6 +817,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 column, native bagging, or a constant target; or, for a
                 context that moves, a transform or a clip of lazy's.
         """
+        versions = self.differentiable_versions
+        if versions is not None and self.version not in versions:
+            raise NotImplementedError(
+                f"{self.display_name} {self.version} has no differentiable "
+                f"forward pass; its versions with one: {', '.join(versions)}"
+            )
         none = self.native_transforms.get("none")
         advice = (
             "fit with transforms=('none',) and outlier_threshold=None, on "
@@ -1829,11 +1843,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     def _rebuild_caches(self) -> None:
         """Records again the caches :meth:`_pickled_handle` left out.
 
-        Called on an unpickled estimator before its first prediction, on
-        ``device_``, under the estimator's lock, so that threads predicting
-        at once rebuild once. A call that raises is retried by the next
-        prediction, so it must be safe to run again after a partial
-        rebuild. The default does nothing.
+        Called on an unpickled estimator before its first prediction or
+        differentiable pass, on ``device_``, under the estimator's lock, so
+        that threads predicting at once rebuild once. A call that raises is
+        retried by the next prediction, so it must be safe to run again
+        after a partial rebuild. The default does nothing.
         """
 
     def _restore_caches(self) -> None:
