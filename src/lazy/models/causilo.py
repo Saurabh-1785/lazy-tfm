@@ -1205,18 +1205,26 @@ def _views_v1_5(context: Any, query: Any, count: int) -> list[tuple[Any, Any]]:
     return [view(context, query) for view in views[:count]]
 
 
-def _standardized(context: Any, query: Any) -> tuple[Any, Any, Any, Any]:
+def _standardized(context: Any, query: Any) -> tuple[Any, Any, Any, Any, Any]:
     """Causilo 1.5's standardization of both tables, on the graph.
 
     As upstream's ``_fit_standardization`` and ``_standardize``: each column
     less the mean of its present context values, over their population
     standard deviation plus 1e-6. A column whose mean or deviation
     overflows float64 (values of about 1e154 in magnitude and above) takes
-    the center, scale and offset of :func:`_scaled_moments` instead, and a
-    value ``x`` of it becomes ``(x / 2 - center / 2) / (scale / 2) -
-    offset``, which stays finite where ``x - center`` overflows. A missing
-    value is 0 here, so that no ``NaN`` reaches the arithmetic and its
-    gradient is 0.
+    the center, scale and offset of :func:`_scaled_moments` instead
+    (:func:`_fitted_moments`), and a value ``x`` of it becomes ``(x / 2 -
+    center / 2) / (scale / 2) - offset``, which stays finite where ``x -
+    center`` overflows. A missing value is 0 here, so that no ``NaN``
+    reaches the arithmetic and its gradient is 0.
+
+    A query value whose standardized value overflows float64, as a far
+    value in a column of a small scale does, is infinite of its sign, as
+    upstream's is, with a gradient of 0. Its tail, the logarithm of twice
+    ``|x - center| / scale``, is computed as upstream's identity view
+    computes it, ``log(|x / 2 - center / 2|) - log(scale) + log(4)``,
+    with the gradient of each term, and added to the bound
+    (:func:`_bounded`).
 
     Args:
         context: Context features, a float64 torch tensor of shape
@@ -1224,22 +1232,76 @@ def _standardized(context: Any, query: Any) -> tuple[Any, Any, Any, Any]:
         query: Query features, shape (n_queries, n_features), the same.
 
     Returns:
-        A tuple (present, scaled, query_present, query_scaled): which
-        context values are present, the standardized context, and the same
-        two of the queries.
+        A tuple (present, scaled, query_present, query_scaled, query_tail):
+        which context values are present, the standardized context, the
+        same two of the queries, and the tail of each query value, of the
+        queries' shape, 0 where the standardized value is finite, or None
+        if no query's standardized value overflows.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    present, extreme, center, deviation, scale, offset = _fitted_moments(
+        context
+    )
+    query_present = ~query.isnan()
+
+    def halved(values: Any, kept: Any) -> Any:
+        """Upstream's standardization of a column of scaled moments."""
+        # A value not kept is the center here, whose half difference is 0,
+        # so that no infinity reaches the division.
+        half = torch.where(kept, values, center) * 0.5 - center * 0.5
+        return torch.where(kept, half / (scale * 0.5) - offset, 0.0)
+
+    def standardized(kept: Any) -> Any:
+        """The standardized queries, 0 where not kept."""
+        direct = torch.where(kept & ~extreme, query - center, 0.0) / scale
+        if not extreme.any():
+            return direct
+        return torch.where(extreme, halved(query, kept), direct)
+
+    scaled = deviation / scale
+    if extreme.any():
+        scaled = torch.where(extreme, halved(context, present), scaled)
+    query_scaled = standardized(query_present)
+    overflow = query_scaled.detach().isinf()
+    tail = None
+    if overflow.any():
+        # No infinity reaches the arithmetic, so no gradient is NaN.
+        finite = standardized(query_present & ~overflow)
+        query_scaled = torch.where(overflow, query_scaled.detach(), finite)
+        half = torch.where(overflow, query, center) * 0.5 - center * 0.5
+        log_half = torch.where(overflow, half, 1.0).abs().log()
+        tail = torch.where(overflow, log_half - scale.log() + np.log(4.0), 0.0)
+    return present, scaled, query_present, query_scaled, tail
+
+
+def _fitted_moments(context: Any) -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Causilo 1.5's center, scale and offset of each column, on the graph.
+
+    As upstream's ``_fit_standardization``: each column's mean and
+    population standard deviation plus 1e-6, of its present values
+    (:func:`_direct_moments`), and an offset of 0, or, for a column whose
+    mean or deviation overflows float64, those of :func:`_scaled_moments`.
+
+    Args:
+        context: Context features, a float64 torch tensor of shape
+            (n_rows, n_features), ``NaN`` where a value is missing.
+
+    Returns:
+        A tuple (present, extreme, center, deviation, scale, offset): which
+        context values are present, of its shape; which columns take the
+        scaled moments, shape (n_features,); each column's center; each
+        context value less it, of its shape, 0 where missing or in a column
+        of scaled moments; and each column's scale and offset, each of
+        shape (n_features,).
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     present, center, deviation, scale = _direct_moments(context)
     extreme = ~(center.isfinite() & scale.isfinite())
-    query_present = ~query.isnan()
     if not extreme.any():
-        return (
-            present,
-            deviation / scale,
-            query_present,
-            torch.where(query_present, query - center, 0.0) / scale,
-        )
+        offset = torch.zeros_like(center)
+        return present, extreme, center, deviation, scale, offset
     # An overflowed moment has no finite gradient, so such a column enters
     # the direct moments as zeros.
     _, center, deviation, scale = _direct_moments(
@@ -1248,23 +1310,13 @@ def _standardized(context: Any, query: Any) -> tuple[Any, Any, Any, Any]:
     scaled_center, scaled_scale, offset = _scaled_moments(
         context, present & extreme
     )
-    center = torch.where(extreme, scaled_center, center)
-    scale = torch.where(extreme, scaled_scale, scale)
-
-    def halved(values: Any, kept: Any) -> Any:
-        """Upstream's standardization of a column of scaled moments."""
-        half = torch.where(kept, values, 0.0) * 0.5 - center * 0.5
-        return torch.where(kept, half / (scale * 0.5) - offset, 0.0)
-
     return (
         present,
-        torch.where(extreme, halved(context, present), deviation / scale),
-        query_present,
-        torch.where(
-            extreme,
-            halved(query, query_present),
-            torch.where(query_present & ~extreme, query - center, 0.0) / scale,
-        ),
+        extreme,
+        torch.where(extreme, scaled_center, center),
+        deviation,
+        torch.where(extreme, scaled_scale, scale),
+        torch.where(extreme, offset, 0.0),
     )
 
 
@@ -1331,21 +1383,30 @@ def _scaled_moments(values: Any, kept: Any) -> tuple[Any, Any, Any]:
 
 
 def _bounded(
-    context: Any, present: Any, query: Any, query_present: Any
+    context: Any,
+    present: Any,
+    query: Any,
+    query_present: Any,
+    query_tail: Any = None,
 ) -> tuple[Any, Any]:
     """Both tables compressed beyond the context's bounds, missing kept.
 
     As upstream's ``_fit_bounds`` and ``_compress`` in 1.5: each tail
     beyond the bounds of :func:`_outlier_bounds_v1_5` is compressed by an
-    arcsinh (:func:`_compressed`), and a missing value is ``NaN``.
+    arcsinh (:func:`_compressed`), and a missing value is ``NaN``. An
+    infinite query value becomes the bound of its sign, plus or minus its
+    tail in ``query_tail``, as upstream's identity view makes it.
 
     Args:
         context: The context's view before the bounds, a torch tensor of
             shape (n_rows, n_features), finite.
         present: Which context values are present, of its shape.
         query: The queries' view before the bounds, shape (n_queries,
-            n_features), finite.
+            n_features), finite where ``query_tail`` is None, and with no
+            gradient where infinite.
         query_present: Which query values are present, of its shape.
+        query_tail: The tail of each query value whose view is infinite
+            (:func:`_standardized`), of its shape, or None.
 
     Returns:
         A tuple (context, query), compressed.
@@ -1353,10 +1414,22 @@ def _bounded(
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     lower, upper = _outlier_bounds_v1_5(context, present)
-    return (
-        torch.where(present, _compressed(context, lower, upper), torch.nan),
-        torch.where(query_present, _compressed(query, lower, upper), torch.nan),
+    # The context first: the order in which autograd sums the gradients of
+    # the bounds follows it.
+    bounded = torch.where(
+        present, _compressed(context, lower, upper), torch.nan
     )
+    if query_tail is None:
+        query_bounded = _compressed(query, lower, upper)
+    else:
+        infinite = query.isinf()
+        # No infinity reaches the arithmetic, so no gradient is NaN.
+        query_bounded = torch.where(
+            infinite,
+            torch.where(query < 0, lower - query_tail, upper + query_tail),
+            _compressed(torch.where(infinite, 0.0, query), lower, upper),
+        )
+    return bounded, torch.where(query_present, query_bounded, torch.nan)
 
 
 def _identity_view(context: Any, query: Any) -> tuple[Any, Any]:
@@ -1365,10 +1438,10 @@ def _identity_view(context: Any, query: Any) -> tuple[Any, Any]:
     As upstream's ``FeatureViews`` fits its view 0 on the context and
     applies it: each column standardized (:func:`_standardized`), each tail
     beyond the context's bounds compressed by an arcsinh, and a missing
-    value kept as ``NaN``, with a gradient of 0 (:func:`_bounded`).
-    Upstream computes the view of a query value whose standardized value
-    overflows float64 from its logarithm, ``log(|x / 2 - center / 2|) -
-    log(scale) + log(4)`` beyond the bound; here that view is infinite.
+    value kept as ``NaN``, with a gradient of 0 (:func:`_bounded`). A query
+    value whose standardized value overflows float64 is instead the bound
+    of its sign plus or minus its tail, ``log(|x / 2 - center / 2|) -
+    log(scale) + log(4)``, as upstream computes it.
 
     Args:
         context: Context features, a float64 torch tensor of shape
@@ -1378,8 +1451,10 @@ def _identity_view(context: Any, query: Any) -> tuple[Any, Any]:
     Returns:
         A tuple (context, query), normalized, float64.
     """
-    present, scaled, query_present, query_scaled = _standardized(context, query)
-    return _bounded(scaled, present, query_scaled, query_present)
+    present, scaled, query_present, query_scaled, query_tail = _standardized(
+        context, query
+    )
+    return _bounded(scaled, present, query_scaled, query_present, query_tail)
 
 
 def _robust_view(context: Any, query: Any) -> tuple[Any, Any]:
@@ -1404,7 +1479,9 @@ def _robust_view(context: Any, query: Any) -> tuple[Any, Any]:
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
-    present, scaled, query_present, query_scaled = _standardized(context, query)
+    present, scaled, query_present, query_scaled, _ = _standardized(
+        context, query
+    )
     observed = present.any(dim=0)
     lower, median, upper = _quartiles(scaled, present)
     median = torch.where(observed, median, 0.0)

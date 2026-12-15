@@ -114,6 +114,9 @@ def _cases():
         "one row with gaps": gaps[:1],
         # Its sum of squares overflows float64.
         "huge": X * np.array([1.0, 1e160, 1.0, 1.0, 1.0, 1.0]),
+        # A standard deviation of about 2e-3, over which a far query's
+        # difference from the mean overflows float64.
+        "narrow": X * np.array([1.0, 1.0, 1.0, 1e-3, 1.0, 1.0]),
     }
 
 
@@ -279,6 +282,20 @@ def test_each_10_views_gradient_is_its_finite_difference(method):
     )
 
 
+def _queries_15(context):
+    """:func:`_queries`, the context's first rows, and far values of each sign.
+
+    A value of 1e306 standardized on a column of a scale below about 5e-3
+    overflows float64: in the ``"narrow"`` case, in a constant column with
+    gaps, which Causilo 1.5 keeps, and in a context of one row, whose
+    scales are 1e-6.
+    """
+    query = np.vstack([_queries(), context[:5]])
+    query[3] = 1e306
+    query[4] = -1e306
+    return query
+
+
 def _views_15(context, query):
     """Causilo 1.5's three views of both tables, lazy's and upstream's.
 
@@ -311,8 +328,7 @@ def test_each_15_view_is_upstreams_to_the_float32_bit(name):
     context = _cases()[name]
     # Queries at the context's own values too, where the ranks interpolate
     # to a context value's midrank.
-    query = np.vstack([_queries(), context[:5]])
-    ours, upstream = _views_15(context, query)
+    ours, upstream = _views_15(context, _queries_15(context))
     for view, expected in zip(ours, upstream, strict=True):
         for table, table_expected in zip(view, expected, strict=True):
             np.testing.assert_array_equal(table.float().numpy(), table_expected)
@@ -335,6 +351,29 @@ def test_a_15_view_of_a_column_too_large_to_square_has_finite_gradients(
         causilo._canonical(query, columns),
         3,
     )[index]
+    sum(part.nan_to_num().sum() for part in view).backward()
+    assert context.grad.isfinite().all() and query.grad.isfinite().all()
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+@pytest.mark.parametrize("name", ["narrow", "gaps"])
+def test_a_15_view_of_a_query_too_far_to_standardize_has_finite_gradients(
+    name, index
+):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
+
+    table = _cases()[name]
+    columns = columns_lib.CanonicalColumns.fit(table, effective_rows=len(table))
+    context = torch.tensor(table, requires_grad=True)
+    query = torch.tensor(_queries_15(table), requires_grad=True)
+    view = causilo._views_v1_5(
+        causilo._canonical(context, columns),
+        causilo._canonical(query, columns),
+        3,
+    )[index]
+    assert not view[1].isinf().any()
     sum(part.nan_to_num().sum() for part in view).backward()
     assert context.grad.isfinite().all() and query.grad.isfinite().all()
 
@@ -417,6 +456,114 @@ def test_each_15_views_gradient_is_its_finite_difference(index, unit):
             torch.tensor(query, requires_grad=True),
         ),
     )
+
+
+# A step of 1e-6 leaves a query of 1e306 unchanged, so the finite
+# difference checks the gradients of the far queries' views in the context
+# only; the gradient of the identity view's tail in the query is checked
+# against upstream's below.
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_each_15_views_gradient_at_a_far_query_is_its_finite_difference(
+    index,
+):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
+
+    rng = np.random.default_rng(3)
+    # Column 2 has a standard deviation of about 2e-3.
+    table = rng.lognormal(size=(40, 3)) * np.array([1.0, 1.0, 1e-3])
+    missing = torch.from_numpy(rng.random((40, 3)) < 0.1)
+    query = rng.lognormal(size=(12, 3)) * 1.5
+    query[:2, 2] = [1e306, -1e306]
+    columns = columns_lib.CanonicalColumns.fit(
+        np.where(missing.numpy(), np.nan, table), effective_rows=40
+    )
+
+    def view(context, query):
+        """The view of both tables, with a missing value as 0."""
+        context = torch.where(missing, torch.nan, context)
+        return tuple(
+            part.nan_to_num()
+            for part in causilo._views_v1_5(
+                causilo._canonical(context, columns),
+                causilo._canonical(query, columns),
+                3,
+            )[index]
+        )
+
+    assert torch.autograd.gradcheck(
+        view,
+        (
+            torch.tensor(table, requires_grad=True),
+            torch.tensor(query, requires_grad=True),
+        ),
+    )
+
+
+def _far_query_table(name):
+    """A context and queries whose column 2 overflows when standardized.
+
+    In ``"narrow"`` column 2 has a standard deviation of about 2e-3 and the
+    queries are 1e306 and -1e306. In ``"extreme"`` it is 1e307 with a gap,
+    which Causilo 1.5 keeps: its sum overflows, so it takes the scaled
+    moments, of a scale of 1e-6, and the queries 2e307 and 1.0 overflow
+    on the halved path.
+
+    Returns:
+        A tuple (context, query), of shapes (60, 3) and (8, 3).
+    """
+    rng = np.random.default_rng(5)
+    context = rng.lognormal(size=(60, 3))
+    query = rng.lognormal(size=(8, 3)) * 2
+    if name == "narrow":
+        context[:, 2] *= 1e-3
+        query[:2, 2] = [1e306, -1e306]
+    else:
+        context[:, 2] = 1e307
+        context[3, 2] = np.nan
+        query[:2, 2] = [2e307, 1.0]
+    return context, query
+
+
+# Upstream's identity view of a far query is the bound plus or minus
+# log|x / 2 - c / 2| - log(s) + log(4), of the sign of x - c, so its
+# gradient in x is 1 / 2 / |x / 2 - c / 2|; its robust view is 3 of the
+# sign, before the bounds. The Gaussian ranks of "extreme" are refused
+# (#648).
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("name", ["narrow", "extreme"])
+def test_15s_views_of_a_far_query_are_upstreams_with_its_tails_gradient(
+    name, index
+):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
+    from causilo.v1_5.data import feature_views  # noqa: PLC0415
+
+    context, query = _far_query_table(name)
+    columns = columns_lib.CanonicalColumns.fit(context, effective_rows=60)
+    fitted, views = feature_views.FeatureViews.fit_transform(
+        columns.transform(context), view_count=2
+    )
+    expected = (views[index], fitted.transform(columns.transform(query))[index])
+    query_t = torch.tensor(query, requires_grad=True)
+    ours = (causilo._identity_view, causilo._robust_view)[index](
+        causilo._canonical(torch.tensor(context), columns),
+        causilo._canonical(query_t, columns),
+    )
+    for table, table_expected in zip(ours, expected, strict=True):
+        np.testing.assert_array_equal(
+            table.detach().float().numpy(), table_expected
+        )
+    ours[1].nan_to_num().sum().backward()
+    assert query_t.grad.isfinite().all()
+    # Column 2's place among upstream's ordered columns.
+    (place,) = np.flatnonzero(columns.transform(np.arange(3.0)[None])[0] == 2)
+    center = fitted.blocks[0].center[place]
+    half = np.abs(query[:2, 2] * 0.5 - center * 0.5)
+    tail = 0.5 / half if index == 0 else 0.0
+    np.testing.assert_allclose(query_t.grad[:2, 2], tail, rtol=1e-12)
 
 
 @pytest.mark.parametrize(
