@@ -115,30 +115,51 @@ context pass again when it rebuilds its caches, at its first prediction, and
 `provenance_` records the new plan; so does a model pickled before LAZY
 planned, which holds upstream's own choice on a GPU too.
 
-Upstream also splits the rows of each stage into chunks, sized for the
-memory free on the GPU when the stage starts, and the chunk sizes change the
-rounding. LAZY sizes them for at most a quarter of the process's allowance,
-or 2 GiB where that is more, within the allowance. With both, the members
-per pass and the chunks depend only on the data, the settings and what this
-process holds, not on other processes. A model therefore gives the same
-answer to the bit whether or not another process holds memory on the GPU, as
-long as that much is actually free at each stage, beside the model's own
-embeddings and caches; where it is not, upstream moves embeddings to host
-memory or splits a chunk again, which changes the answer by rounding.
+Upstream also splits the rows and columns of each stage into chunks, sized
+for the memory free on the GPU when the stage starts, and the chunk sizes
+change the rounding. Under a plan, LAZY sizes them instead for the allowance
+less the network's weights and what the plan counts for the pass: the
+embeddings it keeps on the GPU and the key/value caches, which for a
+prediction are every cache of the model. The chunks take at most a quarter
+of the allowance, and at least 2 GiB within it. They never depend on the
+memory free, and the members per pass depend on what this process has
+allocated, not on other processes. A model therefore gives the same answer to
+the bit whether or not another process holds memory on the GPU, unless that
+process holds memory the plan counts on. Then upstream moves embeddings that
+no longer fit to host memory, or a chunk runs out of memory and upstream
+retries the stage in smaller chunks, which raises a `PerformanceWarning`;
+either changes the answer by rounding. So can this process holding more on
+the GPU than the plan counts, such as another model's caches. On a CPU, an
+Apple GPU and an integrated GPU, upstream sizes the chunks itself.
 After each fit and prediction, LAZY returns to the system the page-locked
 host memory that copies between the GPU and the host used, which PyTorch
 would otherwise keep cached.
 
-The table gives what a fit cost with 5,000 context rows of random features,
-8 members, on an RTX 5080 (16 GB, the process capped at 0.85 of it) with an
-AMD Ryzen 7 9800X3D. Host memory is the process's peak resident memory during
-the fit. On this GPU, capping the chunks cost no time: at 120 columns the fit
-took 2.1 s capped and 2.5 s uncapped. Smaller allowances were not measured.
+The table gives what a fit and a prediction cost with 5,000 context rows and
+2,000 query rows of random features, 8 members, on an RTX 5080 (16 GB) with
+an AMD Ryzen 7 9800X3D, the process capped at 0.85 of the GPU's memory, or at
+0.3 in the last row. Peak host memory is the process's peak resident memory
+during the fit. Every prediction ran 4 members per pass on the GPU, except in
+the last row. A second model fitted in the same process, after the first was
+only deleted, started from 1.9 to 2.1 GiB of host memory. On this GPU,
+capping the chunks cost no time: at 120 columns the fit took 2.1 s capped and
+2.5 s uncapped. Smaller allowances were not measured for that. In every row
+the chunks were sized for a quarter of the allowance, 3,464 MB, or in the
+last row for the 2 GiB floor, beside 1.7 to 8.9 GB that the plans counted.
 
-| Columns | `batch_size` | Where the embeddings waited | Fit | Peak host memory |
-| ------: | -----------: | --------------------------- | --: | ---------------: |
-| 120 | 8 | GPU | 2.3 s | 1.7 GiB |
-| 520 | 8 | GPU | 6.8 s | 2.0 GiB |
-| 773 | 2 | GPU | 10.1 s | 2.2 GiB |
-| 1,000 | 2 | GPU | 12.9 s | 2.4 GiB |
-| 1,400 | 1 | GPU | 18.5 s | 2.6 GiB |
+| Columns | `batch_size` at fit | Where the embeddings waited | Fit | Predict | Peak host memory | Host memory after predict |
+| ------: | ------------------: | --------------------------- | --: | ------: | ---------------: | ------------------------: |
+| 120 | 8 | GPU | 2.3 s | 0.8 s | 1.7 GiB | 1.9 GiB |
+| 520 | 8 | GPU | 6.9 s | 1.7 s | 2.0 GiB | 2.0 GiB |
+| 773 | 2 | GPU | 10.0 s | 2.4 s | 2.2 GiB | 2.0 GiB |
+| 1,000 | 2 | GPU | 12.7 s | 2.9 s | 2.4 GiB | 2.1 GiB |
+| 1,400 | 1 | GPU | 18.3 s | 4.2 s | 2.6 GiB | 2.2 GiB |
+| 1,400, capped at 0.3 | 1 | host, with both warnings | 27.4 s | 7.8 s | 6.1 GiB | 2.3 GiB |
+
+At 120, 520 and 773 columns, each model gave the same answer to the bit with
+the GPU's free memory reported 5 GiB lower, as another process holding that
+much would make it. With the process capped at 0.6, each also gave the same
+answer while the same process held 3 GiB more on the GPU outside PyTorch's
+allocator, as another process would. The allowance itself sizes the chunks:
+at 120 columns, the answers capped at 0.6 and at 0.85 differ by up to 0.31%
+of a row's 0.1% to 99.9% range.

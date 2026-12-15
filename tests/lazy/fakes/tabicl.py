@@ -165,6 +165,14 @@ class Network:
         """Upstream's modules that run through a manager."""
         return [self.col_embedder, self.row_interactor, self.icl_predictor]
 
+    def parameters(self):
+        """Upstream's weights on the device: the fake's are not torch's."""
+        return []
+
+    def buffers(self):
+        """Upstream's other tensors on the device: none."""
+        return []
+
     def cached_context(self):
         """The context a cached call answers from: the network's own."""
         return self._cache

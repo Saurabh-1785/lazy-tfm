@@ -41,6 +41,7 @@ from __future__ import annotations
 import collections
 from collections.abc import Callable, Iterator
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import itertools
@@ -134,13 +135,22 @@ _MEMORY_SHARE = 0.6
 embeddings, beside the key/value caches already recorded, may take."""
 
 _CHUNK_MEMORY_SHARE = 0.25
-"""The share of the GPU memory the process may hold in all that upstream
-sizes its chunks for, rather than for the memory free at the time, so that
-how the rows and columns are chunked does not depend on other processes."""
+"""The largest share of the GPU memory the process may hold in all
+(:func:`lazy.models._device.memory_allowance`) that upstream sizes a planned
+pass's chunks for, in place of the memory free at the time, so that how the
+rows and columns are chunked does not depend on other processes."""
 
 _CHUNK_MEMORY_FLOOR = 2 * 2**30
-"""The fewest bytes, within the allowance, that upstream sizes its chunks
-for, so that a small allowance does not cut them to a quarter of it."""
+"""The fewest bytes, within the allowance, that upstream sizes a planned
+pass's chunks for, so that a small allowance or large caches do not cut them
+further."""
+
+_PASS_RESIDENTS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "_PASS_RESIDENTS", default=None
+)
+"""The bytes the running pass's plan counts on the GPU beside the network's
+weights (:attr:`_MemoryPlan.residents`); None outside a plan, where upstream
+sizes the chunks for the memory free."""
 
 _HOST_COLUMN_CONFIG: dict[str, Any] = {
     # Upstream's offload would otherwise use page-locked memory, which
@@ -496,13 +506,15 @@ class TabICLQuantile(
         """
         regressor = self._regressor(n, norm_methods, shuffle, seed)
         with self._shared_network(regressor) as config:
+            plan = _UNPLANNED
             if config is not None and regressor.kv_cache:
                 plan = self._memory_plan(
                     config, _cycled(norm_methods, n), X.shape
                 )
                 regressor.set_params(**plan.regressor_args())
             try:
-                regressor.fit(X, y)
+                with _chunks_beside(plan):
+                    regressor.fit(X, y)
             finally:
                 _release_network_cache(regressor)
         return _order_members(regressor, norm_methods)
@@ -514,6 +526,7 @@ class TabICLQuantile(
         shape: tuple[int, ...],
         *,
         caches: bool = True,
+        resident: int = 0,
     ) -> _MemoryPlan:
         """Members per pass, and where a GPU keeps their column embeddings.
 
@@ -528,7 +541,9 @@ class TabICLQuantile(
         caches alone exceed that share, the model warns, and the
         embeddings are planned against it alone. Where not even one
         member's embeddings fit, they wait in host memory, one member at a
-        time, and the model warns.
+        time, and the model warns. The plan also counts what the pass holds
+        on the GPU at most, for the size of upstream's chunks
+        (:attr:`_MemoryPlan.residents`).
 
         Args:
             config: The network's configuration.
@@ -538,6 +553,8 @@ class TabICLQuantile(
                 (n_rows, n_columns).
             caches: Whether the pass records the members' key/value caches,
                 as a fit does; a prediction records none.
+            resident: Bytes of key/value caches already recorded that the
+                pass holds beside its own, as a prediction does.
 
         Returns:
             The plan; :data:`_UNPLANNED` on a device without memory of its
@@ -573,7 +590,8 @@ class TabICLQuantile(
             counts, embeddings, cache, budget, crowded=crowded
         )
         if batch is not None:
-            return _MemoryPlan(batch, "gpu", "device")
+            peak = _pass_peak(counts, embeddings, cache, batch)
+            return _MemoryPlan(batch, "gpu", "device", resident + peak)
         _warnings.warn(
             f"{self.display_name}'s column embeddings of one member need "
             f"{embeddings / 1e9:.1f} GB ({n_rows:,} rows by {n_columns:,} "
@@ -584,7 +602,8 @@ class TabICLQuantile(
             "max_features, or a reducer before the model.",
             _ensemble.PerformanceWarning,
         )
-        return _MemoryPlan(1, "cpu", "host")
+        peak = _pass_peak(counts, 0, cache, 1)
+        return _MemoryPlan(1, "cpu", "host", resident + peak)
 
     def _plans_memory(self) -> bool:
         """Whether the model plans its passes for a GPU's own memory."""
@@ -598,9 +617,10 @@ class TabICLQuantile(
 
         A cached regressor embeds the queries only, one without a cache the
         context and the queries together; the caches of every member of
-        the model are resident by then, and counted as allocated. The
-        regressor's plan for its context is back on exit, so that its
-        provenance and pickle keep it.
+        the model are resident by then, counted as allocated for the
+        members per pass and as resident for the chunks. The regressor's
+        plan for its context is back on exit, so that its provenance and
+        pickle keep it.
 
         Args:
             regressor: A fitted ``TabICLRegressor`` with its network.
@@ -620,6 +640,12 @@ class TabICLQuantile(
             _members_run(regressor),
             (n_rows, int(regressor.n_features_in_)),
             caches=False,
+            resident=sum(
+                self._cache_bytes(config, fitted)
+                for fitted in itertools.chain.from_iterable(
+                    handle.regressors for handle in self.handles_
+                )
+            ),
         )
         before = {
             name: getattr(regressor, name)
@@ -627,9 +653,32 @@ class TabICLQuantile(
         }
         _set_plan(regressor, plan.regressor_args())
         try:
-            yield
+            with _chunks_beside(plan):
+                yield
         finally:
             _set_plan(regressor, before)
+
+    def _cache_bytes(self, config: dict[str, Any], regressor: Any) -> int:
+        """The bytes of a fitted regressor's key/value caches, if it has any.
+
+        Args:
+            config: The network's configuration.
+            regressor: A fitted ``TabICLRegressor``.
+
+        Returns:
+            The bytes its members' caches take, by :func:`_member_bytes`;
+            0 for a regressor without a cache.
+        """
+        if getattr(regressor, "model_kv_cache_", None) is None:
+            return 0
+        _, cache = _member_bytes(
+            config,
+            int(regressor.n_samples_in_),
+            int(regressor.n_features_in_),
+            mixed_precision=self.mixed_precision_,
+            cache_mode=regressor.kv_cache,
+        )
+        return _members_run(regressor).total() * cache
 
     @contextlib.contextmanager
     def _shared_network(
@@ -863,21 +912,48 @@ class TabICLQuantile(
                     continue
                 self._attach_network(regressor)
                 with _lending(regressor):
-                    if (
-                        self._plans_memory()
-                        and regressor.offload_mode not in _PLACEMENTS
-                    ):
-                        plan = self._memory_plan(
-                            regressor.model_config_,
-                            _members_run(regressor),
-                            (
-                                int(regressor.n_samples_in_),
-                                int(regressor.n_features_in_),
-                            ),
-                        )
+                    plan = self._context_plan(regressor)
+                    if plan is not _UNPLANNED:
                         _set_plan(regressor, plan.regressor_args())
-                    regressor._build_kv_cache()  # noqa: SLF001 - upstream's.
+                    with _chunks_beside(plan):
+                        regressor._build_kv_cache()  # noqa: SLF001
         self._refresh_plan_provenance()
+
+    def _context_plan(self, regressor: Any) -> _MemoryPlan:
+        """The plan of a fitted regressor's context pass on this device.
+
+        Its own, with what the pass holds counted as a fit counts it, or,
+        for a regressor without a plan for this device's memory, a new one.
+
+        Args:
+            regressor: A fitted ``TabICLRegressor`` with its network.
+
+        Returns:
+            The plan; :data:`_UNPLANNED` on a device without memory of its
+            own.
+        """
+        if not self._plans_memory():
+            return _UNPLANNED
+        config = regressor.model_config_
+        counts = _members_run(regressor)
+        shape = (int(regressor.n_samples_in_), int(regressor.n_features_in_))
+        placement = _PLACEMENTS.get(regressor.offload_mode)
+        if placement is None:
+            return self._memory_plan(config, counts, shape)
+        embeddings, cache = _member_bytes(
+            config,
+            *shape,
+            mixed_precision=self.mixed_precision_,
+            cache_mode=regressor.kv_cache,
+        )
+        if placement == "host":
+            embeddings = 0
+        return _MemoryPlan(
+            regressor.batch_size,
+            regressor.offload_mode,
+            placement,
+            _pass_peak(counts, embeddings, cache, regressor.batch_size),
+        )
 
     def _refresh_plan_provenance(self) -> None:
         """Records the regressors' plans as they hold them now."""
@@ -1054,11 +1130,18 @@ class _MemoryPlan:
             under a plan, ``"auto"`` without one.
         placement: ``"device"`` or ``"host"`` under a plan; None without
             one, where upstream decides.
+        residents: The most bytes the pass holds on the GPU beside the
+            network's weights, by the plan's count: the column embeddings
+            of the members it runs at once, where they stay on the GPU,
+            and the key/value caches. Upstream's chunks are sized for the
+            rest of the allowance (:func:`_capped_batch_size`). None
+            without a plan.
     """
 
     batch_size: int
     offload_mode: str
     placement: str | None
+    residents: int | None = None
 
     def regressor_args(self) -> dict[str, Any]:
         """The ``TabICLRegressor`` arguments that carry out the plan."""
@@ -1124,23 +1207,44 @@ def _planned_batch(
     Returns:
         The members per pass, or None when not even one member fits.
     """
-    n_members = counts.total()
     batches = [
         b
         for b in (8, 4, 2, 1)
         if b <= int(_PINNED_REGRESSOR_ARGS["batch_size"])
     ]
     for batch in batches:
-        peak = max(
-            size * embeddings + (n_members - size) * cache
-            for size in _pass_sizes(counts, batch)
-        )
-        if peak <= budget:
+        if _pass_peak(counts, embeddings, cache, batch) <= budget:
             return batch
     for batch in batches if crowded else []:
         if max(_pass_sizes(counts, batch)) * embeddings <= budget:
             return batch
     return None
+
+
+def _pass_peak(
+    counts: collections.Counter[str], embeddings: int, cache: int, batch: int
+) -> int:
+    """The most bytes a pass holds: its embeddings and the other caches.
+
+    Args:
+        counts: Members by norm method.
+        embeddings: One member's column embeddings, in bytes; 0 where they
+            wait in host memory.
+        cache: One member's key/value cache, in bytes; 0 for none.
+        batch: The most members per pass.
+
+    Returns:
+        The most, over the passes, of the pass's members' embeddings and
+        the caches of the model's other members.
+    """
+    n_members = counts.total()
+    return max(
+        (
+            size * embeddings + (n_members - size) * cache
+            for size in _pass_sizes(counts, batch)
+        ),
+        default=0,
+    )
 
 
 def _pass_sizes(counts: collections.Counter[str], batch: int) -> set[int]:
@@ -1216,14 +1320,15 @@ def _member_bytes(
 def _chunked_for_allowance(
     loaded: tuple[Any, dict[str, Any], Any],
 ) -> tuple[Any, dict[str, Any], Any]:
-    """A loaded network whose managers size chunks for a fixed budget.
+    """A loaded network whose managers size a planned pass's chunks.
 
     Upstream sizes each stage's chunks of rows or columns for the memory
     free on the device when the stage starts, so the chunks, and with them
-    the kernels' rounding, change with what other processes hold. The
-    network's managers size them instead for the smaller of that and a
-    fixed cap (:func:`_capped_batch_size`): the same chunks whenever that
-    much is free.
+    the kernels' rounding, change with what other processes hold. Under a
+    plan, the network's managers size them instead from the allowance, the
+    network's weights and what the plan counts (:func:`_capped_batch_size`),
+    and warn when a chunk runs out of memory all the same
+    (:func:`_warned_forward`), which upstream then retries in smaller ones.
 
     Args:
         loaded: What :func:`_load_network` returned: the network, its
@@ -1232,34 +1337,51 @@ def _chunked_for_allowance(
     Returns:
         ``loaded`` itself.
     """
-    for module in loaded[0].modules():
-        manager = getattr(module, "inference_mgr", None)
-        if manager is not None:
-            manager.estimate_safe_batch_size = functools.partial(
-                _capped_batch_size, manager
+    network = loaded[0]
+    managers = [
+        manager
+        for module in network.modules()
+        if (manager := getattr(module, "inference_mgr", None)) is not None
+    ]
+    if not managers:
+        return loaded
+    weights = sum(
+        tensor.numel() * tensor.element_size()
+        for tensor in itertools.chain(network.parameters(), network.buffers())
+    )
+    for manager in managers:
+        manager.estimate_safe_batch_size = functools.partial(
+            _capped_batch_size, manager, weights
+        )
+        if hasattr(manager, "_run_forward"):
+            manager._run_forward = functools.partial(  # noqa: SLF001
+                _warned_forward, manager
             )
     return loaded
 
 
 def _capped_batch_size(
     manager: Any,
+    weights: int,
     seq_len: int,
     include_inputs: bool = True,
     in_dim: int | None = None,
     max_bs: int = 50_000,
 ) -> tuple[float, int]:
-    """Upstream's ``estimate_safe_batch_size``, for a fixed budget.
+    """Upstream's ``estimate_safe_batch_size``, from the plan alone.
 
-    As upstream's, but for at most :data:`_CHUNK_MEMORY_SHARE` of the
-    memory the process may hold on the device
-    (:func:`lazy.models._device.memory_allowance`), or
-    :data:`_CHUNK_MEMORY_FLOOR` where that is more, within the allowance.
-    The free memory it
-    returns, which upstream's choice of where to keep a stage's output
-    reads, is the device's own.
+    Under a plan (:data:`_PASS_RESIDENTS`), the chunks are sized for the
+    allowance (:func:`lazy.models._device.memory_allowance`) less the
+    network's weights and what the plan counts, but for at most
+    :data:`_CHUNK_MEMORY_SHARE` of the allowance and at least
+    :data:`_CHUNK_MEMORY_FLOOR`, within it: never for the memory free.
+    Without a plan, as upstream's. The free memory it returns, which
+    upstream's choice of where to keep a stage's output reads, is the
+    device's own either way.
 
     Args:
         manager: Upstream's ``InferenceManager``, configured.
+        weights: The bytes of the network's weights.
         seq_len: As upstream's.
         include_inputs: As upstream's.
         in_dim: As upstream's.
@@ -1271,14 +1393,14 @@ def _capped_batch_size(
     from tabicl._model import inference  # noqa: PLC0415 - optional backend.
 
     available = manager.get_available_gpu_memory()
+    residents = _PASS_RESIDENTS.get()
     allowance = _device.memory_allowance(manager.exe_device)
-    if allowance is None:
-        budget = available
-    else:
-        cap = min(
-            allowance, max(_CHUNK_MEMORY_SHARE * allowance, _CHUNK_MEMORY_FLOOR)
+    budget = available
+    if residents is not None and allowance is not None:
+        room = min(
+            _CHUNK_MEMORY_SHARE * allowance, allowance - weights - residents
         )
-        budget = min(available, cap / 2**20)
+        budget = min(allowance, max(room, _CHUNK_MEMORY_FLOOR)) / 2**20
     size = inference.MemoryEstimator.estimate_batch_size(
         seq_len,
         budget * manager.safety_factor,
@@ -1287,6 +1409,59 @@ def _capped_batch_size(
         in_dim,
     )
     return available, min(max(manager.min_batch_size, size), max_bs)
+
+
+def _warned_forward(manager: Any, forward_fn: Any, inputs: Any) -> Any:
+    """Upstream's ``_run_forward``, with a warning when it runs out of memory.
+
+    Upstream catches the error and runs the stage again in chunks of half
+    the size, down to its smallest, which changes the answer by rounding.
+
+    Args:
+        manager: Upstream's ``InferenceManager``.
+        forward_fn: As upstream's.
+        inputs: As upstream's.
+
+    Returns:
+        What upstream's returns.
+
+    Raises:
+        torch.OutOfMemoryError: When the chunk does not fit, after the
+            warning.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    try:
+        return type(manager)._run_forward(  # noqa: SLF001 - upstream's.
+            manager, forward_fn, inputs
+        )
+    except torch.OutOfMemoryError:
+        _warnings.warn(
+            f"TabICL's {manager.enc_name} stage ran out of GPU memory in a "
+            "chunk sized for its plan, as when another process holds memory "
+            "the plan counts on, or this process holds more than it counts. "
+            "Upstream retries the stage in smaller chunks where it can, "
+            "which changes the answer by rounding.",
+            _ensemble.PerformanceWarning,
+        )
+        raise
+
+
+@contextlib.contextmanager
+def _chunks_beside(plan: _MemoryPlan) -> Iterator[None]:
+    """Sizes the chunks of upstream's passes for a plan, while it runs.
+
+    Args:
+        plan: The plan; :data:`_UNPLANNED` leaves the chunks to upstream.
+
+    Yields:
+        Nothing.
+    """
+    token = _PASS_RESIDENTS.set(plan.residents)
+    try:
+        yield
+    finally:
+        _PASS_RESIDENTS.reset(token)
 
 
 def _load_network(

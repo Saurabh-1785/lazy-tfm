@@ -422,6 +422,13 @@ _V2_CONFIG = {
 _13_GIB = 13 * 2**30
 
 
+def _v2_bytes(shape, kv_cache=True):
+    """One TabICLv2 member's embeddings and cache, under mixed precision."""
+    return tabicl._member_bytes(
+        _V2_CONFIG, *shape, mixed_precision=True, cache_mode=kv_cache
+    )
+
+
 def test_many_context_rows_by_few_columns_keep_four_members_per_pass():
     # 40,000 rows by 20 columns: eight caches of 0.99 GB fit in 0.6 of
     # 13 GiB (8.4 GB), and passes of four (2.0 GB) fit beside four caches.
@@ -429,7 +436,10 @@ def test_many_context_rows_by_few_columns_keep_four_members_per_pass():
     with monkeypatch.context() as patch, warnings.catch_warnings():
         warnings.simplefilter("error")
         plan = _v2_plan(patch, _13_GIB, (40_000, 20))
-    assert plan == tabicl._MemoryPlan(8, "gpu", "device")
+    embeddings, cache = _v2_bytes((40_000, 20))
+    assert plan == tabicl._MemoryPlan(
+        8, "gpu", "device", 4 * embeddings + 4 * cache
+    )
 
 
 def test_caches_beyond_the_share_warn_and_keep_four_members_per_pass(
@@ -439,7 +449,11 @@ def test_caches_beyond_the_share_warn_and_keep_four_members_per_pass(
     # passes of four (2.5 GB) still fit beside the four cached before them.
     with pytest.warns(lazy.PerformanceWarning, match="kv_cache"):
         plan = _v2_plan(monkeypatch, _13_GIB, (50_000, 20))
-    assert plan == tabicl._MemoryPlan(8, "gpu", "device")
+    embeddings, cache = _v2_bytes((50_000, 20))
+    # The chunks count the pass's embeddings and the other caches.
+    assert plan == tabicl._MemoryPlan(
+        8, "gpu", "device", 4 * embeddings + 4 * cache
+    )
 
 
 @pytest.mark.parametrize(
@@ -459,7 +473,10 @@ def test_a_prediction_plans_for_the_rows_it_embeds(
     plan = _v2_plan(
         monkeypatch, _13_GIB, (n_rows, 1_000), kv_cache=kv_cache, caches=False
     )
-    assert plan == tabicl._MemoryPlan(batch_size, "gpu", "device")
+    embeddings, _ = _v2_bytes((n_rows, 1_000), kv_cache)
+    assert plan == tabicl._MemoryPlan(
+        batch_size, "gpu", "device", min(batch_size, 4) * embeddings
+    )
 
 
 def test_a_gpu_sharing_the_systems_memory_keeps_upstreams_own_choice(
@@ -505,7 +522,8 @@ def test_each_prediction_plans_its_rows_and_restores_the_fits_plan(
     sized.clear()
     model.predict_distribution(X_test)
     rows = len(X_test) if kv_cache else len(X) + len(X_test)
-    assert [s["n_rows"] for s in sized] == [rows]
+    # The cache the regressor holds, then the rows it embeds.
+    assert [s["n_rows"] for s in sized] == [len(X)] * kv_cache + [rows]
     # Without caches, a pass of three takes 300 bytes, which 0.6 of 500
     # allows.
     assert seen == [(8, "gpu")]
@@ -611,16 +629,82 @@ def test_the_shared_networks_chunks_are_sized_for_the_process_allowance(
     for module in model.regressor_.model_.modules():
         sizing = module.inference_mgr.estimate_safe_batch_size
         assert sizing.func is tabicl._capped_batch_size
-        assert sizing.args == (module.inference_mgr,)
+        # The fake network's weights are not torch's: 0 bytes.
+        assert sizing.args == (module.inference_mgr, 0)
 
 
-def _chunk_targets(monkeypatch, allowance, available):
+def _residents_seen(monkeypatch, method):
+    """Records what the plan counts whenever the fake regressor ``method``s.
+
+    Returns:
+        The residents seen, as a list.
+    """
+    seen = []
+    original = getattr(fake_tabicl.Regressor, method)
+
+    def spy(self, *args, **kwargs):
+        seen.append(tabicl._PASS_RESIDENTS.get())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(fake_tabicl.Regressor, method, spy)
+    return seen
+
+
+def test_a_fit_and_a_prediction_size_their_chunks_beside_what_the_plan_counts(
+    monkeypatch, data
+):
+    # Six members, three to a norm method, in one pass each: three
+    # embeddings of 100 bytes beside three caches of 10. A prediction
+    # embeds three members' rows beside all six caches.
+    _on_a_fake_gpu(monkeypatch, 10**6)
+    fits = _residents_seen(monkeypatch, "fit")
+    predictions = _residents_seen(monkeypatch, "predict")
+    X, y, X_test = data
+    model = fakes.Backend("tabicl", monkeypatch)(
+        device="cuda", n_estimators=6
+    ).fit(X, y)
+    model.predict_distribution(X_test)
+    assert fits == [330]
+    assert predictions == [360]
+    assert tabicl._PASS_RESIDENTS.get() is None
+
+
+def test_a_rebuilt_cache_keeps_its_plan_and_counts_it_for_the_chunks(
+    monkeypatch, data
+):
+    # 500 bytes left: passes of at most two members, 200 bytes beside four
+    # caches.
+    _on_a_fake_gpu(monkeypatch, 500)
+    X, y, _ = data
+    model = fakes.Backend("tabicl", monkeypatch)(
+        device="cuda", n_estimators=6
+    ).fit(X, y)
+    restored = pickle.loads(pickle.dumps(model))
+    # With more left now, the regressor keeps the fit's plan all the same.
+    monkeypatch.setattr(_device, "dedicated_memory_left", lambda device: 10**6)
+    rebuilds = _residents_seen(monkeypatch, "_build_kv_cache")
+    restored._restore_caches()
+    (regressor,) = _regressors(restored)
+    assert regressor.batch_size == 2
+    assert rebuilds == [2 * 100 + 4 * 10]
+
+
+def test_a_cpu_leaves_the_chunks_to_upstream(monkeypatch, data):
+    fits = _residents_seen(monkeypatch, "fit")
+    X, y, _ = data
+    fakes.Backend("tabicl", monkeypatch)(device="cpu").fit(X, y)
+    assert fits == [None]
+
+
+def _chunk_targets(monkeypatch, allowance, available, residents, weights=0):
     """The memory, in MB, the capped estimate sizes upstream's chunks for.
 
     Args:
         monkeypatch: The test's monkeypatch.
         allowance: Bytes the process may hold.
         available: MB upstream finds free.
+        residents: Bytes the plan counts, or None without a plan.
+        weights: Bytes of the network's weights.
 
     Returns:
         The targets upstream's estimator was given, and what the capped
@@ -644,36 +728,103 @@ def _chunk_targets(monkeypatch, allowance, available):
         enc_name="tf_col",
         min_batch_size=1,
     )
-    returned = tabicl._capped_batch_size(manager, 100)
+    with tabicl._chunks_beside(
+        tabicl._MemoryPlan(8, "gpu", "device", residents)
+    ):
+        returned = tabicl._capped_batch_size(manager, weights, 100)
     return targets, returned
 
 
-@pytest.mark.parametrize("available", [5_000.0, 12_000.0])
-def test_capped_chunks_do_not_depend_on_free_memory_above_the_cap(
-    monkeypatch, available
-):
-    # Sixteen GiB allowed in all, a quarter of which is 4,096 MB.
-    targets, returned = _chunk_targets(monkeypatch, 16 * 2**30, available)
+@pytest.mark.parametrize("available", [600.0, 5_000.0, 12_000.0])
+def test_planned_chunks_do_not_depend_on_free_memory(monkeypatch, available):
+    # Sixteen GiB allowed in all, a quarter of which is 4,096 MB; upstream
+    # still reads the free memory for where to keep the stage's output.
+    targets, returned = _chunk_targets(
+        monkeypatch, 16 * 2**30, available, 2**30
+    )
     assert returned == (available, 7)
     assert targets == [2_048.0]
 
 
-@pytest.mark.parametrize(
-    ("allowance_gib", "target"),
-    # A quarter, but at least 2 GiB within the allowance.
-    [(4, 1_024.0), (1, 512.0)],
-)
-def test_capped_chunks_have_a_floor_on_small_allowances(
-    monkeypatch, allowance_gib, target
+def test_planned_chunks_take_what_the_weights_and_plan_leave_below_a_quarter(
+    monkeypatch,
 ):
-    targets, _ = _chunk_targets(monkeypatch, allowance_gib * 2**30, 50_000.0)
+    # 16 GiB less 1 GiB of weights and 12 GiB the plan counts: 3,072 MB.
+    targets, _ = _chunk_targets(
+        monkeypatch, 16 * 2**30, 50_000.0, 12 * 2**30, weights=2**30
+    )
+    assert targets == [1_536.0]
+
+
+@pytest.mark.parametrize(
+    ("allowance_gib", "residents_gib", "target"),
+    # At least 2 GiB, within the allowance: a quarter of 4 GiB is 1 GiB,
+    # and caches beyond the allowance leave nothing.
+    [(4, 0, 1_024.0), (1, 0, 512.0), (16, 20, 1_024.0)],
+)
+def test_planned_chunks_have_a_floor(
+    monkeypatch, allowance_gib, residents_gib, target
+):
+    targets, _ = _chunk_targets(
+        monkeypatch, allowance_gib * 2**30, 50_000.0, residents_gib * 2**30
+    )
     assert targets == [target]
 
 
-def test_capped_chunks_fall_back_to_free_memory_below_the_cap(monkeypatch):
-    targets, returned = _chunk_targets(monkeypatch, 16 * 2**30, 600.0)
+def test_chunks_without_a_plan_are_upstreams_for_the_free_memory(monkeypatch):
+    targets, returned = _chunk_targets(monkeypatch, 16 * 2**30, 600.0, None)
     assert returned == (600.0, 7)
     assert targets == [300.0]
+
+
+class _OutOfMemoryManager:
+    """Upstream's manager, in small, whose forward may run out of memory."""
+
+    enc_name = "tf_row"
+
+    def __init__(self, fits):
+        self.fits = fits
+
+    def _run_forward(self, forward_fn, inputs):
+        torch = pytest.importorskip("torch")
+        if not self.fits:
+            raise torch.OutOfMemoryError("CUDA out of memory.")
+        return forward_fn(**inputs)
+
+
+class _ManagedNetwork:
+    """A network of one module that runs through ``manager``."""
+
+    def __init__(self, manager):
+        self.module = types.SimpleNamespace(inference_mgr=manager)
+
+    def modules(self):
+        return [self.module]
+
+    def parameters(self):
+        return []
+
+    def buffers(self):
+        return []
+
+
+def test_a_chunk_that_runs_out_of_gpu_memory_warns_before_upstream_retries():
+    torch = pytest.importorskip("torch")
+    manager = _OutOfMemoryManager(fits=False)
+    tabicl._chunked_for_allowance((_ManagedNetwork(manager), {}, None))
+    with (
+        pytest.warns(lazy.PerformanceWarning, match="tf_row stage ran out"),
+        pytest.raises(torch.OutOfMemoryError),
+    ):
+        manager._run_forward(lambda x: x, {"x": 1})
+
+
+def test_a_chunk_that_fits_runs_as_upstreams_without_a_warning():
+    manager = _OutOfMemoryManager(fits=True)
+    tabicl._chunked_for_allowance((_ManagedNetwork(manager), {}, None))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert manager._run_forward(lambda x: x + 1, {"x": 1}) == 2
 
 
 def test_member_bytes_match_upstreams_cache_on_a_cpu():

@@ -306,15 +306,18 @@ change the API.
   page-locked host memory, which PyTorch rounds up to a power of two and keeps
   cached. On a 16 GB GPU, a fit of 773 columns by 5,000 context rows was
   stopped when the system's memory in use passed 20 GiB; with 2 members per
-  pass it peaked at 2.2 GiB of host memory and took 10.1 s (see the TabICL
+  pass it peaked at 2.2 GiB of host memory and took 10.0 s (see the TabICL
   page for the setup). Where not even one member's embeddings fit, they wait
   in ordinary host memory, one member at a time, with a `PerformanceWarning`;
   caches that alone exceed the share warn too, and keep the embeddings on the
   GPU. On a CPU, an Apple GPU and an integrated GPU, upstream's own choice
-  stands. Upstream's chunks of rows are now sized for at most a quarter of the
-  process's allowance, or 2 GiB where that is more, not for the memory free at
-  the time. With both, another process's use of the GPU no longer changes the
-  answer, as long as the memory the plan counts on is free. By the rounding of
+  stands. Under a plan, upstream's chunks of rows and columns are sized for the
+  allowance less the network's weights and what the plan counts, at most a
+  quarter of the allowance and at least 2 GiB, never for the memory free at the
+  time. With both, another process's use of the GPU no longer changes the
+  answer unless it holds memory the plan counts on; a chunk that then runs out
+  of memory, which upstream retries in smaller chunks, raises a
+  `PerformanceWarning`. By the rounding of
   mixed precision, the chunks change TabICL's answers on a GPU at every width,
   and fewer members per pass change them for wide inputs.
   `provenance_["tabicl"]` records, for each regressor of each group, the plan
