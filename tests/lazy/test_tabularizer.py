@@ -471,29 +471,31 @@ def test_a_constant_source_keeps_its_first_component():
     np.testing.assert_array_equal(variances, [0.0])
 
 
-def _q2(rows, y, folds, n_components):
-    """PLS1's cross-validated Q^2 with 1, 2, ... components, by scikit-learn.
+def _press(rows, y, folds, n_components, scale=True):
+    """PLS1's squared errors out of fold, by scikit-learn.
 
     Args:
         rows: Standardized rows, shape (n_rows, n_columns).
         y: Their targets, shape (n_rows,).
         folds: The rows each fold holds out.
         n_components: The most components.
+        scale: Whether each fit standardizes its own rows.
 
     Returns:
-        ``1 - PRESS_a / PRESS_0`` for ``a = 1`` to ``n_components``.
+        The sum of each fold's squared errors with ``a = 0, 1, ...,
+        n_components`` components, shape (n_components + 1, n_folds); with
+        none, a fold is predicted by the other rows' mean target.
     """
     every = np.arange(len(rows))
-    splits = [(np.setdiff1d(every, held), held) for held in folds]
-    press = sum(
-        ((y[held] - y[rest].mean()) ** 2).sum() for rest, held in splits
-    )
-    q2 = []
-    for a in range(1, n_components + 1):
-        pls = cross_decomposition.PLSRegression(a, scale=False)
-        guess = model_selection.cross_val_predict(pls, rows, y, cv=splits)
-        q2.append(1 - ((y - guess.ravel()) ** 2).sum() / press)
-    return np.array(q2)
+    press = np.empty((n_components + 1, len(folds)))
+    for k, held in enumerate(folds):
+        rest = np.setdiff1d(every, held)
+        press[0, k] = ((y[held] - y[rest].mean()) ** 2).sum()
+        for a in range(1, n_components + 1):
+            pls = cross_decomposition.PLSRegression(a, scale=scale)
+            guess = pls.fit(rows[rest], y[rest]).predict(rows[held])
+            press[a, k] = ((y[held] - guess.ravel()) ** 2).sum()
+    return press
 
 
 def test_the_gains_are_the_slopes_of_the_concave_majorant_to_the_peak():
@@ -503,19 +505,72 @@ def test_the_gains_are_the_slopes_of_the_concave_majorant_to_the_peak():
     assert not len(tabularizer._concave_slopes(np.array([-0.1, 0.0])))
 
 
-@pytest.mark.parametrize(("n_rows", "width"), [(50, 8), (30, 60)])
+def _fold_errors(q2, errors, n_folds=5):
+    """Squared errors of folds of 4 rows each, with given Q^2 and spread.
+
+    Args:
+        q2: ``Q^2`` with ``a = 1, 2, ...`` components.
+        errors: The standard error of each ``Q^2``.
+        n_folds: The number of folds.
+
+    Returns:
+        A tuple (press, sizes) as ``_cross_validated_press`` gives it, of
+        ``PRESS_0 = 20`` over 20 rows.
+    """
+    sizes = np.full(n_folds, 4.0)
+    # Deviations of mean 0 and standard deviation 1 over the folds.
+    unit = np.linspace(-1.0, 1.0, n_folds)
+    unit = unit / unit.std(ddof=1)
+    rows = [np.full(n_folds, 4.0)]
+    for value, error in zip(q2, errors, strict=True):
+        # A standard error of Q^2 of e: fold errors of spread e sqrt(K).
+        rows.append(4.0 * (1.0 - value) + 4.0 * error * np.sqrt(n_folds) * unit)
+    return np.array(rows), sizes
+
+
+@pytest.mark.parametrize(
+    ("q2", "errors", "kept"),
+    [
+        # The peak is 0.561; one standard error below it, 0.511, the first
+        # component already lies.
+        ([0.559, 0.524, 0.527, 0.534, 0.554, 0.561], [0.05] * 6, 1),
+        # The second is more than one standard error below the fourth,
+        # the third within one.
+        ([0.2, 0.5, 0.68, 0.7], [0.05] * 4, 3),
+        # Within one standard error of 0: nothing.
+        ([0.04, 0.08, 0.06], [0.09] * 3, 0),
+        # The first within one of the peak, but not one above 0.
+        ([0.08, 0.15], [0.1, 0.1], 0),
+    ],
+)
+def test_pls_keeps_the_fewest_components_within_one_standard_error(
+    q2, errors, kept
+):
+    press, sizes = _fold_errors(q2, errors)
+    chosen = tabularizer._chosen_q2(press, sizes)
+    np.testing.assert_allclose(chosen, q2[:kept], rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("n_rows", "width", "tails"), [(50, 8, None), (30, 60, None), (40, 13, 2)]
+)
 def test_partial_least_squares_is_scikit_learns_on_the_standardized_rows(
-    n_rows, width
+    n_rows, width, tails
 ):
     rng = np.random.default_rng(5)
-    X = rng.normal(size=(n_rows, width)) @ rng.normal(size=(width, width))
+    draws = (
+        rng.normal(size=(n_rows, width))
+        if tails is None
+        else rng.standard_t(tails, size=(n_rows, width))
+    )
+    X = draws @ rng.normal(size=(width, width))
     y = X @ rng.normal(size=width) + rng.normal(size=n_rows)
     rows = preprocessing.StandardScaler().fit_transform(X)
     eps = np.finfo(float).eps
     mean, rotations, gains = tabularizer._partial_least_squares(
         rows, y, 8, eps, np.random.default_rng(9)
     )
-    assert len(rotations) >= 2
+    assert gains.size and gains[0] > 0
     pls = cross_decomposition.PLSRegression(len(rotations), scale=False)
     pls.fit(rows, y)
     np.testing.assert_allclose(
@@ -524,18 +579,22 @@ def test_partial_least_squares_is_scikit_learns_on_the_standardized_rows(
     np.testing.assert_allclose(
         (rows - mean) @ rotations.T, pls.transform(rows), rtol=0, atol=1e-10
     )
-    # Q^2 out of fold, on the same folds, and the gains it gives.
-    folds = tabularizer._folds(n_rows, np.random.default_rng(9))
-    want = _q2(rows, y, folds, 8)
-    got = tabularizer._cross_validated_q2(
-        rows - rows.mean(axis=0),
-        tabularizer._unit_target(y),
-        8,
-        eps,
-        np.random.default_rng(9),
+    # The squared errors out of fold, on the same folds, each fit on rows
+    # standardized on their own, and the gains they give.
+    target = tabularizer._unit_target(y)
+    got, sizes = tabularizer._cross_validated_press(
+        rows - rows.mean(axis=0), target, 8, eps, np.random.default_rng(9)
     )
+    folds = tabularizer._folds(n_rows, np.random.default_rng(9))
+    want = _press(rows, target, folds, len(got) - 1)
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-10)
-    np.testing.assert_array_equal(gains, tabularizer._concave_slopes(got))
+    np.testing.assert_array_equal(sizes, [len(held) for held in folds])
+    chosen = tabularizer._chosen_q2(got, sizes)
+    np.testing.assert_array_equal(gains, tabularizer._concave_slopes(chosen))
+    if tails is not None:
+        # Heavy tails: the scale of all the rows is not each fold's.
+        unscaled = _press(rows, target, folds, len(got) - 1, scale=False)
+        assert np.abs(unscaled - want).max() > 1e-3
 
 
 def test_pls_stops_at_rounding_and_not_before():
@@ -599,44 +658,81 @@ def _standardized(table, column, encoder):
     return rows, int((scaler.var_ > 0).sum())
 
 
+def _two_predictive_sources(n_rows=100):
+    """Two sources whose directions of every variance predict the target.
+
+    Each has latent columns of spreads from large to small, rotated; the
+    target reads several of each, so PLS needs more than one component.
+
+    Returns:
+        A tuple (frame, y, columns, rows): both sources, as images of one
+        pixel; the target; the Tabularizer's columns of them; and each
+        source's standardized rows.
+    """
+    rng = np.random.default_rng(3)
+    sources, latents = [], []
+    for width, spreads in ((8, (4, 0.25)), (6, (3, 0.3))):
+        rotation, _ = np.linalg.qr(rng.normal(size=(width, width)))
+        latent = rng.normal(size=(n_rows, width)) * np.geomspace(
+            *spreads, width
+        )
+        sources.append(latent @ rotation.T)
+        latents.append(latent)
+    y = latents[0][:, :4] @ [0.25, 0.5, 1, 2] + latents[1][:, :3] @ [
+        0.3,
+        0.6,
+        1.5,
+    ]
+    y = y + 0.3 * rng.normal(size=n_rows)
+    frame = pd.DataFrame(
+        {
+            name: [row.reshape(1, 1, -1) for row in values]
+            for name, values in zip(("a", "b"), sources, strict=True)
+        }
+    )
+    columns = {
+        "a": lazy.image.Pixels(size=1, n_channels=8),
+        "b": lazy.image.Pixels(size=1, n_channels=6),
+    }
+    rows = [preprocessing.StandardScaler().fit_transform(x) for x in sources]
+    return frame, y, columns, rows
+
+
 @pytest.mark.parametrize(
     ("weights", "totals"),
-    [("equal", (1.0, 1.0)), (None, None), ([4.0, 0.25, 1.0], (4.0, 0.25))],
+    [
+        ("equal", (1.0, 1.0)),
+        (None, (8.0, 6.0)),
+        ([4.0, 0.25, 1.0], (4.0, 0.25)),
+    ],
 )
 def test_pls_ranks_the_weighted_gains_of_each_source_out_of_fold(
-    table, weights, totals
+    weights, totals
 ):
-    encoders_ = {"curve": lazy.time.Statistics(), "cutout": lazy.image.Pixels()}
-    sources = {
-        column: _standardized(table, column, encoder)
-        for column, encoder in encoders_.items()
-    }
-    rng = np.random.default_rng(7)
-    y = sources["curve"][0][:, 1] + sources["cutout"][0][:, 0]
-    y = y + 0.5 * rng.normal(size=N_ROWS)
+    frame, y, columns, sources = _two_predictive_sources()
     tab = lazy.Tabularizer(
-        {"curve": "time_statistics", "cutout": "image_pixels"},
-        n_columns=6,
-        weights=weights,
-        reducer="pls",
-        remainder="drop",
-    ).fit(table, y)
-    out = tab.transform(table)
+        columns, n_columns=4, weights=weights, reducer="pls"
+    ).fit(frame, y)
+    out = tab.transform(frame)
     ranked, scores = [], {}
-    for place, (column, (rows, n_varying)) in enumerate(sources.items()):
+    target = tabularizer._unit_target(y)
+    for place, (column, rows) in enumerate(zip(columns, sources, strict=True)):
         # A source's folds are drawn from random_state, None as 0, and its
         # place in columns.
-        folds = tabularizer._folds(N_ROWS, np.random.default_rng([0, place]))
-        gains = tabularizer._concave_slopes(_q2(rows, y, folds, 6))
-        pls = cross_decomposition.PLSRegression(max(len(gains), 1), scale=False)
+        folds = tabularizer._folds(len(y), np.random.default_rng([0, place]))
+        press = _press(rows, target, folds, 4)
+        sizes = np.array([len(held) for held in folds], dtype=float)
+        gains = tabularizer._concave_slopes(
+            tabularizer._chosen_q2(press, sizes)
+        )
+        assert len(gains) >= 2
+        pls = cross_decomposition.PLSRegression(len(gains), scale=False)
         scores[column] = pls.fit(rows, y).transform(rows)
-        total = n_varying if totals is None else totals[place]
         ranked += [
-            (np.inf if j == 0 else total * value, column, j)
+            (np.inf if j == 0 else totals[place] * value, column, j)
             for j, value in enumerate(gains)
         ]
-    assert ranked
-    kept = sorted(ranked, key=lambda entry: -entry[0])[:6]
+    kept = sorted(ranked, key=lambda entry: -entry[0])[:4]
     expected = sorted((column, j) for _, column, j in kept)
     assert list(out.columns) == [f"{column}__pls{j}" for column, j in expected]
     for name, (column, j) in zip(out.columns, expected, strict=True):
@@ -699,10 +795,54 @@ def test_pls_gives_a_noise_source_no_column_for_fitting_the_context():
     # out of fold.
     frame, y, columns = _signal_and_noise(100, 300)
     tab = lazy.Tabularizer(columns, n_columns=6, reducer="pls")
-    with pytest.warns(lazy.LazyWarning, match=r"keep no column: \['noise'\]"):
+    with pytest.warns(lazy.LazyWarning, match=r"no column of \['noise'\]"):
         tab.fit(frame, y)
     names = [name.split("__")[0] for name in tab.get_feature_names_out()]
     assert names.count("signal") >= 2 and names.count("noise") == 0
+
+
+def test_pls_refuses_a_source_of_noise_in_most_draws():
+    eps = np.finfo(float).eps
+    n_kept = 0
+    for seed in range(50):
+        rng = np.random.default_rng(seed)
+        rows = preprocessing.StandardScaler().fit_transform(
+            rng.normal(size=(40, 13))
+        )
+        y = rng.normal(size=40)
+        _, _, gains = tabularizer._partial_least_squares(rows, y, 5, eps, rng)
+        n_kept += gains.max() > 0
+    # These 50 draws keep none; 18 of the first 1000 keep a column.
+    assert n_kept <= 5
+
+
+def test_pls_keeps_nothing_of_a_source_with_too_few_rows_to_cross_validate():
+    frame, y, columns, _ = _two_predictive_sources()
+    # The first source is present in 19 rows: one fewer than four a fold.
+    frame.loc[19:, "a"] = None
+    with pytest.warns(
+        lazy.LazyWarning,
+        match=r"no column of \['a'\], which have fewer than 20 rows",
+    ):
+        tab = lazy.Tabularizer(columns, n_columns=4, reducer="pls")
+        names = tab.fit(frame, y).get_feature_names_out()
+    assert names[0] == "b__pls0"
+    assert all(name.startswith("b__") for name in names)
+
+
+def test_pls_with_no_source_that_predicts_gives_a_column_of_zeros_and_says_so():
+    frame, _, columns = _signal_and_noise(100, 30)
+    y = np.random.default_rng(11).normal(size=100)
+    with pytest.warns(
+        lazy.LazyWarning,
+        match=r"as no source keeps one, the output is a column of zeros,"
+        r" signal__pls0",
+    ):
+        out = lazy.Tabularizer(
+            columns, n_columns=4, reducer="pls"
+        ).fit_transform(frame, y)
+    assert list(out.columns) == ["signal__pls0"]
+    np.testing.assert_array_equal(out.to_numpy(), 0.0)
 
 
 @pytest.mark.parametrize("scale", [1e160, 1e-170])

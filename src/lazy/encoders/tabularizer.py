@@ -121,12 +121,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     place, as linear maps of the standardized source that train nothing.
     ``"pls"`` keeps partial least squares directions (PLS1, by NIPALS),
     whose scores covary most with the targets given to ``fit``. Each
-    source keeps its first components up to the peak of their
-    cross-validated ``Q^2`` over five folds of its rows, shuffled from
-    ``random_state``, and they are ranked by each one's share of that
-    rise times the source's total weight; a source with no component that
-    predicts out of fold keeps no column, with a warning. An embedding is
-    fitted on the targets of its rows that have an item.
+    source keeps the fewest components whose cross-validated ``Q^2``, over
+    five folds of its rows shuffled from ``random_state``, is within one
+    standard error of the largest, ranked by each one's share of that
+    ``Q^2`` times the source's total weight. A source keeps no column, with
+    a warning, if that ``Q^2`` is not more than one standard error above 0
+    or it has fewer than 20 rows; if no source keeps one, the output is
+    one column of zeros. An embedding is fitted on the targets of its rows
+    that have an item.
     ``"random"`` keeps orthonormal directions drawn at random from
     ``random_state``, and shares the columns among the sources in
     proportion to their weights; a source narrower than its share keeps
@@ -840,9 +842,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # Stable: components that tie keep their order.
         kept = np.sort(np.argsort(-np.array(scores), kind="stable")[:target])
         if kind == "pls":
-            self._warn_unpredictive(owners, scores)
-            # A component that predicts nothing out of fold is left out,
-            # unless no source has one that does.
+            self._warn_unpredictive(
+                owners, scores, [int(rows.sum()) for rows in rows_of_source]
+            )
+            # A component that predicts nothing out of fold is left out.
+            # If no source has one that does, the first source's column
+            # of zeros stands in: the model needs a column to read.
             kept = (
                 kept[np.array(scores)[kept] > 0]
                 if max(scores) > 0
@@ -881,15 +886,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         return fitted
 
     def _warn_unpredictive(
-        self, owners: Sequence[int], scores: Sequence[float]
+        self,
+        owners: Sequence[int],
+        scores: Sequence[float],
+        n_rows: Sequence[int],
     ) -> None:
-        """Warns of the sources whose PLS components predict nothing.
+        """Warns of the sources of which PLS keeps no column, and why.
 
         Args:
             owners: The source of each component, as positions among the
                 columns of items fitted, then the table.
             scores: The score of each component; a source with none
-                positive has no component that predicts out of fold.
+                positive keeps no column.
+            n_rows: The number of rows each source is fitted on.
 
         Warns:
             LazyWarning: If a source has no component of positive score.
@@ -898,14 +907,31 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         best: dict[int, float] = {}
         for owner, score in zip(owners, scores, strict=True):
             best[owner] = max(best.get(owner, 0.0), score)
-        idle = [labels[owner] for owner, score in best.items() if score <= 0]
-        if idle:
-            _warnings.warn(
-                "reducer='pls' found no direction of these sources that"
-                " predicts the target in cross-validation, so they keep no"
-                f" column: {idle}",
-                _warnings.LazyWarning,
+        idle = [owner for owner, score in best.items() if score <= 0]
+        if not idle:
+            return
+        few = [labels[i] for i in idle if n_rows[i] < _PLS_MIN_ROWS]
+        flat = [labels[i] for i in idle if n_rows[i] >= _PLS_MIN_ROWS]
+        reasons = []
+        if few:
+            reasons.append(
+                f"{few}, which have fewer than {_PLS_MIN_ROWS} rows to"
+                " cross-validate on"
             )
+        if flat:
+            reasons.append(
+                f"{flat}, which have no direction that predicts the target"
+                " in cross-validation by more than one standard error"
+            )
+        message = (
+            f"reducer='pls' keeps no column of {', nor of '.join(reasons)}"
+        )
+        if len(idle) == len(best):
+            message += (
+                f"; as no source keeps one, the output is a column of zeros,"
+                f" {labels[owners[0]]}__pls0"
+            )
+        _warnings.warn(message, _warnings.LazyWarning)
 
     def _directions(
         self,
@@ -1701,7 +1727,12 @@ def _principal_components(
 
 
 # The most folds of the cross-validation that ranks the PLS components.
+# The folds of the cross-validation of PLS, and the fewest rows that a
+# source cross-validates on: four rows a fold, so that each fold's mean
+# squared error, whose spread gives the standard error, averages at least
+# four.
 _PLS_FOLDS = 5
+_PLS_MIN_ROWS = 4 * _PLS_FOLDS
 
 
 def _partial_least_squares(
@@ -1713,13 +1744,13 @@ def _partial_least_squares(
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """The partial least squares directions of one source that predict.
 
-    The components are PLS1's (:func:`_nipals`) on all the rows, kept up
-    to the peak of their cross-validated ``Q^2``
-    (:func:`_cross_validated_q2`); each one's gain is its share of the
-    rise to the peak (:func:`_concave_slopes`). The target is divided by
-    its largest absolute value first, and again once centred, so that no
-    product overflows or underflows; neither the rotations nor the gains
-    depend on its scale.
+    The components are PLS1's (:func:`_nipals`) on all the rows, as many
+    as :func:`_chosen_q2` chooses from their cross-validated ``Q^2``
+    (:func:`_cross_validated_press`); each one's gain is its share of
+    the rise to the chosen ``Q^2`` (:func:`_concave_slopes`). The target
+    is divided by its largest absolute value first, and again once
+    centred, so that no product overflows or underflows; neither the
+    rotations nor the gains depend on its scale.
 
     Args:
         standardized: Standardized rows of one source, shape
@@ -1735,15 +1766,19 @@ def _partial_least_squares(
         ``(n_kept, n_columns)``, which map the centred rows to the scores,
         as scikit-learn's ``PLSRegression(scale=False).x_rotations_`` do;
         and the gain of each, shape ``(n_kept,)``. A source with no
-        component of positive gain, as when the targets are constant,
-        keeps one rotation of zeros, of gain 0.
+        component chosen, as when the targets are constant or it has
+        fewer than ``_PLS_MIN_ROWS`` rows, keeps one rotation of zeros,
+        of gain 0.
     """
     mean = standardized.mean(axis=0)
     centred = standardized - mean
     target = _unit_target(y)
-    gains = _concave_slopes(
-        _cross_validated_q2(centred, target, n_components, eps, rng)
-    )
+    gains = np.zeros(0)
+    if len(centred) >= _PLS_MIN_ROWS:
+        press, sizes = _cross_validated_press(
+            centred, target, n_components, eps, rng
+        )
+        gains = _concave_slopes(_chosen_q2(press, sizes))
     found = list(itertools.islice(_nipals(centred, target, eps), len(gains)))
     if not found:
         return mean, np.zeros((1, len(mean))), np.zeros(1)
@@ -1826,19 +1861,20 @@ def _nipals(
         yield weight, loading, float(score @ target) / norm
 
 
-def _cross_validated_q2(
+def _cross_validated_press(
     centred: _typing.FloatArray,
     target: _typing.FloatArray,
     n_components: int,
     eps: float,
     rng: np.random.Generator,
-) -> _typing.FloatArray:
-    """The share of the target's variance that PLS1 predicts out of fold.
+) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+    """The squared errors of PLS1 out of fold, by fold and component.
 
     The rows are shuffled into ``min(5, n_rows)`` folds. Each fold is
-    predicted by PLS1 fitted on the others, centred on their means, with
-    ``a`` components; ``PRESS_a`` sums the squared errors over the folds,
-    and ``Q^2_a = 1 - PRESS_a / PRESS_0``.
+    predicted by PLS1 fitted on the other rows, which are standardized on
+    their own means and standard deviations, the held-out rows with them,
+    with ``a = 0, 1, ...`` components; with none it is predicted by the
+    other rows' mean target.
 
     Args:
         centred: Centred rows of one source, shape ``(n_rows,
@@ -1849,23 +1885,64 @@ def _cross_validated_q2(
         rng: The generator that shuffles the rows into folds.
 
     Returns:
-        ``Q^2_a`` for ``a = 1, 2, ...``, shape ``(n_evaluated,)``, until
-        ``n_components`` or until no fold has another component above
-        rounding; empty for a constant target. It costs
-        ``min(5, n_rows)`` fits of PLS1 on most of the rows.
+        A tuple (press, sizes): the sum of each fold's squared errors
+        with ``a`` components, shape ``(n_evaluated + 1, n_folds)``, up
+        to ``n_components`` or until no fold has another component above
+        rounding, only ``a = 0`` for a constant target; and the number of
+        rows each fold holds out, shape ``(n_folds,)``. It costs
+        ``n_folds`` fits of PLS1 on most of the rows.
     """
     folds = [
         _Fold.of(centred, target, held, eps)
         for held in _folds(len(centred), rng)
     ]
-    total = sum(fold.press() for fold in folds)
-    q2: list[float] = []
-    while total > 0 and len(q2) < n_components:
+    press = [[fold.press() for fold in folds]]
+    while sum(press[0]) > 0 and len(press) <= n_components:
         moved = [fold.step() for fold in folds]
         if not any(moved):
             break
-        q2.append(1.0 - sum(fold.press() for fold in folds) / total)
-    return np.array(q2)
+        press.append([fold.press() for fold in folds])
+    sizes = np.array([len(fold.target) for fold in folds], dtype=float)
+    return np.array(press), sizes
+
+
+def _chosen_q2(
+    press: _typing.FloatArray, sizes: _typing.FloatArray
+) -> _typing.FloatArray:
+    """``Q^2`` of the components a source keeps, by the one-SE rule.
+
+    ``Q^2_a = 1 - PRESS_a / PRESS_0``, with ``PRESS_a`` the squared
+    errors of all the folds with ``a`` components. ``PRESS_a / n_rows``
+    is about the mean of the folds' mean squared errors, so the standard
+    error of ``Q^2_a`` is ``n_rows * sd / (sqrt(n_folds) * PRESS_0)``,
+    with ``sd`` the standard deviation of those over the folds. The
+    source keeps the fewest components whose ``Q^2`` is within one
+    standard error of the largest, and none unless that ``Q^2`` is more
+    than one of its own standard errors above 0.
+
+    Args:
+        press: The squared errors of each fold with ``a = 0, 1, ...``
+            components, shape ``(n_evaluated + 1, n_folds)``, as
+            :func:`_cross_validated_press` gives them.
+        sizes: The number of rows each fold holds out, shape
+            ``(n_folds,)``.
+
+    Returns:
+        ``Q^2_a`` for ``a = 1`` to the number kept, shape ``(n_kept,)``;
+        empty if none is kept.
+    """
+    total = press.sum(axis=1)
+    if len(total) < 2 or total[0] <= 0:
+        return np.zeros(0)
+    q2 = 1.0 - total[1:] / total[0]
+    errors = press[1:] / sizes
+    error = errors.std(axis=1, ddof=1) / np.sqrt(len(sizes))
+    error = error * sizes.sum() / total[0]
+    peak = int(np.argmax(q2))
+    kept = int(np.argmax(q2 >= q2[peak] - error[peak]))
+    if q2[kept] <= error[kept]:
+        return np.zeros(0)
+    return q2[: kept + 1]
 
 
 def _concave_slopes(q2: _typing.FloatArray) -> _typing.FloatArray:
@@ -1908,8 +1985,8 @@ class _Fold:
     Attributes:
         steps: The components of PLS1 on the other rows, from
             :func:`_nipals`.
-        held: The held-out rows, less the mean of the others, shape
-            ``(n_held, n_columns)``.
+        held: The held-out rows, standardized by the others' means and
+            standard deviations, shape ``(n_held, n_columns)``.
         target: Their targets, shape ``(n_held,)``.
         guess: Their predictions with the components so far, shape
             ``(n_held,)``.
@@ -1937,7 +2014,8 @@ class _Fold:
         """The fold that holds out some rows, with no component yet.
 
         Args:
-            centred: All the rows, shape ``(n_rows, n_columns)``.
+            centred: All the rows, standardized, shape ``(n_rows,
+                n_columns)``.
             target: Their targets, shape ``(n_rows,)``.
             held: The positions of the rows held out.
             eps: The machine epsilon of the precision of the rows.
@@ -1948,10 +2026,13 @@ class _Fold:
         others = np.ones(len(centred), dtype=bool)
         others[held] = False
         rows, values = centred[others], target[others]
-        mean, level = rows.mean(axis=0), float(values.mean())
+        # Standardized on these rows alone, as the fit on all rows is on
+        # all of them.
+        mean, scale, _ = _finite_moments(rows, eps)
+        level = float(values.mean())
         return cls(
-            _nipals(rows - mean, values - level, eps),
-            centred[held] - mean,
+            _nipals((rows - mean) / scale, values - level, eps),
+            (centred[held] - mean) / scale,
             target[held],
             np.full(len(held), level),
         )

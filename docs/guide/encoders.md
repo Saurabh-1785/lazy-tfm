@@ -478,35 +478,50 @@ within float64's range.
 A share of the targets' variance that a score explains in the context would
 reward fitting the context: $w_k$ columns of noise explain a share of about
 $w_k / (n_k + w_k)$ of any target on $n_k$ rows. So the components are
-judged out of fold instead. The source's rows are shuffled into
-$K = \min(5, n_k)$ folds, from `SeedSequence([random_state, k])` with $k$ the
-source's place in `columns` (`random_state=None` as 0); each fold is
-predicted by PLS1 fitted on the others, with $a$ components, and
+judged out of fold instead. The source's rows are shuffled into $K = 5$
+folds, from `SeedSequence([random_state, k])` with $k$ the source's place in
+`columns` (`random_state=None` as 0). Each fold is predicted by PLS1 fitted
+on the other folds, with $a$ components; those rows are standardized on their
+own means and standard deviations, and the held-out rows with them, as the
+fit on all the rows is standardized on all of them. Then
 
 $$
 Q^2_{ka} = 1 - \frac{\mathrm{PRESS}_{ka}}{\mathrm{PRESS}_{k0}},
+\qquad
+\sigma_{ka} = \frac{n_k}{\mathrm{PRESS}_{k0}}
+\frac{\operatorname{sd}_f\!\left(\mathrm{PRESS}_{kaf} / n_f\right)}{\sqrt{K}},
 $$
 
-where $\mathrm{PRESS}_{ka}$ sums the squared errors of those predictions over
-the folds, and $\mathrm{PRESS}_{k0}$ those of the other folds' mean target. A
-source keeps its components $1$ to $a^*_k$, the first $a$ at which $Q^2_{ka}$
-is largest, fitted on all its rows. Each component's gain $g_{ki}$ is the
-slope of the least concave majorant of the points $(0, 0)$ and
-$(a, Q^2_{ka})$ for $a \le a^*_k$, over the component's step: the gains are
-positive, do not increase, add up to $Q^2_{ka^*}$, and a component that
-predicts nothing alone but sets up the next one that does shares its slope.
-All the components are ranked together by
+where $\mathrm{PRESS}_{kaf}$ sums the squared errors of fold $f$'s $n_f$
+predictions, $\mathrm{PRESS}_{ka}$ those of all the folds, and
+$\mathrm{PRESS}_{k0}$ those of the other folds' mean target; $\sigma_{ka}$
+is the standard error of $Q^2_{ka}$, from the spread of the folds' mean
+squared errors. A source keeps its components $1$ to $a^*_k$, fitted on all
+its rows, by the one-standard-error rule: with $\hat a_k$ the $a$ of the
+largest $Q^2_{ka}$, $a^*_k$ is the fewest components with
+$Q^2_{ka} \ge Q^2_{k\hat a} - \sigma_{k\hat a}$, and the source keeps none
+unless $Q^2_{ka^*} > \sigma_{ka^*}$. Two
+components whose $Q^2$ differ by less than the folds can tell apart count as
+one, so the choice does not follow the shuffle or a single row, and a source
+whose components predict by less than one standard error keeps nothing. Each
+component's gain $g_{ki}$ is the slope of the least concave majorant of the
+points $(0, 0)$ and $(a, Q^2_{ka})$ for $a \le a^*_k$, over the component's
+step: the gains are positive, do not increase, add up to $Q^2_{ka^*}$, and a
+component that predicts nothing alone but sets up the next one that does
+shares its slope. All the components are ranked together by
 
 $$
 s_{ki} = v_k \, g_{ki},
 $$
 
 with the total variance $v_k$ that `weights` gives, and the first component
-of every source is kept, if there is room, as for PCA. A source whose
-$Q^2_{ka}$ is never positive keeps no column, with a warning that names it,
-as the columns of noise above do; if no source has a component that
-predicts, the first source keeps one column of zeros, so that the model reads
-a constant. So `"pls"` often keeps fewer than `n_columns` columns.
+of every source is kept, if there is room, as for PCA. A source with fewer
+than $4K = 20$ rows, too few to tell the folds' errors apart, is not
+cross-validated and keeps no column. A source that keeps no column is named
+in a warning, with the reason. If no source keeps one, the first source keeps
+one column of zeros, and the warning says so: the model behind needs a
+column, and a constant one predicts the context's mean. So `"pls"` often
+keeps fewer than `n_columns` columns.
 
 The PLS1 of a source, on all its rows and in each fold, stops when the
 columns left are rounding, $\lVert Z^{(i)} \rVert_F \le \lVert Z^{(1)}

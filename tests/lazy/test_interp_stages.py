@@ -245,6 +245,45 @@ def test_an_exact_refit_gives_a_pls_reducer_its_targets(backend, items):
     assert np.isfinite(explanation.values).all()
 
 
+@pytest.mark.filterwarnings(
+    "ignore:reducer='pls' keeps no column:lazy.LazyWarning"
+)
+def test_opening_a_column_of_which_the_reducer_kept_none_says_so(backend):
+    rng = np.random.default_rng(0)
+    signal, noise = rng.normal(size=(60, 4)), rng.normal(size=(60, 30))
+    y = signal[:, 0] + 0.3 * rng.normal(size=60)
+    X = pd.DataFrame(
+        {
+            "signal": [row.reshape(1, 1, 4) for row in signal],
+            "noise": [row.reshape(1, 1, 30) for row in noise],
+        }
+    )
+    columns = {
+        "signal": lazy.image.Pixels(size=1, n_channels=4),
+        "noise": lazy.image.Pixels(size=1, n_channels=30),
+    }
+    tab = lazy.Tabularizer(columns, n_columns=3, reducer="pls")
+    model = lazy.make_pipeline(tab, backend()).fit(X[:40], y[:40])
+    assert not any(
+        name.startswith("noise") for name in model[0].get_feature_names_out()
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"expand names \['noise'\], of which the step 'tabularizer',"
+        r" with reducer='pls', keeps no column",
+    ):
+        interp.explain(
+            model,
+            X[40:],
+            y[40:],
+            X[:40],
+            y[:40],
+            method="loco",
+            at="tabularizer",
+            expand={"noise": "components"},
+        )
+
+
 def test_gradients_reach_the_pixels_through_a_users_network(backend, images):
     torch = pytest.importorskip("torch")
     torch.manual_seed(0)
