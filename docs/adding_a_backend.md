@@ -120,10 +120,13 @@ clip, which TabFM shares with TabICL (`_differentiable.ensemble_views`), and
 its members' subsets of the columns; it fits every level's classifier on the
 context at hand, and takes the views' values from upstream's fit, with the
 gradient of the torch steps (`_differentiable.pinned`), so that the network
-reads what `predict` hands it, to the bit. Causilo's covers 1.5's recipe: it
-writes the three views in torch and runs every member of upstream's plan. The
-Gaussian ranks of the context are steps, so it takes them, and the constants
-fitted from them, from upstream's own fit on the context at hand.
+reads what `predict` hands it, to the bit. Causilo's covers the recipes of
+both versions: it writes their views in torch and runs every member of
+upstream's plan. The Gaussian ranks of the context are steps, so it takes
+them, and the constants fitted from them, from upstream's own fit on the
+context at hand. Its other statistics take their values from upstream's fit
+too, with the gradient of the same arithmetic in torch, so each view is
+upstream's to the bit.
 
 A backend whose pass covers some of its versions only lists them in
 `differentiable_versions`; the pass of another version raises
