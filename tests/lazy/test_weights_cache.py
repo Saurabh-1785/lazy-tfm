@@ -46,6 +46,10 @@ def fresh_cache(monkeypatch):
 class _Network:
     """A stand-in network: weak-referenceable, unlike ``object()``."""
 
+    def modules(self):
+        """No submodule runs through an inference manager."""
+        return [self]
+
 
 class _Loader:
     """A loader that counts its calls and returns a new network each time."""
@@ -322,6 +326,9 @@ def test_tabicl_drops_the_cache_a_predict_leaves_on_the_network():
 
         def clear_cache(self):
             self._cache = None
+
+        def modules(self):
+            return [self]
 
     regressor = types.SimpleNamespace(model_=Network())
     tabicl._release_network_cache(regressor)
