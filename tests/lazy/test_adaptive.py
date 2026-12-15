@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Biprateep Dey
 """The Tabularizer's adaptive reducer, trained through a pipeline's model."""
 
+import dataclasses
 import pickle
 
 import fakes
@@ -68,22 +69,86 @@ def _as_images(X):
     return X.assign(curve=[curve.reshape(1, 1, 6) for curve in X["curve"]])
 
 
-def test_step_zero_is_pca_then_the_model(model, data):
+def test_a_network_that_does_not_beat_the_default_leaves_the_default(
+    model, data, monkeypatch
+):
     X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
-    adaptive = _pipeline(model, n_steps=0).fit(X, y)
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, default: False)
+    adaptive = _pipeline(model, n_steps=3).fit(X, y)
     fixed = _pipeline(model).fit(X, y)
-    assert len(adaptive[0].history_) == 1 and adaptive[0].best_step_ == 0
-    np.testing.assert_allclose(
-        adaptive[0].transform(X_test), fixed[0].transform(X_test)
+    tab = adaptive[0]
+    assert tab.kept_ == "default" and tab.network_ is None
+    assert len(tab.history_) == 4 and np.isfinite(tab.default_loss_)
+    pd.testing.assert_frame_equal(
+        tab.transform(X_test), fixed[0].transform(X_test)
     )
     np.testing.assert_allclose(
         adaptive.predict_proba(X_test), fixed.predict_proba(X_test)
     )
-    assert list(adaptive[0].get_feature_names_out()) == [
-        "curve__z0",
-        "curve__z1",
-        "table__z0",
-    ]
+    assert tab.methods_ == fixed[0].methods_
+    assert not tab.mixes_columns
+    assert adaptive.provenance_["trained"] == {"tabularizer": "default"}
+
+
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_each_architecture_trains_and_reduces_to_the_defaults_width(
+    model, data, beaten, architecture
+):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    fitted = _pipeline(
+        model, architecture=architecture, n_steps=3, learning_rate=1e-2
+    ).fit(X, y)
+    tab = fitted[0]
+    assert tab.kept_ == "network"
+    assert fitted.provenance_["trained"] == {"tabularizer": "network"}
+    assert np.isfinite(tab.history_["validation_nll"][tab.best_step_])
+    out = tab.transform(X_test)
+    assert out.shape == (len(X_test), 3) and np.isfinite(out).all().all()
+    separate = architecture == "separate"
+    assert tab.mixes_columns is not separate
+    assert list(out.columns) == (
+        ["curve__z0", "curve__z1", "table__z0"]
+        if separate
+        else ["embedding__z0", "embedding__z1", "embedding__z2"]
+    )
+    # The model was fitted again on what the trained network gives.
+    np.testing.assert_allclose(
+        fitted.predict(X_test[:5], method="mode"),
+        sklearn_base.clone(model)
+        .fit(tab.transform(X), y)
+        .predict(out[:5], method="mode"),
+    )
+
+
+def test_a_network_starts_with_each_column_standardized_on_the_context(
+    model, data, beaten
+):
+    X, y = _as_images(data[0]), data[1]
+    for architecture in _adaptive.ARCHITECTURES:
+        tab = _pipeline(model, architecture=architecture, n_steps=0).fit(X, y)
+        out = tab[0].transform(X)
+        np.testing.assert_allclose(out.mean(), 0.0, atol=1e-12)
+        np.testing.assert_allclose(out.std(ddof=0), 1.0, rtol=1e-12)
+
+
+def test_the_separate_networks_columns_each_read_their_own_source(
+    model, data, beaten
+):
+    X, y = _as_images(data[0]), data[1]
+    columns = {}
+    for architecture in ("separate", "joint"):
+        tab = _pipeline(model, architecture=architecture, n_steps=2).fit(X, y)
+        moved = X.assign(number=X["number"] + 1.0)
+        changed = tab[0].transform(moved) - tab[0].transform(X)
+        columns[architecture] = (changed.abs() > 1e-12).any().to_dict()
+    # A column of the curve reads the curve alone; mixed, every column
+    # reads the number.
+    assert columns["separate"] == {
+        "curve__z0": False,
+        "curve__z1": False,
+        "table__z0": True,
+    }
+    assert all(columns["joint"].values())
 
 
 def test_training_keeps_the_step_with_the_lowest_validation_nll(model, data):
@@ -120,7 +185,9 @@ def test_a_training_that_only_worsens_keeps_the_start(model, data):
     )
 
 
-def test_the_same_seed_gives_the_same_fit_and_another_seed_another(model, data):
+def test_the_same_seed_gives_the_same_fit_and_another_seed_another(
+    model, data, beaten
+):
     X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
     fits = [
         _pipeline(model, n_steps=3, random_state=seed).fit(X, y)[0]
@@ -422,38 +489,58 @@ def _two_items(data):
     return tables
 
 
-def test_the_network_reads_a_mask_and_a_missing_item_stays_nan(model, data):
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_a_network_reads_a_mask_or_leaves_a_missing_items_columns_nan(
+    model, data, beaten, architecture
+):
     X, X_test = _two_items(data)
     X.loc[[4, 11], "right"] = None
     X_test.loc[0, "left"] = None
     pixels = lazy.image.Pixels(size=1, n_channels=3)
     reducer = encoders.AdaptiveReducer(
-        n_steps=20, learning_rate=1e-2, block_dropout=0.3
+        architecture=architecture,
+        n_steps=20,
+        learning_rate=1e-2,
+        block_dropout=0.3,
     )
     tab = lazy.Tabularizer(
         {"left": pixels, "right": pixels}, n_columns=4, reducer=reducer
     )
     fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, data[1])
-    # The hidden layer reads the six standardized columns and the two masks.
-    assert fitted[0].network_["hidden_weight"].shape == (64, 8)
+    network = fitted[0].network_
     # A step may be infinite, a query outside that step's buckets, and
     # then makes no update; the mask never makes the training NaN.
     assert not np.isnan(fitted[0].history_["train_nll"]).any()
     out = fitted[0].transform(X_test)
+    whole = X_test.copy()
+    whole.loc[0, "left"] = X.loc[0, "left"]
+    assert fitted.predict(X_test, method="mode").shape == (len(X_test),)
+    if architecture != "separate":
+        # The first layer reads the six standardized columns and, but the
+        # shared one's encoders, the two masks; no column is NaN.
+        first, width = {
+            "linear": ("output_weight", 8),
+            "joint": ("hidden_weight", 8),
+            # Each source's 32 codes, then the masks.
+            "shared": ("output_weight", 2 * 32 + 2),
+        }[architecture]
+        assert network[first].shape[1] == width
+        assert not out.isna().any().any()
+        # Every column of the row depends on the missing item.
+        assert not np.isclose(
+            out.iloc[0], fitted[0].transform(whole).iloc[0]
+        ).any()
+        return
+    # Each source's network reads its own embedding alone.
+    assert network["hidden0_weight"].shape == (32, 3)
+    assert network["hidden1_weight"].shape == (32, 3)
     left = [name for name in out.columns if name.startswith("left__")]
     right = [name for name in out.columns if name.startswith("right__")]
     assert out.loc[0, left].isna().all() and not out.loc[0, right].isna().any()
-    # Each trained loading stays inside its own embedding's columns.
-    owner = np.repeat([0, 1], 3)
-    outside = owner != fitted[0].blocks_[:, None]
-    assert not fitted[0].network_["components"][outside].any()
-    # The other item's columns depend on the mask of the missing one.
-    whole = X_test.copy()
-    whole.loc[0, "left"] = X.loc[0, "left"]
-    assert not np.allclose(
+    # The other item's columns do not depend on the missing one.
+    np.testing.assert_array_equal(
         out.loc[0, right], fitted[0].transform(whole).loc[0, right]
     )
-    assert fitted.predict(X_test, method="mode").shape == (len(X_test),)
 
 
 def test_a_bad_reducer_is_refused(data):
@@ -537,7 +624,7 @@ def test_block_dropout_leaves_a_row_an_item_that_it_has(
     # Every row has the right item, and half lack the left one.
     X.loc[range(0, 120, 2), "left"] = None
     seen = []
-    reduce = tabularizer._Components.__call__
+    reduce = tabularizer._Network.__call__
 
     def spy(self, joined, absent, fill=np.nan):
         # Training's calls, on torch: no row lacks every item.
@@ -545,7 +632,7 @@ def test_block_dropout_leaves_a_row_an_item_that_it_has(
             seen.append(absent.all(dim=1))
         return reduce(self, joined, absent, fill)
 
-    monkeypatch.setattr(tabularizer._Components, "__call__", spy)
+    monkeypatch.setattr(tabularizer._Network, "__call__", spy)
     pixels = lazy.image.Pixels(size=1, n_channels=3)
     tab = lazy.Tabularizer(
         {"left": pixels, "right": pixels},
@@ -780,16 +867,19 @@ def test_training_stops_after_patience_validations_without_a_lower_nll(
     assert len(worse[0].history_) == 3
 
 
-def _scripted_training(monkeypatch, losses, **settings):
+def _scripted_training(monkeypatch, losses, default=None, **settings):
     """Trains a reducer whose validation loss is ``losses``, in order.
 
     The model's pass is replaced: a training pass's loss is the weight's
-    square, and the k-th validation pass's loss is ``losses[k]``.
+    square, and the k-th validation pass's loss is ``losses[k]``; the
+    default's, if ``default`` is given, is ``default``.
 
     Returns:
-        A tuple (history, kept step) of :func:`_adaptive.train`.
+        A tuple (history, kept step) of :func:`_adaptive.train`, or, with
+        ``default``, (kept, step, floor), ``kept`` ``"network"`` or
+        ``None``.
     """
-    scripted = iter(losses)
+    scripted = iter(losses if default is None else [default, *losses])
 
     class Density:
         """A density whose log-probability is a given loss's negative."""
@@ -810,21 +900,50 @@ def _scripted_training(monkeypatch, losses, **settings):
     weight = torch.ones(1, dtype=torch.float64, requires_grad=True)
     y = np.zeros(50)
     rng = np.random.default_rng(0)
-    _, history, step = encoders._adaptive.train(
+    kept, history, step, floor = encoders._adaptive.train(
         reducer,
         [weight],
         lambda drop, rows: weight * torch.ones(len(rows), 1),
         y,
         reducer.split(len(y), rng),
         None,
-        lambda: None,
+        lambda: "network",
         rng,
         None,
         "nll",
         None,
         False,
+        None if default is None else lambda rows: torch.zeros(len(rows), 1),
     )
-    return history, step
+    if default is None:
+        return history, step
+    return kept, step, floor
+
+
+@pytest.mark.parametrize(("default", "kept"), [(0.4, None), (0.6, "network")])
+def test_the_network_is_kept_only_if_its_best_beats_the_defaults_loss(
+    monkeypatch, default, kept
+):
+    # The network's loss is lowest at step 3, 0.5.
+    losses = [1.0, 0.9, 0.8, 0.5] + [0.6 + 0.01 * k for k in range(200)]
+    found, step, floor = _scripted_training(monkeypatch, losses, default)
+    assert (found, step) == (kept, 3)
+    assert floor == pytest.approx(default, rel=1e-12)
+
+
+def test_a_network_must_beat_the_default_by_more_than_the_noise():
+    rng = np.random.default_rng(0)
+    default = rng.gamma(2.0, size=200)
+    noise = rng.normal(scale=0.5, size=200)
+    # A mean 0.01 lower, well within one standard error of about 0.035.
+    assert not _adaptive.improves(
+        default + noise - noise.mean() - 0.01, default
+    )
+    assert _adaptive.improves(default + noise - noise.mean() - 0.1, default)
+    # An infinite loss compares the means alone.
+    assert _adaptive.improves(default, np.append(default[1:], np.inf))
+    assert not _adaptive.improves(np.append(default[1:], np.inf), default)
+    assert not _adaptive.improves(None, default)
 
 
 def test_a_validation_minimum_in_the_first_steps_is_kept(monkeypatch):
@@ -865,8 +984,8 @@ def test_a_reducer_still_improving_at_its_last_step_warns(
     train = encoders._adaptive.train
 
     def improving(reducer, *args, **kwargs):
-        kept, history, _ = train(reducer, *args, **kwargs)
-        return kept, history, reducer.n_steps
+        kept, history, _, floor = train(reducer, *args, **kwargs)
+        return kept, history, reducer.n_steps, floor
 
     monkeypatch.setattr(encoders._adaptive, "train", improving)
     with pytest.warns(lazy.LazyWarning, match="still falling at its last"):
@@ -886,15 +1005,21 @@ def test_an_unknown_objective_is_refused():
         ("tabpfn", "crps", "crps"),
     ],
 )
+@pytest.mark.parametrize("kept", ["network", "default"])
 def test_the_validation_loss_at_step_zero_is_lazys_metric_of_the_model(
-    monkeypatch, data, backend, objective, expected
+    monkeypatch, data, backend, objective, expected, kept
 ):
     # The CRPS is lazy.metrics.crps, and the NLL the mean of -log p, of the
     # model fitted on the support rows reading the validation rows, both
-    # mapped by the reducer at step 0. The model's differentiable density is
-    # the one compared: the fake TabICL's predict is another function.
+    # mapped by the reduction kept: the network at step 0, whose loss is
+    # history_'s, or the default, whose loss is default_loss_. The model's
+    # differentiable density is the one compared: the fake TabICL's
+    # predict is another function.
     model = fakes.install(backend, monkeypatch)(
         n_estimators=2, device="cpu", progress=False, **DIFFERENTIABLE
+    )
+    monkeypatch.setattr(
+        _adaptive, "improves", lambda losses, default: kept == "network"
     )
     X, y = _as_images(data[0]), data[1]
     reducer = {"n_steps": 0, "objective": objective, "random_state": 3}
@@ -904,10 +1029,12 @@ def test_the_validation_loss_at_step_zero_is_lazys_metric_of_the_model(
         f"train_{expected}",
         f"validation_{expected}",
     ]
+    assert fitted[0].kept_ == kept
     oracle = _validation_loss(
         model, fitted[0].transform(X), y, reducer, expected
     )
-    np.testing.assert_allclose(history.iloc[0, 1], oracle, rtol=1e-10)
+    loss = history.iloc[0, 1] if kept == "network" else fitted[0].default_loss_
+    np.testing.assert_allclose(loss, oracle, rtol=1e-10)
 
 
 def _validation_loss(model, columns, y, reducer, objective):
@@ -948,7 +1075,7 @@ def _validation_loss(model, columns, y, reducer, objective):
 
 @pytest.mark.parametrize("network", ["mlp", "module"])
 def test_a_kept_table_is_read_by_the_model_beside_the_network_in_training(
-    model, data, network
+    model, data, beaten, network
 ):
     X, y = _as_images(data[0]), data[1]
     X = X.assign(count=np.arange(len(X)) % 7)
@@ -980,14 +1107,6 @@ def test_a_kept_table_is_read_by_the_model_beside_the_network_in_training(
     np.testing.assert_allclose(
         fitted[0].history_.iloc[0, 1], oracle, rtol=1e-10
     )
-    if network == "mlp":
-        # At step 0, the network is the principal components of the items.
-        fixed = lazy.Tabularizer(
-            {"curve": lazy.image.Pixels(size=1, n_channels=6)},
-            n_columns=3,
-            table="keep",
-        ).fit_transform(X)
-        np.testing.assert_allclose(out.iloc[:, :3], fixed.iloc[:, :3])
 
 
 @pytest.mark.filterwarnings("ignore:the reducer's validation:lazy.LazyWarning")
@@ -1106,3 +1225,63 @@ def test_a_missing_item_trains_as_predict_reads_it_if_the_model_can(
     )
     lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, data[1])
     assert np.isnan(np.concatenate(queries)).any() == reads
+
+
+def test_a_pickle_of_the_former_residual_network_transforms_as_it_did(data):
+    X, X_test = _as_images(data[0]), _as_images(data[2])
+    # The state of a Tabularizer trained before the networks of full width:
+    # its principal components, plus a residual MLP that reads the
+    # standardized sources and the mask; its reducer lacks the settings
+    # added since.
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)}, n_columns=3
+    ).fit(X)
+    rng = np.random.default_rng(0)
+    network = {
+        "components": tab.components_.copy(),
+        "hidden_weight": rng.normal(size=(4, 8)),
+        "hidden_bias": rng.normal(size=4),
+        "output_weight": rng.normal(size=(3, 4)),
+        "output_bias": rng.normal(size=3),
+    }
+    state = tab.__getstate__()
+    reducer = encoders.AdaptiveReducer()
+    for name in _adaptive.LATER_SETTINGS:
+        delattr(reducer, name)
+    state["reducer"] = reducer
+    state["_map"] = dataclasses.replace(
+        tab._map, network=network, kinds=("mlp", "mlp")
+    )
+    state["history_"] = pd.DataFrame(
+        {"train_nll": [1.0], "validation_nll": [1.0]}
+    )
+    state["best_step_"] = 0
+    old = tabularizer.Tabularizer.__new__(tabularizer.Tabularizer)
+    old.__setstate__(state)
+    old = pickle.loads(pickle.dumps(old))
+    # h + B tanh(A x + a) + b, x the standardized sources and the mask.
+    standardized = np.column_stack(
+        [
+            (np.stack([c.ravel() for c in X_test["curve"]]) - tab.mean_)
+            / tab.scale_,
+            (X_test["number"] - tab.remainder_mean_) / tab.remainder_scale_,
+            np.ones(len(X_test)),
+        ]
+    )
+    hidden = np.tanh(
+        standardized @ network["hidden_weight"].T + network["hidden_bias"]
+    )
+    expected = (
+        tab.transform(X_test).to_numpy()
+        + hidden @ network["output_weight"].T
+        + network["output_bias"]
+    )
+    out = old.transform(X_test)
+    np.testing.assert_allclose(out, expected, rtol=1e-12)
+    assert list(out.columns) == ["curve__z0", "curve__z1", "table__z0"]
+    assert old.kept_ == "network" and np.isnan(old.default_loss_)
+    assert old.mixes_columns
+    assert old.methods_["items", "curve"] == ("mlp", 2)
+    # The reducer gets the settings added since, at their defaults.
+    assert old.reducer.architecture == "separate"
+    assert old.reducer.weight_decay is None

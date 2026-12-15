@@ -115,22 +115,23 @@ def test_every_kind_of_arm_and_reducer_scores_a_table_of_items(
         *("--arms", "tabular", "classical", "pretrained", "encoders"),
         *("--image-encoders", "clip-vit-base-patch16"),
         *("--text-encoders", "text_statistics"),
-        *("--reducers", "pca", "mlp"),
+        *("--reducers", "pca", "mlp", "mlp:joint"),
         *("--n-columns", "4", "none"),
     )
     assert set(TE08) <= set(rows.columns)
     assert rows["error"].isna().all(), rows["error"].dropna().tolist()
     # One tabular row, and each other arm once per reducer and budget.
-    assert len(rows) == 1 + 3 * 2 * 2
+    assert len(rows) == 1 + 3 * 3 * 2
     scores = rows[["crps", "cde_loss", "nll", "rmse"]]
     assert np.isfinite(scores.to_numpy()).all()
     if sys.platform.startswith("linux"):
         assert np.isfinite(rows["peak_rss_mib"]).all()
     assert rows["peak_gpu_mib"].isna().all()
     encoded = rows.set_index("arm").drop(index="tabular")
-    trained = encoded["reducer"] == "mlp"
+    trained = encoded["reducer"].str.startswith("mlp")
     assert encoded.loc[trained, "best_step"].ge(0).all()
-    assert encoded.loc[~trained, "best_step"].isna().all()
+    assert encoded.loc[trained, "kept"].isin(["network", "default"]).all()
+    assert encoded.loc[~trained, ["best_step", "kept"]].isna().all().all()
     assert (encoded.loc[encoded["n_columns"] == 4, "n_features"] <= 4).all()
     assert (
         encoded.loc["encoders", "image_encoder"]

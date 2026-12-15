@@ -60,6 +60,18 @@ def standin_backends(monkeypatch):
 
 
 @pytest.fixture
+def beaten(monkeypatch):
+    """Every adaptive network beats the default, so that it is kept.
+
+    A test of what a trained network gives keeps it whatever the fake model
+    makes of the default reduction.
+    """
+    monkeypatch.setattr(
+        lazy.encoders._adaptive, "improves", lambda losses, default: True
+    )
+
+
+@pytest.fixture
 def rng():
     return np.random.default_rng(0)
 

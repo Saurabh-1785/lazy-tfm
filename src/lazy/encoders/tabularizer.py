@@ -210,6 +210,8 @@ _FITTED = (
     "weights_",
     "history_",
     "best_step_",
+    "kept_",
+    "default_loss_",
     "modalities_",
     "embedding_names_",
     "table_block_",
@@ -314,17 +316,24 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     ``reducer="mlp"``, or a torch module, makes the reduction adaptive:
     a network that :meth:`lazy.pipeline.LazyPipeline.fit` trains through
     the frozen model that follows (:class:`~lazy.encoders.AdaptiveReducer`).
-    It trains weights, so it is opt-in. Outside a ``LazyPipeline`` the
-    network stays as it starts: PCA for ``"mlp"``, and the module as given.
-    An adaptive network reads the standardized embeddings, the
-    standardized columns of the table and the mask of the items a row
-    has, and gives every output column: ``"mlp"`` gives the components
-    kept, each plus a correction that reads all of them. With
-    ``table="keep"`` it reads no column of the table, and the model reads
-    the table's columns beside its output, in training too, so they must
-    be numeric. As the network reads every source it reduces, a
-    :class:`Source` beside it sets no method and no budget of its own; only
-    the table's ``columns=None``, which ``table="keep"`` is, and weights.
+    It trains weights, so it is opt-in. ``"mlp"`` fits the default
+    reduction first, each source cut by its own method as ``"pca"`` cuts
+    it, except that the sources that share the budget are reduced even
+    when they fit in it. Its network reads every source at its full
+    width, the standardized embeddings and columns of the table, and
+    gives as many columns as the default does within ``n_columns``; the
+    Tabularizer keeps the network only if it beats the default on the
+    validation queries, and the default otherwise (:attr:`kept_`). Outside
+    a ``LazyPipeline`` it gives the default. A :class:`Source` beside it
+    sets the default's method and budget of its source, which the
+    ``"separate"`` network follows; a column of items cannot pass
+    unchanged (``columns=None``). A module reads the standardized sources
+    and the mask of the items a row has, gives every output column, and
+    starts as given, which is also what it gives outside a
+    ``LazyPipeline``; a :class:`Source` beside it sets no method and no
+    budget. With ``table="keep"`` an adaptive reducer reads no column of
+    the table, and the model reads the table's columns beside its output,
+    in training too, so they must be numeric.
 
     Attributes:
         columns: Column name (or position, for an array) -> what encodes
@@ -359,13 +368,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             principal components; ``"pls"``, the partial least squares
             directions of each source, which read the targets given to
             ``fit``; ``"random"``, random orthonormal directions of each
-            source; ``"mlp"``, the components plus a
-            residual network, trained through the model; a
+            source; ``"mlp"``, a network that reads every source and is
+            trained through the model, kept if it beats ``"pca"``; a
             ``torch.nn.Module`` from the embeddings, the table and the
             mask to every output column, trained likewise; or an
             :class:`~lazy.encoders.AdaptiveReducer`, which also holds the
-            settings of the training. An adaptive reducer always reduces,
-            to at most ``n_columns`` columns, and every source together.
+            settings of the training and the network's design. An
+            adaptive reducer always reduces, to at most ``n_columns``
+            columns.
         remainder: What becomes of the columns not in ``columns`` before
             they form the table: ``"passthrough"`` keeps them, ``"drop"``
             drops them, and a transformer transforms them, as in
@@ -418,9 +428,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ``"train_crps"`` and ``"validation_crps"``, by the reducer's
             ``objective``; the validation loss is ``NaN`` at a step that ran
             no validation.
-        best_step_: Set with ``history_``: the kept step, the row of
-            ``history_`` with the lowest validation loss; 0 if none is
-            finite.
+        best_step_: Set with ``history_``: the network's best step, the
+            row of ``history_`` with the lowest validation loss; 0 if none
+            is finite.
+        kept_: Set with ``history_``: ``"network"`` if the network of its
+            best step is the reduction, or ``"default"`` if the default
+            reduction is, the network having not beaten it. A module is
+            always kept.
+        default_loss_: Set with ``history_``: the default reduction's
+            validation loss, in the units of ``history_``; ``NaN`` for a
+            module, which is compared with no default.
         remainder_: The fitted transformer of the other columns, or
             ``remainder`` itself for ``"passthrough"`` and ``"drop"``.
         modalities_: The modality of each column of items, such as
@@ -491,12 +508,23 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     def mixes_columns(self) -> bool:
         """Whether an output column can depend on several columns of items.
 
-        True for an adaptive reducer, whose network reads every embedding,
-        and every column of the table unless the table passes unchanged;
-        false for ``"pca"``, ``"pls"`` and ``"random"``, whose reduced
-        columns each come from one column of items or from the table.
+        True for a module and for an ``"mlp"`` network that mixes the
+        sources (every design but ``"separate"``), which read every
+        embedding, and every column of the table unless the table passes
+        unchanged; false for ``"pca"``, ``"pls"`` and ``"random"``, and
+        for the ``"separate"`` network, whose reduced columns each come
+        from one column of items or from the table. Once fitted, it is
+        that of the reduction kept: false when an ``"mlp"`` network kept
+        the default.
         """
-        return self._settings() is not None
+        reduction = self.__dict__.get("_map")
+        if reduction is not None:
+            return bool(reduction.mixes)
+        settings = self._settings()
+        return settings is not None and (
+            _adaptive.is_module(settings.network)
+            or settings.architecture != "separate"
+        )
 
     def _settings(self) -> _adaptive.AdaptiveReducer | None:
         """The settings of an adaptive ``reducer``; ``None`` for a fixed one.
@@ -558,9 +586,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     def network_(self) -> Any:
         """The adaptive reducer's network; ``None`` for a fixed reducer.
 
-        For ``"mlp"``, float64 arrays by name (``"components"``,
-        ``"hidden_weight"``, ``"hidden_bias"``, ``"output_weight"`` and
-        ``"output_bias"``); for a module, a trained copy of it.
+        For ``"mlp"``, float64 arrays by name, such as
+        ``"hidden_weight"``, as :doc:`/guide/adapter` defines them, once a
+        pipeline trained it and kept it, and ``None`` while the default is
+        the reduction; for a module, a trained copy of it.
         """
         validation.check_is_fitted(self, "encoders_")
         return self._map.network
@@ -575,8 +604,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         that passes unchanged or is selected, as all pass with
         ``table="keep"``, ``name`` as ``remainder`` gives it;
         ``("table", None)`` for a reduced column of the table, which reads
-        all its columns; and ``(None, None)`` for a module's column, which
-        reads every source.
+        all its columns; and ``(None, None)`` for a column of a module or
+        of an ``"mlp"`` network that mixes the sources, which reads every
+        source.
 
         Raises:
             sklearn.exceptions.NotFittedError: If it is not fitted.
@@ -594,10 +624,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         is a pair (method, k): the method that cut the source, ``"pca"``,
         ``"pls"``, ``"random"``, ``"corr"``, ``"qr"`` or ``"leverage"``,
         or ``"pass"`` for a source that passes unchanged, and the number of
-        output columns that come from it alone. An adaptive reducer's
-        sources are ``"mlp"``, with the components each starts from, or
-        ``"module"``, with ``None``, as a module's columns read every
-        source. A fallback shows as the method that ran: ``"pca"`` for a
+        output columns that come from it alone. The sources of a trained
+        ``"mlp"`` network that was kept are ``"mlp"``, with the columns of
+        each for ``"separate"`` and ``None`` for a design whose columns
+        read every source; a module's are ``"module"``, with ``None``.
+        Before the training, or when the default was kept, they are the
+        default's. A fallback shows as the method that ran: ``"pca"`` for a
         ``"pls"`` that kept no column of any source, or a ``"corr"``
         fitted without targets.
 
@@ -667,8 +699,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 nor ``None``, ``table``, ``weights``, ``reducer``,
                 ``remainder`` or ``categorical_encoder`` is not valid, the
                 budgets of the sources with their own exceed ``n_columns``
-                or leave the others none, an adaptive reducer is given a
-                :class:`Source` with a method or a budget of its own, the
+                or leave the others none, a module is given a
+                :class:`Source` with a method or a budget of its own, or
+                ``"mlp"`` a column of items with ``columns=None``, the
                 embeddings to reduce have fewer than two rows with an item
                 that is not missing, ``"pls"`` or ``"corr"`` reduces and
                 ``y`` is given but is not one finite target per row,
@@ -822,8 +855,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Raises:
             ValueError: If ``categorical_encoder``, ``n_columns``,
                 ``random_state``, ``remainder`` or ``table`` is not valid,
-                or an adaptive reducer is given a :class:`Source` with a
-                method or a budget of its own.
+                a module is given a :class:`Source` with a method or a
+                budget of its own, or ``"mlp"`` a column of items with
+                ``columns=None``.
         """
         table = self._table_source()
         if self.categorical_encoder is not None and not (
@@ -855,23 +889,42 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 "remainder must be 'passthrough', 'drop' or a transformer:"
                 f" {self.remainder=}"
             )
-        if self._settings() is None:
+        settings = self._settings()
+        if settings is None:
             return
-        # An adaptive network reads every source it reduces at once.
-        own = [
-            f"columns[{column!r}]"
+        specs = {
+            column: spec
             for column, spec in self.columns.items()
             if isinstance(spec, Source)
-            and (spec.method is not None or spec.columns != _SHARE)
+        }
+        if not _adaptive.is_module(settings.network):
+            # The network reads every column of items, and the default it
+            # must beat reduces them, so none passes beside both.
+            passing = [
+                f"columns[{column!r}]"
+                for column, spec in specs.items()
+                if spec.columns is None
+            ]
+            if passing:
+                raise ValueError(
+                    f"reducer='mlp' reads every column of items, so {passing}"
+                    " cannot pass unchanged with columns=None; give it a"
+                    " budget of its own, or let it share n_columns"
+                )
+            return
+        # A module reads every source it reduces at once.
+        own = [
+            f"columns[{column!r}]"
+            for column, spec in specs.items()
+            if spec.method is not None or spec.columns != _SHARE
         ]
         if table.method is not None or isinstance(table.columns, int):
             own.append("table")
         if own:
             raise ValueError(
-                f"an adaptive reducer reduces every source together, so"
-                f" {own} can set no method and no budget of its own, but"
-                " the table's columns=None (table='keep'); a reducer that"
-                " reads every source at its full width is planned in #678"
+                f"a module reduces every source together, so {own} can set"
+                " no method and no budget of its own, but the table's"
+                " columns=None (table='keep')"
             )
 
     def _table_source(self) -> Source:
@@ -1110,12 +1163,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """Restores a pickle, one from before ``table`` too.
 
         Such a pickle lacks ``table``, which it gets as ``"reduce"``, as it
-        was fitted.
+        was fitted. One trained before :attr:`kept_` kept its network,
+        which then started from the principal components, and compared it
+        with no default: ``kept_`` is ``"network"`` and ``default_loss_``
+        ``NaN``. Its reduction keeps that network.
 
         Args:
             state: The pickled ``__dict__``.
         """
         state.setdefault("table", "reduce")
+        if "history_" in state:
+            state.setdefault("kept_", "network")
+            state.setdefault("default_loss_", math.nan)
         super().__setstate__(state)
 
     def _fit_reduction(
@@ -1126,7 +1185,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         y: Any,
         plan: _Plan,
     ) -> dict[str, Any]:
-        """The fitted standardization, the components kept and the network.
+        """The fitted standardization, and the components kept or the module.
 
         The sources are each embedding and the table, reduced as
         :doc:`/guide/encoders` states. An embedding is fitted on its rows
@@ -1413,15 +1472,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             mean, components = fits[index]
             rows_of[row, starts[index] : starts[index + 1]] = components[number]
             offsets[row] = mean @ components[number]
-        network = (
-            None
-            if adaptive is None
-            else adaptive.initial(
-                rows_of,
-                starts[-1] + len(blocks),
-                np.random.default_rng(adaptive.random_state),
-            )
-        )
         table = len(blocks)
         if table in chosen:
             passed = [self._rest_names[i] for i in sorted(chosen[table])]
@@ -1436,13 +1486,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             elif index in whole or passing[index]:
                 kinds.append("pass")
             else:
-                kinds.append("mlp" if adaptive is not None else methods[index])
+                kinds.append(methods[index])
         fitted["_map"] = _Components(
             rows_of,
             offsets,
             blocks_kept,
             starts,
-            network,
             table_names=passed,
             raw=tuple(raw),
             raw_names=tuple(
@@ -1995,11 +2044,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Adam lowers the loss of the training queries through the forward of
         each later step and the clone's differentiable pass
         (:class:`~lazy.encoders.AdaptiveReducer`); if the table passes
-        unchanged, the model reads its columns beside the network's. It sets
-        the reduction, ``_map``, and through it ``network_``, then
-        ``history_`` and ``best_step_``; it trains nothing if every source
-        passes unchanged, as when a refit of :func:`lazy.interp.explain`
-        leaves out every column of items beside a kept table.
+        unchanged, the model reads its columns beside the network's. For
+        ``"mlp"``, the clone is fitted on the default reduction's columns,
+        the fitted reduction, which the network must beat. It sets the
+        reduction, ``_map``, and through it ``network_``, then
+        ``history_``, ``best_step_``, ``kept_`` and ``default_loss_``; it
+        trains nothing if every source passes unchanged, as when a refit
+        of :func:`lazy.interp.explain` leaves out every column of items
+        beside a kept table.
 
         Args:
             X: The context as this step takes it, with the columns of
@@ -2016,8 +2068,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Raises:
             ValueError: If an embedding's feature is infinite, a later
                 step is a barrier, the model has no differentiable forward
-                pass, a part of the split has no row, or a kept table has a
-                column that is not numeric.
+                pass, a part of the split has no row, or a kept or
+                selected table has a column that is not numeric.
         """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
@@ -2034,10 +2086,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         else:
             blocks, rest = self._encoded(self._packed(X))
         del context
-        others = self._others(rest)
+        # The fitted reduction, which a module replaces and an "mlp"
+        # network must beat.
+        default = None if _adaptive.is_module(reducer.network) else self._map
+        others = self._others(rest, every=True)
         # The columns of a kept table, which the model reads beside the
         # network's, in training too.
-        kept = self._kept(rest) if self._map.table_passes else None
+        outside = self._table_source().columns is None
+        kept = self._kept(rest) if outside else None
         passed = (
             None
             if kept is None or not kept.shape[1]
@@ -2056,15 +2112,42 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             torch.as_tensor(others),
             *self._moments(),
         )
+        if default is not None:
+            # The default's table, as transform gives it.
+            floor = self._table(self._reduced(blocks, others), rest)
         del blocks, others
         rng = np.random.default_rng(reducer.random_state)
         parts = reducer.split(len(y), rng)
-        training, weights = self._map.trainable()
         generator = torch.Generator().manual_seed(int(rng.integers(2**31 - 1)))
         drops = n_blocks > 1 and reducer.block_dropout > 0
         # A missing item's columns, as predict gives them, if the model's
         # pass reads NaN; else 0, their mean.
         fill = np.nan if differentiable.reads_missing(model) else 0.0
+        defaults = None
+        if default is None:
+            training, weights = self._map.trainable()
+        else:
+            # A copy, which the fill below leaves the default's table.
+            values = _numeric_values(floor, self._passing_table()).copy()
+            n_learned = values.shape[1] - (
+                0 if passed is None else passed.shape[1]
+            )
+            if fill == 0:
+                # A missing item's columns at their mean, as the network's.
+                head = values[:, :n_learned]
+                values[:, :n_learned] = np.where(
+                    np.isnan(head), np.nanmean(head, axis=0), head
+                )
+            training, weights = self._network(
+                reducer, default, n_learned, (joined, native), rng
+            ).trainable()
+
+            def defaults(rows: _typing.IntArray) -> Any:
+                """The default's features of some rows, as the model reads."""
+                columns = torch.as_tensor(values[rows])
+                for step in later:
+                    columns = _steps.forward(step, columns)
+                return columns
 
         def features(drop: bool, rows: _typing.IntArray) -> Any:
             """Some rows' features as the model reads them, on the graph.
@@ -2102,7 +2185,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         label = _adaptive.LABEL
         with torch.no_grad():
-            start = features(False, np.arange(len(y))).numpy()
+            every = np.arange(len(y))
+            start = (
+                features(False, every) if defaults is None else defaults(every)
+            ).numpy()
         if np.isinf(start).any() or (fill == 0 and np.isnan(start).any()):
             unread = "infinite" if np.isinf(start).any() else "missing"
             raise ValueError(
@@ -2117,26 +2203,32 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             buckets = fitted.native_grid
             backend = differentiable.backend(fitted, label)
             objective = reducer.objective_for(backend)
-            self._map, history, self.best_step_ = _adaptive.train(
-                reducer,
-                weights,
-                features,
-                y,
-                parts,
-                backend,
-                training.snapshot,
-                rng,
-                # Under the CRPS, a target outside the buckets has a
-                # finite loss and a gradient, so no row is preferred.
-                None
-                if objective == "crps"
-                else (y >= buckets.y_min) & (y <= buckets.y_max),
-                objective,
-                fitted.grid,
-                bool(np.isnan(fill)),
+            found, history, self.best_step_, self.default_loss_ = (
+                _adaptive.train(
+                    reducer,
+                    weights,
+                    features,
+                    y,
+                    parts,
+                    backend,
+                    training.snapshot,
+                    rng,
+                    # Under the CRPS, a target outside the buckets has a
+                    # finite loss and a gradient, so no row is preferred.
+                    None
+                    if objective == "crps"
+                    else (y >= buckets.y_min) & (y <= buckets.y_max),
+                    objective,
+                    fitted.grid,
+                    bool(np.isnan(fill)),
+                    defaults,
+                )
             )
         finally:
             training.train(False)
+        self.kept_ = "default" if found is None else "network"
+        if found is not None:
+            self._map = found
         self.history_ = pd.DataFrame(
             history, columns=[f"train_{objective}", f"validation_{objective}"]
         ).rename_axis("step")
@@ -2150,9 +2242,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 if objective == "nll"
                 else "the network's columns were not finite"
             )
+            kept_as = (
+                "stays as it started"
+                if default is None
+                else "keeps the default"
+            )
             _warnings.warn(
                 f"no step had a finite validation {name}, so the reducer"
-                f" stays as it started: {reason}",
+                f" {kept_as}: {reason}",
                 _warnings.LazyWarning,
             )
         elif reducer.n_steps and self.best_step_ == reducer.n_steps:
@@ -2163,9 +2260,85 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 " lower it further",
                 _warnings.LazyWarning,
             )
+        if found is None:
+            return floor
         with torch.no_grad():
             reduced = self._map(joined, native)
         return self._table(reduced.numpy(), rest)
+
+    def _network(
+        self,
+        reducer: _adaptive.AdaptiveReducer,
+        default: _Components,
+        width: int,
+        context: tuple[Any, Any],
+        rng: np.random.Generator,
+    ) -> _Network:
+        """The ``"mlp"`` network at step 0, as a reduction.
+
+        The sources are each embedding and the table, if it is one, as
+        :func:`_standardized` lays them out; each is multiplied by its
+        factor of ``weights_``, and all by one number, so that a column
+        has a variance of 1 on average over the context.
+
+        Args:
+            reducer: The settings.
+            default: The default reduction, whose columns the network
+                replaces: ``"separate"`` gives as many of each source.
+            width: The number of the default's columns that the network
+                replaces, those before a table that passes beside them.
+            context: The context's sources and absent items, as
+                :func:`_standardized` gives them, torch tensors.
+            rng: The generator that draws the weights.
+
+        Returns:
+            The reduction, of numpy arrays.
+        """
+        joined, absent = (part.numpy() for part in context)
+        starts = default.starts
+        if starts[-1] == starts[-2]:
+            # The table is no source.
+            starts = starts[:-1]
+        n_sources = len(starts) - 1
+        owners = np.repeat(np.arange(n_sources), np.diff(starts))
+        weighted = joined * self.weights_[owners]
+        spread = math.sqrt(float(weighted.var(axis=0).mean()))
+        scale = self.weights_[owners] / (spread if spread > 0 else 1.0)
+        shares: tuple[int, ...] = (width,)
+        if reducer.architecture == "separate":
+            columns = list(self.encoders_)
+            sources = default.sources(columns)[:width]
+            shares = tuple(
+                np.bincount(
+                    [
+                        columns.index(column) if of == "items" else len(columns)
+                        for of, column in sources
+                    ],
+                    minlength=n_sources,
+                ).tolist()
+            )
+        network = _adaptive.initial(
+            reducer.architecture,
+            joined * scale,
+            absent,
+            starts.tolist(),
+            shares,
+            reducer.hidden,
+            rng,
+        )
+        passed = default.table_names
+        return _Network(
+            network,
+            reducer.architecture,
+            starts,
+            scale,
+            shares,
+            (
+                list(passed)
+                if passed is not None and self._table_source().columns is None
+                else None
+            ),
+        )
 
     def _leaves(  # noqa: GS030 - scikit-learn's X.
         self,
@@ -2387,7 +2560,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         kept = kept.set_axis(names[reduced.shape[1] :], axis=1)
         return pd.concat([table, kept], axis=1)
 
-    def _others(self, rest: pd.DataFrame) -> _typing.FloatArray:
+    def _others(
+        self, rest: pd.DataFrame, every: bool = False
+    ) -> _typing.FloatArray:
         """The columns of the table, as numbers, which the reduction reads.
 
         The numeric and bool columns that ``remainder`` gives come first,
@@ -2397,16 +2572,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Args:
             rest: The columns that are not in ``columns``.
+            every: Whether to read them even where the fitted reduction
+                selects them, as a network that must beat it does.
 
         Returns:
             The table as numbers, float64, shape (n_rows, n_tabular); all
             ``NaN`` once a fit selects the table's columns, as
-            :meth:`_reduced` reads none of them.
+            :meth:`_reduced` reads none of them, unless ``every``.
         """
         # A table that passes unchanged is not read as numbers.
         if not (self.table_numeric_ or self.table_encoders_):
             return np.empty((len(rest), 0))
-        if self._selects_table():
+        if self._selects_table() and not every:
             # The reduction reads none of a selected table's columns, so
             # none is encoded: a category unseen in a column not selected
             # is no error.
@@ -2476,12 +2653,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Returns:
             ``<column>__pc0`` onwards for each column's components and
             ``table__pc0`` onwards for the table's (``__pls0`` from
-            ``"pls"``, ``__rp0`` from ``"random"`` and ``__z0`` from
-            ``"mlp"``). If the sources pass unchanged,
-            ``<column>__<name>`` with each encoder's names
+            ``"pls"``, ``__rp0`` from ``"random"``, and ``__z0`` from a
+            trained ``"separate"`` network that was kept). If the sources
+            pass unchanged, ``<column>__<name>`` with each encoder's names
             (``notes__text_hashing_3``), then ``remainder__<column>`` for
-            each column of the table. A module's columns are
-            ``embedding__z0`` onwards. Beside reduced columns, a column of
+            each column of the table. The columns of a module, or of a
+            network that mixes the sources, are ``embedding__z0`` onwards.
+            Beside reduced columns, a column of
             items that passes unchanged follows them, with its encoder's
             names, then ``remainder__<column>`` for each column of a table
             that passes unchanged.
@@ -3991,9 +4169,11 @@ class _Components(_Standardizing):
             (n_kept,).
         starts: The first column of each source in the sources, then
             their width, shape (n_sources + 1,).
-        network: The ``"mlp"`` network's weights by name, whose
-            ``"components"`` stand for ``components``, numpy arrays, or
-            torch tensors that train; ``None`` for the components alone.
+        network: The former ``"mlp"`` network's weights by name, whose
+            ``"components"`` stand for ``components``, numpy arrays, which
+            a Tabularizer trained before the networks of full width holds
+            (:func:`lazy.encoders._adaptive.residual`); ``None`` for the
+            components alone.
         prefix: What names the components without a network and without
             ``kinds``: ``"pc"``, ``"pls"`` or ``"rp"``, by the reducer.
             Only a reduction pickled before ``kinds`` reads it.
@@ -4216,47 +4396,10 @@ class _Components(_Standardizing):
                 kinds.append(method if width else "")
         return tuple(kinds)
 
-    def train(self, mode: bool) -> None:
-        """Sets training mode, which changes nothing here."""
-        del mode  # Unused: the network draws nothing at random.
-
-    def trainable(self) -> tuple[_Components, list[Any]]:
-        """A copy whose network trains, and its weights.
-
-        Returns:
-            A tuple (training, weights): the copy, whose network is torch
-            tensors that require gradients, and those tensors.
-        """
-        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
-
-        network = {
-            name: torch.tensor(value, requires_grad=True)
-            for name, value in self._network().items()
-        }
-        return dataclasses.replace(self, network=network), list(
-            network.values()
-        )
-
-    def snapshot(self) -> _Components:
-        """The reduction of a training copy at its current weights."""
-        return dataclasses.replace(
-            self,
-            network={
-                name: value.detach().numpy().copy()
-                for name, value in self._network().items()
-            },
-        )
-
-    def _network(self) -> dict[str, Any]:
-        """The network, which training needs.
-
-        Raises:
-            ValueError: If there is none: the components alone train
-                nothing.
-        """
-        if self.network is None:
-            raise ValueError("principal components alone train nothing")
-        return self.network
+    @property
+    def mixes(self) -> bool:
+        """Whether a column can read several sources: with a network."""
+        return self.network is not None
 
 
 @dataclasses.dataclass
@@ -4278,6 +4421,7 @@ class _Module(_Standardizing):
     blocks: ClassVar[None] = None
     # A module's rows can depend on each other, as batch normalization's do.
     rowwise: ClassVar[bool] = False
+    mixes: ClassVar[bool] = True
 
     def __call__(self, joined: Any, absent: Any, fill: float = np.nan) -> Any:
         """The output columns of some rows, as :class:`_Components` gives.
@@ -4338,6 +4482,158 @@ class _Module(_Standardizing):
 
 
 @dataclasses.dataclass
+class _Network(_Standardizing):
+    """A reduction by an ``"mlp"`` network, as :class:`_Components` is one.
+
+    Attributes:
+        network: The network's weights by name, as
+            :func:`lazy.encoders._adaptive.forward` reads them, numpy
+            arrays, or torch tensors that train.
+        architecture: Its design, one of
+            :data:`lazy.encoders._adaptive.ARCHITECTURES`.
+        starts: The first column of each source in the sources, then
+            their width, shape (n_sources + 1,): each embedding, then the
+            table if it is one.
+        scale: What multiplies each column of the sources before the
+            network reads it, shape (n_embedding_columns + n_tabular,).
+        shares: For ``"separate"``, the number of columns of each source;
+            else one entry, the number of columns.
+        table_names: As :class:`_Standardizing` says.
+    """
+
+    network: dict[str, Any]
+    architecture: str
+    starts: _typing.IntArray
+    scale: _typing.FloatArray
+    shares: tuple[int, ...]
+    table_names: list[Any] | None = None
+    components: ClassVar[None] = None
+    offset: ClassVar[None] = None
+    blocks: ClassVar[None] = None
+    rowwise: ClassVar[bool] = True
+
+    @property
+    def mixes(self) -> bool:
+        """Whether a column reads every source: in every design but one."""
+        return self.architecture != "separate"
+
+    def _owners(self) -> _typing.IntArray:
+        """The source of each column of ``"separate"``, shape (n_columns,)."""
+        return np.repeat(np.arange(len(self.shares)), self.shares)
+
+    def __call__(self, joined: Any, absent: Any, fill: float = np.nan) -> Any:
+        """The reduced columns of some rows, as the base class says.
+
+        ``fill`` is the value of the columns of a missing item, which
+        only ``"separate"`` has.
+        """
+        xp = array_api_compat.array_namespace(joined)
+        weights = {
+            name: _constant(value, joined)
+            for name, value in self.network.items()
+        }
+        reduced = _adaptive.forward(
+            weights,
+            self.architecture,
+            joined * _constant(self.scale, joined),
+            absent,
+            self.starts.tolist(),
+            self.shares,
+        )
+        if self.mixes:
+            return reduced
+        # The table, the source after the columns of items, is never
+        # missing.
+        never = xp.zeros_like(joined[:, :1], dtype=xp.bool)
+        gone = xp.concat([absent, never], axis=1)[:, self._owners()]
+        return xp.where(gone, _constant(np.full((), fill), joined), reduced)
+
+    def names(self, columns: Sequence[Hashable]) -> list[str]:
+        """``<column>__z0`` per source, or ``embedding__z0`` if they mix.
+
+        Then ``remainder__<column>`` for each column of a table that
+        follows.
+        """
+        if self.mixes:
+            names = [f"embedding__z{i}" for i in range(sum(self.shares))]
+        else:
+            labels = [*map(str, columns), "table"]
+            names = []
+            for source, share in enumerate(self.shares):
+                names.extend(f"{labels[source]}__z{i}" for i in range(share))
+        return names + self._passed_names()
+
+    def sources(self, columns: Sequence[Hashable]) -> list[tuple[Any, Any]]:
+        """What each output column reads, as ``sources_`` gives it."""
+        if self.mixes:
+            reduced: list[tuple[Any, Any]] = [(None, None)] * self.shares[0]
+        else:
+            labels = [("items", column) for column in columns]
+            reduced = [
+                labels[source] if source < len(columns) else ("table", None)
+                for source in self._owners().tolist()
+            ]
+        return reduced + self._passed_sources()
+
+    def methods(
+        self, columns: Sequence[Hashable], n_tabular: int
+    ) -> dict[tuple[str, Any], tuple[str, int | None]]:
+        """``("mlp", k)`` per source read, ``k`` ``None`` if they mix.
+
+        Args:
+            columns: The columns of items, in order.
+            n_tabular: Unused: ``starts`` holds the table's width.
+
+        Returns:
+            (method, number of output columns) per source, then a passing
+            table's ``("pass", n)``.
+        """
+        del n_tabular  # Unused: starts holds the table's width.
+        labels = [*(("items", column) for column in columns), ("table", None)]
+        found: dict[tuple[str, Any], tuple[str, int | None]] = {
+            labels[source]: (
+                "mlp",
+                None if self.mixes else self.shares[source],
+            )
+            for source in range(len(self.starts) - 1)
+        }
+        if self.table_names:
+            found["table", None] = ("pass", len(self.table_names))
+        return found
+
+    def train(self, mode: bool) -> None:
+        """Sets training mode, which changes nothing here."""
+        del mode  # Unused: the network draws nothing at random.
+
+    def trainable(self) -> tuple[_Network, list[Any]]:
+        """A copy whose network trains, and its weights.
+
+        Returns:
+            A tuple (training, weights): the copy, whose network is torch
+            tensors that require gradients, and those tensors.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        network = {
+            name: torch.tensor(value, requires_grad=True)
+            for name, value in self.network.items()
+        }
+        return dataclasses.replace(self, network=network), list(
+            network.values()
+        )
+
+    def snapshot(self) -> _Network:
+        """The reduction of a training copy at its current weights."""
+        return dataclasses.replace(
+            self,
+            network={
+                name: value.detach().numpy().copy()
+                for name, value in self.network.items()
+            },
+        )
+
+
+@dataclasses.dataclass
 class _Passthrough:
     """The reduction of sources that pass unchanged, as :class:`_Components`.
 
@@ -4357,6 +4653,7 @@ class _Passthrough:
     blocks: ClassVar[None] = None
     network: ClassVar[None] = None
     table_passes: ClassVar[bool] = True
+    mixes: ClassVar[bool] = False
 
     def reduce(
         self, blocks: Sequence[Any], others: Any, moments: Moments

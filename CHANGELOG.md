@@ -54,9 +54,10 @@ change the API.
   its own method, with a warning when `"pls"` leaves part of one unused. A
   selected table encodes none of its columns at `transform`. A source of
   `"corr"` fitted without targets, by a `fit` outside a pipeline, is
-  reduced by `"pca"` instead, with a warning. An adaptive reducer refuses
-  every source's method and budget but the table's `columns=None`, naming
-  [#678](https://github.com/biprateep/lazy-tfm/issues/678). `methods_` gives
+  reduced by `"pca"` instead, with a warning. A module as `reducer` refuses
+  every source's method and budget but the table's `columns=None`;
+  `reducer="mlp"` takes them for the default it must beat
+  ([#678](https://github.com/biprateep/lazy-tfm/issues/678)). `methods_` gives
   each source's method and number of columns, and `selected_` the columns
   that each selection keeps. Every setting of a bare encoder, and every
   shortcut that names `reducer`, gives the same output as before. The
@@ -256,6 +257,44 @@ change the API.
 
 ### Changed
 
+- `reducer="mlp"` (`AdaptiveReducer`) is a network that reads every source
+  at its full width, the weighted standardized embeddings and table, where
+  it started at the principal components and learned a correction to them.
+  It gives as many columns as the default reduction (each source cut by its
+  own method, as `reducer="pca"` cuts it with the same `Source` settings)
+  does within `n_columns`, and the Tabularizer keeps it only if its
+  validation loss beats the default's by more than one standard error of
+  their difference over the validation queries; otherwise it keeps the
+  default. Outside a `LazyPipeline`, and before training, it gives that
+  default, named as `"pca"` names it, where it gave the principal
+  components named `__z0`. `AdaptiveReducer(architecture=...)` takes four
+  designs: `"separate"` (the default for now), one network per source,
+  each giving that source's share of the default's columns, so that each
+  column reads one source and a missing item's columns are `NaN`;
+  `"shared"`, an encoder per source feeding one output layer; `"joint"`,
+  one network over every source; and `"linear"`, one linear map. The last
+  three name their columns `embedding__z0` onwards, as a module does, and
+  mix the sources for `lazy.interp`. Each network starts from random
+  weights, scaled so that each unit and output column has mean 0 and
+  variance 1 over the context, and trains by AdamW with
+  `weight_decay=0.01`; `hidden` defaults to 32, where it was 64. The new
+  fitted attributes `kept_` (`"network"` or `"default"`) and
+  `default_loss_` say which reduction the Tabularizer kept and the
+  default's validation loss, and `LazyPipeline.provenance_` records
+  `kept_` under `"trained"`. `best_step_` is the network's best step. A
+  `Source` with a method or a budget of its own now sets the default's
+  cut of its source, and the `"separate"` network's share of it; a column
+  of items cannot pass unchanged (`columns=None`) beside `reducer="mlp"`.
+  A module as `reducer` keeps its contract: it reads the standardized
+  sources and the mask, starts as given, is compared with no default, and
+  trains by Adam unless `weight_decay` is given. A Tabularizer pickled with
+  the former network, by 0.7.0 or since, loads and transforms as it did; a
+  refit trains the new design, as does an `AdaptiveReducer` pickled before
+  `architecture`. This changes the output of every pipeline with
+  `reducer="mlp"`. Which design, if any, beats the default is not measured
+  yet; the encoder benchmark runs each as `--reducers mlp:<architecture>`
+  and records `kept_`
+  ([#678](https://github.com/biprateep/lazy-tfm/issues/678)).
 - With `"pls"`, when no source reduced keeps a column and no other column
   is left, those sources are reduced by `"pca"` instead, with a warning,
   where the first kept one column of zeros, which TabPFN refuses. Beside a

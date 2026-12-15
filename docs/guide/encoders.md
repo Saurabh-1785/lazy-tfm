@@ -640,10 +640,11 @@ A selection by `"corr"` reads the targets. A `fit` without them, outside a
 pipeline, reduces those sources by `"pca"` instead, with a warning.
 `"pls"` with no targets raises an error, as before.
 
-An adaptive reducer (`reducer="mlp"` or a module) reduces every source
-together, so it takes no source's method or budget but the table's
-`columns=None`; a reducer that reads every source at its full width is
-planned (#678).
+With `reducer="mlp"`, each source's method and budget cut the default
+reduction that the network must beat, and the network gives as many columns
+as that default (see {doc}`adapter`); a column of items cannot pass unchanged
+beside it. A module reads every source together, so it takes no source's
+method or budget but the table's `columns=None`.
 
 When to select or project the table: the measurements of
 [#608](https://github.com/biprateep/lazy-tfm/issues/608) compared, on

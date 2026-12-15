@@ -872,9 +872,11 @@ def test_a_frozen_shapley_run_never_fits_the_tabularizer(
     assert model[0].network_ is network
 
 
-def test_a_mixing_reducers_absent_column_goes_in_as_missing(backend, images):
+def test_a_mixing_reducers_absent_column_goes_in_as_missing(
+    backend, images, beaten
+):
     X_context, y_context, X, y = images
-    reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
     model = _tabularized(backend, n_columns=2, reducer=reducer)
     model.fit(X_context, y_context)
     explanation = _explain(model, images, method="loco")
@@ -906,7 +908,7 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(backend, images):
 
 
 def test_a_mixing_reducer_finds_its_sources_without_column_names(
-    backend, images
+    backend, images, beaten
 ):
     X_context, y_context, X, y = (
         frame.rename(columns={"number": 7, "cutout": 9})
@@ -917,7 +919,7 @@ def test_a_mixing_reducer_finds_its_sources_without_column_names(
     tab = lazy.Tabularizer(
         {9: lazy.image.Pixels(size=2, n_channels=1)},
         n_columns=2,
-        reducer=lazy.encoders.AdaptiveReducer(n_steps=2),
+        reducer=lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2),
     )
     model = lazy.make_pipeline(tab, backend()).fit(X_context, y_context)
     explanation = interp.explain(
@@ -1035,9 +1037,9 @@ def test_an_opened_reduced_column_is_labelled_by_its_reducer(
 
 
 def test_a_buildup_after_a_trained_reducer_adds_its_mixed_columns(
-    backend, images
+    backend, images, beaten
 ):
-    reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
     model = _tabularized(backend, n_columns=2, reducer=reducer)
     model.fit(*images[:2])
     built = _builds_up_from_shapleys_ends(model, images, at="tabularizer")

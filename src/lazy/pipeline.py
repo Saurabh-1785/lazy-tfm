@@ -199,16 +199,27 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     def provenance_(self) -> dict[str, Any]:
         """The step names and the model's ``provenance_``, as a dict.
 
-        Its keys are ``"steps"`` and ``"model"``.
+        Its keys are ``"steps"`` and ``"model"``, and ``"trained"`` if a
+        step was trained through the model: by its name, what it kept,
+        such as a Tabularizer's ``kept_`` (``"network"`` or
+        ``"default"``).
 
         Raises:
             AttributeError: If the model has no ``provenance_``, as before
                 ``fit``.
         """
-        return {
+        found = {
             "steps": self._step_names(),
             "model": self.steps[-1][1].provenance_,
         }
+        trained = {
+            name: step.kept_
+            for name, step in self.steps[:-1]
+            if hasattr(step, "kept_")
+        }
+        if trained:
+            found["trained"] = trained
+        return found
 
     def _step_names(self) -> list[str]:
         """The names of the steps before the model."""

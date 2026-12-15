@@ -639,6 +639,28 @@ class TestGradients:
     @pytest.mark.filterwarnings(
         "ignore:.*barrier to gradients:lazy.LazyWarning"
     )
+    @pytest.mark.parametrize("method", ["gradient", "shapley", "loco"])
+    def test_a_separate_networks_columns_each_belong_to_their_source(
+        self, backend, films, method, beaten
+    ):
+        reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+        model = _pipeline(backend(), reducer=reducer).fit(*films[:2])
+        assert model[0].kept_ == "network" and not model[0].mixes_columns
+        options = {"n_permutations": 2} if method == "shapley" else {}
+        for at in ("tabularizer", "tabularizer[*]"):
+            explanation = _explain(model, films, method, at=at, **options)
+            # As principal components: each item's columns are one feature.
+            expected = _features_at(at)
+            if "table__pc0" in expected:
+                expected["table__z0"] = expected.pop("table__pc0")
+            assert (
+                dict(zip(explanation.feature_names, explanation.levels))
+                == expected
+            )
+
+    @pytest.mark.filterwarnings(
+        "ignore:.*barrier to gradients:lazy.LazyWarning"
+    )
     def test_patches_are_sums_of_the_pixels_values(self, backend, films):
         model = _pipeline(backend()).fit(*films[:2])
         whole = _explain(model, films, "gradient")
@@ -736,9 +758,9 @@ class TestGradients:
 
     @pytest.mark.parametrize("method", ["shapley", "gradient"])
     def test_an_adaptive_reducers_columns_mix_sources_so_each_is_a_feature(
-        self, backend, films, method
+        self, backend, films, method, beaten
     ):
-        reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+        reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
         model = _pipeline(backend(), n_columns=4, reducer=reducer)
         model.fit(*films[:2])
         options = {"n_permutations": 2} if method == "shapley" else {}
@@ -746,14 +768,12 @@ class TestGradients:
             model, films, method, at="tabularizer", **options
         )
         # The network reads every column, so each output column mixes.
-        assert explanation.feature_names == (
-            "poster__z0",
-            "tagline__z0",
-            "views__z0",
-            "table__z0",
+        assert explanation.feature_names == tuple(
+            f"embedding__z{i}" for i in range(4)
         )
         assert explanation.levels == ("mixed",) * 4
-        with pytest.raises(ValueError, match="mix every input column"):
+        # No column is the poster's.
+        with pytest.raises(ValueError, match="which are no source columns"):
             _explain(
                 model,
                 films,
@@ -809,9 +829,9 @@ class TestGradients:
     )
     @pytest.mark.parametrize("method", ["shapley", "gradient"])
     def test_an_adaptive_reducer_beside_a_kept_table_mixes_only_the_items(
-        self, backend, films, method, budget
+        self, backend, films, method, budget, beaten
     ):
-        reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+        reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
         model = _pipeline(backend(), reducer=reducer, **budget)
         model.fit(*films[:2])
         options = {"n_permutations": 2} if method == "shapley" else {}
