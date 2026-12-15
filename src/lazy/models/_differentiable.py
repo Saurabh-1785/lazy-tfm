@@ -23,6 +23,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import inspect
 import math
 import operator
 from typing import Any, TypeVar
@@ -62,6 +63,49 @@ def backend(model: Any, label: str) -> Any:
             f" differentiable; {type(model).__name__} has none"
         )
     return model
+
+
+def check_moving_context(model: Any, label: str) -> None:
+    """Refuses a backend whose pass cannot be told that its context moves.
+
+    Each of its hooks of the pass (``_forward_group``, ``_forward_members``
+    and ``_differentiable_density``) must take ``context_moves``, as a
+    backend written before that argument does not. The check reads the
+    signatures only: a hook that takes ``**kwargs`` is accepted whether or
+    not it reads ``context_moves``, and only :mod:`lazy.testing`'s
+    ``the_gradient_pass_follows_a_context_that_moves`` finds one that
+    ignores it; a wrapper that hides the signature without
+    :func:`functools.wraps` is accepted too, and fails at the first step.
+
+    Args:
+        model: A fitted backend.
+        label: What moves the context, for the error.
+
+    Raises:
+        ValueError: If a hook takes no ``context_moves``.
+    """
+    for hook in (
+        "_forward_group",
+        "_forward_members",
+        "_differentiable_density",
+    ):
+        method = getattr(model, hook, None)
+        if method is None:
+            continue
+        parameters = inspect.signature(method).parameters.values()
+        if any(
+            parameter.name == "context_moves"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        ):
+            continue
+        raise ValueError(
+            f"{label} moves the context of the model's differentiable pass,"
+            f" and {type(model).__name__}.{hook} takes no context_moves: give"
+            " it a keyword context_moves=False, and when it is true fit"
+            " again on the context passed every step fitted on the fit's"
+            " context, as a fit on it would"
+        )
 
 
 def reads_missing(model: Any) -> bool:
@@ -134,9 +178,12 @@ def density(
         ValueError: If the backend refuses the pass: its fit is not
             differentiable, or it has no differentiable forward pass.
     """
+    # Only when it moves, so that a backend written before the argument
+    # still serves a context that does not.
+    moving = {"context_moves": True} if context_moves else {}
     try:
         return model._differentiable_density(  # noqa: SLF001 - lazy's own backends.
-            query, context, y_context, context_moves=context_moves
+            query, context, y_context, **moving
         )
     except (ValueError, NotImplementedError) as error:
         raise ValueError(f"{label}: {error}") from error
@@ -522,38 +569,29 @@ def standardized_view(context: Any, query: Any, keep: Any) -> tuple[Any, Any]:
 
 
 def power_standardized(
-    context: Any, query: Any, normalizer: Any, moves: bool
+    context: Any, query: Any, normalizer: Any
 ) -> tuple[Any, Any]:
     """A ``"power"`` member of TabICL's lineage, sklearn's, on the graph.
 
     A Yeo-Johnson power of each column (:func:`yeo_johnson`), then a
     standardization on the context, as sklearn's
-    ``PowerTransformer(standardize=True)`` does. The powers are the fit's;
-    for a context that moves, they are fitted again on it, as a fit on it
-    would fit them, with the gradient of their fit
+    ``PowerTransformer(standardize=True)`` does. The powers are those of
+    ``normalizer``, fitted on the context, with the gradient of their fit
     (:func:`yeo_johnson_lambda`).
 
     Args:
         context: The standardized context, a float64 torch tensor of shape
             (n_rows, n_kept), with no missing value.
         query: The standardized queries, shape (n_queries, n_kept).
-        normalizer: The member's fitted ``PowerTransformer``.
-        moves: Whether the context may differ from the fit's.
+        normalizer: The member's ``PowerTransformer``, fitted on the
+            context.
 
     Returns:
         A tuple (context, query) of the transformed values.
     """
-    from sklearn import preprocessing  # noqa: PLC0415 - only for a refit.
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    fitted = normalizer.lambdas_
-    if moves:
-        fitted = (
-            preprocessing.PowerTransformer(method="yeo-johnson")
-            .fit(context.detach().numpy())
-            .lambdas_
-        )
-    lmbda = yeo_johnson_lambda(context, fitted)
+    lmbda = yeo_johnson_lambda(context, normalizer.lambdas_)
     context, query = yeo_johnson(context, lmbda), yeo_johnson(query, lmbda)
     # sklearn's StandardScaler: the population variance, and a scale of 1
     # for a constant column.
@@ -597,7 +635,7 @@ def outlier_removed(
 
 
 def ensemble_views(
-    generator: Any, context: Any, query: Any, keep: Any, moves: bool
+    generator: Any, context: Any, query: Any, keep: Any
 ) -> dict[str, Any]:
     """Each norm method's view of the features, as an ``EnsembleGenerator``.
 
@@ -610,15 +648,13 @@ def ensemble_views(
     (:func:`outlier_removed`).
 
     Args:
-        generator: The fitted ``EnsembleGenerator``, whose norm methods are
-            ``"none"`` and ``"power"``.
+        generator: The ``EnsembleGenerator`` fitted on the context, whose
+            norm methods are ``"none"`` and ``"power"``.
         context: Context features, a torch tensor of shape (n_rows,
             n_features).
         query: Query features, a torch tensor of shape (n_queries,
             n_features).
         keep: Which columns the views hold, bool, shape (n_features,).
-        moves: Whether the context may differ from the one ``generator``
-            was fitted on, so that the powers are fitted again.
 
     Returns:
         Each norm method's view, by method in the generator's order: a
@@ -644,7 +680,6 @@ def ensemble_views(
             view = power_standardized(
                 *standardized,
                 generator.preprocessors_[method].normalizer_,
-                moves=moves,
             )
         views[method] = torch.cat(
             outlier_removed(*view, generator.outlier_threshold)

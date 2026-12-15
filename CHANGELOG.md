@@ -53,9 +53,10 @@ change the API.
   its own method, with a warning when `"pls"` leaves part of one unused. A
   selected table encodes none of its columns at `transform`. A source of
   `"corr"` fitted without targets, by a `fit` outside a pipeline, is
-  reduced by `"pca"` instead, with a warning. An adaptive reducer refuses
-  every source's method and budget but the table's `columns=None`, naming
-  [#678](https://github.com/biprateep/lazy-tfm/issues/678). `methods_` gives
+  reduced by `"pca"` instead, with a warning. A module as `reducer` refuses
+  every source's method and budget but the table's `columns=None`;
+  `reducer="mlp"` takes them for the default it must beat
+  ([#678](https://github.com/biprateep/lazy-tfm/issues/678)). `methods_` gives
   each source's method and number of columns, and `selected_` the columns
   that each selection keeps. Every setting of a bare encoder, and every
   shortcut that names `reducer`, gives the same output as before. The
@@ -292,6 +293,78 @@ change the API.
 
 ### Changed
 
+- For backend authors: `_forward_group` and `_forward_members` take a
+  keyword `context_moves`, true when the context may hold other values than
+  the fit's, as while an adaptive reducer trains; a step that the backend's
+  package fitted on the context is then to be fitted again on the context
+  passed. `_differentiable_density` passes it only when it is true, so a
+  backend written before it still serves the gradient methods of
+  `lazy.interp`, and an adaptive reducer refuses, with an error that says
+  so, a backend whose hook does not take it. `lazy.testing.backend_checks`
+  has a check of it, `the_gradient_pass_follows_a_context_that_moves`: the
+  pass on a context moved nonlinearly gives the means of `predict` of the
+  model fitted on that context, to 1e-5 of the targets' standard deviation.
+- `reducer="mlp"` (`AdaptiveReducer`) is a network that reads every source
+  at its full width, the weighted standardized embeddings and table, where
+  it started at the principal components and learned a correction to them.
+  It gives as many columns as the default reduction (each source cut by its
+  own method, as `reducer="pca"` cuts it with the same `Source` settings,
+  but that the sources sharing the budget are reduced even where their
+  columns fit in it) does within `n_columns`, and the Tabularizer keeps it
+  only if its validation loss beats the default's by more than one standard
+  error of their difference over the validation queries; otherwise, and
+  with fewer than 2 validation queries, it keeps the default. The default
+  it is compared with is fitted again without the validation queries, and
+  scored by the model's predictions, so `"pls"` and `"corr"` read none of
+  their targets and a category that the default selects is read as it
+  is. Outside a `LazyPipeline`, and before training, it gives that
+  default, named as `"pca"` names it, where it gave the principal
+  components named `__z0`. `AdaptiveReducer(architecture=...)` takes four
+  designs: `"separate"` (the default for now), one network per source,
+  each giving that source's share of the default's columns, so that each
+  column reads one source and a missing item's columns are `NaN`;
+  `"shared"`, an encoder per source feeding one output layer; `"joint"`,
+  one network over every source; and `"linear"`, one linear map. The last
+  three name their columns `embedding__z0` onwards, as a module does, and
+  mix the sources for `lazy.interp`. Each network starts from random
+  weights, scaled so that each unit and output column has mean 0 and
+  variance 1 over the context, and trains by AdamW with
+  `weight_decay=0.01`; `hidden` defaults to 32, where it was 64. The new
+  fitted attributes `kept_` (`"network"` or `"default"`) and
+  `default_loss_` say which reduction the Tabularizer kept and the
+  default's validation loss, and `LazyPipeline.provenance_` records
+  `kept_` under `"trained"`. `best_step_` is the network's best step. A
+  `Source` with a method or a budget of its own now sets the default's
+  cut of its source, and the `"separate"` network's share of it, whose
+  columns follow the default's order; a block of statistics is one more
+  source, named `<column>__statistics__z0` by `"separate"`; a column of
+  items or a block cannot pass unchanged (`columns=None`) beside
+  `reducer="mlp"`. A table that the
+  default passes whole, by `columns=None` or by a budget or a selection
+  that covers its columns, passes whole beside the network, which reads
+  none of its columns in any design, and its columns must then be numeric.
+  A source of weight 0 to which the default still gives columns is read by
+  the network as if its weight were 1: a weight sets a source's claim on
+  the budget. If the default cannot be fitted again without the validation
+  queries, as when they leave one item of a column, the Tabularizer warns
+  and keeps the default untrained, with a `default_loss_` of `NaN`. Block
+  dropout drops an item's embedding and its block of statistics together,
+  as an item that a row lacks has neither, so a table of one column of
+  items drops nothing. The trained reducer removes no information before
+  its network reads it: a source's method and budget set the default's
+  cut, and so the network's width, while the network reads every column
+  of every source, a table that the default selects from included; the
+  adaptive reducer's guide has a table of each setting's role and a figure.
+  A module as `reducer` keeps its contract: it reads the standardized
+  sources and the mask, starts as given, is compared with no default, and
+  trains by Adam unless `weight_decay` is given. A Tabularizer pickled with
+  the former network, by 0.7.0 or since, loads and transforms as it did; a
+  refit trains the new design, as does an `AdaptiveReducer` pickled before
+  `architecture`. This changes the output of every pipeline with
+  `reducer="mlp"`. Which design, if any, beats the default is not measured
+  yet; the encoder benchmark runs each as `--reducers mlp:<architecture>`
+  and records `kept_`
+  ([#678](https://github.com/biprateep/lazy-tfm/issues/678)).
 - With `"pls"`, when no source reduced keeps a column and no other column
   is left, those sources are reduced by `"pca"` instead, with a warning,
   where the first kept one column of zeros, which TabPFN refuses. Beside a
@@ -476,6 +549,32 @@ change the API.
   upstream keeps on the shared network, so a second model no longer starts
   from the first one's offload
   ([#666](https://github.com/biprateep/lazy-tfm/issues/666)).
+- TabICL's differentiable pass fits upstream's encoder and ensemble
+  generator again whenever its caller says that the context moves, as the
+  adaptive reducer does: the columns kept, the members' column orders and
+  the powers of the `"power"` members are then those of a fit on that
+  context. It inferred this from whether the context took a gradient, and
+  the adaptive reducer's context takes none, so a trained reducer in front
+  of TabICL's own recipe was scored with the powers of its columns at step
+  0. On the checkpoint, with 200 rows of two image columns, `n_columns=5`
+  and 60 steps on a CPU, the best validation CRPS through the pass was
+  0.07% (`"joint"`) and 0.53% (`"separate"`) below what `predict` gives on
+  the same columns; it is now within 3e-7 of it. For the gradient methods
+  of `lazy.interp`, whose context is the fit's, the pass now reads the
+  powers fitted at `fit` where it fitted them again on the same context,
+  which rounds apart: on the checkpoint, with 100 context rows of 3
+  columns, `explain_context`'s values change by a median of 3e-4 of
+  themselves, and by at most 0.04 in values of up to 16.
+- Causilo's differentiable pass fits upstream's plan of the columns again on
+  a context that moves (the columns it retains, their order and ties, and
+  each member's signs on them), through upstream's own preparation of a
+  fit's context. It kept the fit's: on a seeded random network of Causilo
+  1.5, after an affine move of an 80-row context, which changes upstream's
+  order of the columns, the pass's means were 4e-4 of the targets' standard
+  deviation from those of a fit on the moved context, and are now within
+  3e-9; behind an adaptive reducer of 20 steps, the best validation CRPS
+  through the pass was 0.01% below what `predict` gives on the same
+  columns, and is now within 1e-9 of it.
 - A `Tabularizer` with an integer `n_columns` keeps to it when its table
   encodes to fewer columns than it has, as a category of one value does
   under `OneHotEncoder(drop="first")`. The table's width is now its number of

@@ -583,3 +583,193 @@ for ax, columns, title in [
     ax.set_axis_off()
 fig.savefig(FIGS / "chunks_bags.svg", bbox_inches="tight", metadata=METADATA)
 plt.close(fig)
+
+# %% [markdown]
+# ## What a trained reducer reads
+#
+# A schematic for docs/guide/adapter.md: the same four sources, two
+# embeddings, a block of statistics and a table, under the default reduction
+# and under a trained reducer, with `table="corr"` and the defaults
+# otherwise. The default cuts each source by its method to its share, the
+# table by a selection of 2 of its columns; the network reads every source
+# whole, the table included, gives the default's number of columns, and is
+# kept only if it beats the default on held-out rows.
+
+# %%
+# Each source: its name, its number of columns, its colour and the default's
+# share of it.
+REDUCER_SOURCES = [
+    ("notes: embedding", 384, "C0", 3),
+    ("photo: embedding", 768, "C2", 2),
+    ("photo: statistics", 12, "C4", 1),
+    ("table", 10, "C1", 2),
+]
+REDUCER_ROWS = [3.25, 2.45, 1.65, 0.85]  # Each source's height.
+# The model's columns: each cell's size, and the row's lower left corner.
+CELL_W, CELL_H, OUT_X, OUT_Y = 0.3, 0.42, 7.25, 2.05
+ARROW = dict(arrowstyle="-|>", color=INK, lw=0.9, shrinkA=0, shrinkB=2)
+
+
+def _box(
+    ax: mpl.axes.Axes,
+    corner: tuple[float, float],
+    size: tuple[float, float],
+    text: str,
+    dashed: bool = False,
+) -> None:
+    """A rounded box of text, its lower left at ``corner``.
+
+    A ``dashed`` box has no fill.
+    """
+    (x, y), (w, h) = corner, size
+    ax.add_patch(
+        mpl.patches.FancyBboxPatch(
+            (x, y),
+            w,
+            h,
+            boxstyle="round,pad=0.03",
+            facecolor="none" if dashed else "0.92",
+            edgecolor=INK,
+            lw=1,
+            ls="--" if dashed else "-",
+        )
+    )
+    ax.text(
+        x + w / 2, y + h / 2, text, ha="center", va="center", size=SMALL_SIZE
+    )
+
+
+def _sources_column(ax: mpl.axes.Axes) -> None:
+    """The four sources, one bar each, with their numbers of columns."""
+    ax.text(0.15, 3.65, "source", ha="left", va="bottom", size=SMALL_SIZE)
+    ax.text(2.55, 3.65, "columns", ha="right", va="bottom", size=SMALL_SIZE)
+    for (name, width, color, _), y in zip(
+        REDUCER_SOURCES, REDUCER_ROWS, strict=True
+    ):
+        ax.add_patch(
+            mpl.patches.Rectangle(
+                (0.05, y - 0.28),
+                2.6,
+                0.56,
+                facecolor=color,
+                alpha=0.45,
+                edgecolor="w",
+            )
+        )
+        ax.text(0.15, y, name, ha="left", va="center", size=SMALL_SIZE)
+        ax.text(2.55, y, str(width), ha="right", va="center", size=SMALL_SIZE)
+
+
+def _output_row(ax: mpl.axes.Axes, colors: list[str]) -> None:
+    """The model's columns, coloured by what makes them, with a bracket."""
+    for k, color in enumerate(colors):
+        ax.add_patch(
+            mpl.patches.Rectangle(
+                (OUT_X + k * CELL_W, OUT_Y),
+                CELL_W,
+                CELL_H,
+                facecolor=color,
+                alpha=0.45,
+                edgecolor="w",
+            )
+        )
+    label_y = OUT_Y + CELL_H + 0.08
+    x0, x1 = OUT_X + 0.02, OUT_X + len(colors) * CELL_W - 0.02
+    ax.plot(
+        [x0, x0, x1, x1],
+        [label_y, label_y + 0.08, label_y + 0.08, label_y],
+        c=INK,
+        lw=0.8,
+    )
+    ax.text(
+        (x0 + x1) / 2,
+        label_y + 0.14,
+        "the model's columns,\n" r"$\mathtt{n\_columns} = 8$",
+        ha="center",
+        va="bottom",
+        size=SMALL_SIZE,
+    )
+
+
+def _default_panel(ax: mpl.axes.Axes) -> None:
+    """Each source cut by its own method to its share, then joined."""
+    ax.set_title("(a) The default reduction", loc="left")
+    cuts = ["PCA: 3 of 384", "PCA: 2 of 768", "PCA: 1 of 12", "corr: 2 of 10"]
+    for cut, y in zip(cuts, REDUCER_ROWS, strict=True):
+        ax.annotate("", xy=(3.55, y), xytext=(2.7, y), arrowprops=ARROW)
+        _box(ax, (3.6, y - 0.22), (1.9, 0.44), cut)
+        ax.annotate(
+            "",
+            xy=(OUT_X - 0.05, OUT_Y + CELL_H / 2),
+            xytext=(5.55, y),
+            arrowprops=ARROW,
+        )
+    colors = []
+    for _, _, color, share in REDUCER_SOURCES:
+        colors.extend([color] * share)
+    _output_row(ax, colors)
+
+
+def _trained_panel(ax: mpl.axes.Axes) -> None:
+    """One network over every source, whole, and the floor it must beat."""
+    ax.set_title("(b) The trained reducer", loc="left")
+    top, bottom = REDUCER_ROWS[0] + 0.3, REDUCER_ROWS[3] - 0.3
+    _box(
+        ax,
+        (3.6, bottom),
+        (1.9, top - bottom),
+        "network,\ntrained through\nthe frozen\nmodel's loss",
+    )
+    for y in REDUCER_ROWS:
+        ax.annotate("", xy=(3.55, y), xytext=(2.7, y), arrowprops=ARROW)
+    ax.annotate(
+        "",
+        xy=(OUT_X - 0.05, OUT_Y + CELL_H / 2),
+        xytext=(5.55, (top + bottom) / 2),
+        arrowprops=ARROW,
+    )
+    _output_row(ax, ["0.6"] * 8)
+    # The floor, which the Tabularizer keeps unless the network beats it.
+    middle = OUT_X + 4 * CELL_W
+    _box(
+        ax,
+        (OUT_X, 0.55),
+        (8 * CELL_W, 0.5),
+        "the floor: the default (a)",
+        dashed=True,
+    )
+    ax.annotate(
+        "",
+        xy=(middle, OUT_Y - 0.03),
+        xytext=(middle, 1.08),
+        arrowprops=dict(ARROW, ls="--"),
+    )
+    ax.text(
+        middle - 0.12,
+        1.55,
+        "kept instead unless\nthe network beats it\non held-out rows",
+        ha="right",
+        va="center",
+        size=SMALL_SIZE,
+    )
+
+
+def adaptive_reducer_schematic() -> None:
+    """Draws the default reduction and the trained reducer, one panel each."""
+    fig, axes = plt.subplots(
+        2, 1, figsize=(TEXT_WIDTH, 0.84 * TEXT_WIDTH), layout="constrained"
+    )
+    for ax in axes:
+        ax.set_xlim(0, 10)
+        ax.set_ylim(0.35, 4.3)
+        ax.set_axis_off()
+        _sources_column(ax)
+    _default_panel(axes[0])
+    _trained_panel(axes[1])
+    fig.savefig(
+        FIGS / "adaptive_reducer.svg", bbox_inches="tight", metadata=METADATA
+    )
+    plt.close(fig)
+
+
+adaptive_reducer_schematic()

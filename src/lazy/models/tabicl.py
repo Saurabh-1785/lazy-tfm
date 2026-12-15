@@ -49,6 +49,7 @@ import math
 from typing import Any
 
 import numpy as np
+from sklearn import base as sklearn_base
 from sklearn import preprocessing
 
 from lazy import _typing
@@ -856,6 +857,8 @@ class TabICLQuantile(
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> _differentiable.TorchQuantiles:
         del group  # Unused: the handle holds the group's regressors.
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
@@ -876,7 +879,9 @@ class TabICLQuantile(
         answers = []
         for regressor in handle.regressors:
             self._attach_network(regressor)
-            members = _members_features(regressor, X, query).to(self.device_)
+            members = _members_features(
+                regressor, X, query, moves=context_moves
+            ).to(self.device_)
             with _lending(regressor):
                 # Both forwards keep the queries' graph. Mixed precision
                 # autocasts as upstream's predict does.
@@ -1750,20 +1755,25 @@ def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
             part.inference_mgr = manager
 
 
-def _members_features(regressor: Any, X: Any, query: Any) -> Any:
+def _members_features(regressor: Any, X: Any, query: Any, moves: bool) -> Any:
     """Upstream's ensemble view of the context and the queries, in torch.
 
     What ``EnsembleGenerator.transform(query, mode="both")`` gives, on the
-    graph: each norm method's view of the columns kept at fit
+    graph: each norm method's view of the columns kept
     (:func:`lazy.models._differentiable.ensemble_views`), then each
     member's column order, the context rows before the queries.
 
     Args:
-        regressor: A ``TabICLRegressor`` fitted on ``X``, whose norm methods
-            are ``"none"`` and ``"power"``.
+        regressor: A fitted ``TabICLRegressor``, whose norm methods are
+            ``"none"`` and ``"power"``.
         X: Context features, a torch tensor of shape (n_rows, n_features).
         query: Query features, a torch tensor of shape (n_queries,
             n_features).
+        moves: Whether ``X`` may hold other values than the context of the
+            fit. Upstream's encoder and ensemble generator are then fitted
+            again on ``X``, as a fit on ``X`` fits them (:func:`_refitted`):
+            the columns kept, the members' column orders and the powers of
+            the ``"power"`` members are theirs.
 
     Returns:
         The members' features, float32 on the CPU, shape (n_members, n_rows
@@ -1771,14 +1781,38 @@ def _members_features(regressor: Any, X: Any, query: Any) -> Any:
         orders them.
     """
     generator = regressor.ensemble_generator_
+    if moves:
+        generator = _refitted(regressor, X)
     views = _differentiable.ensemble_views(
-        generator,
-        X,
-        query,
-        generator.unique_filter_.features_to_keep_,
-        moves=X.requires_grad,
+        generator, X, query, generator.unique_filter_.features_to_keep_
     )
     return _differentiable.ensemble_members(views, generator)
+
+
+def _refitted(regressor: Any, X: Any) -> Any:
+    """A regressor's ensemble generator, fitted again on another context.
+
+    As upstream's ``fit`` makes it: its encoder of the columns, then the
+    generator, each a clone of the regressor's, fitted on ``X`` without a
+    gradient and on the fit's targets, which the generator of a regressor
+    only holds. Its members are put in the fit's order of the norm methods
+    (:func:`_order_members`), as lazy's fit puts them: upstream's own order
+    changes with the interpreter's string hashing, and the members' features
+    are laid out in it. The regressor is left as it is.
+
+    Args:
+        regressor: A fitted ``TabICLRegressor``.
+        X: Context features, a torch tensor of shape (n_rows, n_features).
+
+    Returns:
+        The fitted ``EnsembleGenerator``.
+    """
+    generator = regressor.ensemble_generator_
+    encoded = sklearn_base.clone(regressor.X_encoder_).fit_transform(
+        X.detach().cpu().double().numpy()
+    )
+    refitted = sklearn_base.clone(generator).fit(encoded, generator.y_)
+    return _order_generator(refitted, list(generator.ensemble_configs_))
 
 
 @contextlib.contextmanager
@@ -1865,7 +1899,25 @@ def _order_members(regressor: Any, norm_methods: list[str]) -> Any:
     Returns:
         The regressor, modified in place.
     """
-    generator = regressor.ensemble_generator_
+    _order_generator(regressor.ensemble_generator_, norm_methods)
+    return regressor
+
+
+def _order_generator(generator: Any, norm_methods: list[str]) -> Any:
+    """Puts a fitted ``EnsembleGenerator``'s members in ``norm_methods`` order.
+
+    :func:`_order_members`, on the generator alone.
+
+    Args:
+        generator: A fitted ``EnsembleGenerator``.
+        norm_methods: The norm methods, in the order to keep.
+
+    Returns:
+        The generator, modified in place.
+
+    Raises:
+        RuntimeError: If it ran a norm method not in ``norm_methods``.
+    """
     configs = generator.ensemble_configs_
     generator.ensemble_configs_ = collections.OrderedDict(
         (method, configs[method])
@@ -1877,7 +1929,7 @@ def _order_members(regressor: Any, norm_methods: list[str]) -> Any:
             f"TabICL ran norm methods {sorted(configs)} it was not given: "
             f"{norm_methods}"
         )
-    return regressor
+    return generator
 
 
 def _extra_seed(seed: int, index: int) -> int:

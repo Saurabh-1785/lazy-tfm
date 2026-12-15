@@ -800,8 +800,11 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> _differentiable.TorchDensity:
-        del handle  # Unused: the hierarchy is refitted on X and y.
+        # Unused: the hierarchy is fitted again on X and y, moved or not.
+        del handle, context_moves
         model = self._network()
         _differentiable.frozen(model)
         y = np.clip(y, *self.support_)
@@ -1485,9 +1488,7 @@ def _views(classifier: Any, X: Any, query: Any) -> dict[str, Any]:
     seen = ~X.detach().isnan().all(dim=0).cpu().numpy()
     keep = seen.copy()
     keep[seen] = generator.unique_filter_.features_to_keep_
-    graph = _differentiable.ensemble_views(
-        generator, X, query, keep, moves=False
-    )
+    graph = _differentiable.ensemble_views(generator, X, query, keep)
     encoded = generator.unique_filter_.transform(
         classifier.X_encoder_.transform(
             _frame(query.detach().cpu().double().numpy())

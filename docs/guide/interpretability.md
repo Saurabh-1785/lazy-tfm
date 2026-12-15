@@ -152,9 +152,10 @@ steps' output is dropped when every source column it reads is absent: one
 source column for a scaler's column or a reduced column of one embedding,
 and every column of the table for a reduced column of the table. A source
 column opened into elements is absent when all its elements are. A column
-that an adaptive reducer reads goes in as missing instead, in the context
-and the queries, since each of its columns mixes every input column: a
-column of items as missing items, a tabular column as `NaN`. A
+that an adaptive reducer whose columns mix the sources reads goes in as
+missing instead, in the context and the queries, since each of its columns
+mixes every input column: a column of items as missing items, a tabular
+column as `NaN`. A
 reduced column stays while a source column it reads is present, even where
 the absent ones leave it the same in every row. The pipeline must then be
 fitted on `X_context`. This default holds where each step keeps every output
@@ -713,21 +714,22 @@ so does the cost of Shapley values and leave one out. `explain` warns when
 they would fit the model more than 2,048 times, the fits of exact values of 11
 features. A gradient method sums each element's attribution into its patch.
 
-The columns of an adaptive reducer (`reducer="mlp"`, or a module) mix every
-input column: the network reads all the embeddings and the tabular columns at
-once. When the table passes unchanged, with `table="keep"`, it reads the
-embeddings alone, and each tabular
-column passes beside it as its own feature. At that Tabularizer's output each
-column of the network is a feature of its own by default, the tabular ones
-included where the network reads them,
-and `expand={column: "column"}` raises an error; attribute at
-`"tabularizer[*]"` for a feature per source column. The fixed reduction
-(`"pca"`) keeps each reduced column within one column's embedding, so the
-default holds there.
+The columns of a module, and of an `"mlp"` network of the designs
+`"shared"`, `"joint"` or `"linear"` ({doc}`adapter`), mix every input column:
+the network reads all the embeddings and the tabular columns at once. When the
+table passes unchanged, with `table="keep"`, it reads the embeddings alone,
+and each tabular column passes beside it as its own feature. At that
+Tabularizer's output each column of the network is a feature of its own by
+default, the tabular ones included where the network reads them, and
+`expand={column: "column"}` raises an error; attribute at `"tabularizer[*]"`
+for a feature per source column. The fixed reduction (`"pca"`) keeps each
+reduced column within one column's embedding, so the default holds there, and
+so do the default design of `"mlp"`, `"separate"`, whose columns each read one
+source, and a Tabularizer that kept its default reduction.
 
 `Explanation.levels` records each feature's granularity: `"column"`,
 `"element"`, `"patch"`, `"embedding"`, `"component"`, `"mixed"` (a column
-of an adaptive reducer, which reads every source; its bar reads
+of an adaptive reducer that reads every source; its bar reads
 "(mixed)") or `"group"`, and
 `Explanation.sources` each feature's source column. When `expand` opens a
 column, `Explanation.columns` holds the column level too, each source column
@@ -793,7 +795,7 @@ named by its modality, class and the parameters that set what it computes,
 such as `"text: Pretrained(bge-small-en-v1.5)"`. The members of an ensemble
 must read each column with the same encoder, or it raises an error.
 
-At the output of an adaptive reducer, whose columns mix every source, no
+At the output of an adaptive reducer whose columns mix every source, no
 column belongs to one source column, so a group of source columns raises an
 error there: group at the input or at `"tabularizer[*]"`. When the table
 passes unchanged, its columns pass beside the network, so a group of them

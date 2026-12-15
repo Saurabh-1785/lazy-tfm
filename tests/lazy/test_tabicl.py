@@ -1198,7 +1198,7 @@ def test_the_members_features_are_upstreams_ensemble_view(
     assert list(views) == (["none", "power"] if auto else ["none"])
     expected = np.concatenate([view[0] for view in views.values()])
     features = tabicl._members_features(
-        regressor, torch.tensor(X), torch.tensor(X_test)
+        regressor, torch.tensor(X), torch.tensor(X_test), moves=False
     )
     # A filled value standardizes to 0, which upstream reaches through a
     # mean that counts the filled values too: they differ by 3e-17.
@@ -1207,6 +1207,72 @@ def test_the_members_features_are_upstreams_ensemble_view(
         expected.astype(np.float32),
         rtol=0,
         atol=1e-12 if gaps else 0,
+    )
+
+
+def _group_upstream_in(monkeypatch, order):
+    """Makes upstream group its members by norm method in ``order``.
+
+    Upstream groups them in the order of a Python ``set`` of the method
+    names, which follows the interpreter's string hashing; this fixes it,
+    so that a test sees each order in any process.
+    """
+    preprocessing = pytest.importorskip("tabicl._sklearn.preprocessing")
+    generate = preprocessing.EnsembleGenerator._generate_ensemble
+
+    def grouped(self):
+        out = generate(self)
+        return tuple(
+            collections.OrderedDict(
+                (method, part[method]) for method in order if method in part
+            )
+            for part in out
+        )
+
+    monkeypatch.setattr(
+        preprocessing.EnsembleGenerator, "_generate_ensemble", grouped
+    )
+
+
+@pytest.mark.parametrize("upstream", [("none", "power"), ("power", "none")])
+@pytest.mark.parametrize("move", ["skews", "constant"])
+def test_a_moved_contexts_features_are_those_of_a_fit_on_it(
+    monkeypatch, data, move, upstream
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test = data
+    X, X_test = _skewed_with_outlier(X), _skewed_with_outlier(X_test)
+    backend = fakes.install("tabicl", monkeypatch)
+    # In either order of upstream's grouping, the refit's members are in
+    # the fit's order, as lazy's fit puts them.
+    _group_upstream_in(monkeypatch, upstream)
+    params = {"n_estimators": 4, "device": "cpu", "progress": False}
+    model = backend(**params).fit(X, y)
+    moved = X.copy()
+    if move == "skews":
+        # Columns of other skews, whose "power" members need other powers.
+        moved[:, 0], moved[:, 1] = np.exp(X[:, 0]), np.log(X[:, 1])
+    else:
+        # A column constant in the context, which upstream drops, so that
+        # the members' column orders are drawn over two columns.
+        moved[:, 2] = 1.0
+    refitted = backend(**params).fit(moved, y).handles_[0].regressors[0]
+    views = refitted.ensemble_generator_.transform(
+        refitted.X_encoder_.transform(X_test), mode="both"
+    )
+    assert list(views) == ["none", "power"]
+    expected = np.concatenate([view[0] for view in views.values()])
+    regressor = model.handles_[0].regressors[0]
+    context, query = torch.tensor(moved), torch.tensor(X_test)
+    features = tabicl._members_features(regressor, context, query, moves=True)
+    # Upstream's encoder and generator, fitted again on the moved context:
+    # its columns, orders and powers.
+    np.testing.assert_allclose(
+        features.numpy(), expected.astype(np.float32), rtol=0, atol=0
+    )
+    stale = tabicl._members_features(regressor, context, query, moves=False)
+    assert stale.shape != expected.shape or (
+        np.abs(stale.numpy() - expected).max() > 1.0
     )
 
 
@@ -1321,6 +1387,35 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
     log_density = density.log_prob(y[100:])
     log_density.sum().backward()
     assert query.grad.isfinite().all()
+
+
+@pytest.mark.checkpoint
+def test_a_pass_on_a_moved_context_predicts_as_a_fit_on_it_on_the_checkpoint():
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    X = _skewed_with_outlier(rng.normal(size=(120, 3)))
+    y = 2.0 + X[:, 0] + 0.1 * rng.normal(size=120)
+    # Columns of other skews, whose "power" members need other powers.
+    moved = X.copy()
+    moved[:, 0], moved[:, 1] = np.exp(X[:, 0]), np.log(X[:, 1])
+    params = {"n_estimators": 4, "device": "cpu", "progress": False}
+    model = lazy.TabICLQuantile(**params).fit(X[:100], y[:100])
+    expected = (
+        lazy.TabICLQuantile(**params)
+        .fit(moved[:100], y[:100])
+        .predict_distribution(X[100:])
+    )
+    density = model._differentiable_density(
+        torch.tensor(X[100:]),
+        torch.tensor(moved[:100]),
+        y[:100],
+        context_moves=True,
+    )
+    # As the pass at the fit's context: upstream's cache and its shared
+    # column embeddings round in float32, to about 2e-6 of the spread.
+    np.testing.assert_allclose(
+        density.locs.detach().numpy(), expected.locs, atol=2e-5 * y.std()
+    )
 
 
 @pytest.mark.checkpoint

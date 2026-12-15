@@ -775,15 +775,23 @@ def test_a_numpy_integer_budget_is_a_budget_as_an_int_is(data, where):
     assert type(lazy.Source(columns=np.int64(3)).columns) is int
 
 
-def test_an_adaptive_reducer_refuses_a_numpy_integer_budget(data):
+@pytest.mark.parametrize(
+    "table",
+    [lazy.Source(columns=np.int64(3)), "corr"],
+    ids=["numpy-budget", "method"],
+)
+def test_a_module_refuses_a_budget_or_a_method_of_its_own(data, table):
+    torch = pytest.importorskip("torch")
     X, y = data
     tab = lazy.Tabularizer(
         ITEMS,
         n_columns=10,
-        reducer="mlp",
-        table=lazy.Source(columns=np.int64(3)),
+        reducer=torch.nn.Linear(4, 2),
+        table=table,
     )
-    with pytest.raises(ValueError, match=r"\['table'\] can set no method"):
+    with pytest.raises(
+        ValueError, match=r"a module .* so \['table'\] can set no method"
+    ):
         tab.fit(X, y)
 
 
@@ -1283,9 +1291,9 @@ def test_the_tabularizer_refuses_a_block_it_cannot_make(images):
         ),
         (
             lazy.Tabularizer(
-                columns, reducer="mlp", statistics=lazy.Source(columns=3)
+                columns, reducer="mlp", statistics=lazy.Source(columns=None)
             ),
-            r"\['statistics'\] can set no method",
+            r"\['statistics'\] cannot pass unchanged with columns=None",
         ),
         (
             lazy.Tabularizer(

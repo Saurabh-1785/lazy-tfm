@@ -5,6 +5,8 @@
 import unittest
 
 import fakes
+import numpy as np
+import pandas as pd
 import pytest
 
 import lazy
@@ -59,3 +61,122 @@ def test_an_unknown_backend_is_named(monkeypatch):
     with pytest.raises(lazy.UnknownNameError, match="mymodel"):
         testing.backend_checks("mymodel")
     assert "mymodel" not in registry.ESTIMATORS
+
+
+# Each fake whose differentiable pass predicts as its predict, with what
+# its fake installs and the settings over its own: the fake TabICL's
+# predict reads upstream's member views only with from_views, and its own
+# recipe has "power" members.
+MOVING = {
+    "limix": ({}, {}),
+    "tabpfn": ({}, {}),
+    "tabicl": ({"from_views": True}, {}),
+    "tabicl-auto": ({"from_views": True}, {"transforms": "auto"}),
+    "tabfm": ({}, {}),
+    "kumo": ({}, {}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MOVING))
+def test_each_backends_pass_on_a_moved_context_predicts_as_a_fit_on_it(
+    case, monkeypatch
+):
+    pytest.importorskip("torch")
+    name = case.removesuffix("-auto")
+    options, settings = MOVING[case]
+    fakes.install(name, monkeypatch, **options)
+    testing.backend_checks(name, **fakes.settings(name), **settings)[
+        "the_gradient_pass_follows_a_context_that_moves"
+    ]()
+
+
+def test_the_moved_context_check_fails_a_pass_that_keeps_the_fits_steps(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    from lazy.models import tabicl  # noqa: PLC0415 - only for this test.
+
+    fakes.install("tabicl", monkeypatch, from_views=True)
+    real = tabicl._members_features
+    monkeypatch.setattr(
+        tabicl,
+        "_members_features",
+        lambda regressor, X, query, moves: real(regressor, X, query, False),
+    )
+    check = testing.backend_checks(
+        "tabicl", **fakes.settings("tabicl"), transforms="auto"
+    )["the_gradient_pass_follows_a_context_that_moves"]
+    with pytest.raises(AssertionError, match="not the prediction of a fit"):
+        check()
+
+
+def _without_context_moves(monkeypatch):
+    """LimiX's pass as a backend wrote it before ``context_moves``.
+
+    Both hooks a backend may override: ``_forward_group`` and
+    ``_differentiable_density``.
+    """
+    forward = lazy.LimiXBarDistribution._forward_group
+    density = lazy.LimiXBarDistribution._differentiable_density
+
+    def old_forward(self, handle, X, y, query, group):
+        return forward(self, handle, X, y, query, group)
+
+    def old_density(self, query, X, y):
+        return density(self, query, X, y)
+
+    monkeypatch.setattr(
+        lazy.LimiXBarDistribution, "_forward_group", old_forward
+    )
+    monkeypatch.setattr(
+        lazy.LimiXBarDistribution, "_differentiable_density", old_density
+    )
+
+
+def test_a_pass_written_before_context_moves_still_serves_a_fixed_context(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    fakes.install("limix", monkeypatch)
+    _without_context_moves(monkeypatch)
+    checks = testing.backend_checks("limix", **fakes.settings("limix"))
+    checks["the_gradient_pass_matches_predict"]()
+    checks["explain_gives_gradients"]()
+    X, y, X_test, y_test = testing._data()
+    model = testing._differentiable_fit("limix", fakes.settings("limix"))
+    for method in ("gradient", "integrated_gradients"):
+        values = lazy.interp.explain(
+            model, X_test, y_test, X, y, method=method
+        ).values
+        assert np.isfinite(np.asarray(values)).all()
+    with pytest.raises(TypeError, match="context_moves"):
+        checks["the_gradient_pass_follows_a_context_that_moves"]()
+
+
+def test_an_adaptive_reducer_refuses_a_pass_that_takes_no_context_moves(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    fakes.install("limix", monkeypatch)
+    _without_context_moves(monkeypatch)
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame({"curve": [rng.normal(size=(1, 1, 4)) for _ in range(60)]})
+    pipeline = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+            n_columns=2,
+            reducer=lazy.encoders.AdaptiveReducer(n_steps=1),
+        ),
+        lazy.LazyModel(
+            "limix",
+            **fakes.settings("limix"),
+            device="cpu",
+            progress=False,
+            transforms=("none",),
+            outlier_threshold=None,
+        ),
+    )
+    with pytest.raises(
+        ValueError, match="_forward_group takes no context_moves"
+    ):
+        pipeline.fit(X, rng.normal(size=60))
