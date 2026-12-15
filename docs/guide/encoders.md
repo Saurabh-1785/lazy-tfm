@@ -437,6 +437,21 @@ names, and the table's columns as `remainder` gives them, named
 as a category, for its own handling of them. `n_columns=None` keeps every
 column of every source likewise.
 
+`table="keep"` takes the table out of the budget. The embeddings alone are
+the sources, and share the `n_columns` columns as above; a list of `weights`
+still ends with an entry for the table, which is then ignored. The table's
+columns follow the reduced columns unchanged, as `remainder` gives them and
+named `remainder__<column>`, each keeping its type: a category reaches the
+model as a category, and a missing value as `NaN`, as they would without a
+Tabularizer. The model's width is then `n_columns` and the table's columns,
+so a wide table makes a wide context. The default, `table="reduce"`, makes the
+table a source. On two of MulTaBench's tables with images, texts and a table
+(fold 0, 5,000 training and 2,000 test rows, seeds 42 to 44, the default
+encoders, `n_columns=120`, an RTX 5080), `table="keep"` lowered the CRPS
+against the default on every seed: by 4.5% to 8.8% with TabPFN v3.5 and 3.1%
+to 5.8% with TabICL v2 on painting_price, whose table has 245 columns, and by
+1.3% to 2.6% with either on letterboxd_movies, whose table has 23.
+
 The budget only shrinks: sources with fewer columns than it are never
 widened. The default, 120, is not yet measured on full data. The published
 pipelines (MulTaBench, TabPFN's own text features, STRABLE) keep 30

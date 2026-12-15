@@ -795,12 +795,34 @@ def test_the_validation_loss_at_step_zero_is_lazys_metric_of_the_model(
         f"train_{expected}",
         f"validation_{expected}",
     ]
+    oracle = _validation_loss(
+        model, fitted[0].transform(X), y, reducer, expected
+    )
+    np.testing.assert_allclose(history.iloc[0, 1], oracle, rtol=1e-10)
+
+
+def _validation_loss(model, columns, y, reducer, objective):
+    """The loss of the validation rows, the model fitted on the support.
+
+    Args:
+        model: The pipeline's model, unfitted: a backend or a LazyModel.
+        columns: The features of every row, as the model reads them.
+        y: The targets of the rows.
+        reducer: The settings of the ``AdaptiveReducer``, which split the
+            rows.
+        objective: ``"crps"`` or ``"nll"``.
+
+    Returns:
+        The mean loss, of the model's differentiable density.
+    """
     settings = encoders.AdaptiveReducer(**reducer)
     support, _, held = settings.split(
         len(y), np.random.default_rng(settings.random_state)
     )
-    columns = np.asarray(fitted[0].transform(X))
+    columns = np.asarray(columns, dtype=np.float64)
     alone = sklearn_base.clone(model).fit(columns[support], y[support])
+    # A LazyModel's backend holds the pass.
+    alone = getattr(alone, "estimator_", alone)
     with torch.no_grad():
         density = alone._differentiable_density(
             torch.tensor(columns[held]),
@@ -808,13 +830,72 @@ def test_the_validation_loss_at_step_zero_is_lazys_metric_of_the_model(
             y[support],
             context_moves=True,
         )
-        if expected == "crps":
-            oracle = lazy.metrics.crps(
+        if objective == "crps":
+            return lazy.metrics.crps(
                 y[held], alone.grid, density.on_grid(alone.grid).numpy()
             )
-        else:
-            oracle = -density.log_prob(y[held]).mean().item()
-    np.testing.assert_allclose(history.iloc[0, 1], oracle, rtol=1e-10)
+        return -density.log_prob(y[held]).mean().item()
+
+
+@pytest.mark.parametrize("network", ["mlp", "module"])
+def test_a_kept_table_is_read_by_the_model_beside_the_network_in_training(
+    model, data, network
+):
+    X, y = _as_images(data[0]), data[1]
+    X = X.assign(count=np.arange(len(X)) % 7)
+    # The CRPS is finite for every query, where the NLL can be infinite.
+    settings = {"n_steps": 0, "random_state": 3, "objective": "crps"}
+    # The module reads the six standardized columns and the mask alone.
+    if network == "module":
+        settings["network"] = torch.nn.Linear(7, 3).double()
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=3,
+        table="keep",
+        reducer=encoders.AdaptiveReducer(**settings),
+    )
+    fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
+    out = fitted[0].transform(X)
+    assert out.shape[1] == 5
+    pd.testing.assert_frame_equal(
+        out.iloc[:, 3:], X[["number", "count"]].add_prefix("remainder__")
+    )
+    assert fitted[0].sources_[3:] == [
+        ("table", "number"),
+        ("table", "count"),
+    ]
+    # The model in training read the table: its loss at step 0 is that of
+    # the model on the five columns.
+    oracle = _validation_loss(model, out, y, settings, "crps")
+    assert np.isfinite(oracle)
+    np.testing.assert_allclose(
+        fitted[0].history_.iloc[0, 1], oracle, rtol=1e-10
+    )
+    if network == "mlp":
+        # At step 0, the network is the principal components of the items.
+        fixed = lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+            n_columns=3,
+            table="keep",
+        ).fit_transform(X)
+        np.testing.assert_allclose(out.iloc[:, :3], fixed.iloc[:, :3])
+
+
+def test_a_kept_table_of_an_adaptive_reducer_must_be_numeric(data):
+    X = _as_images(data[0]).assign(kind=pd.Categorical(["a", "b"] * 60))
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        table="keep",
+        reducer="mlp",
+    )
+    with pytest.raises(ValueError, match=r"table='keep'.*these are not: \['k"):
+        tab.fit(X)
+    # A fixed reducer passes the category for the model to read.
+    assert (
+        tab.set_params(reducer="pca")
+        .fit_transform(X)["remainder__kind"]
+        .equals(X["kind"].rename("remainder__kind"))
+    )
 
 
 def test_a_quantile_model_whose_queries_leave_its_support_still_learns(

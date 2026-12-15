@@ -184,11 +184,12 @@ def _tabularized(backend, **options):
     return lazy.make_pipeline(lazy.Tabularizer(columns, **options), backend())
 
 
+@pytest.mark.parametrize("table", ["reduce", "keep"])
 @pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
 def test_gradients_reach_the_pixels_through_the_tabularizer(
-    backend, images, reducer
+    backend, images, reducer, table
 ):
-    model = _tabularized(backend, n_columns=3, reducer=reducer)
+    model = _tabularized(backend, n_columns=3, reducer=reducer, table=table)
     model.fit(*images[:2])
     explanation = _integrated(model, images)
     assert explanation.feature_names == ("cutout", "number")
@@ -997,18 +998,21 @@ def test_a_buildup_at_an_embedding_adds_its_dimensions(backend, images):
 
 
 @pytest.mark.parametrize(
+    "table", [{"remainder": "drop"}, {"table": "keep"}], ids=["drop", "keep"]
+)
+@pytest.mark.parametrize(
     ("reducer", "label"),
     [("pca", "pc 0"), ("pls", "pls 0"), ("random", "rp 0")],
 )
 def test_an_opened_reduced_column_is_labelled_by_its_reducer(
-    items, reducer, label
+    images, reducer, label, table
 ):
-    X_context, y_context, X, y = items
+    X_context, y_context, X, y = images
     tab = lazy.Tabularizer(
         {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
         n_columns=2,
         reducer=reducer,
-        remainder="drop",
+        **table,
     )
     model = lazy.make_pipeline(
         tab, standins.HistogramStandIn(n_estimators=2, progress=False)

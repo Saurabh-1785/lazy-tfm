@@ -743,6 +743,63 @@ class TestGradients:
         staged = _explain(model, films, method, at="tabularizer[*]", **options)
         assert set(staged.feature_names) == set(SOURCES)
 
+    @pytest.mark.filterwarnings(
+        "ignore:.*barrier to gradients:lazy.LazyWarning"
+    )
+    @pytest.mark.parametrize("method", ["gradient", "shapley"])
+    def test_a_kept_tables_columns_are_features_of_their_own_at_every_stage(
+        self, backend, films, method
+    ):
+        model = _pipeline(backend(), table="keep").fit(*films[:2])
+        assert list(model[0].get_feature_names_out()[-2:]) == [
+            "remainder__year",
+            "remainder__runtime",
+        ]
+        options = {"n_permutations": 2} if method == "shapley" else {}
+        for at in interp.stages(model):
+            explanation = _explain(model, films, method, at=at, **options)
+            assert dict(
+                zip(explanation.feature_names, explanation.levels)
+            ) == dict.fromkeys(SOURCES, "column")
+        # The context's gradients reach the items and the table's columns.
+        X_context, y_context, X, y = films
+        context = interp.explain_context(
+            model, X[:2], y[:2], X_context, y_context, through_encoders=True
+        )
+        assert np.isfinite(context.values).all()
+
+    @pytest.mark.parametrize("method", ["shapley", "gradient"])
+    def test_an_adaptive_reducer_beside_a_kept_table_mixes_only_the_items(
+        self, backend, films, method
+    ):
+        reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+        model = _pipeline(backend(), reducer=reducer, table="keep")
+        model.fit(*films[:2])
+        options = {"n_permutations": 2} if method == "shapley" else {}
+        explanation = _explain(
+            model, films, method, at="tabularizer", **options
+        )
+        # The budget of 4 goes to the items alone.
+        mixed = tuple(model[0].get_feature_names_out()[:-2])
+        assert len(mixed) == 4
+        assert explanation.feature_names == (*mixed, "year", "runtime")
+        assert explanation.levels == ("mixed",) * 4 + ("column",) * 2
+        # The network reads no column of the table, so a removal leaves out
+        # its columns for the items alone, and the tabular group names
+        # features of their own.
+        described = _granularity.describe([model[0]], SOURCES)
+        assert [one.reads for one in described] == [
+            frozenset({"poster", "tagline", "views"})
+        ] * 4 + [None] * 2
+        groups = {"tabular": ["year", "runtime"]}
+        grouped = _explain(
+            model, films, method, at="tabularizer", groups=groups, **options
+        )
+        assert grouped.feature_names[-1] == "tabular"
+        # A refit that leaves out every column of items trains nothing.
+        staged = _explain(model, films, method, at="tabularizer[*]", **options)
+        assert set(staged.feature_names) == set(SOURCES)
+
     @pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
     @pytest.mark.filterwarnings(
         "ignore:.*barrier to gradients:lazy.LazyWarning"

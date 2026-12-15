@@ -145,6 +145,101 @@ def test_a_category_passes_unless_the_table_is_reduced(table):
     )
 
 
+def _mixed(table):
+    """The table's items beside numbers, a category, and missing values."""
+    kinds = pd.Categorical(["a", "b", "c"] * (N_ROWS // 3 + 1))[:N_ROWS]
+    typed = table.assign(kind=kinds, count=np.arange(N_ROWS))
+    typed.loc[[3, 8], "number"] = np.nan
+    typed.loc[5, "kind"] = np.nan
+    return typed
+
+
+def test_the_default_reduces_the_table_as_table_reduce_does(table):
+    typed = _mixed(table).drop(columns="cutout")
+    columns = {"curve": "time_statistics", "notes": "text_hashing"}
+    default = lazy.Tabularizer(columns, n_columns=5).fit_transform(typed)
+    reduced = lazy.Tabularizer(columns, n_columns=5, table="reduce")
+    pd.testing.assert_frame_equal(default, reduced.fit_transform(typed))
+    assert "table__pc0" in default.columns
+
+
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
+@pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
+def test_a_kept_table_passes_unchanged_after_the_items_reduced_alone(
+    table, reducer
+):
+    typed = _mixed(table)
+    items = ["curve", "notes", "cutout"]
+    columns = {
+        "curve": "time_statistics",
+        "notes": "text_hashing",
+        "cutout": "image_statistics",
+    }
+    # A target that the items predict, as PLS keeps only such columns.
+    y = lazy.Tabularizer(columns, n_columns=4, remainder="drop").fit_transform(
+        typed
+    )
+    y = y.sum(axis=1).to_numpy() + np.random.default_rng(2).normal(size=N_ROWS)
+    options = {"n_columns": 4, "reducer": reducer, "random_state": 3}
+    kept = lazy.Tabularizer(columns, table="keep", **options)
+    out = kept.fit_transform(typed, y)
+    # The items alone share the budget, as without the table.
+    alone = lazy.Tabularizer(columns, remainder="drop", **options)
+    expected = alone.fit_transform(typed[items], y)
+    assert 0 < expected.shape[1] <= 4
+    pd.testing.assert_frame_equal(out.iloc[:, : expected.shape[1]], expected)
+    # The table's columns follow as given: types, categories and NaN.
+    rest = out.iloc[:, expected.shape[1] :]
+    pd.testing.assert_frame_equal(
+        rest,
+        typed.drop(columns=items).add_prefix("remainder__"),
+    )
+    assert list(kept.get_feature_names_out()) == list(out.columns)
+    assert kept.sources_[expected.shape[1] :] == [
+        ("table", "number"),
+        ("table", "kind"),
+        ("table", "count"),
+    ]
+    assert kept.remainder_scale_.size == 0
+    pd.testing.assert_frame_equal(kept.transform(typed), out)
+    again = pickle.loads(pickle.dumps(kept))
+    pd.testing.assert_frame_equal(again.transform(typed), out)
+    assert sklearn_base.clone(kept).get_params()["table"] == "keep"
+
+
+def test_a_kept_table_leaves_items_within_the_budget_unreduced(table):
+    typed = _mixed(table)[["curve", "number", "kind", "count"]]
+    # The 13 statistics fit in 13 columns; the table is outside them.
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics"}, n_columns=13, table="keep"
+    )
+    out = tab.fit_transform(typed)
+    assert tab.components_ is None
+    np.testing.assert_array_equal(
+        out.iloc[:, :13], lazy.time.Statistics().fit_transform(typed["curve"])
+    )
+    assert out["remainder__kind"].dtype == typed["kind"].dtype
+
+
+def test_a_kept_table_is_differentiated_as_transform_gives_it(table):
+    torch = pytest.importorskip("torch")
+    typed = _mixed(table)[["curve", "notes", "number", "count"]]
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics", "notes": "text_hashing"},
+        n_columns=3,
+        table="keep",
+    ).fit(typed)
+    leaves, through, _ = tab._leaves(typed, typed, False, "t")
+    forward = tab._forward_leaves(
+        [torch.as_tensor(leaf.queries) for leaf in leaves], through
+    )
+    np.testing.assert_allclose(
+        forward.detach().numpy(),
+        tab.transform(typed).to_numpy(dtype=float),
+        rtol=1e-12,
+    )
+
+
 def _components(table, column, encoder):
     """A column's principal components, and the variance of each."""
     embedding = encoder.fit_transform(table[column])
@@ -378,6 +473,11 @@ def test_fitting_in_a_pipeline_encodes_each_item_once(table):
             {"columns": {"curve": "time_statistics"}, "remainder": "keep"},
             ValueError,
             "remainder",
+        ),
+        (
+            {"columns": {"curve": "time_statistics"}, "table": "drop"},
+            ValueError,
+            "table must be 'reduce' or 'keep'",
         ),
     ],
 )

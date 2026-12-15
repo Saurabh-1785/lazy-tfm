@@ -26,16 +26,19 @@ every image as ``--image-framing`` says (``image.Pretrained``'s
 Each arm but ``tabular`` runs once for each reducer of ``--reducers``
 (``"mlp"`` trains through the model, in ``LazyPipeline.fit``, seeded with
 ``--seed``), each column budget of ``--n-columns`` (``none`` keeps every
-column, which passes the sources unchanged with ``"pca"``) and each
-weighting of ``--weights``. Every model of ``--models``, ``backend`` or
-``backend:version``, runs at its defaults but for ``random_state``, set to
-``--seed``, and the parameters of ``--param``: ``backend.name=value``, the
-value read as JSON where it parses (``5000``, ``true``, ``[1, 2]``) and as
-text otherwise, such as ``limix.bag_size=5000`` to cap LimiX's context. A
-parameter of a backend that ``--models`` does not run is ignored, with a
-warning. The run is the product of every option's values; a subset names
-fewer values, and several runs can append to one ``--out``, which must
-then hold this benchmark's columns.
+column, which passes the sources unchanged with ``"pca"``), each
+weighting of ``--weights`` and each ``table`` of ``--table`` (``reduce``
+makes the tabular columns a source of the reduction, ``keep`` passes them
+unchanged beside the reduced columns of items). Every model of
+``--models``, ``backend`` or ``backend:version``, runs at its defaults but
+for ``random_state``, set to ``--seed``, and the parameters of ``--param``:
+``backend.name=value``, the value read as JSON where it parses (``5000``,
+``true``, ``[1, 2]``) and as text otherwise, such as
+``limix.bag_size=5000`` to cap LimiX's context. A parameter of a backend
+that ``--models`` does not run is ignored, with a warning. The run is the
+product of every option's values; a subset names fewer values, and several
+runs can append to one ``--out``, which must then hold this benchmark's
+columns.
 
 The datasets are MulTaBench's 40 regression tables and PLAsTiCC's Deep
 Drilling Field objects (``"plasticc_ddf"``), each split by MulTaBench's
@@ -57,13 +60,13 @@ and encoders::
 
 It prints the setup, then appends one row per dataset, model, fold, arm and
 setting to ``--out``: the encoder of each kind of item, the reducer, the
-column budget and the weights (empty for ``none``), the step of training
-that an adaptive reducer kept (``best_step_``), the CRPS, the CDE loss,
-the NLL and the RMSE of the mean on the test rows, all from one prediction,
-the seconds to fit (the first fit of a model loads its network) and to
-score, the number of columns the model saw, and the peak memory of the row:
-the process's resident memory, and the GPU memory torch allocated and
-reserved. A dataset or a row that fails, out of memory too, records its
+column budget, the weights (empty for ``none``) and the table, the step of
+training that an adaptive reducer kept (``best_step_``), the CRPS, the CDE
+loss, the NLL and the RMSE of the mean on the test rows, all from one
+prediction, the seconds to fit (the first fit of a model loads its network)
+and to score, the number of columns the model saw, and the peak memory of
+the row: the process's resident memory, and the GPU memory torch allocated
+and reserved. A dataset or a row that fails, out of memory too, records its
 error, and the run goes on. Each model starts from no loaded network, and
 torch may use at most ``--gpu-memory-gb`` GB (10^9 bytes) of the GPU
 (``torch.cuda.set_per_process_memory_fraction``).
@@ -147,6 +150,7 @@ COLUMNS = (
     "reducer",
     "n_columns",
     "weights",
+    "table",
     "best_step",
     "seed",
     "n_train",
@@ -351,7 +355,7 @@ def _run(
 
 
 def _settings(arm: str, args: argparse.Namespace) -> list[dict[str, Any]]:
-    """The reducer, column budget and weights of each setting of an arm."""
+    """The reducer, budget, weights and table of each setting of an arm."""
     if arm == "tabular":
         return [{}]
     return [
@@ -359,9 +363,10 @@ def _settings(arm: str, args: argparse.Namespace) -> list[dict[str, Any]]:
             "reducer": reducer,
             "n_columns": n_columns,
             "weights": None if weights == "none" else weights,
+            "table": table,
         }
-        for reducer, n_columns, weights in itertools.product(
-            args.reducers, args.n_columns, args.weights
+        for reducer, n_columns, weights, table in itertools.product(
+            args.reducers, args.n_columns, args.weights, args.table
         )
     ]
 
@@ -402,6 +407,7 @@ def _row(
                 columns,
                 n_columns=setting["n_columns"],
                 weights=setting["weights"],
+                table=setting["table"],
                 reducer=reducer,
                 random_state=args.seed,
             )
@@ -532,6 +538,14 @@ def _parser() -> argparse.ArgumentParser:
         choices=("equal", "none"),
         default=["equal"],
         help="the Tabularizer's weights; none leaves each column its own",
+    )
+    parser.add_argument(
+        "--table",
+        nargs="+",
+        choices=("reduce", "keep"),
+        default=["reduce"],
+        help="the Tabularizer's table: reduce makes the tabular columns a"
+        " source of the reduction; keep passes them unchanged",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--n-train", type=int, default=None)

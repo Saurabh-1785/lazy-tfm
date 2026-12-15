@@ -9,6 +9,17 @@ change the API.
 
 ### Added
 
+- `Tabularizer` takes `table="keep"`, which reduces only the columns of items
+  and passes the table unchanged: the embeddings alone share the `n_columns`
+  columns, and the table's columns follow them as `remainder` gives them,
+  named `remainder__<column>`, each keeping its type, so that the model reads
+  a category as a category and a missing value as `NaN`, as it would without
+  a Tabularizer. Every reducer takes it; an adaptive reducer's network then
+  reads no column of the table, and the model reads the table beside the
+  network's columns in training, so the table must be numeric. The default,
+  `table="reduce"`, reduces the table with the embeddings, as before. The
+  encoder benchmark takes `--table reduce keep`
+  ([#670](https://github.com/biprateep/lazy-tfm/issues/670)).
 - `Tabularizer` takes `reducer="pls"` and `reducer="random"`, two reducers
   that train nothing. `"pls"` keeps the partial least squares directions of
   each source, whose scores covary most with the targets given to `fit`, the
