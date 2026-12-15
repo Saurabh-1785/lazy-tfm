@@ -941,7 +941,7 @@ def test_a_block_has_its_own_names_origins_and_encoder(images):
     out = tab.transform(X)
     statistics = lazy.image.Statistics().fit_transform(X["poster"])
     np.testing.assert_array_equal(out[block].to_numpy(), statistics)
-    assert np.isnan(out.loc[3, block]).all()
+    assert np.isnan(out[block].loc[3].to_numpy(dtype=float)).all()
 
 
 def _image_statistics():
