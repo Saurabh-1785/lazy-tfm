@@ -293,6 +293,37 @@ def test_a_series_longer_than_the_context_warns_once_per_call_cached_or_not(
     assert not _cut_warnings(encoder.transform, [padded, long[:512]])
 
 
+@pytest.mark.parametrize("reducer", ["pca", "mlp"])
+def test_a_pipelines_fit_points_its_cut_warning_at_the_callers_line(
+    monkeypatch, tmp_path, reducer
+):
+    pytest.importorskip("torch")
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    )
+    fake_encoders.install(monkeypatch, tmp_path)
+    generator = np.random.default_rng(4)
+    curves = [generator.normal(size=600).cumsum() for _ in range(24)]
+    X = pd.DataFrame({"curve": curves})
+    y = np.array([curve[-1] for curve in curves])
+    tab = lazy.Tabularizer(
+        {"curve": _encoder("time:chronos-t5-tiny")},
+        n_columns=3,
+        remainder="drop",
+        reducer=reducer,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # scikit-learn's Pipeline fits the steps through joblib's Memory.
+        lazy.make_pipeline(tab, backend).fit(X, y)
+    (cut,) = [w for w in caught if "so it cuts 24 of the 24" in str(w.message)]
+    assert cut.filename == __file__
+
+
 def test_a_share_just_below_all_is_floored_not_rounded_to_100_percent(
     fakes,
 ):

@@ -275,8 +275,9 @@ change the API.
 ### Fixed
 
 - A `LazyWarning` from a `transform` or `fit_transform` of LAZY's own
-  transformers points at the caller's line, not at the scikit-learn code
-  that these methods run through
+  transformers, or from a `LazyPipeline`'s `fit`, points at the caller's
+  line, not at the scikit-learn or joblib code that these methods run
+  through
   ([#581](https://github.com/biprateep/lazy-tfm/issues/581)).
 - Causilo 1.5's differentiable pass gives a finite standardized view of a
   query value whose standardized value overflows float64, as upstream's

@@ -13,9 +13,18 @@ _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 # compiled files may keep from their build rather than take from __file__.
 _CONTEXTLIB_FILE = contextlib.ContextDecorator.__call__.__code__.co_filename
 # The modules of scikit-learn whose code lazy's classes run as their own
-# methods: the mixins' fit_transform, and the wrapper of transform that
-# set_output adds. Told by name, which a relocated environment keeps.
-_INHERITED = frozenset({"sklearn.base", "sklearn.utils._set_output"})
+# methods: the mixins' fit_transform, the wrapper of transform that
+# set_output adds, and the Pipeline that LazyPipeline extends, which fits
+# its steps through joblib's Memory. Told by name, which a relocated
+# environment keeps.
+_INHERITED = frozenset(
+    {
+        "joblib.memory",
+        "sklearn.base",
+        "sklearn.pipeline",
+        "sklearn.utils._set_output",
+    }
+)
 
 
 class LazyWarning(UserWarning):
@@ -33,8 +42,9 @@ def warn(message: str, category: type[Warning]) -> None:
     decorator that lazy wraps around its own methods, such as
     ``own_precision``, puts one between lazy's frames. So are those of the
     code that lazy's classes inherit from scikit-learn: the mixins'
-    ``fit_transform``, and the wrapper that ``set_output`` puts around a
-    ``transform``.
+    ``fit_transform``, the wrapper that ``set_output`` puts around a
+    ``transform``, and ``Pipeline``'s methods, with the ``joblib.Memory``
+    they fit the steps through.
 
     Args:
         message: The warning's text.

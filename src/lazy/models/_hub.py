@@ -286,17 +286,20 @@ class Checkpoint:
         snapshot, such as the weights, is fetched.
 
         Args:
-            names: The files, at least one, by their names at the root of
-                ``repo_id``.
+            names: The files, by their names at the root of ``repo_id``.
 
         Returns:
             The snapshot directory, which holds them.
 
         Raises:
+            ValueError: If ``names`` is empty.
             OSError: If a file is not cached and the Hub cannot be reached,
                 as ``huggingface_hub`` raises it.
         """
         import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
+
+        if not names:
+            raise ValueError(f"no file of {self.repo_id} was named to download")
 
         paths = []
         for name in names:
@@ -416,8 +419,9 @@ class Checkpoint:
         """Warns that a cached snapshot may be missing files."""
         _warnings.warn(
             f"the cached snapshot of {self.repo_id} at {path} could not be "
-            "confirmed complete, and may be what an interrupted download "
-            "left behind. Run lazy.download_checkpoint("
+            "confirmed complete: it may hold only some of its files, such as "
+            "what an interrupted download left behind, or a tokenizer "
+            "fetched alone to count tokens. Run lazy.download_checkpoint("
             f"{self.key!r}) with a network connection to complete it.",
             RuntimeWarning,
         )
