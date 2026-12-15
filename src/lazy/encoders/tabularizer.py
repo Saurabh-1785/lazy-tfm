@@ -881,7 +881,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         )
         fitted["_map"] = _Components(
-            rows_of, offsets, blocks_kept, starts, network, _FIXED[kind]
+            rows_of,
+            offsets,
+            blocks_kept,
+            starts,
+            network,
+            _FIXED[kind],
+            constant=kind == "pls" and max(scores) <= 0,
         )
         return fitted
 
@@ -2600,6 +2606,9 @@ class _Components(_Standardizing):
             torch tensors that train; ``None`` for the components alone.
         prefix: What names the components without a network: ``"pc"``,
             ``"pls"`` or ``"rp"``, by the reducer.
+        constant: Whether the one component is ``"pls"``'s column of
+            zeros, kept when no source predicts: 0 in every row, even one
+            whose item is missing.
         spans: The rows of ``components`` and the columns of the sources
             of each source that keeps a component, as slices.
         table_passes: Whether the table's columns follow unchanged.
@@ -2611,6 +2620,7 @@ class _Components(_Standardizing):
     starts: _typing.IntArray
     network: dict[str, Any] | None = None
     prefix: str = "pc"
+    constant: bool = False
     spans: list[tuple[slice, slice]] = dataclasses.field(init=False, repr=False)
     table_passes: ClassVar[bool] = False
     rowwise: ClassVar[bool] = True
@@ -2652,6 +2662,9 @@ class _Components(_Standardizing):
         reduced = xp.where(
             gone, zero, projected - _constant(self.offset, joined)
         )
+        if self.constant:
+            # A zero rotation and offset: 0 in every row.
+            return reduced
         if self.network is not None:
             weights = {
                 name: _constant(value, joined)

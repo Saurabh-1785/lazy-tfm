@@ -502,7 +502,7 @@ largest $Q^2_{ka}$, $a^*_k$ is the fewest components with
 $Q^2_{ka} \ge Q^2_{k\hat a} - \sigma_{k\hat a}$, and the source keeps none
 unless $Q^2_{ka^*} > \sigma_{ka^*}$. Two
 components whose $Q^2$ differ by less than the folds can tell apart count as
-one, so the choice does not follow the shuffle or a single row, and a source
+one, so the choice rarely follows the shuffle or a single row, and a source
 whose components predict by less than one standard error keeps nothing. Each
 component's gain $g_{ki}$ is the slope of the least concave majorant of the
 points $(0, 0)$ and $(a, Q^2_{ka})$ for $a \le a^*_k$, over the component's
@@ -519,7 +519,8 @@ of every source is kept, if there is room, as for PCA. A source with fewer
 than $4K = 20$ rows, too few to tell the folds' errors apart, is not
 cross-validated and keeps no column. A source that keeps no column is named
 in a warning, with the reason. If no source keeps one, the first source keeps
-one column of zeros, and the warning says so: the model behind needs a
+one column of zeros, 0 in every row, even one whose item is missing, and the
+warning says so: the model behind needs a
 column, and a constant one predicts the context's mean. So `"pls"` often
 keeps fewer than `n_columns` columns.
 

@@ -832,17 +832,25 @@ def test_pls_keeps_nothing_of_a_source_with_too_few_rows_to_cross_validate():
 
 def test_pls_with_no_source_that_predicts_gives_a_column_of_zeros_and_says_so():
     frame, _, columns = _signal_and_noise(100, 30)
+    # The fallback column is the first source's, whose item is missing in
+    # these rows: it is 0 there too, a constant and not a sign of the gap.
+    frame.loc[[3, 11], "signal"] = None
     y = np.random.default_rng(11).normal(size=100)
+    tab = lazy.Tabularizer(columns, n_columns=4, reducer="pls")
     with pytest.warns(
         lazy.LazyWarning,
         match=r"as no source keeps one, the output is a column of zeros,"
         r" signal__pls0",
     ):
-        out = lazy.Tabularizer(
-            columns, n_columns=4, reducer="pls"
-        ).fit_transform(frame, y)
+        out = tab.fit_transform(frame, y)
     assert list(out.columns) == ["signal__pls0"]
     np.testing.assert_array_equal(out.to_numpy(), 0.0)
+    torch = pytest.importorskip("torch")
+    leaves, through, _ = tab._leaves(frame, frame, False, "t")
+    forward = tab._forward_leaves(
+        [torch.as_tensor(leaf.queries) for leaf in leaves], through
+    )
+    np.testing.assert_array_equal(forward.detach().numpy(), 0.0)
 
 
 @pytest.mark.parametrize("scale", [1e160, 1e-170])
