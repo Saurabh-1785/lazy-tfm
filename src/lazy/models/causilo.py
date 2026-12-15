@@ -873,19 +873,25 @@ def _pinned(value: Any, graph: Any) -> Any:
     The pass's own arithmetic of a statistic can round apart from
     upstream's in float64, by the order of a sum; upstream's value, with
     the gradient of the same statistic on the graph, keeps each view
-    upstream's to the bit.
+    upstream's to the bit. Where the statistic overflows on the graph, as
+    the spread of a column of values near ``1e154`` does, it has no
+    gradient, and the value is upstream's, which overflows too.
 
     Args:
         value: Upstream's statistic, a numpy array of shape (n_features,).
-        graph: The same statistic computed on the graph, a finite torch
-            tensor of its shape.
+        graph: The same statistic computed on the graph, a torch tensor of
+            its shape.
 
     Returns:
-        A tensor equal to ``value``, whose gradient is that of ``graph``.
+        A tensor equal to ``value``, whose gradient is that of ``graph``
+        where ``graph`` is finite, and 0 elsewhere.
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
-    return torch.as_tensor(value, dtype=graph.dtype) + (graph - graph.detach())
+    finite = torch.where(graph.isfinite(), graph, 0.0)
+    return torch.as_tensor(value, dtype=graph.dtype) + (
+        finite - finite.detach()
+    )
 
 
 def _scaled_v1_0(context: Any, query: Any, fitted: Any) -> tuple[Any, Any]:

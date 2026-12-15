@@ -92,7 +92,7 @@ def _fit(version, n_estimators=1, **params):
 
 
 def _cases():
-    """Tables for the views: ties, far outliers, a constant, and gaps."""
+    """Tables for the views: ties, outliers, constants, gaps, overflow."""
     rng = np.random.default_rng(0)
     X = rng.lognormal(size=(200, 6))
     X[:, 1] = np.round(X[:, 1])
@@ -112,6 +112,8 @@ def _cases():
         "one row": X[:1],
         # A column with no present value, which one row keeps.
         "one row with gaps": gaps[:1],
+        # Its variance overflows, so its spread is infinite.
+        "huge": X * np.array([1.0, 1e160, 1.0, 1.0, 1.0, 1.0]),
     }
 
 
@@ -189,6 +191,20 @@ def test_each_10_view_is_upstreams_to_the_float32_bit(name, method):
         np.testing.assert_array_equal(
             view.float().numpy(), fitted.transform(table)
         )
+
+
+@pytest.mark.parametrize("method", _METHODS_10)
+def test_a_10_view_of_a_column_too_large_to_square_has_finite_gradients(
+    method,
+):
+    pytest.importorskip("causilo")
+    torch = pytest.importorskip("torch")
+    context = _cases()["huge"]
+    context_t = torch.tensor(context, requires_grad=True)
+    query = torch.tensor(_queries_10(context), requires_grad=True)
+    views = causilo._views_v1_0(context_t, query, [method])[method]
+    sum(view.nan_to_num().sum() for view in views).backward()
+    assert context_t.grad.isfinite().all() and query.grad.isfinite().all()
 
 
 def test_the_10_power_view_leaves_an_overflowing_power_undefined():
@@ -290,7 +306,9 @@ def _views_15(context, query):
     return ours, list(zip(views, query_views, strict=True))
 
 
-@pytest.mark.parametrize("name", list(_cases()))
+# Upstream 1.5 fits a column whose moments overflow in units of a power of
+# two, which the pass does not yet do.
+@pytest.mark.parametrize("name", [name for name in _cases() if name != "huge"])
 def test_each_15_view_is_upstreams_to_the_float32_bit(name):
     context = _cases()[name]
     # Queries at the context's own values too, where the ranks interpolate
@@ -564,7 +582,7 @@ _OWN_RECIPE = [
     {"n_estimators": 3, "bag_size": 50},
 ]
 """Fits of each version's own recipe: the default ensemble of 8 members, 4,
-6, 16, no cache, and bags, each of which runs as upstream's first member.
+6, 16, no cache, and bags, each of which runs every member as upstream's.
 In Causilo 1.5, 8 members trim two at each end, 4 read one view less, and 6
 read one of Gaussian ranks; in Causilo 1.0, 4 members read each view once,
 and 6 read two views twice."""

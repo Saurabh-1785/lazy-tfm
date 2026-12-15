@@ -180,7 +180,8 @@ the statistics of upstream's fit as their values:
 - the standardized view, as above;
 - the Gaussian ranks, as in 1.5;
 - the robust view: the standardized column less its median, over its
-  interquartile range, as scikit-learn's `RobustScaler` fits them;
+  interquartile range, scaled to a standard normal's (divided by about
+  1.349), as scikit-learn's `RobustScaler(unit_variance=True)` fits them;
 - the power view: a Yeo-Johnson power of the standardized column, then a
   standardization on the context. A query value whose power is too large
   for float64 is missing, as in upstream's view.
