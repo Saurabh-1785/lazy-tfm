@@ -140,6 +140,24 @@ change the API.
 
 ### Fixed
 
+- Every backend runs on scikit-learn 1.10, in the environment of the other
+  backends. `import lazy` restores the private `is_pandas_df` that TabPFN
+  imports on `import tabpfn`
+  ([PriorLabs/TabPFN#1486](https://github.com/PriorLabs/TabPFN/issues/1486)),
+  and LimiX's quantile transformer takes the `sample_weight=None` that
+  scikit-learn 1.10's `fit` now passes. A failed first import of TabPFN no
+  longer leaves a later fit without `tabpfn.utils`
+  ([#627](https://github.com/biprateep/lazy-tfm/issues/627)).
+- A quantile transform computes its quantiles as the model expects on any
+  release of scikit-learn. scikit-learn 1.10 changed its quantiles from
+  numpy's `"linear"` method to `"averaged_inverted_cdf"`, which moved the
+  predictions of every recipe with a quantile transform by up to a tenth of
+  the target's scale. Each backend now names the method its model expects
+  (`quantile_method`, `"linear"` for every model, which reproduces it in
+  its own code), and lazy's quantile transforms, and TabPFN's on the CPU,
+  take it, so the predictions are bit for bit as on scikit-learn 1.9
+  ([#627](https://github.com/biprateep/lazy-tfm/issues/627)).
+
 - The gradient methods of `lazy.interp.explain` refused TabFM and TabICL on
   a GPU by default: in mixed precision a forward pass and `predict` round
   differently, by more than the check that the context is the fitted one

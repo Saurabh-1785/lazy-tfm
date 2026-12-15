@@ -30,6 +30,7 @@ from sklearn import preprocessing
 from sklearn.preprocessing import _data as sklearn_data
 
 from lazy import _arrays
+from lazy import _compat
 from lazy import _steps
 
 __all__ = ["UFUNCS"]
@@ -182,6 +183,7 @@ def _interpolated(x: Any, points: Any, knots: Any, values: Any) -> Any:
     return torch.where(inside.to(x.device), line, like(edge))
 
 
+@_steps.register_forward(_compat.QuantileTransformer)
 @_steps.register_forward(preprocessing.QuantileTransformer)
 def _quantile(step: preprocessing.QuantileTransformer, X: Any) -> Any:  # noqa: GS030 - scikit-learn's X.
     """The piecewise-linear map to the references, then the normal's ppf.

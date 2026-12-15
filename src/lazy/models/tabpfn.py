@@ -474,6 +474,12 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
     method_note = "Bucket masses of TabPFN's bar distribution."
     extra = "tabpfn"
     upstream_package = "tabpfn"
+    # Its torch quantile transformer, the GPU path, computes linear
+    # quantiles; its CPU path fits this scikit-learn subclass.
+    upstream_quantile_transformers = (
+        "tabpfn.preprocessing.steps.adaptive_quantile_transformer"
+        ":AdaptiveQuantileTransformer",
+    )
     native_output = "histogram"
     native_transforms = _native_transforms()
     # A regressor per bag: upstream's own subsampling standardizes the
@@ -690,12 +696,16 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             Upstream's models, architecture configs, bar distribution and
             inference config.
         """
-        tabpfn = self._import_backend()
+        self._import_backend()
+        # Not tabpfn.utils: after an import of tabpfn that failed, a later
+        # one can succeed without binding the attribute.
+        from tabpfn import utils  # noqa: PLC0415 - optional extra.
+
         precision = self._inference_precision()
         loaded = load(
             model_path=path_for_tabpfn(checkpoint),
             which="regressor",
-            devices=tabpfn.utils.infer_devices(self.device_),
+            devices=utils.infer_devices(self.device_),
             # As upstream's determine_precision: autocast forces none.
             force_inference_dtype=None
             if precision == "autocast"

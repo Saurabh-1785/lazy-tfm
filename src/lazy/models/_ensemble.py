@@ -35,6 +35,7 @@ import abc
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 import contextlib
 import functools
+import importlib
 import itertools
 import numbers
 import pathlib
@@ -48,6 +49,7 @@ import numpy.typing as npt
 import pandas as pd
 from sklearn.utils import validation
 
+from lazy import _compat
 from lazy import _typing
 from lazy import _warnings
 from lazy import base
@@ -362,6 +364,17 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ``mixed_precision``, ``"float16"`` or ``"bfloat16"``. The
             context check of :mod:`lazy.interp` allows the model's pass
             and ``predict`` to differ by 8 of its unit roundoffs.
+        quantile_method: How the model expects a quantile transform's
+            quantiles to be computed, a method of :func:`numpy.percentile`.
+            lazy's quantile transforms take it, and so do upstream's where
+            the backend points them at it (:mod:`lazy._compat`). Every
+            backend's is ``"linear"``: scikit-learn's method before 1.10,
+            and the one the packages reproduce in their own code (TabPFN's
+            torch quantile transformer, LimiX's ``QTx``).
+        upstream_quantile_transformers: The upstream subclasses of
+            scikit-learn's ``QuantileTransformer`` the model's own steps
+            fit, as ``"module:Class"``; :meth:`_import_backend` makes their
+            quantiles take ``quantile_method``.
         cpu_note: What the CPU warning adds after "runs slowly on CPU", as a
             clause starting with a space; empty for nothing.
         method_note: How the model gives a distribution, in one sentence,
@@ -407,6 +420,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     ranking_versions: ClassVar[tuple[str, ...]] = ()
     differentiable_missing: ClassVar[bool] = False
     mixed_precision_dtype: ClassVar[Literal["float16", "bfloat16"]] = "float16"
+    quantile_method: ClassVar[_compat.QuantileMethod] = "linear"
+    upstream_quantile_transformers: ClassVar[tuple[str, ...]] = ()
     cpu_note: ClassVar[str] = ""
     method_note: ClassVar[str] = ""
     upstream_package: ClassVar[str] = ""
@@ -456,11 +471,18 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"{type(self).__name__} must set upstream_package or "
                 "override _import_backend"
             )
-        return import_extra(
+        package = import_extra(
             self.upstream_package,
             needed_by=type(self).__name__,
             extra=self.extra,
         )
+        for name in self.upstream_quantile_transformers:
+            module, _, cls = name.partition(":")
+            _compat.use_quantile_method(
+                getattr(importlib.import_module(module), cls),
+                self.quantile_method,
+            )
+        return package
 
     def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         """Prepares a fit; runs once the backend's package is imported.
@@ -1147,6 +1169,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     group.scaffold,
                     group.seed,
                     _subset(self.is_categorical_, group),
+                    self.quantile_method,
                 ).fit(columns)
             )
             self.transformers_.append(transformer)

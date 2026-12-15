@@ -10,6 +10,7 @@ from sklearn import impute
 from sklearn import pipeline
 from sklearn import preprocessing
 
+from lazy import _compat
 from lazy import _steps
 
 
@@ -40,6 +41,7 @@ _TRANSFORMERS = [
     preprocessing.QuantileTransformer(
         n_quantiles=20, output_distribution="normal"
     ),
+    _compat.QuantileTransformer(n_quantiles=20, output_distribution="normal"),
     decomposition.PCA(2),
     decomposition.PCA(3, whiten=True),
     decomposition.TruncatedSVD(2, random_state=0),
