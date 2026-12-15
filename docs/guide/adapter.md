@@ -55,9 +55,9 @@ with one hidden layer of `hidden` units, added to $h$ as a residual. The
 columns keep the names of the components, with `z` in place of `pc`:
 `notes__z0` for a column of items, `table__z0` for the table.
 
-With `table="keep"` the table is no source: the network reads $x = [z, m]$,
-and the model reads the table's columns as they are, beside the network's,
-in training as at prediction.
+With `table="keep"`, or `n_columns={"table": None, "total": k}`, the table is
+no source: the network reads $x = [z, m]$, and the model reads the table's
+columns as they are, beside the network's, in training as at prediction.
 
 Each row of $W$ is zero outside one source, an embedding or the table, at
 step 0 and through training. Where a row's item is missing, its entries of
@@ -170,8 +170,8 @@ step kept.
   and TabICL's Yeo-Johnson powers from the mapped context at each step, as
   `predict` would, with the gradient of the powers' fit.
 - The columns of the table must be numeric. A missing or infinite value is
-  read as its column's mean, and an item may be missing. With
-  `table="keep"`, the model reads the table's values as they are, so they
+  read as its column's mean, and an item may be missing. When the table
+  passes unchanged, the model reads the table's values as they are, so they
   must be finite, but for a missing value where the model's differentiable
   pass reads one.
 - Under the NLL, a query whose target falls outside the model's buckets has an

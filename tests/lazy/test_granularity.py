@@ -15,6 +15,7 @@ import lazy
 from lazy import _granularity
 from lazy import _steps
 from lazy import interp
+from lazy.encoders import tabularizer as tabularizer_lib
 
 mpl.use("Agg")
 
@@ -129,6 +130,35 @@ def test_each_source_column_is_one_feature_at_every_stage(films, method):
         assert dict(
             zip(explanation.feature_names, explanation.levels)
         ) == _features_at(at)
+
+
+@pytest.mark.parametrize("method", ["shapley", "loco"])
+def test_a_budget_per_source_holds_in_every_refit_at_every_stage(
+    films, method, monkeypatch
+):
+    # The views' 13 statistics keep 2 components in every refit; the
+    # tagline's 5 columns pass; the poster and the table share 2.
+    budget = {"views": 2, "tagline": None, "total": 9}
+    model = _pipeline(n_columns=budget)
+    fit = tabularizer_lib.Tabularizer._fit_table
+    widths = []
+
+    def counted(self, X, y):
+        """The fit, which records the views' width in its output."""
+        out = fit(self, X, y)
+        widths.append(sum(name.startswith("views__") for name in out))
+        return out
+
+    monkeypatch.setattr(tabularizer_lib.Tabularizer, "_fit_table", counted)
+    for at in interp.stages(model):
+        explanation = _explain(model, films, method, at=at, n_permutations=2)
+        expected = (
+            {"poster", "tagline", "views", "table__pc0"}
+            if at == "tabularizer"
+            else set(SOURCES)
+        )
+        assert set(explanation.feature_names) == expected
+    assert set(widths) == {0, 2}
 
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
@@ -768,18 +798,23 @@ class TestGradients:
         )
         assert np.isfinite(context.values).all()
 
+    @pytest.mark.parametrize(
+        "budget",
+        [{"table": "keep"}, {"n_columns": {"table": None, "total": 6}}],
+        ids=["keep", "within-the-total"],
+    )
     @pytest.mark.parametrize("method", ["shapley", "gradient"])
     def test_an_adaptive_reducer_beside_a_kept_table_mixes_only_the_items(
-        self, backend, films, method
+        self, backend, films, method, budget
     ):
         reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
-        model = _pipeline(backend(), reducer=reducer, table="keep")
+        model = _pipeline(backend(), reducer=reducer, **budget)
         model.fit(*films[:2])
         options = {"n_permutations": 2} if method == "shapley" else {}
         explanation = _explain(
             model, films, method, at="tabularizer", **options
         )
-        # The budget of 4 goes to the items alone.
+        # The budget of 4 goes to the items alone, beside the table's 2.
         mixed = tuple(model[0].get_feature_names_out()[:-2])
         assert len(mixed) == 4
         assert explanation.feature_names == (*mixed, "year", "runtime")

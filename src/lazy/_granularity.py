@@ -318,8 +318,8 @@ def _through_tabularizer(
     ``"mixed"``. A reduced column of the table mixes its columns,
     ``"mixed"`` under the source ``"table"``. A module's columns mix every
     column, under the source ``"embedding"``. A mixed column records the
-    sources it reads: the table's, or every input column's; with
-    ``table="keep"``, a network reads the columns of items alone. A column
+    sources it reads: the table's, or every input column's; when the
+    table passes unchanged, a network reads the columns of items alone. A column
     of the table that passes unchanged is its input column, or a column of
     its own.
 
@@ -359,7 +359,10 @@ def _through_tabularizer(
         return frozenset(found)
 
     # A network reads the table too, unless the table passes beside it.
-    every = read(items if tab.table == "keep" else items + table)
+    passes = any(
+        of == "table" and column is not None for of, column in tab.sources_
+    )
+    every = read(items if passes else items + table)
     tabular = read(table)
     kind = "mixed" if tab.mixes_columns else "components"
     found = []
