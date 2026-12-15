@@ -65,6 +65,7 @@ from typing import Any, TypeAlias
 import numpy as np
 import numpy.typing as npt
 
+from lazy import _arrays
 from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
@@ -523,11 +524,13 @@ class KumoQuantile(
         del group  # Unused: the handle holds the group's recipe.
         from sdm.processing import execution  # noqa: PLC0415 - optional.
         import torch  # noqa: PLC0415 - torch comes with the extra.
+        from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
 
         # Upstream's recipe changes its tensors in place, which autograd
-        # cannot follow: it is fitted here without gradients, for its draws,
-        # and each member's features are made again in torch on the graph.
-        # Upstream's own features only fill the members' containers.
+        # cannot follow: it is fitted here without gradients, for its draws
+        # and fitted statistics, and each member's features are made again
+        # in torch on the graph (_member_features). Upstream's own features
+        # only fill the members' containers.
         target, offset, scale = _scaled_target(y)
         recipe = execution.RecipeExecution(copy.deepcopy(handle.recipe))
         generator = self._generator(handle)
@@ -543,67 +546,56 @@ class KumoQuantile(
                 x=self._features(query.detach().cpu().numpy(), None),
                 related_tables=None,
             )
-        cached = self._caches_context(X)
         # On the CPU for float64, which an Apple GPU lacks.
         X, query = X.cpu().double(), query.cpu().double()
-        features = [
-            _member_features(recipe, k, X, query) for k in range(len(contexts))
-        ]
         network = self._network()
         _differentiable.frozen(network)
-        with _lending(network):
-            if cached:
-                # Upstream fits the context into its cache without autograd,
-                # as predict does, and its predict reads lazy's features of
-                # the queries, on the graph.
-                with self._autocast():
-                    self._fit_context(
-                        network,
-                        handle,
-                        self._features(X.detach().numpy(), None),
-                        self._tensors(target)[0],
-                    )
-                    quantiles = network.predict(
-                        self._features(query.detach().numpy(), None),
-                        callbacks=(
-                            _graph_queries()(
-                                [q.to(self.device_) for _, q in features]
-                            ),
-                        ),
-                    ).numerical
-            else:
-                members = [
-                    (
-                        context._replace(
-                            x=context.x.replace_blocks(
-                                numerical=c.to(self.device_)
-                            )
-                        ),
-                        member_query._replace(
-                            x=member_query.x.replace_blocks(
-                                numerical=q.to(self.device_)
-                            )
-                        ),
-                    )
-                    for context, member_query, (c, q) in zip(
-                        contexts, queries, features, strict=True
-                    )
-                ]
-                with self._autocast():
-                    outs = network._forward_members(  # noqa: SLF001 - upstream's.
-                        contexts=[context for context, _ in members],
-                        queries=[member_query for _, member_query in members],
-                        estimator_batch_size=_PINNED_RECIPE[
-                            "estimator_batch_size"
-                        ],
-                        callbacks=(_keep_graph()(),),
-                        generator=generator,
-                    )
-                # Upstream inverts the target and sorts the quantiles without
-                # autocast, as its predict does.
-                quantiles = recipe.transform_output(
-                    list(recipe.inverse_transform_target(outs))
-                ).numerical
+        cache = None
+        if self._caches_context(X):
+            # Upstream fits the context into its cache without autograd, as
+            # predict does; each member then reads lazy's features of the
+            # queries, on the graph.
+            with _lending(network), self._autocast():
+                self._fit_context(
+                    network,
+                    handle,
+                    self._features(X.detach().numpy(), None),
+                    self._tensors(target)[0],
+                )
+                cache = network._cache  # noqa: SLF001 - upstream's cache.
+
+        def run(k: int, X: Any, query: Any) -> Any:
+            """Member ``k``'s raw quantiles, made from ``X`` and ``query``."""
+            features = _member_features(recipe, k, X, query)
+            context, member_query = (
+                block._replace(
+                    x=block.x.replace_blocks(numerical=table.to(self.device_))
+                )
+                for block, table in zip(
+                    (contexts[k], queries[k]), features, strict=True
+                )
+            )
+            with self._autocast():
+                return _run_member(
+                    network,
+                    context,
+                    member_query,
+                    None if cache is None else cache[k],
+                    None if cache is None else cache["kwargs"],
+                    generator,
+                )
+
+        # The backward pass runs each member again, from its features on,
+        # rather than keep every member's activations until it runs.
+        outs = [
+            checkpoint.checkpoint(run, k, X, query, use_reentrant=False)
+            for k in range(len(contexts))
+        ]
+        # Upstream inverts the target and sorts the quantiles without
+        # autocast, as its predict does.
+        quantiles = recipe.transform_output(
+            list(recipe.inverse_transform_target(outs))
+        ).numerical
         if quantiles.shape[-1] != self.n_quantiles_:
             raise RuntimeError(
                 f"{self.display_name} returned {quantiles.shape[-1]} "
@@ -616,6 +608,10 @@ class KumoQuantile(
             )
             for member in quantiles
         ]
+
+    def _differentiates_own_recipe(self) -> bool:
+        # The pass runs every step of Kumo's recipe (_member_features).
+        return True
 
     def _upstream_recipe(self, group: _members.MemberGroup) -> Any:
         """The group's recipe, as upstream's preprocessing objects."""
@@ -847,10 +843,16 @@ def _member_features(
     """A member's context and query features from a fitted recipe, in torch.
 
     What upstream's fitted recipe makes of the member's features, on the
-    graph: its steps are read in order, with the member's own draws, and
-    the standardization is computed again from ``X``. Only the steps of the
-    recipe of ``transforms=("none",)`` on numerical columns without a clip
-    are known, each by its exact class.
+    graph: its steps are read in order, each with the member's own draws
+    and fitted statistics, and each step is computed again from ``X``, so
+    that the gradient reaches every value that the statistics depend on.
+    The steps of Kumo's recipe on numerical columns are known, each by its
+    exact class: the standardization and the hard clip, the four
+    transforms of ``"auto"`` (:func:`_power`, :func:`_robust`,
+    :func:`_saturated`, :func:`_rank_gaussian`), the soft clip
+    (:func:`_sigma_clipped`), the sign flips, the column shuffle and the
+    cap on the columns. A missing value stays ``NaN`` through every step,
+    with a gradient of 0.
 
     Args:
         recipe: Upstream's ``RecipeExecution``, fitted on ``X``.
@@ -867,10 +869,25 @@ def _member_features(
     """
     from sdm import processing as sp  # noqa: PLC0415 - optional extra.
 
-    def apply(step: Any, context: Any, query: Any) -> tuple[Any, Any]:
-        """One fitted step, or a sequence of them, on both tables."""
-        step = getattr(step, "processor", step)  # An ensemble adapter's.
-        kind = type(step)
+    fitted_steps: dict[type, Callable[..., tuple[Any, Any]]] = {
+        sp.PowerTransform: _power,
+        sp.RobustScale: _robust,
+        sp.RankGaussian: _rank_gaussian,
+        sp.ClipSigma: _sigma_clipped,
+    }
+
+    def apply(
+        step: Any, context: Any, query: Any, member: int
+    ) -> tuple[Any, Any]:
+        """One fitted step, or a sequence of them, on both tables.
+
+        ``member`` is the member's index among those the step was fitted
+        on: a ``Choice`` fits each option on its own members.
+        """
+        # An ensemble adapter fits a copy of its processor per table it
+        # meets, at the member's location.
+        processor = getattr(step, "processor", step)
+        kind = type(processor)
         if kind is sp.Sequential or kind is sp.StypeDispatch:
             children = (
                 step.processors["numerical"]
@@ -878,21 +895,40 @@ def _member_features(
                 else step
             ).children()
             for child in children:
-                context, query = apply(child, context, query)
+                context, query = apply(child, context, query, member)
             return context, query
+        if kind is sp.Choice:
+            chosen = step._option_ids  # noqa: SLF001 - upstream's.
+            option = chosen[member]
+            return apply(
+                step.options[option],
+                context,
+                query,
+                chosen[:member].count(option),
+            )
+        # The recipe's soft clip is the log one; a hard one is not known.
+        if kind in fitted_steps and not (
+            kind is sp.ClipSigma and processor.method != "log"
+        ):
+            group, batch = step._fitted_locations[member]  # noqa: SLF001 - upstream's.
+            return fitted_steps[kind](
+                context,
+                query,
+                step._processors[group],  # noqa: SLF001 - upstream's.
+                batch,
+            )
         if kind is sp.Cast:
-            return context.to(step.dtype), query.to(step.dtype)
+            return context.to(processor.dtype), query.to(processor.dtype)
         if kind is sp.DropConstantColumns:
             kept = list(step._kept_indices[member])  # noqa: SLF001 - upstream's.
             return context[:, kept], query[:, kept]
-        if kind is sp.Standardize and step.eps > 0:
-            return _differentiable.standardized(context, query, step.eps)
-        if kind is sp.Clip and step.method == "hard":
-            low, high = step.min_value, step.max_value
+        if kind is sp.Standardize and processor.eps > 0:
+            return _differentiable.standardized(context, query, processor.eps)
+        if kind is sp.Clip and processor.method == "hard":
+            low, high = processor.min_value, processor.max_value
             return context.clamp(low, high), query.clamp(low, high)
-        if kind is sp.Choice:
-            options = list(step.options.children())
-            return apply(options[member % len(options)], context, query)
+        if kind is sp.Clip and processor.method == "saturate":
+            return _saturated(context, query, processor.max_value)
         if kind is sp.Identity:
             return context, query
         if kind is _kumo_draws.FlipSign:
@@ -901,17 +937,358 @@ def _member_features(
         if kind is _kumo_draws.ShuffleColumns:
             order = step._permutations[member].cpu()  # noqa: SLF001 - upstream's.
             return context[:, order], query[:, order]
-        if kind is sp.SelectColumns and step.method == "first":
-            n = step.max_columns
+        if kind is sp.SelectColumns and processor.method == "first":
+            n = processor.max_columns
             return context[:, :n], query[:, :n]
         raise ValueError(
-            "a differentiable forward pass needs transforms=('none',) on "
-            f"numerical columns without a clip; the recipe runs {kind.__name__}"
+            "a differentiable forward pass needs Kumo's own recipe or "
+            "transforms=('none',), on numerical columns; the recipe runs "
+            f"{kind.__name__}"
         )
 
     for step in recipe.recipe._features.children():  # noqa: SLF001 - upstream's.
-        X, query = apply(step, X, query)
+        X, query = apply(step, X, query, member)
     return X.float(), query.float()
+
+
+def _on_present(
+    transform: Callable[[Any], Any], *tables: Any
+) -> tuple[Any, ...]:
+    """An elementwise transform of tables' present values, on the graph.
+
+    Each missing value, ``NaN``, is 0 for the transform and ``NaN`` again
+    after it, so that no ``NaN`` reaches its arithmetic: its gradient is 0,
+    and the gradient of the transform's parameters is not ``NaN``.
+
+    Args:
+        transform: Maps a tensor of finite values to one of its shape.
+        *tables: Torch tensors, ``NaN`` where a value is missing.
+
+    Returns:
+        Each table, transformed.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    out = []
+    for table in tables:
+        present = ~table.isnan()
+        out.append(
+            torch.where(
+                present,
+                transform(torch.where(present, table, 0.0)),
+                torch.nan,
+            )
+        )
+    return tuple(out)
+
+
+def _power(
+    context: Any, query: Any, fitted: Any, batch: int
+) -> tuple[Any, Any]:
+    """Upstream's ``PowerTransform`` of both tables, on the graph.
+
+    Each column's Yeo-Johnson power is upstream's, with the gradient of its
+    fit (:func:`lazy.models._differentiable.yeo_johnson_lambda`); its
+    transform (:func:`lazy.models._differentiable.yeo_johnson`, upstream's
+    arithmetic) is then standardized by the mean and population standard
+    deviation of the context's transformed present values, 1 for a column
+    that upstream finds constant. The mean and deviation are upstream's
+    (:func:`lazy.models._differentiable.pinned`). A transformed value
+    beyond float64's range is clamped to it, as upstream clamps it, with a
+    gradient of 0.
+
+    Args:
+        context: The member's context, a float64 torch tensor of shape
+            (n_rows, n_columns), ``NaN`` where a value is missing.
+        query: The member's queries, shape (n_queries, n_columns).
+        fitted: Upstream's ``PowerTransform`` fitted on the context.
+        batch: The member's index in the batch it was fitted in.
+
+    Returns:
+        A tuple (context, query), transformed.
+    """
+    from sdm.processing.numerical import _stats  # noqa: PLC0415 - optional.
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    lmbda = _differentiable.yeo_johnson_lambda(
+        context, fitted.lambdas[batch, 0]
+    )
+    present, count, _ = _differentiable.observed_mean(context)
+    count = count.clamp(min=1)
+    (transformed,) = _on_present(
+        lambda x: _differentiable.yeo_johnson(x, lmbda), context
+    )
+    present_values = torch.where(present, transformed, 0.0)
+    mean = present_values.sum(dim=0) / count
+    variance = (
+        torch.where(present, transformed - mean, 0.0).square().sum(dim=0)
+        / count
+    )
+    constant = _stats._constant_feature_mask(  # noqa: SLF001 - upstream's.
+        variance.detach(), mean.detach(), count
+    )
+    mean = _differentiable.pinned(fitted.mean[batch, 0], mean)
+    scale = _differentiable.pinned(
+        fitted.scale[batch, 0],
+        torch.where(constant, 1.0, _arrays.deviation(variance, 1.0)),
+    )
+    bound = torch.finfo(context.dtype).max
+
+    def transform(x: Any) -> Any:
+        """The standardized power of finite values, clamped as upstream's.
+
+        A value whose power overflows is held at 0 inside, so that its
+        infinite slope meets no arithmetic, and is the bound of its sign.
+        """
+        with torch.no_grad():
+            overflows = ~_differentiable.yeo_johnson(x, lmbda).isfinite()
+            sign = x.sign()
+        x = torch.where(overflows, 0.0, x)
+        out = (_differentiable.yeo_johnson(x, lmbda) - mean) / scale
+        return torch.where(overflows, bound * sign, out.clamp(-bound, bound))
+
+    return _on_present(transform, context, query)
+
+
+def _robust(
+    context: Any, query: Any, fitted: Any, batch: int
+) -> tuple[Any, Any]:
+    """Upstream's ``RobustScale`` of both tables, on the graph.
+
+    Each column less the median of the context's present values, over their
+    interquartile range (1 where it is 0), each quartile interpolated
+    linearly between the two values on either side of it, as
+    ``torch.nanquantile`` finds it; the gradient reaches those two values.
+    The median and range are upstream's
+    (:func:`lazy.models._differentiable.pinned`).
+
+    Args:
+        context: The member's context, a float64 torch tensor of shape
+            (n_rows, n_columns), ``NaN`` where a value is missing.
+        query: The member's queries, shape (n_queries, n_columns).
+        fitted: Upstream's ``RobustScale`` fitted on the context.
+        batch: The member's index in the batch it was fitted in.
+
+    Returns:
+        A tuple (context, query), scaled.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    low, high = (value / 100 for value in fitted.quantile_range)
+    levels = torch.tensor([low, 0.5, high], dtype=context.dtype)
+    lower, median, upper = context.nanquantile(levels, dim=0)
+    median = _differentiable.pinned(fitted.median[batch, 0], median)
+    scale = _differentiable.pinned(
+        fitted.scale[batch, 0],
+        torch.where(lower.detach() == upper.detach(), 1.0, upper - lower),
+    )
+    return _on_present(lambda x: (x - median) / scale, context, query)
+
+
+def _saturated(context: Any, query: Any, bound: float) -> tuple[Any, Any]:
+    """Upstream's ``Clip(method="saturate")`` of both tables, on the graph.
+
+    ``x / sqrt(1 + (x / bound)**2)``, computed as upstream computes it, by
+    the magnitude and the sign, which give a gradient of 0 at ``x = 0``;
+    its gradient is that of ``x / hypot(1, x / bound)``, 1 there.
+
+    Args:
+        context: A float64 torch tensor, ``NaN`` where a value is missing.
+        query: Another.
+        bound: The bound the values approach, positive.
+
+    Returns:
+        A tuple (context, query), clipped.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    def saturated(x: Any) -> Any:
+        """Upstream's values, with the gradient of the smooth formula."""
+        with torch.no_grad():
+            unit = (x / bound).abs()
+            root = unit.square().add(1).sqrt()
+            value = torch.where(root.isfinite(), unit / root, 1.0)
+            value = value * bound * x.sign()
+        return _differentiable.pinned(
+            value, x / torch.hypot(torch.ones_like(x), x / bound)
+        )
+
+    return _on_present(saturated, context, query)
+
+
+def _rank_gaussian(
+    context: Any, query: Any, fitted: Any, batch: int
+) -> tuple[Any, Any]:
+    """Upstream's ``RankGaussian`` of both tables, on the graph.
+
+    Each value's midrank among the context's present values of its column,
+    interpolated linearly between upstream's knots and held at the end ones
+    beyond them, then the normal quantile of it, as upstream computes them.
+    The knots' midranks are constants; their values are the context's, on
+    the graph, each read from the first row of the context that holds it.
+    So the gradient of a value between two knots reaches it and the two
+    knots; a context value that is itself a knot is its own knot, and its
+    gradient is 0, as its rank is constant.
+
+    Args:
+        context: The member's context, a float64 torch tensor of shape
+            (n_rows, n_columns), ``NaN`` where a value is missing.
+        query: The member's queries, shape (n_queries, n_columns).
+        fitted: Upstream's ``RankGaussian`` fitted on the context.
+        batch: The member's index in the batch it was fitted in.
+
+    Returns:
+        A tuple (context, query), transformed.
+
+    Raises:
+        RuntimeError: If upstream's knots are not values of the context.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    values = fitted._values[batch]  # noqa: SLF001 - upstream's knots.
+    ranks = fitted._probabilities[batch]  # noqa: SLF001 - upstream's.
+    # Each column's present values in order, as rows: (n_columns, n_rows).
+    ordered = (
+        torch.where(context.isnan(), torch.inf, context)
+        .sort(dim=0, stable=True)
+        .values.T.contiguous()
+    )
+    knots = ordered.gather(
+        1, torch.searchsorted(ordered.detach(), values.contiguous())
+    )
+    if not torch.equal(knots.detach(), values):
+        raise RuntimeError("upstream's rank knots are not the context's")
+    last = knots.size(1) - 1
+
+    def transform(x: Any) -> Any:
+        """Upstream's ``_batched_interp`` and normal quantile, on the graph.
+
+        A zero gap between two knots takes a weight of 0, as upstream's;
+        its division is never made, so its gradient is not ``NaN``.
+        """
+        columns = x.T
+        if last == 0:
+            return torch.special.ndtri(ranks[:, :1].expand_as(columns)).T
+        right = torch.searchsorted(
+            knots.detach(), columns.detach().contiguous(), right=True
+        ).clamp(1, last)
+        x0, x1 = knots.gather(1, right - 1), knots.gather(1, right)
+        gap = x1 - x0
+        apart = gap != 0
+        weight = torch.where(
+            apart, (columns - x0) / torch.where(apart, gap, 1.0), 0.0
+        )
+        rank = torch.lerp(
+            ranks.gather(1, right - 1), ranks.gather(1, right), weight
+        )
+        rank = torch.where(columns <= knots[:, :1], ranks[:, :1], rank)
+        rank = torch.where(columns >= knots[:, -1:], ranks[:, -1:], rank)
+        return torch.special.ndtri(rank).T
+
+    return _on_present(transform, context, query)
+
+
+def _sigma_clipped(
+    context: Any, query: Any, fitted: Any, batch: int
+) -> tuple[Any, Any]:
+    """Upstream's ``ClipSigma(method="log")`` of both tables, on the graph.
+
+    Each column's bounds are its mean plus and minus ``threshold`` standard
+    deviations, fitted in two passes on the context
+    (:func:`lazy.models._differentiable.soft_clip_bounds`, with upstream's
+    floor of 1e-6 on the deviation); a value beyond a bound is bent back
+    towards it, ``max(lower - log1p|x|, x)``, then ``min(log1p|x| + upper,
+    x)``. The bounds are upstream's
+    (:func:`lazy.models._differentiable.pinned`). The bounds of a context of
+    one row, whose standardized values are 0 whatever they were, take no
+    gradient.
+
+    Args:
+        context: The member's context, a float64 torch tensor of shape
+            (n_rows, n_columns), ``NaN`` where a value is missing.
+        query: The member's queries, shape (n_queries, n_columns).
+        fitted: Upstream's ``ClipSigma`` fitted on the context.
+        batch: The member's index in the batch it was fitted in.
+
+    Returns:
+        A tuple (context, query), clipped.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    lower = torch.as_tensor(fitted.lower_bound[batch, 0], dtype=context.dtype)
+    upper = torch.as_tensor(fitted.upper_bound[batch, 0], dtype=context.dtype)
+    if len(context) > 1:
+        bounds = _differentiable.soft_clip_bounds(
+            context, fitted.threshold, std_floor=1e-6
+        )
+        lower = _differentiable.pinned(lower, bounds[0])
+        upper = _differentiable.pinned(upper, bounds[1])
+
+    def clipped(x: Any) -> Any:
+        """Upstream's log clip, in its order."""
+        log_abs = x.abs().log1p()
+        return torch.minimum(log_abs + upper, torch.maximum(lower - log_abs, x))
+
+    return _on_present(clipped, context, query)
+
+
+def _run_member(
+    network: Any,
+    context: Any,
+    query: Any,
+    cache: Any,
+    kwargs: Any,
+    generator: Any,
+) -> Any:
+    """One member through upstream's network, on the graph.
+
+    Without a cache, the network reads the member's context and queries,
+    as its forward pass does. With one, it reads the member's queries
+    against the context recorded in it, as its ``predict`` does for each
+    member; the cache of the shared network is never read, so a backward
+    pass may run this again after the network was lent to another fit.
+
+    Args:
+        network: The frozen ``sdm.models.KumoTabular``.
+        context: The member's ``MemberContext``, its features on the graph.
+        query: The member's ``MemberQuery``, likewise.
+        cache: The member's recorded context, upstream's ``Cache`` of its
+            batch of one member, or None.
+        kwargs: The keywords upstream recorded with the cache, or None.
+        generator: The group's generator, which the regression network
+            does not draw from.
+
+    Returns:
+        The member's raw quantiles, upstream's ``TableTensor``.
+    """
+    if cache is None:
+        (out,) = network._forward_members(  # noqa: SLF001 - upstream's.
+            contexts=[context],
+            queries=[query],
+            estimator_batch_size=1,
+            callbacks=(_keep_graph()(),),
+            generator=generator,
+        )
+        return out
+    cache = cache.to(query.x.device)
+    query = network._prepare_query(  # noqa: SLF001 - upstream's.
+        query=query,
+        x_schema=cache["x_schemas"][0],
+        related_tables_schema=cache["related_tables_schema"],
+        callbacks=(),
+    )
+    (out,) = network._forward_batch(  # noqa: SLF001 - upstream's.
+        contexts=None,
+        queries=[query],
+        cache=cache,
+        categorical_mask=cache["categorical_mask"],
+        class_values=cache["class_values"],
+        callbacks=(),
+        requires_grad=True,
+        generator=None,
+        **kwargs,
+    )
+    return out
 
 
 @functools.cache
@@ -925,34 +1302,6 @@ def _keep_graph() -> type:
         requires_grad = True
 
     return KeepGraph
-
-
-@functools.cache
-def _graph_queries() -> type:
-    """A callback that hands upstream's predict lazy's query features."""
-    from sdm import models  # noqa: PLC0415 - optional extra.
-
-    class GraphQueries(models.Callback):
-        """Puts each member's features on the graph in its own in turn.
-
-        Upstream's predict makes the queries' features without autograd;
-        this replaces each member's numerical block, in member order, with
-        the one lazy made on the graph, and asks for gradients.
-        """
-
-        requires_grad = True
-
-        def __init__(self, features: list[Any]) -> None:
-            self._features = iter(features)
-
-        def on_query_preprocessing_end(
-            self, model: Any, x: Any, related_tables: Any
-        ) -> tuple[Any, Any]:
-            del model  # Unused: the features are the member's.
-            features = next(self._features)
-            return x.replace_blocks(numerical=features), related_tables
-
-    return GraphQueries
 
 
 def _scaled_target(

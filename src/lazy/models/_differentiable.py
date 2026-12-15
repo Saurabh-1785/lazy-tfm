@@ -24,6 +24,7 @@ import contextvars
 import dataclasses
 import functools
 import math
+import operator
 from typing import Any
 
 import numpy as np
@@ -319,11 +320,13 @@ def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
     theorem's, ``-(d2l/dlmbda dx) / (d2l/dlmbda2)``, where ``l`` is concave
     and its slope is 0 to the optimizer's tolerance. A power that the
     optimizer left on a bound of its search, and a constant column's,
-    keep a gradient of 0.
+    keep a gradient of 0. A missing value, ``NaN``, is left out of the
+    log-likelihood, as Kumo's ``PowerTransform`` leaves it out of its fit,
+    and gets a gradient of 0.
 
     Args:
-        x: The context, a torch tensor of shape (n_rows, n_columns), with no
-            missing value.
+        x: The context, a torch tensor of shape (n_rows, n_columns), ``NaN``
+            where a value is missing.
         fitted: Each column's maximum, shape (n_columns,).
 
     Returns:
@@ -336,16 +339,25 @@ def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
     if not x.requires_grad or len(x) < 2:
         return lmbda
     lmbda = lmbda.clone().requires_grad_()
-    # A constant column's transform has no variance to take the log of: a
-    # stand-in column keeps its gradient finite, and it takes none.
-    constant = (x == x[:1]).all(dim=0)
+    present = ~x.isnan()
+    values = x.detach()
+    # A column of one present value, or of one repeated, has no variance
+    # to take the log of: a stand-in column keeps its gradient finite, and
+    # it takes none.
+    constant = torch.where(present, values, -torch.inf).amax(
+        dim=0
+    ) <= torch.where(present, values, torch.inf).amin(dim=0)
     stand_in = torch.linspace(-1, 1, len(x), dtype=x.dtype, device=x.device)
-    x = torch.where(constant, stand_in[:, None], x)
+    x = torch.where(constant, stand_in[:, None], torch.where(present, x, 0.0))
+    present = present | constant
+    count = present.sum(dim=0)
     with torch.enable_grad():
         psi = yeo_johnson(x, lmbda)
-        log_likelihood = -len(x) / 2 * psi.var(dim=0, correction=0).log() + (
+        mean = torch.where(present, psi, 0.0).sum(dim=0) / count
+        variance = torch.where(present, psi - mean, 0.0).square().sum(dim=0)
+        log_likelihood = -count / 2 * (variance / count).log() + (
             lmbda - 1
-        ) * (x.sign() * x.abs().log1p()).sum(dim=0)
+        ) * torch.where(present, x.sign() * x.abs().log1p(), 0.0).sum(dim=0)
         (slope,) = torch.autograd.grad(
             log_likelihood.sum(), lmbda, create_graph=True
         )
@@ -358,6 +370,28 @@ def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
     step = torch.where(at_maximum, step, 0.0)
     # The value of fitted, with the gradient of -step.
     return lmbda.detach() - (step - step.detach())
+
+
+def pinned(value: Any, graph: Any) -> Any:
+    """A model's own fitted ``value``, with the gradient of ``graph``.
+
+    The pass's arithmetic of a statistic can round apart from the model
+    package's, by the order of a sum; the package's value, with the
+    gradient of the same statistic computed on the graph, keeps the pass's
+    forward values the package's to the bit.
+
+    Args:
+        value: The package's statistic, a numpy array or torch tensor.
+        graph: The same statistic on the graph, a finite torch tensor of
+            its shape.
+
+    Returns:
+        A tensor equal to ``value``, whose gradient is that of ``graph``.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    value = torch.as_tensor(value, dtype=graph.dtype, device=graph.device)
+    return value + (graph - graph.detach())
 
 
 def observed_mean(x: Any, keepdim: bool = False) -> tuple[Any, Any, Any]:
@@ -992,7 +1026,9 @@ class TorchQuantiles(_OnGrid):
         Returns:
             The trimmed mean, as
             :meth:`lazy.distributions.QuantileDistribution.trimmed_average`
-            gives.
+            gives it, to the bit: the kept parts are summed one after
+            another, as numpy sums them over the first axis, and the sum is
+            divided by their number.
 
         Raises:
             ValueError: If the parts' levels differ.
@@ -1005,7 +1041,10 @@ class TorchQuantiles(_OnGrid):
         cut = int(trim_fraction * len(parts))
         if cut > 0:
             locs = torch.sort(locs, dim=0).values[cut : len(parts) - cut]
-        return cls(parts[0].levels, locs.mean(dim=0))
+        kept = locs.unbind(dim=0)
+        return cls(
+            parts[0].levels, functools.reduce(operator.add, kept) / len(kept)
+        )
 
     def log_prob(self, y: Any) -> Any:
         """The log-density of each row at its own value.
