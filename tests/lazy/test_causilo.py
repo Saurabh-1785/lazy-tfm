@@ -61,6 +61,23 @@ def _data(n_rows=80, n_queries=20, seed=0):
     return X[:n_rows], y[:n_rows], X[n_rows:], y[n_rows:]
 
 
+def _gaps():
+    """:func:`_data` with missing values in the context and the queries.
+
+    Columns 0 and 4 stay equal in the context, gaps included, so Causilo
+    1.5 sorts a missing value within a query row; one query row is all
+    missing.
+    """
+    X, y, X_test, y_test = _data()
+    X[::7, [0, 4]] = np.nan
+    X[::5, 1] = np.nan
+    X[3::6, 2] = np.nan
+    X_test[::3, 1] = np.nan
+    X_test[1::4, 0] = np.nan
+    X_test[2] = np.nan
+    return X, y, X_test, y_test
+
+
 def _fit(version, n_estimators=1, **params):
     """A model of the version under an explicit ``transforms``, fitted."""
     X, y, _, _ = _data()
@@ -222,6 +239,68 @@ def test_the_pass_matches_predict_on_upstreams_network(random_network, params):
     assert all(p.grad is None for p in random_network.networks[0].parameters())
 
 
+def _assert_missing_values_have_no_gradient(*tables):
+    """Each table's gradient is finite, 0 where it is missing, not all 0."""
+    for table in tables:
+        assert table.grad.isfinite().all()
+        assert (table.grad[table.isnan()] == 0).all()
+        assert table.grad[~table.isnan()].abs().sum() > 0
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"n_estimators": 1},
+        {"n_estimators": 1, "kv_cache": False},
+        {"n_estimators": 3, "bag_size": 50},
+    ],
+)
+def test_the_pass_reads_missing_values_as_predict_does_with_no_gradient(
+    random_network, params
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test, y_test = _gaps()
+    model = lazy.CausiloQuantile(
+        transforms=("none",),
+        **params,
+        version=random_network.version,
+        device="cpu",
+        progress=False,
+    ).fit(X, y)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(query, context, y)
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        model.predict_distribution(X_test).mean(),
+        rtol=0,
+        atol=1e-5 * y.std(),
+    )
+    density.log_prob(torch.tensor(y_test)).sum().backward()
+    _assert_missing_values_have_no_gradient(query, context)
+
+
+def test_a_constant_context_with_missing_values_reads_the_cache_as_predict(
+    random_network,
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test, _ = _gaps()
+    model = _fit(random_network.version)
+    model.fit(X, y)
+    query = torch.tensor(X_test, requires_grad=True)
+    with _differentiable.constant_context():
+        density = model._differentiable_density(query, torch.tensor(X), y)
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        model.predict_distribution(X_test).mean(),
+        rtol=0,
+        atol=1e-6 * y.std(),
+    )
+    density.mean().sum().backward()
+    assert query.grad.isfinite().all()
+    assert (query.grad[query.isnan()] == 0).all()
+
+
 def test_a_constant_context_reads_upstreams_cache_as_predict_does(
     random_network,
 ):
@@ -347,9 +426,17 @@ def _ranks_15(values, context, n_points, whole=True):
     return exact.numpy(), soft.numpy()
 
 
-def test_15s_smoothed_ranks_are_continuous_and_tend_to_its_exact_ranks():
-    # Three rows tie at the minimum and four at the maximum.
-    context = np.array([0.0, 0, 0, 1, 2, 3, 4, 4, 4, 4])
+@pytest.mark.parametrize("n_missing", [0, 5])
+def test_15s_smoothed_ranks_are_continuous_and_tend_to_its_exact_ranks(
+    n_missing,
+):
+    # Three rows tie at the minimum and four at the maximum. Upstream ranks
+    # among the 10 present values; missing ones, if any, are interleaved.
+    context = np.insert(
+        np.array([0.0, 0, 0, 1, 2, 3, 4, 4, 4, 4]),
+        np.arange(n_missing) * 2,
+        np.nan,
+    )
     values = np.arange(-2.0, 6.0, 0.001) + 0.0005
     # 5 distinct values a gap of 1 apart: h = 1/2 at one step.
     exact, soft = _ranks_15(values, context, 1)
@@ -457,18 +544,94 @@ def test_15s_pass_is_the_same_when_upstream_runs_each_stage_in_chunks(
         torch.testing.assert_close(part, whole_part, rtol=0, atol=float(scale))
 
 
-def test_15s_smoothed_ranks_refuse_a_context_with_a_missing_value():
+def _smoothed_15(values, context, n_points):
+    """Upstream's 1.5 smoothed ranks of values in one column, with gradients.
+
+    Args:
+        values: The query values, shape (n_queries,), NaN where missing.
+        context: The context values, shape (n_context,), NaN where missing.
+        n_points: The points of each path among the queries.
+
+    Returns:
+        A tuple (smoothed, gradient) of the queries' ranks and the gradient
+        of their sum (missing ranks left out) for each query value, each of
+        shape (n_queries,).
+    """
     torch = pytest.importorskip("torch")
     pytest.importorskip("causilo")
-    context = torch.tensor([[[0.0], [1.0], [float("inf")]]])
-    graph = causilo._GraphPass(n_context=3, n_queries=1, n_points=1)
-    with (
-        causilo._graph_pass(graph),
-        pytest.raises(RuntimeError, match="without missing"),
-    ):
-        causilo._ranked(
-            lambda features, _: features, torch.zeros((1, 4, 1)), context
-        )
+    from causilo.v1_5.nn import ecdf  # noqa: PLC0415
+    from causilo.v1_5.nn import embeddings  # noqa: PLC0415
+
+    causilo._install_graph_hooks()
+    queries = torch.tensor(values, dtype=torch.float32, requires_grad=True)
+    cells = torch.cat([torch.tensor(context, dtype=torch.float32), queries])
+    cells = cells[None, :, None]
+    fitted = ecdf.fit_ecdf_context(cells, len(context))
+    graph = causilo._GraphPass(len(context), len(values), n_points)
+    with causilo._graph_pass(graph):
+        soft = embeddings.ecdf_ranks(cells, fitted)[0, len(context) :, 0]
+    soft.nan_to_num().sum().backward()
+    return soft.detach().numpy(), queries.grad.numpy()
+
+
+def test_15s_smoothed_ranks_with_missing_context_values_rank_the_present_ones():
+    rng = np.random.default_rng(0)
+    present = np.round(rng.normal(size=40), 1)
+    # Half the column missing, at random rows.
+    gaps = np.full(80, np.nan)
+    gaps[np.sort(rng.choice(80, size=40, replace=False))] = present
+    values = np.linspace(-3.0, 3.0, 61) + 0.01
+    values[::10] = np.nan
+    soft, grad = _smoothed_15(values, present, 1)
+    soft_gaps, grad_gaps = _smoothed_15(values, gaps, 1)
+    np.testing.assert_allclose(soft_gaps, soft, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(grad_gaps, grad, rtol=1e-6, atol=0)
+    # A missing query value keeps upstream's missing rank, with no gradient.
+    missing = np.isnan(values)
+    assert np.isnan(soft_gaps[missing]).all()
+    assert np.isfinite(soft_gaps[~missing]).all()
+    assert (grad_gaps[missing] == 0).all() and np.isfinite(grad_gaps).all()
+    inside = (values > present.min()) & (values < present.max())
+    assert (grad_gaps[inside] > 0).all()
+
+
+def test_15s_smoothed_ranks_of_a_column_of_one_present_value_are_exact():
+    values = np.array([1.0, 2.0, 3.0, np.nan])
+    soft, grad = _smoothed_15(values, np.array([2.0, np.nan, 2.0, np.nan]), 1)
+    # Upstream's midranks among the two present values: no gap to smooth.
+    np.testing.assert_array_equal(soft, [0.0, 0.5, 1.0, np.nan])
+    assert (grad == 0).all()
+
+
+def test_15s_smoothed_ranks_of_a_column_with_no_present_value_are_missing():
+    soft, grad = _smoothed_15(
+        np.array([0.0, 1.0, np.nan]), np.full(4, np.nan), 1
+    )
+    assert np.isnan(soft).all()
+    assert (grad == 0).all()
+
+
+def test_15s_smoothed_ranks_give_missing_values_no_gradient_in_the_pass(
+    monkeypatch, tmp_path
+):
+    torch = pytest.importorskip("torch")
+    fake_causilo.install_random_network(monkeypatch, tmp_path, "v1.5")
+    X, y, X_test, y_test = _gaps()
+    model = _fit("v1.5")
+    model.fit(X, y)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    with _differentiable.smoothed_ranks(1):
+        density = model._differentiable_density(query, context, y)
+        density.log_prob(torch.tensor(y_test)).sum().backward()
+    _assert_missing_values_have_no_gradient(query, context)
+    # Smoothed ranks stay close to the exact ones.
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        model.predict_distribution(X_test).mean(),
+        rtol=0,
+        atol=0.1 * y.std(),
+    )
 
 
 @pytest.mark.checkpoint
@@ -536,3 +699,35 @@ def test_15s_pass_matches_predict_on_the_checkpoint(kv_cache):
     np.testing.assert_allclose(
         cached.mean().numpy(), expected, rtol=0, atol=1e-6 * y.std()
     )
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    ("version", "kv_cache"), [("v1.0", False), ("v1.5", True)]
+)
+def test_the_pass_reads_missing_values_as_predict_does_on_the_checkpoint(
+    version, kv_cache
+):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    X, y, X_test, y_test = _gaps()
+    model = lazy.CausiloQuantile(
+        n_estimators=1,
+        version=version,
+        device="cpu",
+        progress=False,
+        kv_cache=kv_cache,
+        transforms=("none",),
+    ).fit(X, y)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(query, context, y)
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        model.predict_distribution(X_test).mean(),
+        rtol=0,
+        atol=1e-6 * y.std(),
+    )
+    density.log_prob(torch.tensor(y_test)).sum().backward()
+    _assert_missing_values_have_no_gradient(query, context)
+    assert all(p.grad is None for p in model._network().parameters())

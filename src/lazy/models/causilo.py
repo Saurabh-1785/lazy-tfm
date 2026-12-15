@@ -48,8 +48,9 @@ Causilo 1.5's network runs each stage under ``torch.no_grad()`` and ranks
 each cell among its column's context values. The pass wraps upstream's
 functions for both once per process (:func:`_install_graph_hooks`); the
 wrappers keep autograd on, and smooth the ranks of the queries if asked,
-inside the pass only, so every prediction runs as upstream's. Causilo's own
-recipe has no pass yet.
+inside the pass only, so every prediction runs as upstream's. The pass
+reads a missing value as ``predict`` does, with a gradient of 0 in it.
+Causilo's own recipe has no pass yet.
 """
 
 from __future__ import annotations
@@ -221,6 +222,7 @@ class CausiloQuantile(
     kv_cache_rtol = 1e-4
     cpu_friendly_versions = ("v1.0",)
     ranking_versions = ("v1.5",)
+    differentiable_missing = True
     recipes = _RECIPES
 
     def __init__(  # noqa: D107 - arguments documented on the class.
@@ -672,10 +674,9 @@ def _none_view(context: Any, query: Any) -> tuple[Any, Any]:
     standard deviation of the filled context (1 where that deviation is
     within float64 rounding of 0), each tail beyond the bounds of
     :func:`_outlier_bounds` compressed by an arcsinh
-    (:func:`_compressed`), and a missing value restored as ``NaN``. No
-    ``NaN`` reaches the arithmetic, so a missing value's gradient is 0. The
-    pass refuses a missing value for now (``differentiable_missing`` is
-    False), until the network's reading of one is checked on the graph.
+    (:func:`_compressed`), and a missing value restored as ``NaN``, which
+    the network embeds as missing. No ``NaN`` reaches the arithmetic, so a
+    missing value's gradient is 0.
 
     Args:
         context: Context features, a float64 torch tensor of shape
@@ -1016,30 +1017,34 @@ def _graph_inference(
 def _ranked(upstream: Callable[..., Any], features: Any, context: Any) -> Any:
     """Upstream's ranks of every cell, the query rows' smoothed if asked.
 
-    Upstream's rank of a value is its midrank among its column's context
-    values, (the rows below it plus half the rows equal to it) over the
-    rows, so 0 below the context's range and 1 above it: in a context
-    with no value missing, everywhere the exact count that
-    ``_differentiable.soft_rank_offsets`` assumes. The
-    smoothed rank adds the offsets over the rows, held in [0, 1] against
-    rounding. Upstream's ranks carry no gradient; the offsets carry one to
-    the query cells, and none to the context.
+    Upstream's rank of a present value is its midrank among its column's
+    present context values, (the rows below it plus half the rows equal to
+    it) over the present rows, so 0 below the context's range and 1 above
+    it: the exact count that ``_differentiable.soft_rank_offsets`` assumes.
+    Upstream sorts a missing context value last, as +inf; here that padding
+    repeats the column's largest present value, an edge of no weight, so
+    the offsets see the present values only. The smoothed rank adds the
+    offsets over the present rows, held in [0, 1] against rounding. A
+    missing query value, and every value of a column with no present
+    context value, keeps upstream's rank, ``NaN``. Upstream's ranks carry no
+    gradient; the offsets carry one to the present query cells, and none to
+    the context or to a missing cell.
 
     Args:
         upstream: Upstream's ``ecdf_ranks``.
         features: The cells of some columns, a float32 torch tensor of
             shape (..., n_rows, 1): the context rows first, then the
             query rows; or, against a cached context, the query rows
-            alone.
-        context: Each column's context values, sorted, shape (...,
-            n_context, 1).
+            alone. ``NaN`` where a value is missing.
+        context: Each column's context values, sorted, +inf where a value
+            is missing, shape (..., n_context, 1).
 
     Returns:
-        The ranks in [0, 1], of the shape of ``features``.
+        The ranks in [0, 1], ``NaN`` where upstream's are, of the shape of
+        ``features``.
 
     Raises:
-        RuntimeError: If the rows are not the pass's context and queries,
-            or, when smoothing, if a context value is missing.
+        RuntimeError: If the rows are not the pass's context and queries.
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
@@ -1047,12 +1052,6 @@ def _ranked(upstream: Callable[..., Any], features: Any, context: Any) -> Any:
     graph = _GRAPH_PASS.get()
     if graph is None or graph.n_points is None:
         return ranks
-    if not context.isfinite().all():
-        # Upstream counts each column's present values and pads the rest
-        # with infinity, which the offsets do not yet leave out.
-        raise RuntimeError(
-            "Causilo 1.5's smoothed ranks need a context without missing values"
-        )
     first_query = features.shape[-2] - graph.n_queries
     if (
         first_query not in (0, graph.n_context)
@@ -1063,18 +1062,30 @@ def _ranked(upstream: Callable[..., Any], features: Any, context: Any) -> Any:
             f"{context.shape[-2]}, not the {graph.n_queries} queries of the "
             f"pass against its {graph.n_context} context rows"
         )
-    edges = context.transpose(-2, -1).contiguous()
+    # Each column's sorted context, shape (..., 1, n_context), and the count
+    # of its present values, shape (..., 1, 1), as upstream counts them.
+    padded = context.transpose(-2, -1).contiguous()
+    count = torch.searchsorted(
+        padded, torch.full_like(padded[..., :1], torch.inf)
+    )
+    largest = padded.gather(-1, (count - 1).clamp(min=0))
+    edges = torch.where(
+        padded.isfinite(),
+        padded,
+        torch.where(count > 0, largest, 0.0),
+    )
+    values = features[..., first_query:, :].transpose(-2, -1)
     offsets = _differentiable.soft_rank_offsets(
-        features[..., first_query:, :].transpose(-2, -1),
+        torch.where(values.isfinite(), values, 0.0),
         edges,
-        torch.searchsorted(edges, edges).to(edges.dtype),
-        torch.searchsorted(edges, edges, right=True).to(edges.dtype),
+        torch.searchsorted(padded, edges).to(edges.dtype),
+        torch.searchsorted(padded, edges, right=True).to(edges.dtype),
         graph.n_points,
     )
-    soft = ranks[..., first_query:, :] + offsets.transpose(-2, -1) / (
-        graph.n_context
-    )
-    return torch.cat([ranks[..., :first_query, :], soft.clamp(0.0, 1.0)], -2)
+    exact = ranks[..., first_query:, :]
+    soft = exact + offsets.transpose(-2, -1) / count.clamp(min=1)
+    soft = torch.where(exact.isnan(), exact, soft.clamp(0.0, 1.0))
+    return torch.cat([ranks[..., :first_query, :], soft], -2)
 
 
 def _members_run(regressor: Any) -> int:
