@@ -112,6 +112,11 @@ change the API.
 
 ### Changed
 
+- Causilo 1.0's predictions on a CPU, and LimiX-2's, moved by up to 3e-6 of
+  the targets' standard deviation, since each backend's network is now frozen
+  as it loads (see Fixed). Causilo 1.0 on a CPU no longer equals upstream's
+  own `CausiloRegressor` bit for bit; 1.5 still does
+  ([#637](https://github.com/biprateep/lazy-tfm/issues/637)).
 - `image.Pretrained` sends 8-bit images to its network's device as bytes,
   and converts them to float64 there, an eighth of the bytes it sent. On an
   NVIDIA RTX 5080, 8-bit photographs embed 2.0 to 2.6 times as fast at 256
@@ -201,6 +206,12 @@ change the API.
 
 ### Fixed
 
+- A differentiable pass no longer changes later predictions. Each backend's
+  shared network is frozen as it loads, not by the first pass, so `predict`
+  gives the same values before and after a gradient method or a reducer's
+  training. On a CPU a pass moved Causilo 1.0's later predictions by up to
+  2e-6 of the targets' standard deviation, and LimiX-2's by 7e-7
+  ([#637](https://github.com/biprateep/lazy-tfm/issues/637)).
 - The documentation of Causilo 1.0 now says what its `"none"` view does:
   it standardizes each column on the context and compresses it with an
   arcsinh beyond four standard deviations, as every 1.0 view does. It said

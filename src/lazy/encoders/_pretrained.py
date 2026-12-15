@@ -169,7 +169,10 @@ class PretrainedEncoder(_base.BaseEncoder):
             "float32",
             type(self),
         )
-        return _weights.network(key, lambda: _frozen(self._load(path, device)))
+        return _weights.network(
+            key,
+            lambda: _differentiable.frozen_on_load(self._load(path, device)),
+        )
 
     def _import(self) -> Any:
         """Imports the packages; returns torch.
@@ -206,29 +209,6 @@ class PretrainedEncoder(_base.BaseEncoder):
             checkpoint.repo_id,
             checkpoint.revision or "",
         ]
-
-
-def _frozen(loaded: Any) -> Any:
-    """What :meth:`PretrainedEncoder._load` returned, its weights frozen.
-
-    A backward pass through a network that the encoders of the process
-    share then leaves no gradient on its weights. The network is what was
-    returned, an item of the tuple returned, or its ``model``, as a
-    Chronos pipeline holds it.
-
-    Args:
-        loaded: What ``_load`` returned.
-
-    Returns:
-        ``loaded`` itself.
-    """
-    for part in loaded if isinstance(loaded, tuple) else (loaded,):
-        # Not ``or``: a torch container of no modules is falsy.
-        if not hasattr(part, "requires_grad_"):
-            part = getattr(part, "model", None)
-        if hasattr(part, "requires_grad_"):
-            _differentiable.frozen(part)
-    return loaded
 
 
 def load_quietly(network: Any, path: os.PathLike[str]) -> Any:
