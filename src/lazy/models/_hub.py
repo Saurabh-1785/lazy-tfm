@@ -278,6 +278,45 @@ class Checkpoint:
             self._warn_unconfirmed(path)
         return path
 
+    def download_files(self, names: Sequence[str]) -> pathlib.Path:
+        """Fetches (or locates) some files of a snapshot, such as a tokenizer's.
+
+        Each file is taken from the local cache if it is there, at the
+        pinned revision, and from the Hub otherwise; no other file of the
+        snapshot, such as the weights, is fetched.
+
+        Args:
+            names: The files, by their names at the root of ``repo_id``.
+
+        Returns:
+            The snapshot directory, which holds them.
+
+        Raises:
+            ValueError: If ``names`` is empty.
+            OSError: If a file is not cached and the Hub cannot be reached,
+                as ``huggingface_hub`` raises it.
+        """
+        import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
+
+        if not names:
+            raise ValueError(f"no file of {self.repo_id} was named to download")
+
+        paths = []
+        for name in names:
+            try:
+                path = huggingface_hub.hf_hub_download(
+                    self.repo_id,
+                    name,
+                    revision=self.revision,
+                    local_files_only=True,
+                )
+            except FileNotFoundError:
+                path = huggingface_hub.hf_hub_download(
+                    self.repo_id, name, revision=self.revision
+                )
+            paths.append(pathlib.Path(path))
+        return paths[0].parent
+
     def _fetch(self, *, local_files_only: bool) -> pathlib.Path:
         """One ``huggingface_hub`` download call; see :meth:`download`.
 
@@ -380,8 +419,9 @@ class Checkpoint:
         """Warns that a cached snapshot may be missing files."""
         _warnings.warn(
             f"the cached snapshot of {self.repo_id} at {path} could not be "
-            "confirmed complete, and may be what an interrupted download "
-            "left behind. Run lazy.download_checkpoint("
+            "confirmed complete: it may hold only some of its files, such as "
+            "what an interrupted download left behind, or a tokenizer "
+            "fetched alone to count tokens. Run lazy.download_checkpoint("
             f"{self.key!r}) with a network connection to complete it.",
             RuntimeWarning,
         )
@@ -1156,7 +1196,7 @@ ENCODER_CHECKPOINTS: dict[str, Checkpoint] = {
 """
 
 DEFAULT_ENCODER_MODELS: dict[str, str] = {
-    "image": "dinov2-with-registers-small",
+    "image": "clip-vit-base-patch16",
     "text": "e5-small-v2",
     "time": "chronos-t5-tiny",
 }

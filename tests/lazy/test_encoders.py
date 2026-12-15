@@ -9,7 +9,9 @@ from sklearn import base as sklearn_base
 from sklearn import compose
 
 import lazy
+from lazy import _granularity
 from lazy import encoders
+from lazy import interp
 from lazy.encoders import _conformance
 
 TEXTS = ["a tabular model", "", "lazy", "frozen weights", "context"]
@@ -237,6 +239,93 @@ def test_a_damaged_cache_file_counts_as_missing(cache, damage):
     np.testing.assert_array_equal(again.transform(TEXTS[:1]), first)
     assert again.batches_ == [TEXTS[:1]]
     assert not list(cache.rglob("*.part"))
+
+
+class _Picked(_Counts):
+    """Each text's length, and its count of ``pick`` of the cached letters."""
+
+    _AFTER_CACHE = ("pick",)
+
+    def __init__(self, *, batch_size=64, cache=False, pick="a"):
+        super().__init__(batch_size=batch_size, cache=cache)
+        self.pick = pick
+
+    def _width(self):
+        return 2
+
+    def _cached_width(self):
+        return 3
+
+    def _encode(self, items):
+        self._record(items)
+        return np.array(
+            [[len(item), item.count("a"), item.count("e")] for item in items],
+            dtype=float,
+        )
+
+    def _output_columns(self):
+        return [0, 1 + "ae".index(self.pick)]
+
+
+def test_a_parameter_after_the_cache_changes_the_output_but_not_the_key(cache):
+    items = [*TEXTS[:3], None]
+    first = _Picked(cache=cache).fit(items)
+    rows = first.transform(items)
+    other = _Picked(cache=cache, pick="e").fit(items)
+    again = other.transform(items)
+    assert not hasattr(other, "batches_")
+    np.testing.assert_array_equal(rows[:3], [[15, 3], [0, 0], [4, 1]])
+    np.testing.assert_array_equal(again[:3], [[15, 1], [0, 0], [4, 0]])
+    assert np.isnan(again[3]).all()
+    assert other.transform([None]).shape == (1, 2)
+    assert other._cache_identity() == first._cache_identity()
+    # What the encoder computes still differs, for labels and groups.
+    assert "pick" in _granularity.structure(other)[1]
+    assert "pick='e'" in interp._label(other)
+    for file in cache.rglob("*.npy"):
+        assert np.load(file).shape == (3,)
+
+
+def test_a_class_with_parameters_after_the_cache_but_no_hook_is_refused():
+    with pytest.raises(TypeError, match="implement _output_columns"):
+
+        class _Stale(_Counts):
+            """Leaves ``letter`` out of the key; nothing follows the cache."""
+
+            _AFTER_CACHE = ("letter",)
+
+
+@pytest.mark.parametrize("position", [3, -1])
+def test_a_position_outside_the_cached_row_is_refused(monkeypatch, position):
+    encoder = _Picked().fit(TEXTS)
+    monkeypatch.setattr(_Picked, "_output_columns", lambda self: [0, position])
+    with pytest.raises(ValueError, match=f"position {position}.*from 0 to 2"):
+        encoder.transform(TEXTS)
+
+
+class _Wide(_Counts):
+    """The counts, repeated to ``width`` columns; counts calls of _width."""
+
+    def __init__(self, *, batch_size=64, cache=False, width=2):
+        super().__init__(batch_size=batch_size, cache=cache)
+        self.width = width
+
+    def _width(self):
+        self.widths_ = getattr(self, "widths_", 0) + 1
+        return self.width
+
+    def _encode(self, items):
+        rows = super()._encode(items)
+        return np.tile(rows, self.width)[:, : self.width]
+
+
+def test_a_width_changed_after_fit_is_refused_as_an_answer_of_another_shape():
+    encoder = _Wide().fit(TEXTS)
+    encoder.transform(TEXTS)
+    assert encoder.widths_ == 1
+    encoder.set_params(width=3)
+    with pytest.raises(ValueError, match=r"shape \(5, 3\).*expected \(5, 2\)"):
+        encoder.transform(TEXTS)
 
 
 def test_arrays_are_cached_by_content_shape_and_type(cache):

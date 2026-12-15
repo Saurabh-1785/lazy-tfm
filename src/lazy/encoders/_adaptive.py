@@ -45,6 +45,16 @@ LABEL = "an adaptive reducer"
 OBJECTIVES = ("auto", "nll", "crps")
 """The values of :attr:`AdaptiveReducer.objective`."""
 
+FORMER_SETTINGS: dict[str, Any] = {
+    "validate_first": 0,
+    "validate_every": 1,
+    "patience": None,
+    "objective": "nll",
+    "support_size": None,
+    "query_size": None,
+}
+"""The settings that lazy 0.7.0 lacked, at the values of its training."""
+
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
     """The settings of a reducer that trains through the model.
@@ -90,12 +100,20 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             applies ``tanh``.
         n_steps: The most steps of Adam; 0 keeps the network as it starts.
         learning_rate: Adam's learning rate.
-        validate_every: The steps between two validations, a positive
-            integer. Step 0 and the last step are validated too, and only
-            a validated step can be kept.
+        validate_first: The last of the first steps, which are each
+            validated, a non-negative integer: steps 0 through
+            ``validate_first`` are, so that a validation loss that is lowest
+            at an early step, then rises, is seen. Training does not stop
+            before this step.
+        validate_every: The steps between two validations after
+            ``validate_first``, a positive integer: each later step that is
+            a multiple of it is validated. The last step is validated too,
+            and only a validated step can be kept.
         patience: The validations in a row without a lower validation loss
-            after which training stops, a positive integer, or ``None`` to
-            run every step.
+            after which training stops, at step ``validate_first`` at the
+            earliest, a positive integer, or ``None`` to run every step. By
+            default, a training whose validation loss never falls below
+            step 0's stops at step 20 and keeps step 0.
         objective: The loss of the queries, a mean over them: ``"nll"``,
             the negative log-likelihood, in nats; ``"crps"``, the
             continuous ranked probability score of the density on the
@@ -139,8 +157,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         hidden: int = 64,
         n_steps: int = 200,
         learning_rate: float = 1e-3,
+        validate_first: int = 20,
         validate_every: int = 10,
-        patience: int | None = 10,
+        patience: int | None = 3,
         objective: str = "auto",
         validation_fraction: float = 0.2,
         query_fraction: float = 0.2,
@@ -153,6 +172,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.hidden = hidden
         self.n_steps = n_steps
         self.learning_rate = learning_rate
+        self.validate_first = validate_first
         self.validate_every = validate_every
         self.patience = patience
         self.objective = objective
@@ -162,6 +182,23 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.query_size = query_size
         self.block_dropout = block_dropout
         self.random_state = random_state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores a pickle, one from before some settings were added.
+
+        A setting that the pickle lacks gets the value of its training
+        (:data:`FORMER_SETTINGS`): lazy 0.7.0 validated every step, never
+        stopped early, trained by the NLL, and made every row that is not
+        a validation query a support row or a training query. A pickle
+        that lacks ``validate_first`` alone validated step 0, then each
+        multiple of ``validate_every``, as ``validate_first=0`` does.
+
+        Args:
+            state: The pickled ``__dict__``.
+        """
+        for name, value in FORMER_SETTINGS.items():
+            state.setdefault(name, value)
+        super().__setstate__(state)
 
     def check(self) -> None:
         """Refuses a setting that is not as the class documents it.
@@ -182,7 +219,12 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 "network must be 'mlp' or a torch.nn.Module:"
                 f" network={self.network!r}"
             )
-        for name, low in (("hidden", 1), ("n_steps", 0), ("validate_every", 1)):
+        for name, low in (
+            ("hidden", 1),
+            ("n_steps", 0),
+            ("validate_first", 0),
+            ("validate_every", 1),
+        ):
             validation.check_scalar(
                 getattr(self, name), name, numbers.Integral, min_val=low
             )
@@ -397,9 +439,11 @@ def train(  # noqa: GS030 - scikit-learn's y.
     The support's columns are constants of each pass, inside
     :func:`lazy.models._differentiable.constant_context`, so a backend
     that can encode them once without autograd does. A step whose training
-    loss is not finite makes no update. Validation runs every
-    ``validate_every`` steps and at the last, and training stops after
-    ``patience`` validations in a row without a lower validation loss.
+    loss is not finite makes no update. Validation runs at every step
+    through ``validate_first``, then at each multiple of
+    ``validate_every``, and at the last. Training stops after
+    ``patience`` validations in a row without a lower validation loss, at
+    step ``validate_first`` at the earliest.
 
     Args:
         reducer: The settings.
@@ -470,6 +514,8 @@ def train(  # noqa: GS030 - scikit-learn's y.
 
     optimizer = torch.optim.Adam(weights, lr=reducer.learning_rate)
     kept, best, best_step = snapshot(), math.inf, 0
+    # The validations since the kept step's.
+    waited = 0
     history = []
     checking = np.concatenate([support, held_out])
     # Inside torch.no_grad() too, which would build no graph.
@@ -480,7 +526,12 @@ def train(  # noqa: GS030 - scikit-learn's y.
             if diverged(columns):
                 break
             held = math.nan
-            if step % reducer.validate_every == 0 or step == reducer.n_steps:
+            validated = (
+                step <= reducer.validate_first
+                or step % reducer.validate_every == 0
+                or step == reducer.n_steps
+            )
+            if validated:
                 with torch.no_grad():
                     checked = features(False, checking)
                     if diverged(checked):
@@ -489,11 +540,14 @@ def train(  # noqa: GS030 - scikit-learn's y.
             value = loss(columns, *episode)
             history.append((float(value.detach()), held))
             if held < best:
-                kept, best, best_step = snapshot(), held, step
-            # Validation runs every validate_every steps, so this counts
-            # the validations since the kept step's.
-            elif reducer.patience is not None and (
-                step - best_step >= reducer.patience * reducer.validate_every
+                kept, best, best_step, waited = snapshot(), held, step, 0
+            elif validated and step:
+                # Step 0 is kept whether or not its loss is finite.
+                waited += 1
+            if (
+                reducer.patience is not None
+                and waited >= reducer.patience
+                and step >= reducer.validate_first
             ):
                 break
             if step < reducer.n_steps and bool(value.isfinite()):

@@ -661,7 +661,13 @@ def _draw_rows(
                     own = _per_row(explanation, one, index, signed)[highlight]
                 _series(axis, bounds, values, one, own)
             else:
-                prefix = "dim" if shape == "embedding" else "pc"
+                prefix = (
+                    "dim"
+                    if shape == "embedding"
+                    else _component_prefix(
+                        [explanation.feature_names[k] for k in index]
+                    )
+                )
                 _ranked(
                     axis,
                     values,
@@ -687,6 +693,33 @@ def _draw_rows(
                 label = f"{source}{row}\nby {by}"
             axis.set_ylabel(label, color=_interp_style.INK, fontsize="small")
     return shapes, images
+
+
+def _component_prefix(names: Sequence[str]) -> str:
+    """What labels a reduction's components, by the reducer that made them.
+
+    A Tabularizer names a reduced column ``<column>__<kind><n>``: ``pc``
+    for ``"pca"``, ``pls`` for ``"pls"``, ``rp`` for ``"random"`` and
+    ``z`` for an adaptive reducer, and a later step may add a prefix of its
+    own before ``__``.
+
+    Args:
+        names: The components' feature names, as the explanation has them.
+
+    Returns:
+        The ``<kind>`` that every name ends with, letters before the
+        digits of its last part; ``"component"`` if the names have no
+        such kind, or several.
+    """
+    kinds = set()
+    for name in names:
+        _, named, last = str(name).rpartition("__")
+        kind = last.rstrip("0123456789")
+        valid = named and kind.isalpha() and kind != last
+        kinds.add(kind if valid else "")
+    if len(kinds) == 1 and "" not in kinds:
+        return kinds.pop()
+    return "component"
 
 
 def _series(
@@ -758,8 +791,9 @@ def _ranked(
             importances average them, shape (n_rows, n_features).
         top: The features to draw, in order, shape (k,).
         metric: The metric of this panel.
-        prefix: What a label puts before a feature's index, such as
-            ``"dim"`` or ``"pc"``.
+        prefix: What a label puts before a feature's index: ``"dim"``
+            for an embedding's dimensions, and for a reduction's
+            components what :func:`_component_prefix` gives.
         labelled: Whether to label the features, on the first panel.
         kind: ``kind`` of :func:`plot_importance`.
         highlight: ``highlight`` of :func:`plot_importance`.

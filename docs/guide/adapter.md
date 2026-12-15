@@ -7,8 +7,21 @@ likelihood: it starts at the principal components and learns which directions
 of the embeddings the model needs.
 
 It trains weights, the network's and never the model's, so it is opt-in (see
-{doc}`philosophy`). Whether it beats PCA on the benchmarks is an open research
-question, [#331](https://github.com/biprateep/lazy-tfm/issues/331).
+{doc}`philosophy`): a Tabularizer reduces by PCA unless `reducer="mlp"` is
+given. Whether it beats PCA on the benchmarks is an open research question,
+[#331](https://github.com/biprateep/lazy-tfm/issues/331). On four tables of
+MulTaBench (amazon_bestseller, book_price, mango_mass and
+chocolate_bar_ratings), with TabPFN v3.5 and TabICL v2, its CRPS was never
+more than 0.7% below PCA's. With TabPFN it kept the PCA start in 3 of the 4
+runs, and its fits took 38 to 161 s against PCA's 1.5 to 6.2 s, 12 to 71
+times as long (from 38/3.2 to 106/1.5)
+([#665](https://github.com/biprateep/lazy-tfm/issues/665)). That run used
+lazy at commit c867928, with the training settings of that commit
+(validation every 10 steps, `patience=10`), the pretrained encoders
+(DINOv2-small with registers for images, E5-small-v2 for text),
+`n_columns=120` with equal weights, fold 0, at most 5,000 training and 2,000
+test rows, an NVIDIA RTX 5080, `OMP_NUM_THREADS=6`, torch 2.14.0, tabpfn
+10.3.0 and tabicl 2.2.1; it is one seed, 42.
 
 ```python
 import lazy
@@ -55,6 +68,10 @@ with one hidden layer of `hidden` units, added to $h$ as a residual. The
 columns keep the names of the components, with `z` in place of `pc`:
 `notes__z0` for a column of items, `table__z0` for the table.
 
+With `table="keep"`, or `n_columns={"table": None, "total": k}`, the table is
+no source: the network reads $x = [z, m]$, and the model reads the table's
+columns as they are, beside the network's, in training as at prediction.
+
 Each row of $W$ is zero outside one source, an embedding or the table, at
 step 0 and through training. Where a row's item is missing, its entries of
 $z$ and $h$ are 0 inside the network, the mask says so, and its own
@@ -63,11 +80,11 @@ components are `NaN` for the model, as without a network.
 At step 0, $W$ holds the principal components kept, and $B$ and $b$ are zero,
 so that $f = h$: PCA. $A$ and $a$ are drawn uniformly within
 $1 / \sqrt{d + r + K}$ of zero, for $d$ embedding columns, $r$ columns of the
-table and $K$ columns of items. The standardizations stay as fitted.
+table ($r = 0$ with `table="keep"`) and $K$ columns of items. The standardizations stay as fitted.
 
 `AdaptiveReducer(network=module)`, or a `torch.nn.Module` given as `reducer`,
 trains that module in place of the network above. It maps $x$, of shape
-(rows, $d + r + K$), to every column the model reads, at most `n_columns`,
+(rows, $d + r + K$), to every column it reduces to, at most `n_columns`,
 named `embedding__z0` onwards, and it starts as it is given. A copy of the module is trained, and
 the one given is left as it is.
 
@@ -129,11 +146,15 @@ training, their mean, and `NaN` at prediction. The validation loss drops
 nothing. It reads one support of $|S|$ rows, the first episode's, on which the
 model is fitted for the training.
 
-Validation runs at step 0, every `validate_every` steps (10 by default) and at
-the last step. The reducer keeps the validated step with the lowest validation
-loss $L_V(\theta_t)$. Step 0 is a candidate, so the reducer falls back to PCA
-when training does not help. Training stops early after `patience` validations
-in a row (10 by default) without a lower $L_V$, so `n_steps` is a cap. If the
+Validation runs at each step from 0 through `validate_first` (20 by default),
+then at each multiple of `validate_every` (10 by default), and at the last
+step. The reducer keeps the validated step with the lowest validation loss
+$L_V(\theta_t)$. Step 0 is a candidate, so the reducer falls back to PCA when
+training does not help. Training stops early after `patience` validations in a
+row (3 by default) without a lower $L_V$, but not before step `validate_first`,
+so `n_steps` is a cap. With the defaults, a training whose $L_V$ never falls
+below step 0's stops at step 20 and keeps step 0, and a training whose $L_V$ is
+lowest at one of its first 20 steps keeps that step. If the
 kept step is the last of `n_steps`, $L_V$ was still falling, and `fit` warns
 that the training may not have converged. `history_` holds $L_Q$ at each step
 run and $L_V$ where it ran (`NaN` elsewhere), in the columns `train_nll` and
@@ -166,7 +187,10 @@ step kept.
   and TabICL's Yeo-Johnson powers from the mapped context at each step, as
   `predict` would, with the gradient of the powers' fit.
 - The columns of the table must be numeric. A missing or infinite value is
-  read as its column's mean, and an item may be missing.
+  read as its column's mean, and an item may be missing. When the table
+  passes unchanged, the model reads the table's values as they are, so they
+  must be finite, but for a missing value where the model's differentiable
+  pass reads one.
 - Under the NLL, a query whose target falls outside the model's buckets has an
   infinite NLL. A step whose validation loss is infinite is never kept.
 - The model's own limits hold for the new columns too. TabPFN, for example,

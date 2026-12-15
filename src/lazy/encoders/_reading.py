@@ -60,7 +60,8 @@ class Reading(tabularizer.Tabularizer):
         self,
         columns: Mapping[Hashable, Any],
         *,
-        n_columns: int | None,
+        n_columns: int | Mapping[Hashable, int | None] | None,
+        table: str,
         weights: str | Sequence[float] | None,
         reducer: Any,
         remainder: Any,
@@ -71,6 +72,7 @@ class Reading(tabularizer.Tabularizer):
         super().__init__(
             columns,
             n_columns=n_columns,
+            table=table,
             weights=weights,
             reducer=reducer,
             remainder=remainder,

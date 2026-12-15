@@ -929,10 +929,16 @@ def test_checkpointed_member_batches_give_the_unbatched_gradients(
         # All 8 members in one batch, which rounds apart in float32.
         patch.setattr(causilo, "_MEMBER_BATCH", 8)
         whole = _own_recipe_gradients(model, cached)
-    # Of the largest gradient. GitHub's Linux runner measured 4.8e-5 for 1.0
-    # (2 of 100 query gradients), where this test's author measured 0 at 1
-    # to 8 threads; 1.5 measured 2.2e-6.
-    rounding = {"v1.0": 1e-4, "v1.5": 1e-5}[random_network.version]
+    # Of the largest gradient. The batch of 8 runs SiLU on larger tensors,
+    # which split into chunks with scalar tails where one member's do not
+    # (_SPLIT_ROUNDING). With SiLU held at one thread, or computed in
+    # float64, the two agree exactly at 3 to 8 threads. On an AMD Ryzen 7
+    # 9800X3D (AVX512) at 1 to 8 threads, 1.5 measured up to 1.1e-5 (at 3
+    # threads only) and 2.2e-6 under the cache, and 1.0 measured 0;
+    # GitHub's Linux runner measured 4.8e-5 for 1.0. Moving one to eight
+    # SiLU outputs of each call in the batch of 8 by an ulp, over 30 draws,
+    # moved the gradients by up to 6.2e-5 in 1.5 and 3.1e-5 in 1.0.
+    rounding = 1e-4
     for part, kept_part, whole_part in zip(batched, kept, whole, strict=True):
         torch.testing.assert_close(part, kept_part, rtol=0, atol=0)
         torch.testing.assert_close(

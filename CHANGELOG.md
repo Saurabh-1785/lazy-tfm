@@ -9,6 +9,55 @@ change the API.
 
 ### Added
 
+- `Tabularizer` takes `table="keep"`, which reduces only the columns of items
+  and passes the table unchanged: the embeddings alone share the `n_columns`
+  columns, and the table's columns follow them as `remainder` gives them,
+  named `remainder__<column>`, each keeping its type, so that the model reads
+  a category as a category and a missing value as `NaN`, as it would without
+  a Tabularizer. Every reducer takes it; an adaptive reducer's network then
+  reads no column of the table, and the model reads the table beside the
+  network's columns in training, so the table must be numeric. The default,
+  `table="reduce"`, reduces the table with the embeddings, as before, and a
+  Tabularizer pickled before `table` existed loads with it. A fit whose
+  output would name two columns alike, such as a column of items
+  `remainder` beside a table's column `pc0`, raises an error. The encoder
+  benchmark takes `--table reduce keep`
+  ([#670](https://github.com/biprateep/lazy-tfm/issues/670)).
+- `Tabularizer`'s `n_columns` takes a budget per source: a mapping keyed by
+  the columns of items, `"table"` and `"total"`. An integer caps that source,
+  which is reduced alone to at most that many of its own components, or passes
+  unchanged if it is no wider; `None` passes it unchanged, counting its width.
+  The sources not named share what `"total"` leaves, by `weights`, as an
+  integer `n_columns` is shared; without `"total"`, every source must be named
+  and the total is their sum. `{"total": k}` gives the output of
+  `n_columns=k`, and an integer or `None` gives the same output as before,
+  but in the case fixed below.
+  `table="keep"` remains the shortcut that leaves the table out of the
+  budget; `n_columns={"table": None, "total": k}` passes it within `k`
+  columns. An adaptive reducer takes only `"total"` and `"table": None`.
+  `fit` refuses, by name, a key that names no source, a budget that is not a
+  positive integer or `None`, named budgets over the total, and a column of
+  items named `"table"` or `"total"` beside a mapping. The encoder benchmark's
+  `--n-columns` takes such a mapping as `table=none,total=120`. With
+  `reducer="pls"`, when no source reduced keeps a column, the column of zeros
+  stands in only if no column passes unchanged, a table under
+  `table="keep"` too; beside such columns the output is those columns alone
+  ([#674](https://github.com/biprateep/lazy-tfm/issues/674)).
+- `Tabularizer` takes `reducer="pls"` and `reducer="random"`, two reducers
+  that train nothing. `"pls"` keeps the partial least squares directions of
+  each source, whose scores covary most with the targets given to `fit`, the
+  fewest whose cross-validated Q² is within one standard error of the best,
+  and ranks them by their share of that Q² times the source's weight; a source
+  that does not predict out of fold, or has fewer than 20 rows, keeps no
+  column, and `explain` says so if `expand` opens it. It needs `y` when it
+  reduces. `"random"` keeps orthonormal directions drawn from `random_state`
+  and shares the columns among the sources in proportion to their weights.
+  Both keep each column within its source, so a missing item is still `NaN` in
+  its own columns alone, and the gradient methods run through them; their
+  columns are named `__pls0` and `__rp0` onwards. `plot_importance` labels the
+  reduced columns of an opened column by the reducer that made them, `pc`,
+  `pls`, `rp` or `z` for an adaptive reducer, where it labelled them all `pc`
+  ([#651](https://github.com/biprateep/lazy-tfm/issues/651)).
 - Causilo 1.0 has a differentiable forward pass under an explicit
   `transforms`, so the gradient methods of `lazy.interp` and the adaptive
   reducer run on `LazyModel("causilo", version="v1.0", transforms=("none",))`.
@@ -165,9 +214,52 @@ change the API.
   all the pixels of the images that `fit` gets. Brightness and colour then
   compare across images. The default, `stretch="item"`, stretches each image
   by its own percentiles, as before.
+- `lazy.time.Pretrained` and `lazy.text.Pretrained` warn, with a
+  `LazyWarning`, once per `transform` (and so once per `fit_transform`)
+  that reads only part of some items: a series longer than the network's
+  context, of which it reads the last values, or a text with more tokens
+  than the network reads, of which it reads the first. The warning counts
+  the items cut, those the cache serves included, gives the largest share
+  of one that is dropped, and says that the part dropped gets no
+  attribution. The embeddings do not change. To count the tokens of texts
+  that the cache serves, `lazy.text.Pretrained` loads a tokenizer, fetching
+  only its files if they are not cached, but not the network; if it cannot,
+  it returns the embeddings with a warning that it could not count them
+  ([#581](https://github.com/biprateep/lazy-tfm/issues/581)).
 
 ### Changed
 
+- The default network of `image.Pretrained`, and so of the `"image"` encoder,
+  is CLIP ViT-B/16 (`model="clip-vit-base-patch16"`) where it was DINOv2-small
+  with registers; `framing="crop"` stays the default. This changes the outputs
+  of every pipeline that uses the default image encoder: the embedding has 512
+  columns where it had 384, and 518 with the default statistics where it had
+  390. Embeddings that DINOv2-small filed in the cache are not read for CLIP,
+  so the first call downloads CLIP's weights, about 599 MB against 88 MB, and
+  encodes the images again. On four tables of images of MulTaBench (split
+  `10k`, fold 0, at most 5,000 training and 2,000 test rows, TabPFN v3.5 and
+  TabICL v2, PCA to 120 columns, seeds 42 to 44, an RTX 5080), CLIP lowered
+  the CRPS by 3.4% to 19.0% against DINOv2-small; the encoders guide gives the
+  figures. `model="dinov2-with-registers-small"` gives the former default
+  ([#672](https://github.com/biprateep/lazy-tfm/issues/672)).
+- `image.Pretrained` files every statistic of each band (`low`, `high`, `mean`,
+  `std` and `clipped`) in the embedding cache with the network's embedding, and
+  `append` chooses among them after the cache, so `append` is no longer part of
+  the cache's key. A change of `append` then reads the cache: on an AMD Ryzen 7
+  9800X3D with 3 threads, a `transform` of 57 images of 64 by 64 pixels with
+  DINOv2-small after a change of `append` took 0.0093 s where it took 3.0 s. A
+  `transform` that the cache serves whole costs the time and the memory it did.
+  The statistics are computed on the network's device by the same operations as
+  before, except for a scaling by a power of 2, which is exact, so the outputs
+  are the same to the bit (measured on a CPU), except where the standard
+  deviation went wrong before. The scaling keeps it from overflowing for a band
+  of values above about 1e154, which made `transform` refuse such an image when
+  `append` held `"std"`, and from underflowing for a band whose values are all
+  below about 1e-154, where it could be wrong by 100%. A row filed before this
+  change is narrower, so the cache reads it as missing: each image's network
+  runs once more, and its new row replaces the old one. A subclass of
+  `BaseEncoder` can do the same through `_cached_width`, `_output_columns` and
+  `_AFTER_CACHE` ([#607](https://github.com/biprateep/lazy-tfm/issues/607)).
 - Causilo 1.0's predictions on a CPU, and LimiX-2's, moved by up to 3e-6 of
   the targets' standard deviation, since each backend's network is now frozen
   as it loads (see Fixed). Causilo 1.0 on a CPU no longer equals upstream's
@@ -218,11 +310,20 @@ change the API.
   once without autograd, through upstream's cache of attention keys and
   values, which gives the same densities to float rounding. A step's GPU
   memory is then about a prediction's on the same context, and the network
-  no longer fits one fixed split. Validation runs every `validate_every`
-  steps (10), training stops after `patience` validations (10) without a
-  lower validation NLL, and `fit` warns when the validation NLL was still
-  falling at the last step. `reducer="mlp"` gives other columns for the same
-  seed ([#553](https://github.com/biprateep/lazy-tfm/issues/553)).
+  no longer fits one fixed split. Validation runs at each step through
+  `validate_first` (20), then at each multiple of `validate_every` (10);
+  training stops after `patience` validations (3) without a lower validation
+  loss, but not before step `validate_first`, so a training whose validation
+  loss never falls below step 0's stops at step 20 and keeps step 0
+  ([#665](https://github.com/biprateep/lazy-tfm/issues/665)). `fit` warns
+  when the validation loss was still falling at the last step.
+  `reducer="mlp"` gives other columns and predictions for the same seed
+  ([#553](https://github.com/biprateep/lazy-tfm/issues/553)). An
+  `AdaptiveReducer` pickled by 0.7.0 loads with the new settings at the
+  values of its training: `validate_first=0`, `validate_every=1`,
+  `patience=None`, `objective="nll"`, `support_size=None` and
+  `query_size=None`. A refit still draws each step's episode anew, where
+  0.7.0 trained on one fixed split, so it does not reproduce 0.7.0's network.
 - An encoder that scales an item by the item's own statistics now ends its
   embedding with that scale, so that the model still reads what the scaling
   removes. The columns it had before are unchanged, but a `Tabularizer`
@@ -246,6 +347,10 @@ change the API.
 - A model saved with 0.7.0 whose pipeline encodes a column with
   `lazy.image.Pretrained`, `lazy.time.Spectrum` or `lazy.text.Hashing` must
   be fitted again, since those embeddings have new columns.
+- The "Messy inputs" tutorial fits the model on the Ames table with its
+  categorical columns as they are, and explains `categorical_features` in
+  place of encoding the categories with `OrdinalEncoder`
+  ([#386](https://github.com/biprateep/lazy-tfm/issues/386)).
 
 ### Removed
 
@@ -262,6 +367,28 @@ change the API.
 
 ### Fixed
 
+- A `Tabularizer` with an integer `n_columns` keeps to it when its table
+  encodes to fewer columns than it has, as a category of one value does
+  under `OneHotEncoder(drop="first")`. The table's width is now its number of
+  columns as `remainder` gives them throughout, so such a fit reduces where it
+  passed every column, past the budget; for example 13 statistics of a series
+  and a table of a number and that category give 14 columns at
+  `n_columns=14`, where they gave 15. This changes the output of such fits
+  ([#674](https://github.com/biprateep/lazy-tfm/issues/674)).
+- A `Tabularizer` reads a column whose values in the context are all equal
+  as constant, however its mean rounds. The rounding of a mean grows with
+  the rows summed, so such a column could count as varying: a column of 0.1
+  in 4,000 rows, beside an encoded category, had a `remainder_scale_` of
+  5.6e-15 and counted among the table's varying columns. In
+  `reducer="pls"`'s cross-validation, a 0/1 column constant in a fold's
+  rows standardized a held-out 1 to about 1e17, so that a table of rare
+  0/1 columns kept no column
+  ([#662](https://github.com/biprateep/lazy-tfm/issues/662)).
+- A `LazyWarning` from a `transform` or `fit_transform` of LAZY's own
+  transformers, or from a `LazyPipeline`'s `fit`, points at the caller's
+  line, not at the scikit-learn or joblib code that these methods run
+  through
+  ([#581](https://github.com/biprateep/lazy-tfm/issues/581)).
 - `lazy.time.Pretrained(model="tirex")` gives the same embedding whichever
   matrix kernel torch picks for the processor. tirex-ts rounds each step's
   recurrent product to bfloat16 after a float32 sum whose order the kernel
@@ -394,6 +521,15 @@ change the API.
   bfloat16 autocast on a GPU, `image.Pretrained`'s embeddings moved by up to
   0.8 and `text.Pretrained`'s by about 2e-3, and the embedding cache kept
   them ([#594](https://github.com/biprateep/lazy-tfm/issues/594)).
+- LimiX sizes its key/value caches from the GPU memory the process may
+  still allocate under `torch.cuda.set_per_process_memory_fraction`, where
+  it took the whole device's free memory, and counts the memory PyTorch
+  holds unused as free. It caches every member or none: when only some
+  caches fit, a member run uncached needed memory beside them, and the
+  prediction ran out of it. Under a cap of 13.6 GB on a 16 GB GPU, LimiX v2
+  on random data with 2,325 context rows of 394 columns ran out of memory; it
+  now fits and predicts, with a warning that no member is cached
+  ([#664](https://github.com/biprateep/lazy-tfm/issues/664)).
 
 ## [0.7.0] - 2026-12-09
 

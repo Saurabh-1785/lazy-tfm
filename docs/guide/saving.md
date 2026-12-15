@@ -32,7 +32,7 @@ What happens to the key/value cache depends on the backend:
 | Backend | The key/value cache |
 | ------- | ------------------- |
 | TabPFN | In the file. |
-| TabICL, LimiX-2, Kumo Tabular | Left out, and rebuilt from the context before the first prediction, on the device where the model loads. LimiX-2 rebuilds within that device's free memory, so some members may predict without the cache, and it issues `PerformanceWarning`. |
+| TabICL, LimiX-2, Kumo Tabular | Left out, and rebuilt from the context before the first prediction, on the device where the model loads. LimiX-2 rebuilds every member's cache if they all fit within 0.6 of the memory the process may still allocate there, and otherwise none, and issues `PerformanceWarning`. |
 | TabFM | None to keep: TabFM fills its cache inside every `predict` call. |
 | Causilo | Left out with each upstream regressor, which is fitted again from the context before the first prediction, on the device where the model loads. |
 

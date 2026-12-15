@@ -267,3 +267,32 @@ def test_an_encoders_weights_are_found_and_fetched_by_modality(hub):
         lazy.get_checkpoint("text", "large")
     with pytest.warns(lazy.LicenseWarning):
         assert lazy.download_checkpoint("time") == hub.snapshot
+
+
+def test_named_files_come_from_the_cache_else_the_hub_at_the_pin(
+    monkeypatch, tmp_path
+):
+    spec = _hub.get_checkpoint("text", "e5-small-v2")
+    snapshot = tmp_path / "snapshots" / spec.revision
+    cached, calls = {"config.json"}, []
+
+    def hf_hub_download(repo_id, filename, *, revision, local_files_only=False):
+        calls.append((repo_id, filename, revision, local_files_only))
+        if not local_files_only:
+            cached.add(filename)
+        if filename not in cached:
+            raise utils.LocalEntryNotFoundError("absent")
+        return str(snapshot / filename)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
+    assert spec.download_files(["config.json", "vocab.txt"]) == snapshot
+    # Each file is looked up in the cache first, and only the one missing
+    # there is fetched, both at the pinned revision.
+    repo, revision = spec.repo_id, spec.revision
+    assert calls == [
+        (repo, "config.json", revision, True),
+        (repo, "vocab.txt", revision, True),
+        (repo, "vocab.txt", revision, False),
+    ]
+    with pytest.raises(ValueError, match="no file of intfloat/e5-small-v2"):
+        spec.download_files([])

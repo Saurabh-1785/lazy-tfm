@@ -24,12 +24,14 @@ from __future__ import annotations
 import abc
 from collections.abc import Mapping
 from importlib import metadata
+import math
 import os
 from typing import Any, ClassVar
 
 import numpy as np
 
 from lazy import _typing
+from lazy import _warnings
 from lazy.encoders import _base
 from lazy.models import _device
 from lazy.models import _differentiable
@@ -37,7 +39,13 @@ from lazy.models import _ensemble
 from lazy.models import _hub
 from lazy.models import _weights
 
-__all__ = ["EXTRA", "PINNED", "PretrainedEncoder", "load_quietly"]
+__all__ = [
+    "EXTRA",
+    "PINNED",
+    "PretrainedEncoder",
+    "load_quietly",
+    "warn_of_cuts",
+]
 
 EXTRA = "encoders"
 """The extra of lazy-tfm that installs the packages of the encoders."""
@@ -56,8 +64,8 @@ class PretrainedEncoder(_base.BaseEncoder):
 
     The cache keys an embedding by the versions of lazy, of the package
     that loads the network and of torch, the repository and the revision
-    of the weights, the class and its parameters but ``device``. The cache
-    is on by default.
+    of the weights, the class and its parameters but ``device`` and those
+    in ``_AFTER_CACHE``. The cache is on by default.
 
     Attributes:
         model: The network, one of ``recipes``; see
@@ -233,3 +241,41 @@ def load_quietly(network: Any, path: os.PathLike[str]) -> Any:
         return network.from_pretrained(path, **PINNED).eval()
     finally:
         transformers.logging.set_verbosity(verbosity)
+
+
+def warn_of_cuts(
+    encoder: PretrainedEncoder,
+    dropped: _typing.FloatArray,
+    reads: str,
+    remedy: str,
+) -> None:
+    """Warns once if the network of an encoder reads only part of some items.
+
+    Args:
+        encoder: The encoder.
+        dropped: The share of each item, none of them missing, that the
+            network does not read, shape (n_items,), each in [0, 1).
+        reads: What the network reads, as ``"the last 512 values of a
+            series"``.
+        remedy: What fits an item to it, as ``"resample or bin the
+            series"``.
+    """
+    cut = dropped > 0
+    if not cut.any():
+        return
+    name = f"lazy.{encoder.modality}.{type(encoder).__name__}"
+    share = 100 * float(dropped.max())
+    # Floored to a tenth near 100%, which rounding would otherwise show.
+    if share > 99.9:
+        share = math.floor(share * 10) / 10
+    _warnings.warn(
+        f"{name}(model={encoder.model!r}) reads {reads}, so it cuts"
+        f" {cut.sum()} of the {len(dropped)} items that are not missing and"
+        f" drops up to {share:.3g}% of one. The embedding is"
+        " of the part read, and the part dropped gets no attribution: its"
+        " gradient is 0 because the network does not read it, not because"
+        f" it does not matter. To read each item whole, {remedy} to fit, or"
+        f" use a network with a longer context; {name} lists each"
+        " network's.",
+        _warnings.LazyWarning,
+    )

@@ -702,9 +702,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
     ``model`` picks one of the networks of ``recipes``, each pinned to a
     commit on the Hugging Face Hub with its preprocessing (resizing,
-    cropping, normalization): ``"dinov2-with-registers-small"`` (the
-    default), ``"dinov2-large"``, ``"siglip2-base-patch16-224"``,
-    ``"clip-vit-base-patch16"`` and ``"zoobot-encoder-convnext_nano"``.
+    cropping, normalization): ``"clip-vit-base-patch16"`` (the default),
+    ``"dinov2-with-registers-small"``, ``"dinov2-large"``,
+    ``"siglip2-base-patch16-224"`` and ``"zoobot-encoder-convnext_nano"``.
     The embedding is the class token for DINOv2, the attention-pooled
     tokens for SigLIP 2, the projected class token for CLIP and the pooled
     features of the last stage for Zoobot, a network trained on galaxy
@@ -782,7 +782,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
     appended; the padding of ``"pad"`` is not of the image, and gets none.
 
     Attributes:
-        model: The network; ``"dinov2-with-registers-small"`` by default.
+        model: The network; ``"clip-vit-base-patch16"`` by default.
         framing: How an image fills the network's input: ``"crop"`` (the
             default), ``"pad"`` or ``"native"``; it changes the
             embeddings, and is part of the cache's key.
@@ -791,7 +791,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
         append: The statistics of each band appended to the embedding, a
             tuple of ``"low"``, ``"high"``, ``"mean"``, ``"std"`` and
             ``"clipped"``, in order; ``None`` (the default) for those of
-            ``stretch``.
+            ``stretch``. The cache holds every statistic with the network's
+            embedding, so a change of ``append`` reads the cache all the
+            same.
         stretch_percentiles: The percentiles of a band that the stretch
             maps to 0 and 1; ``(1, 99)`` by default.
         stretch_softening: The softening :math:`s` of the asinh; 20 by
@@ -815,12 +817,12 @@ class Pretrained(_pretrained.PretrainedEncoder):
     modality = "image"
     package = "transformers"
     gradient_kind = "differentiable"
+    # The cache holds every statistic; append picks some (_output_columns).
+    _AFTER_CACHE: ClassVar[tuple[str, ...]] = ("append",)
     # Left out of the key at the values they had before they existed, so
-    # that the caches filed then are still read. The cache misses a row of
-    # another width, such as one of "context" filed before it appended.
+    # that the caches filed then are still read.
     _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
         "framing": "crop",
-        "append": None,
         "stretch_percentiles": _PERCENTILES,
         "stretch_softening": _SOFTENING,
     }
@@ -877,7 +879,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
-        model: str = "dinov2-with-registers-small",
+        model: str = "clip-vit-base-patch16",
         framing: str = "crop",
         stretch: str = "item",
         append: tuple[str, ...] | None = None,
@@ -1015,6 +1017,26 @@ class Pretrained(_pretrained.PretrainedEncoder):
         """The network's width, and three columns per appended statistic."""
         return super()._width() + 3 * len(self._appended())
 
+    def _cached_width(self) -> int:
+        """The network's width, and three columns per statistic of all."""
+        return super()._width() + 3 * len(_STATISTICS)
+
+    def _output_columns(self) -> list[int]:
+        """The network's columns, then those of the appended statistics.
+
+        A cached row is the network's embedding, then each statistic of
+        ``_STATISTICS`` for each band.
+
+        Returns:
+            :meth:`_width` positions in a cached row.
+        """
+        width = super()._width()
+        columns = list(range(width))
+        for name in self._appended():
+            start = width + 3 * _STATISTICS.index(name)
+            columns.extend(range(start, start + 3))
+        return columns
+
     def _names(self) -> list[str] | None:
         """``0`` onwards for the network, then the appended columns."""
         appended = self._appended()
@@ -1083,7 +1105,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
         return spans[0], spans[1]
 
     def _embed(self, network: Any, items: list[Any]) -> _typing.FloatArray:
-        """The embedding of each image, as the recipe names it.
+        """The embedding of each image, then every statistic of each band.
 
         Consecutive images of one shape and kind are stretched and
         resampled together, on the network's device (on the CPU for Apple's
@@ -1102,16 +1124,14 @@ class Pretrained(_pretrained.PretrainedEncoder):
         device = network.device
         if device.type == "mps":
             device = torch.device("cpu")
-        appended = self._appended()
-        columns = np.empty((len(items), 3 * len(appended)))
+        columns = np.empty((len(items), 3 * len(_STATISTICS)))
         groups: dict[tuple[int, ...], list[tuple[list[int], Any]]] = {}
         for rows, images, deep in _stacks(items):
             on_device = images.to(device).double()
             stretched, bounds = self._stretched(on_device, deep)
-            if appended:
-                columns[rows] = (
-                    _band_statistics(on_device, bounds, appended).cpu().numpy()
-                )
+            columns[rows] = (
+                _band_statistics(on_device, bounds, _STATISTICS).cpu().numpy()
+            )
             del on_device  # Not held while the stack is resampled.
             # As the network reads them (_embedded): float32.
             read = recipe.pixels(stretched, self.framing).float()
@@ -1124,8 +1144,6 @@ class Pretrained(_pretrained.PretrainedEncoder):
             group = torch.cat([read for _, read in stacks])
             embedded = self._embedded(network, group)
             embeddings[rows] = embedded.float().cpu().numpy()
-        if not appended:
-            return embeddings
         return np.hstack([embeddings, columns])
 
     def forward(self, items: Any) -> Any:
@@ -1396,9 +1414,16 @@ def _band_statistics(
         if name == "mean":
             return pixels.mean(1)
         if name == "std":
-            # torch's std, unlike a root of the variance, gives a band of
-            # one value a gradient of 0, not NaN.
-            return pixels.std(1, correction=0)
+            # Of the values scaled by a power of 2 at least the band's
+            # largest magnitude, so that no square overflows; the scaling
+            # is exact, and the scale is a constant of the gradient. It is
+            # found on the CPU, a few numbers per image, so that it needs
+            # no frexp on the device. torch's std, unlike a root of the
+            # variance, gives a band of one value a gradient of 0, not NaN.
+            largest = pixels.detach().abs().amax(1, keepdim=True).cpu()
+            power = torch.ldexp(torch.ones_like(largest), largest.frexp()[1])
+            scale = power.to(pixels)
+            return (pixels / scale).std(1, correction=0) * scale[:, 0]
         return _clipped(pixels, bounds[:, None, 0], bounds[:, None, 1], axis=1)
 
     columns = [statistic(name).expand(len(images), 3) for name in statistics]

@@ -117,7 +117,7 @@ A column is categorical only when `categorical_features` marks it: by default, a
 column of pandas' `category` type that is not ordered (see {doc}`interface`). An
 ordered one is read as the codes of its categories, as numbers in their order.
 None of the models guesses that a numeric column with few distinct values is a
-category, as some of them do upstream. TabPFN and Kumo Tabular encode a
+category, as some of them do upstream. TabPFN, Kumo Tabular and Causilo encode a
 categorical column as they were trained to. TabICL, TabFM and LimiX-2 read its
 codes, 0 to k - 1 in the order of its categories, as an ordered quantity. TabPFN
 up to v3 reads a categorical column of more than 30 categories as numbers, as

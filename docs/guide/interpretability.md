@@ -149,12 +149,12 @@ trains through the model. By default (`exact=None`, which resolves to
 `"loco"` keep the pipeline's fitted steps and refit only the model at its
 end, on the steps' output, so nothing trains per feature set. A column of the
 steps' output is dropped when every source column it reads is absent: one
-source column for a scaler's column or a principal component of one
-embedding, and every column of the table for a principal component of the
-table. A source column opened into elements is absent when all its elements
-are. A column that an adaptive reducer reads goes in as missing instead, in
-the context and the queries, since each of its columns mixes every input
-column: a column of items as missing items, a tabular column as `NaN`. A
+source column for a scaler's column or a reduced column of one embedding,
+and every column of the table for a reduced column of the table. A source
+column opened into elements is absent when all its elements are. A column
+that an adaptive reducer reads goes in as missing instead, in the context
+and the queries, since each of its columns mixes every input column: a
+column of items as missing items, a tabular column as `NaN`. A
 reduced column stays while a source column it reads is present, even where
 the absent ones leave it the same in every row. The pipeline must then be
 fitted on `X_context`. This default holds where each step keeps every output
@@ -523,6 +523,19 @@ value, over the values that the context has. `explain` takes no gradient in
 the context: it reads the context through the encoders' `transform`, with
 their cache, and holds the items of the explained rows alone.
 
+A network reads a bounded part of an item: the last values of a series, or
+the first tokens of a text (see
+[Pretrained encoders](encoders.md#pretrained-encoders)). A value before the
+part read gets 0, because the network does not read it, not because it does
+not matter; TimesFM alone reads the last finite value before the part, to
+fill a missing value at its start. The tokens of a text after the part read
+are not among those that get a value. The encoder's `transform` warns when it
+cuts an item, and `explain` runs it on the context and on the explained rows
+whenever it predicts them, so one call can warn several times: a gradient
+method twice, a permutation once per prediction. Python's default filter
+shows a warning repeated from one line once. The encoder's `forward`, which
+takes the gradient in the explained rows, does not warn.
+
 A token of a text has no gradient, but the vector that a network looks it up
 as, its input embedding $e_j$, does. Every network of `lazy.text.Pretrained`
 takes the input embeddings of the tokens it reads of each text, padded on the
@@ -598,9 +611,10 @@ and `"loco"` refit the later steps and the model on the stage's columns, and
 Tabularizer, which reduces the embedding's columns that are present, refitted
 for a removal method, or trained again through the model for a trained
 reducer. A Tabularizer that a coalition leaves without a column of items
-refits without it; with no column of items at all, it reduces the table as
-it would beside embeddings, and a column of noise stands in if there is no
-table.
+refits without it, each source it fits keeping its own budget in a mapping
+`n_columns`; with no column of items at all, it reduces the table as it would
+beside embeddings, or passes it unchanged where the table passes, and a
+column of noise stands in if there is no table.
 
 A gradient method takes the gradient in the stage's columns, so every later
 step needs a forward; at an embedding, the Tabularizer's other columns of
@@ -701,8 +715,11 @@ features. A gradient method sums each element's attribution into its patch.
 
 The columns of an adaptive reducer (`reducer="mlp"`, or a module) mix every
 input column: the network reads all the embeddings and the tabular columns at
-once. At that Tabularizer's output each column is a feature of its own by
-default, the tabular ones included,
+once. When the table passes unchanged, with `table="keep"` or
+`n_columns={"table": None, ...}`, it reads the embeddings alone, and each tabular
+column passes beside it as its own feature. At that Tabularizer's output each
+column of the network is a feature of its own by default, the tabular ones
+included where the network reads them,
 and `expand={column: "column"}` raises an error; attribute at
 `"tabularizer[*]"` for a feature per source column. The fixed reduction
 (`"pca"`) keeps each reduced column within one column's embedding, so the
@@ -778,7 +795,9 @@ must read each column with the same encoder, or it raises an error.
 
 At the output of an adaptive reducer, whose columns mix every source, no
 column belongs to one source column, so a group of source columns raises an
-error there: group at the input or at `"tabularizer[*]"`.
+error there: group at the input or at `"tabularizer[*]"`. When the table
+passes unchanged, its columns pass beside the network, so a group of them
+works there too.
 
 Groups also lower the cost, which depends on the number of features and not
 of columns. The gradient methods take the gradient of every column at once,

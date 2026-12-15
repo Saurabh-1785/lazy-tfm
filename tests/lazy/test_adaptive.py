@@ -88,7 +88,11 @@ def test_step_zero_is_pca_then_the_model(model, data):
 
 def test_training_keeps_the_step_with_the_lowest_validation_nll(model, data):
     X, y = _as_images(data[0]), data[1]
-    fitted = _pipeline(model, n_steps=30, learning_rate=1e-2).fit(X, y)
+    # The former schedule: 31 steps run, and the minimum is over the
+    # validated steps 0, 10, 20 and 30.
+    fitted = _pipeline(
+        model, n_steps=30, learning_rate=1e-2, validate_first=0, patience=10
+    ).fit(X, y)
     nll = fitted[0].history_["validation_nll"]
     assert len(nll) == 31
     assert fitted[0].best_step_ == nll.idxmin()
@@ -455,7 +459,9 @@ def test_the_network_reads_a_mask_and_a_missing_item_stays_nan(model, data):
 def test_a_bad_reducer_is_refused(data):
     X = _as_images(data[0])
     columns = {"curve": lazy.image.Pixels(size=1, n_channels=6)}
-    with pytest.raises(ValueError, match="reducer must be 'pca', 'mlp'"):
+    with pytest.raises(
+        ValueError, match="reducer must be 'pca', 'pls', 'random', 'mlp'"
+    ):
         lazy.Tabularizer(columns, reducer="svd").fit(X)
 
 
@@ -668,6 +674,8 @@ def test_episode_sizes_are_capped_by_the_rows_of_the_split(
     [
         ({"support_size": 0}, ValueError),
         ({"query_size": 2.5}, TypeError),
+        ({"validate_first": -1}, ValueError),
+        ({"validate_first": 2.5}, TypeError),
         ({"validate_every": 0}, ValueError),
         ({"patience": 0}, ValueError),
     ],
@@ -675,8 +683,26 @@ def test_episode_sizes_are_capped_by_the_rows_of_the_split(
 def test_a_size_or_count_that_is_not_a_positive_integer_is_refused(
     setting, error
 ):
+    # Set after construction, so that check() alone refuses it.
+    reducer = encoders.AdaptiveReducer()
+    for name, value in setting.items():
+        setattr(reducer, name, value)
     with pytest.raises(error):
-        encoders.AdaptiveReducer(**setting).check()
+        reducer.check()
+
+
+def test_a_pickle_without_the_later_settings_gets_those_of_its_training():
+    # A reducer pickled by 0.7.0 holds only the settings it had then.
+    reducer = encoders.AdaptiveReducer()
+    for name in _adaptive.FORMER_SETTINGS:
+        delattr(reducer, name)
+    restored = pickle.loads(pickle.dumps(reducer))
+    params = restored.get_params()
+    assert {name: params[name] for name in _adaptive.FORMER_SETTINGS} == (
+        _adaptive.FORMER_SETTINGS
+    )
+    assert sklearn_base.clone(restored).get_params() == params
+    assert "validate_every=1" in repr(restored)
 
 
 def test_a_narrow_output_grid_does_not_narrow_the_training_queries(
@@ -725,13 +751,15 @@ def test_an_episode_has_its_queries_when_too_few_rows_are_preferred():
     assert set(np.setdiff1d([3, 7], support)) <= set(queries)
 
 
-def test_validation_runs_every_few_steps_and_at_the_last(model, data):
+def test_validation_runs_at_each_first_step_then_every_few_and_at_the_last(
+    model, data
+):
     X, y = _as_images(data[0]), data[1]
-    fitted = _pipeline(model, n_steps=7, validate_every=3, patience=None).fit(
-        X, y
-    )
+    fitted = _pipeline(
+        model, n_steps=10, validate_first=2, validate_every=3, patience=None
+    ).fit(X, y)
     validated = fitted[0].history_["validation_nll"].notna()
-    assert list(validated[validated].index) == [0, 3, 6, 7]
+    assert list(validated[validated].index) == [0, 1, 2, 3, 6, 9, 10]
     assert validated[fitted[0].best_step_]
 
 
@@ -741,10 +769,93 @@ def test_training_stops_after_patience_validations_without_a_lower_nll(
     X, y = _as_images(data[0]), data[1]
     # A step this large only worsens the validation NLL.
     worse = _pipeline(
-        model, n_steps=30, learning_rate=10.0, validate_every=1, patience=2
+        model,
+        n_steps=30,
+        learning_rate=10.0,
+        validate_first=0,
+        validate_every=1,
+        patience=2,
     ).fit(X, y)
     assert worse[0].best_step_ == 0
     assert len(worse[0].history_) == 3
+
+
+def _scripted_training(monkeypatch, losses, **settings):
+    """Trains a reducer whose validation loss is ``losses``, in order.
+
+    The model's pass is replaced: a training pass's loss is the weight's
+    square, and the k-th validation pass's loss is ``losses[k]``.
+
+    Returns:
+        A tuple (history, kept step) of :func:`_adaptive.train`.
+    """
+    scripted = iter(losses)
+
+    class Density:
+        """A density whose log-probability is a given loss's negative."""
+
+        def __init__(self, nll):
+            self.nll = nll
+
+        def log_prob(self, y):
+            return -self.nll * torch.ones(len(y), dtype=torch.float64)
+
+    def density(backend, label, query, context, y_context, **kwargs):
+        if torch.is_grad_enabled():
+            return Density((query**2).mean())
+        return Density(next(scripted))
+
+    monkeypatch.setattr(encoders._adaptive.differentiable, "density", density)
+    reducer = encoders.AdaptiveReducer(**settings)
+    weight = torch.ones(1, dtype=torch.float64, requires_grad=True)
+    y = np.zeros(50)
+    rng = np.random.default_rng(0)
+    _, history, step = encoders._adaptive.train(
+        reducer,
+        [weight],
+        lambda drop, rows: weight * torch.ones(len(rows), 1),
+        y,
+        reducer.split(len(y), rng),
+        None,
+        lambda: None,
+        rng,
+        None,
+        "nll",
+        None,
+        False,
+    )
+    return history, step
+
+
+def test_a_validation_minimum_in_the_first_steps_is_kept(monkeypatch):
+    # The loss falls to step 3, then only rises, and never falls below it.
+    losses = [1.0, 0.9, 0.8, 0.5] + [0.6 + 0.01 * k for k in range(200)]
+    history, step = _scripted_training(monkeypatch, losses)
+    assert step == 3
+    assert len(history) == 21
+    assert np.isfinite([held for _, held in history]).all()
+
+
+def test_a_training_that_never_improves_stops_at_the_first_steps_end(
+    monkeypatch,
+):
+    losses = [1.0] + [1.0 + 0.01 * k for k in range(1, 200)]
+    history, step = _scripted_training(monkeypatch, losses)
+    assert step == 0
+    # Steps 0 to 20, each validated.
+    assert len(history) == 21
+    assert np.isfinite([held for _, held in history]).all()
+
+
+def test_patience_counts_the_validations_after_the_first_steps(monkeypatch):
+    # The minimum at step 20; then 30, 40 and 50 are three validations
+    # without a lower loss.
+    losses = [1.0 - 0.01 * k for k in range(21)] + [0.9, 0.9, 0.9, 0.9]
+    history, step = _scripted_training(monkeypatch, losses)
+    assert step == 20
+    assert len(history) == 51
+    held = np.array([held for _, held in history])
+    assert list(np.flatnonzero(np.isfinite(held))) == [*range(21), 30, 40, 50]
 
 
 def test_a_reducer_still_improving_at_its_last_step_warns(
@@ -793,12 +904,34 @@ def test_the_validation_loss_at_step_zero_is_lazys_metric_of_the_model(
         f"train_{expected}",
         f"validation_{expected}",
     ]
+    oracle = _validation_loss(
+        model, fitted[0].transform(X), y, reducer, expected
+    )
+    np.testing.assert_allclose(history.iloc[0, 1], oracle, rtol=1e-10)
+
+
+def _validation_loss(model, columns, y, reducer, objective):
+    """The loss of the validation rows, the model fitted on the support.
+
+    Args:
+        model: The pipeline's model, unfitted: a backend or a LazyModel.
+        columns: The features of every row, as the model reads them.
+        y: The targets of the rows.
+        reducer: The settings of the ``AdaptiveReducer``, which split the
+            rows.
+        objective: ``"crps"`` or ``"nll"``.
+
+    Returns:
+        The mean loss, of the model's differentiable density.
+    """
     settings = encoders.AdaptiveReducer(**reducer)
     support, _, held = settings.split(
         len(y), np.random.default_rng(settings.random_state)
     )
-    columns = np.asarray(fitted[0].transform(X))
+    columns = np.asarray(columns, dtype=np.float64)
     alone = sklearn_base.clone(model).fit(columns[support], y[support])
+    # A LazyModel's backend holds the pass.
+    alone = getattr(alone, "estimator_", alone)
     with torch.no_grad():
         density = alone._differentiable_density(
             torch.tensor(columns[held]),
@@ -806,13 +939,125 @@ def test_the_validation_loss_at_step_zero_is_lazys_metric_of_the_model(
             y[support],
             context_moves=True,
         )
-        if expected == "crps":
-            oracle = lazy.metrics.crps(
+        if objective == "crps":
+            return lazy.metrics.crps(
                 y[held], alone.grid, density.on_grid(alone.grid).numpy()
             )
-        else:
-            oracle = -density.log_prob(y[held]).mean().item()
-    np.testing.assert_allclose(history.iloc[0, 1], oracle, rtol=1e-10)
+        return -density.log_prob(y[held]).mean().item()
+
+
+@pytest.mark.parametrize("network", ["mlp", "module"])
+def test_a_kept_table_is_read_by_the_model_beside_the_network_in_training(
+    model, data, network
+):
+    X, y = _as_images(data[0]), data[1]
+    X = X.assign(count=np.arange(len(X)) % 7)
+    # The CRPS is finite for every query, where the NLL can be infinite.
+    settings = {"n_steps": 0, "random_state": 3, "objective": "crps"}
+    # The module reads the six standardized columns and the mask alone.
+    if network == "module":
+        settings["network"] = torch.nn.Linear(7, 3).double()
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=3,
+        table="keep",
+        reducer=encoders.AdaptiveReducer(**settings),
+    )
+    fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
+    out = fitted[0].transform(X)
+    assert out.shape[1] == 5
+    pd.testing.assert_frame_equal(
+        out.iloc[:, 3:], X[["number", "count"]].add_prefix("remainder__")
+    )
+    assert fitted[0].sources_[3:] == [
+        ("table", "number"),
+        ("table", "count"),
+    ]
+    # The model in training read the table: its loss at step 0 is that of
+    # the model on the five columns.
+    oracle = _validation_loss(model, out, y, settings, "crps")
+    assert np.isfinite(oracle)
+    np.testing.assert_allclose(
+        fitted[0].history_.iloc[0, 1], oracle, rtol=1e-10
+    )
+    if network == "mlp":
+        # At step 0, the network is the principal components of the items.
+        fixed = lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+            n_columns=3,
+            table="keep",
+        ).fit_transform(X)
+        np.testing.assert_allclose(out.iloc[:, :3], fixed.iloc[:, :3])
+
+
+@pytest.mark.filterwarnings("ignore:the reducer's validation:lazy.LazyWarning")
+@pytest.mark.parametrize("network", ["mlp", "module"])
+def test_a_table_passed_within_the_total_trains_as_a_kept_table(
+    model, data, network
+):
+    X, y = _as_images(data[0]), data[1]
+    X = X.assign(count=np.arange(len(X)) % 7)
+    settings = {"n_steps": 2, "random_state": 3, "objective": "crps"}
+
+    def fitted(**budget):
+        """The pipeline fitted with a fresh network, and this budget."""
+        if network == "module":
+            torch.manual_seed(0)
+            settings["network"] = torch.nn.Linear(7, 3).double()
+        tab = lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+            reducer=encoders.AdaptiveReducer(**settings),
+            **budget,
+        )
+        return lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
+
+    # The table's 2 columns count against the total of 5.
+    kept = fitted(n_columns=3, table="keep")
+    within = fitted(n_columns={"table": None, "total": 5})
+    pd.testing.assert_frame_equal(within[0].history_, kept[0].history_)
+    pd.testing.assert_frame_equal(within[0].transform(X), kept[0].transform(X))
+    if network == "module":
+        # The module's 3 columns do not fit in what a total of 4 leaves.
+        with pytest.raises(ValueError, match="the 2 that n_columns="):
+            fitted(n_columns={"table": None, "total": 4})
+
+
+def test_a_pickle_from_before_table_reduces_the_table_and_explains(model, data):
+    X, y = _as_images(data[0]), data[1]
+    fitted = _pipeline(model, n_steps=1).fit(X, y)
+    expected = fitted[0].transform(X)
+    # A pickle of a Tabularizer that had no table parameter.
+    state = fitted[0].__getstate__()
+    del state["table"]
+    old = tabularizer.Tabularizer.__new__(tabularizer.Tabularizer)
+    old.__setstate__(state)
+    fitted.steps[0] = (fitted.steps[0][0], old)
+    fitted = pickle.loads(pickle.dumps(fitted))
+    assert fitted[0].get_params()["table"] == "reduce"
+    assert sklearn_base.clone(fitted[0]).table == "reduce"
+    assert "Tabularizer" in repr(fitted[0])
+    pd.testing.assert_frame_equal(fitted[0].transform(X), expected)
+    explanation = interp.explain(
+        fitted, X[:3], y[:3], X[:40], y[:40], method="shapley", exact=True
+    )
+    assert explanation.feature_names == ("curve", "number")
+
+
+def test_a_kept_table_of_an_adaptive_reducer_must_be_numeric(data):
+    X = _as_images(data[0]).assign(kind=pd.Categorical(["a", "b"] * 60))
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        table="keep",
+        reducer="mlp",
+    )
+    with pytest.raises(ValueError, match=r"table='keep'.*these are not: \['k"):
+        tab.fit(X)
+    # A fixed reducer passes the category for the model to read.
+    assert (
+        tab.set_params(reducer="pca")
+        .fit_transform(X)["remainder__kind"]
+        .equals(X["kind"].rename("remainder__kind"))
+    )
 
 
 def test_a_quantile_model_whose_queries_leave_its_support_still_learns(

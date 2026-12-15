@@ -77,8 +77,9 @@ its `model` parameter names, as a backend's `version` does:
 ```python
 lazy.text.Pretrained()  # e5-small-v2
 lazy.text.Pretrained(model="gte-modernbert-base")  # a larger network
+lazy.image.Pretrained()  # clip-vit-base-patch16, framing="crop"
 lazy.Tabularizer(
-    {"cutout": lazy.image.Pretrained(model="clip-vit-base-patch16")}
+    {"cutout": lazy.image.Pretrained(model="dinov2-with-registers-small")}
 )
 ```
 
@@ -111,12 +112,30 @@ not exhaust a GPU's memory. The
 pretrained encoders cache their embeddings by default (see
 [The cache](#the-cache)).
 
+A network of time series or of text reads a bounded part of each item: a
+series' last values, from 512 for Chronos-T5 to 16,384 for TimesFM-2.5, or
+a text's first tokens, from 256 for all-MiniLM-L6-v2 to 8,192 for
+GTE-ModernBERT-base and Qwen3-Embedding-0.6B. An item longer than that is
+cut, and its embedding, the mean and the scale of a series included, is of
+the part read. Each `transform` that cuts an item, served by the cache or
+not, issues one {class}`~lazy.LazyWarning`, which counts the items cut and
+gives the largest share of one that is dropped. The part dropped gets no
+attribution in {mod}`lazy.interp`: its gradient is 0 because the network
+does not read it, not because it does not matter. To read each item whole,
+resample or bin the series, or shorten the texts, to fit, or choose a
+network with a longer context. To count a text's tokens, the encoder loads a
+tokenizer of its own, even when the cache serves every embedding, but never
+the network: it fetches only the tokenizer's files if they are not cached.
+If it cannot load the tokenizer, such as offline without those files, it
+returns the embeddings with a warning that it could not count the tokens.
+
 ### How the networks were chosen
 
 The networks were chosen from published evaluations of frozen embeddings as
-features, and of embeddings fed to tabular foundation models (TFMs). No study
-yet measures them in LAZY's own pipeline, which predicts a distribution; the
-defaults will be confirmed on the MulTaBench benchmark.
+features, and of embeddings fed to tabular foundation models (TFMs). The
+default network of images was then measured in LAZY's own pipeline, which
+predicts a distribution, on the MulTaBench benchmark; those of text and time
+series are not yet measured there.
 
 - **Text.** On tables, a text encoder's rank on the MTEB leaderboard predicts
   its value poorly: on MulTaBench text regression and on STRABLE, TF-IDF
@@ -130,13 +149,33 @@ defaults will be confirmed on the MulTaBench benchmark.
   its card compares. It reads 8,192 tokens, with no instruction, as its card
   embeds a document: an instruction names a task, which an encoder of a
   column does not know.
-- **Images.** DINOv2-small with registers matches DINOv3-small, the
-  MulTaBench encoder, on ImageNet (87.3 against 87.0 ImageNet-ReaL linear
-  accuracy); DINOv3 requires a sign-up to download. SigLIP 2 base is the
-  strongest frozen network of its size there. CLIP ViT-B/16 is the strongest
-  general network in a study of galaxy redshifts from images (R² 0.43 on HSC
-  and 0.47 on JWST, against 0.38 and 0.44 for DINOv3-base). A network trained
-  on galaxies does better still. Zoobot ConvNeXt-Nano is one: it learned to
+- **Images.** The default, CLIP ViT-B/16 at `framing="crop"`, gave a lower
+  CRPS than DINOv2-small with registers, also at `"crop"`, on each of the four
+  tables of images of MulTaBench it was compared on. The setup: MulTaBench's
+  split `10k`, fold 0, at most 5,000 training and 2,000 test rows; TabPFN v3.5
+  and TabICL v2 at their defaults; the embeddings reduced by PCA to 120
+  columns; seeds 42, 43 and 44; an RTX 5080 GPU. The mean change in CRPS,
+  paired by seed:
+
+  | Table | Encoder of its text | TabPFN | TabICL |
+  | ----- | ------------------- | -----: | -----: |
+  | amazon_bestseller | no text | -18.5% | -19.0% |
+  | mango_mass | no text | -15.2% | -12.6% |
+  | letterboxd_movies | E5-small-v2 | -5.1% | -5.5% |
+  | painting_price | E5-small-v2 | -3.7% | -3.4% |
+
+  CLIP's CRPS was the lower for each of the 24 pairs of table, model and seed,
+  by 2.5% to 19.1%. These tables hold photographs, posters and paintings; no
+  astronomical images were measured. CLIP has 86 million parameters in the
+  vision tower that lazy loads, against DINOv2-small's 22 million, and its
+  download, which holds the text tower too, is 0.60 GB against 0.09 GB.
+  DINOv2-small with registers matches DINOv3-small, the MulTaBench encoder, on
+  ImageNet (87.3 against 87.0 ImageNet-ReaL linear accuracy); DINOv3 requires
+  a sign-up to download. SigLIP 2 base is the strongest frozen network of its
+  size there. CLIP ViT-B/16 is also the strongest general network in a study
+  of galaxy redshifts from images (R² 0.43 on HSC and 0.47 on JWST, against
+  0.38 and 0.44 for DINOv3-base). A network trained on galaxies does better
+  still. Zoobot ConvNeXt-Nano is one: it learned to
   answer every Galaxy Zoo question at once, from 820,000 images of galaxies
   and over 100 million volunteer answers, and is the network that Zoobot's
   authors suggest starting with. It reads the central square of an image, of
@@ -175,7 +214,9 @@ defaults will be confirmed on the MulTaBench benchmark.
   read as evenly sampled.
 
 Issue [#344](https://github.com/biprateep/lazy-tfm/issues/344) gives the
-sources and the figures.
+sources and the figures of the published evaluations, and issue
+[#608](https://github.com/biprateep/lazy-tfm/issues/608) the measurements on
+MulTaBench.
 
 ### Images that are not 8-bit
 
@@ -250,7 +291,18 @@ pass 896 pixels, four squares) and each side to the nearest multiple of the
 network's patch (14 pixels for DINOv2, 16 for SigLIP 2 and CLIP, 32
 for Zoobot's total stride), and the network reads that size with its
 position embeddings interpolated. A network trained on squares may read
-other sizes less well, so compare the framings on your own data.
+other sizes less well, so compare the framings on your own data. With CLIP
+ViT-B/16 and TabPFN v3.5, in the setup of [How the networks were
+chosen](#how-the-networks-were-chosen), `"crop"` gave the lowest CRPS of the
+three framings on two of these three tables of MulTaBench, and `"native"` on
+the third; the change in CRPS against DINOv2-small with registers at
+`"crop"` was:
+
+| Table | `"crop"` | `"pad"` | `"native"` |
+| ----- | -------: | ------: | ---------: |
+| mango_mass | -15.2% | +0.4% | +14.6% |
+| amazon_bestseller | -18.5% | -15.6% | -14.9% |
+| painting_price | -3.7% | -2.0% | -4.4% |
 
 ```python
 lazy.image.Pretrained(framing="pad")
@@ -339,9 +391,10 @@ standardized with its mean $\mu_{kj}$ and standard deviation $\sigma_{kj}$
 over the context, $z_k = (e_k - \mu_k) / \sigma_k$. Source $k$ is computed
 in a precision of machine epsilon $\epsilon_k$: float32's, $2^{-23}$, for the
 pretrained encoders, whose networks compute in float32, and float64's,
-$2^{-52}$, for the classical encoders and the table. A column with
-$\sigma_{kj} \le 10\,\epsilon_k |\mu_{kj}|$ is constant up to
-rounding, and gets $\sigma_{kj} = 1$. Each source then gets
+$2^{-52}$, for the classical encoders and the table. A column whose
+values in the context are all equal is constant, as is one with
+$\sigma_{kj} \le 10\,\epsilon_k |\mu_{kj}|$, up to rounding; either
+gets $\sigma_{kj} = 1$. Each source then gets
 principal components of its own: component $i$ of source $k$ has the loadings
 $c_{ki}$ and explains the variance $\lambda_{ki}$ of $z_k$ in the context.
 
@@ -419,6 +472,52 @@ names, and the table's columns as `remainder` gives them, named
 as a category, for its own handling of them. `n_columns=None` keeps every
 column of every source likewise.
 
+`n_columns` also takes a budget per source: a mapping whose keys are the
+columns of items, `"table"` for the table and `"total"` for every source
+together. An integer caps that source alone: it keeps at most that many of
+its own components, ranked within it, or passes unchanged if it has no more
+columns. `None` passes it unchanged. A source that passes counts its width
+against the total, and a source reduced its cap: its whole cap, even when its
+rows span fewer directions, so the columns it cannot fill go to no other
+source. The table's width is its number of columns as `remainder` gives them,
+before `categorical_encoder` encodes them. The sources not named share
+what `"total"` leaves, as above, and pass unchanged if they fit in it;
+`"total": None` sets them no cap. Without `"total"`, every source must be
+named, and the total is the sum of their budgets. So `{"total": 120}` is
+`n_columns=120`, and `{"poster": 30, "table": None, "total": 120}` reduces the
+column of items `poster` to 30 columns, passes the table, and leaves the other
+embeddings what remains of 120. The reduced columns come first, then the
+embeddings that pass unchanged, with their encoders' names, then the table's
+columns. With `reducer="pls"`, a source's cap bounds the components that
+cross-validation chooses among; with `"random"`, the source keeps its first
+directions. An adaptive reducer's network reads every source it reduces, so
+its mapping sets only `"total"`, and `"table": None`. `fit` refuses a key that
+is no column of items, `"table"` or `"total"`; a budget that is not a
+positive integer or `None`; budgets that exceed the total, or leave the
+sources not named no column; and, beside a mapping, a column of items named
+`"table"` or `"total"`. A refit of {func}`lazy.interp.explain` that leaves
+out some sources keeps the budget of each source it fits.
+
+`table="keep"` is a shortcut that takes the table out of the budget. The
+embeddings alone are the sources, and share the `n_columns` columns as above;
+a list of `weights` still ends with an entry for the table, which is then
+ignored. The table's columns follow the reduced columns unchanged, as
+`remainder` gives them and named `remainder__<column>`, each keeping its
+type: a category reaches the model as a category, and a missing value as
+`NaN`, as they would without a Tabularizer. The model's width is then at most
+`n_columns` and the table's columns, so a wide table makes a wide context.
+`n_columns={"table": None, "total": k}` passes the table the same way within
+`k` columns, and a fit of it equals one of `table="keep"` with
+`n_columns` of `k` less the table's width. The two differ in a refit of
+{func}`lazy.interp.explain` that leaves out a column of the table: the
+mapping gives that column's share of `k` to the embeddings, where
+`table="keep"` keeps their budget at `n_columns`. The default, `table="reduce"`, makes the table a source. On two of MulTaBench's tables with images, texts and a table
+(fold 0, 5,000 training and 2,000 test rows, seeds 42 to 44, the default
+encoders, `n_columns=120`, an RTX 5080), `table="keep"` lowered the CRPS
+against the default on every seed: by 4.5% to 8.8% with TabPFN v3.5 and 3.1%
+to 5.8% with TabICL v2 on painting_price, whose table has 245 columns, and by
+1.3% to 2.6% with either on letterboxd_movies, whose table has 23.
+
 The budget only shrinks: sources with fewer columns than it are never
 widened. The default, 120, is not yet measured on full data. The published
 pipelines (MulTaBench, TabPFN's own text features, STRABLE) keep 30
@@ -440,6 +539,133 @@ For another reduction, or a search over an encoder's own parameters, build a
 an encoder is a scikit-learn transformer on its own, and
 {func}`~lazy.encoders.get_encoder` builds the default encoder of a modality,
 as in `get_encoder("text")`.
+
+### Partial least squares and random directions
+
+`reducer="pls"` and `reducer="random"` keep other directions of each
+standardized source $z_k$ in place of its principal components. The rest
+holds as above: the output column of a kept direction $c_{ki}$ is its score
+$h_{ki} = c_{ki}^\top z_k$, `components_` holds the directions, a missing item
+is `NaN` in its own columns alone, the forward pass of the gradient methods
+gives the columns that `transform` gives, and sources with no more than
+`n_columns` columns between them pass unchanged. Neither trains a network.
+Their columns are named `notes__pls0` and `notes__rp0` onwards.
+
+PCA keeps the directions of largest variance in a source, which need not be
+those that predict the target: a frozen encoder's leading components can
+describe what a picture or a text is about rather than the quantity to
+predict. Partial least squares (`"pls"`) keeps the directions whose scores
+covary most with the targets $y$ given to `fit`, as PLS1 by NIPALS. On the
+source's $n_k$ rows of $z_k$, centred, $Z^{(1)}$, and their targets, centred,
+$\tilde y$,
+
+$$
+w_{ki} = \frac{Z^{(i)\top} \tilde y}{\lVert Z^{(i)\top} \tilde y \rVert},
+\quad t_{ki} = Z^{(i)} w_{ki},
+\quad p_{ki} = \frac{Z^{(i)\top} t_{ki}}{t_{ki}^\top t_{ki}},
+\quad Z^{(i+1)} = Z^{(i)} - t_{ki} p_{ki}^\top,
+$$
+
+each weight $w_{ki}$ with its largest element positive. The output columns
+are the scores $t_{ki}$, the products of the rows with the rotations, the
+columns of $C_k = W_k (P_k^\top W_k)^{-1}$: scikit-learn's
+`PLSRegression(scale=False).x_rotations_` on $z_k$. The targets are first
+divided by their largest absolute value, and again once centred, which
+changes neither the directions nor what follows, and keeps every product
+within float64's range.
+
+A share of the targets' variance that a score explains in the context would
+reward fitting the context: $w_k$ columns of noise explain a share of about
+$w_k / (n_k + w_k)$ of any target on $n_k$ rows. So the components are
+judged out of fold instead. The source's rows are shuffled into $K = 5$
+folds, from `SeedSequence([random_state, k])` with $k$ the source's place in
+`columns` (`random_state=None` as 0). Each fold is predicted by PLS1 fitted
+on the other folds, with $a$ components; those rows are standardized on their
+own means and standard deviations, and the held-out rows with them, as the
+fit on all the rows is standardized on all of them. Then
+
+$$
+Q^2_{ka} = 1 - \frac{\mathrm{PRESS}_{ka}}{\mathrm{PRESS}_{k0}},
+\qquad
+\sigma_{ka} = \frac{n_k}{\mathrm{PRESS}_{k0}}
+\frac{\operatorname{sd}_f\!\left(\mathrm{PRESS}_{kaf} / n_f\right)}{\sqrt{K}},
+$$
+
+where $\mathrm{PRESS}_{kaf}$ sums the squared errors of fold $f$'s $n_f$
+predictions, $\mathrm{PRESS}_{ka}$ those of all the folds, and
+$\mathrm{PRESS}_{k0}$ those of the other folds' mean target; $\sigma_{ka}$
+is the standard error of $Q^2_{ka}$, from the spread of the folds' mean
+squared errors. A source keeps its components $1$ to $a^*_k$, fitted on all
+its rows, by the one-standard-error rule: with $\hat a_k$ the $a$ of the
+largest $Q^2_{ka}$, $a^*_k$ is the fewest components with
+$Q^2_{ka} \ge Q^2_{k\hat a} - \sigma_{k\hat a}$, and the source keeps none
+unless $Q^2_{ka^*} > \sigma_{ka^*}$. Two
+components whose $Q^2$ differ by less than the folds can tell apart count as
+one, so the choice rarely follows the shuffle or a single row, and a source
+whose components predict by less than one standard error keeps nothing. Each
+component's gain $g_{ki}$ is the slope of the least concave majorant of the
+points $(0, 0)$ and $(a, Q^2_{ka})$ for $a \le a^*_k$, over the component's
+step: the gains are positive, do not increase, add up to $Q^2_{ka^*}$, and a
+component that predicts nothing alone but sets up the next one that does
+shares its slope. All the components are ranked together by
+
+$$
+s_{ki} = v_k \, g_{ki},
+$$
+
+with the total variance $v_k$ that `weights` gives, and the first component
+of every source is kept, if there is room, as for PCA. A source with fewer
+than $4K = 20$ rows, too few to tell the folds' errors apart, is not
+cross-validated and keeps no column. A source that keeps no column is named
+in a warning, with the reason. If no source keeps one, the first source keeps
+one column of zeros, 0 in every row, even one whose item is missing, and the
+warning says so: the model behind needs a
+column, and a constant one predicts the context's mean. So `"pls"` often
+keeps fewer than `n_columns` columns.
+
+The PLS1 of a source, on all its rows and in each fold, stops when the
+columns left are rounding, $\lVert Z^{(i)} \rVert_F \le \lVert Z^{(1)}
+\rVert_F \, w_k \, \epsilon_k$, the threshold of the principal components
+with the Frobenius norm in place of the largest singular value; or at a
+weight whose covariance is within the rounding of the values,
+
+$$
+\lVert Z^{(i)\top} \tilde y \rVert \le
+\lVert Z^{(1)} \rVert_F \, \lVert \tilde y \rVert \, \epsilon_k,
+$$
+
+the most that a relative error of $\epsilon_k$ in each value can move it; and
+at $\min(w_k, n_k - 1, n)$ components. The cross-validation costs $K$ more
+fits of PLS1, each up to that stop. An embedding is fitted on its rows that
+have an item and their targets, the table on every row. `fit` without `y`,
+or with a target that is not finite, raises an error when PLS reduces. The
+context's columns still come from directions fitted to the context's
+targets, as for an encoder trained on the context.
+
+With few columns, PLS1 can need more than one component for a direction that
+predicts: its first weight is the columns' covariance with the targets, which
+a direction of large variance pulls on whenever it covaries with them at all
+in the sample.
+
+A random projection (`"random"`) keeps orthonormal directions of each source
+drawn uniformly at random: the Q of the QR decomposition of
+$\min(w_k, n)$ rows of standard normal draws, from
+`SeedSequence([random_state, k])` with $k$ the source's place in `columns`
+(the table's after them; `random_state=None` draws as 0). Direction $i$
+depends on the first $i$ rows drawn alone, so a smaller budget keeps the first
+directions of a larger one, and a source's directions do not depend on the
+other sources. Each direction has unit length, so its column has a variance
+of $m_k / w_k$ on average over the draws. With no variance to rank them by,
+the sources share the budget in proportion to their $v_k$, by Sainte-Laguë's
+highest averages, which rank direction $i$ of source $k$ by
+
+$$
+s_{ki} = \frac{v_k}{2i - 1}
+$$
+
+after the first of every source. A source narrower than its share keeps all
+its columns, and the rest go to the others; a source with no column that
+varies has $v_k = 0$.
 
 ## Classical encoders
 
@@ -606,3 +832,6 @@ on disk and never computed twice ({doc}`../adding_an_encoder` describes the
 files). The pretrained encoders default to `cache=True`, so a cross-validation
 or a second session runs each network once per item. The classical encoders
 default to `cache=False`: computing a row costs less than reading its file.
+`image.Pretrained` caches every statistic of each band with the network's
+embedding, and `append` chooses among them after the cache, so a change of
+`append` runs no network again.
