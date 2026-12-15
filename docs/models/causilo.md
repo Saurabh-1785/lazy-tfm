@@ -165,8 +165,41 @@ GPU's 16 GB with the context on the graph, which one member's attention
 fills, and peaked at 4.8 GiB with a constant context, which upstream's cache
 holds once per member, as when the adaptive reducer trains. Upstream sizes its chunks of each stage by the free memory; within
 a pass LAZY reads that budget once, so the backward pass chunks each member
-as the forward pass did. Causilo 1.0's own recipe has no differentiable
-pass yet: fit it with `transforms=("none",)`.
+as the forward pass did.
+
+Causilo 1.0's own recipe has a differentiable pass too. Its members cycle
+through four views of the columns: standardized (upstream's `"none"`),
+Gaussian ranks, robust and power. Each member but the first reads the
+columns in an order of its own, and `predict` averages the members'
+quantiles. LAZY fits upstream's normalizer of each view again on the context
+it is given, without a gradient, and computes the view on the graph, with
+the statistics of upstream's fit as their values:
+
+- the standardized view, as above;
+- the Gaussian ranks, as in 1.5;
+- the robust view: the standardized column less its median, over its
+  interquartile range, as scikit-learn's `RobustScaler` fits them;
+- the power view: a Yeo-Johnson power of the standardized column, then a
+  standardization on the context. A query value whose power is too large
+  for float64 is missing, as in upstream's view.
+
+Each statistic takes the gradient of its arithmetic on the graph, and each
+Yeo-Johnson power the gradient of its fit, from the implicit function
+theorem. Then each view is bounded and compressed as the standardized view
+is. Each view equals upstream's bit for bit on the tested tables, missing
+values among them. LAZY fits on a table laid out in memory as upstream's,
+since numpy's sums, and so the fitted statistics, round by the layout. The
+pass runs every member, in its order of the columns, one at a time, and
+averages their quantiles, as `predict` does. On a CPU the pass's mean equals
+that of `predict` to float64 rounding with the random test network (1 to 8
+and 16 members, with and without missing values and upstream's cache), and
+with the checkpoint (8 members, on 80 and 100 context rows of 3 columns).
+The one exception measured is 8 members read from the cache on a table
+without missing values, within $9\times 10^{-9}$ of the targets' standard
+deviation. On a CPU, with the checkpoint on 200 context and 200 query rows
+of 8 columns, the backward pass of the log-likelihood peaked 0.55 GiB above
+the process before the pass with 1 member, and the same with 8; it took
+1.2 s and 4.4 s.
 
 The pass reads a missing value, `NaN`, in the context or in the queries, as
 `predict` does: the view keeps it missing, and the network embeds it. A

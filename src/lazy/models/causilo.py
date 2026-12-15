@@ -41,13 +41,14 @@ versions also applies under an explicit ``transforms``. On CUDA it always
 runs under float16 autocast, and 1.5 computes the output projection of each
 feed-forward layer in bfloat16 where the GPU supports it natively.
 
-Both versions have a differentiable forward pass under an explicit
-``transforms`` (:meth:`CausiloQuantile._forward_group`), which runs
-upstream's network on the standardized view that it computes on the graph.
-Causilo 1.5's own recipe has one too: the pass computes its three views on
-the graph, flips the signs of each member's columns and target, runs every
-member, and trims and averages their quantiles as upstream does. Causilo
-1.0's own recipe has no pass yet. Causilo 1.5's network runs each stage
+Both versions have a differentiable forward pass
+(:meth:`CausiloQuantile._forward_group`), under an explicit ``transforms``
+and under their own recipe. The pass computes on the graph the views that
+the members read, runs every member through upstream's network, and
+combines their quantiles as upstream does: in 1.5 it flips the signs of
+each member's columns and target and trims the members, and in 1.0 it
+orders each member's columns as upstream does and averages the members.
+Causilo 1.5's network runs each stage
 under ``torch.no_grad()`` and ranks each cell among its column's context
 values. The pass wraps upstream's functions for both once per process
 (:func:`_install_graph_hooks`); the wrappers keep autograd on, and smooth
@@ -92,12 +93,13 @@ to 0.999 (``outputs`` in both checkpoints' config.json).
 """
 
 _MEMBER_BATCH = 1
-"""The members of Causilo 1.5 that its differentiable pass runs together.
+"""The members that Causilo's differentiable pass runs together.
 
-Each member's activations take about 1.6 GiB on 200 context and 200 query
-rows of 8 columns, and the backward pass holds one batch's, so one member
-at a time bounds it whatever ``n_estimators`` says; upstream's ``predict``
-runs up to 8 together on a CPU, without autograd.
+A member of Causilo 1.5 takes about 1.6 GiB of activations on 200 context
+and 200 query rows of 8 columns, and the backward pass holds one batch's,
+so one member at a time bounds it whatever ``n_estimators`` says.
+Upstream's ``predict`` runs several together, without autograd: up to 8 in
+1.5 on a CPU, and in 1.0 as many as its memory budget holds.
 """
 
 _PINNED_REGRESSOR_ARGS: dict[str, Any] = {
@@ -402,11 +404,11 @@ class CausiloQuantile(
                 cached=self._caches_context(X),
                 n_points=n_points if self._ranks_queries() else None,
             )
-        # 1.0 runs one member here, as upstream's first, unflipped.
+        # 1.0 flips no target and trims no member: a plain mean.
         plan = getattr(dataset, "ensemble", None)
         quantiles = _combined(
             out,
-            np.ones(1) if plan is None else plan.target_signs,
+            np.ones(len(out)) if plan is None else plan.target_signs,
             0 if plan is None else plan.trim_count,
         ) * float(scaler.scale_[0]) + float(scaler.mean_[0])
         return _differentiable.TorchQuantiles(
@@ -414,9 +416,9 @@ class CausiloQuantile(
         )
 
     def _differentiates_own_recipe(self) -> bool:
-        # The pass runs 1.5's own recipe, every member of it
-        # (_forward_v1_5); 1.0's has no pass yet.
-        return self._release() == "1.5"
+        # The pass runs each version's own recipe, every member of it
+        # (_forward_v1_0, _forward_v1_5).
+        return True
 
     def _release(self) -> str:
         """Upstream's ``model_version``: ``"1.0"`` or ``"1.5"``."""
@@ -575,7 +577,9 @@ def _combined(members: Any, signs: Any, trim: int) -> Any:
     a negative target sign contributes its quantiles negated and reversed,
     and at each level the ``trim`` lowest and the ``trim`` highest members
     are dropped and the rest averaged in float64. The quantiles stay in the
-    standardized target.
+    standardized target. Causilo 1.0's ``regression_predictions`` flips and
+    trims none, and turns each member back into the target's units before
+    the mean, which changes it by float64 rounding.
 
     Args:
         members: Each member's raw quantiles, a float32 torch tensor of shape
@@ -608,11 +612,19 @@ def _forward_v1_0(
     cached: bool,
     n_points: int | None,
 ) -> Any:
-    """Causilo 1.0's member on the graph: its "none" view and its network.
+    """Causilo 1.0's members on the graph: their views and its network.
 
-    The columns upstream retained, in the member's order, get the view of
-    :func:`_none_view`, and upstream's ``ModelRunner`` runs the network on
-    them as its ``predict`` does.
+    The columns upstream retained get the views its members read
+    (:func:`_views_v1_0`), in float32, and each member reads its view with
+    the columns in its own order, as upstream's ``predict`` packs them. The
+    members run in upstream's order (``members_by_normalization``).
+    Upstream's ``ModelRunner`` runs the network on them, :data:`_MEMBER_BATCH`
+    at a time, as its ``predict`` does, inside :func:`_graph_pass`, which
+    keeps upstream's chunk budget for the pass. A constant context goes into
+    upstream's cache without autograd, as at fit, one batch's cache at a
+    time. Each batch is checkpointed, as in :func:`_forward_v1_5`. Under an
+    explicit ``transforms`` upstream's plan is one member: the ``"none"``
+    view, with the columns in their order.
 
     Args:
         network: Upstream's 1.0 network, frozen, on the device of the
@@ -623,38 +635,67 @@ def _forward_v1_0(
             shape (n_queries, n_features); and the standardized targets, a
             float32 tensor of shape (1, n_rows).
         cached: Whether to encode the context once, without autograd.
-        n_points: Unused: 1.0 ranks no query cell.
+        n_points: Unused: 1.0's network ranks no cell, and its Gaussian
+            ranks of a query interpolate linearly (:func:`_rank_view`).
 
     Returns:
-        The member's raw quantiles, unsorted, a float32 tensor of shape (1,
-        n_queries, n_quantiles).
+        Each member's raw quantiles, unsorted, a float32 tensor of shape
+        (n_members, n_queries, n_quantiles), the members in upstream's
+        order.
     """
     del n_points  # Unused: see above.
     from causilo.v1_0.execution import runner  # noqa: PLC0415
     import torch  # noqa: PLC0415 - torch comes with the extra.
+    from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
 
     X, query, targets = tables
-    # Under an explicit transforms upstream runs one member, its first.
-    (member,) = dataset.members
-    columns = torch.as_tensor(
-        np.flatnonzero(dataset.encoder.retained)[
-            np.asarray(member.feature_order)
-        ]
-    )
+    retained = torch.as_tensor(np.flatnonzero(dataset.encoder.retained))
     # On the CPU for float64, which an Apple GPU lacks; upstream's
     # statistics are float64, and its tables float32.
-    context, queries = (
-        part.float().to(targets.device)
-        for part in _none_view(
-            X.cpu()[:, columns].double(), query.cpu()[:, columns].double()
-        )
+    views = {
+        method: torch.cat(view).float().to(targets.device)
+        for method, view in _views_v1_0(
+            X.cpu()[:, retained].double(),
+            query.cpu()[:, retained].double(),
+            dataset.normalizers,
+        ).items()
+    }
+    plan = dataset.members_by_normalization()
+    members = torch.stack(
+        [
+            views[member.normalization][
+                :, torch.as_tensor(member.feature_order)
+            ]
+            for member in plan
+        ]
     )
+    labels = targets.expand(len(plan), -1)
     model = runner.ModelRunner(network)
-    if cached:
-        with torch.no_grad():
-            cache = model.build_cache(context[None], targets)
-        return model.predict_cached(queries[None], cache)
-    return model.predict(torch.cat([context, queries])[None], targets)
+    graph = _GraphPass(len(X), len(query), None)
+
+    def run(tables: Any, labels: Any) -> Any:
+        """One batch of members through the network, on the graph."""
+        with _graph_pass(graph):
+            if cached:
+                # A context of no gradient, encoded as at fit.
+                with torch.no_grad():
+                    cache = model.build_cache(tables[:, : len(X)], labels)
+                return model.predict_cached(tables[:, len(X) :], cache)
+            return model.predict(tables, labels)
+
+    # The backward pass runs each batch again, inside the pass as here,
+    # rather than keep every member's activations until it runs.
+    return torch.cat(
+        [
+            checkpoint.checkpoint(
+                run,
+                members[start : start + _MEMBER_BATCH],
+                labels[start : start + _MEMBER_BATCH],
+                use_reentrant=False,
+            )
+            for start in range(0, len(members), _MEMBER_BATCH)
+        ]
+    )
 
 
 def _forward_v1_5(
@@ -762,18 +803,251 @@ def _forward_v1_5(
     )
 
 
-def _none_view(context: Any, query: Any) -> tuple[Any, Any]:
-    """Causilo 1.0's ``"none"`` normalization of both tables, on the graph.
+def _views_v1_0(
+    context: Any, query: Any, methods: Any
+) -> dict[str, tuple[Any, Any]]:
+    """Causilo 1.0's views of both tables, on the graph, one per method.
 
-    As upstream's ``Normalizer`` fits it on the context and applies it: a
-    missing value filled by its column's observed mean (0 for a column
-    with none), each column standardized by the mean and population
-    standard deviation of the filled context (1 where that deviation is
-    within float64 rounding of 0), each tail beyond the bounds of
-    :func:`_outlier_bounds` compressed by an arcsinh
-    (:func:`_compressed`), and a missing value restored as ``NaN``, which
-    the network embeds as missing. No ``NaN`` reaches the arithmetic, so a
-    missing value's gradient is 0.
+    As upstream's ``Normalizer`` of each method fits it on the context and
+    applies it: ``"none"`` (:func:`_none_view`), ``"rank2gaussian"``
+    (:func:`_rank_view`), ``"robust"`` (:func:`_robust_view_v1_0`) and
+    ``"power"`` (:func:`_power_view`). Upstream fits each on the context
+    without a gradient; here each is fitted again on the context of the
+    pass, so a context that moves gets the views a fit on it would get.
+
+    Args:
+        context: Context features, a float64 torch tensor of shape
+            (n_rows, n_features), ``NaN`` where a value is missing.
+        query: Query features, shape (n_queries, n_features), the same.
+        methods: The methods, in upstream's order, such as the keys of a
+            fitted ``PreparedDataset.normalizers``.
+
+    Returns:
+        A dict from each method to its tuple (context, query), each of the
+        shape of its table, float64.
+    """
+    views = {
+        "none": _none_view,
+        "rank2gaussian": lambda context, query: _rank_view(
+            context, query, _fitted_v1_0(context, "rank2gaussian")
+        ),
+        "robust": _robust_view_v1_0,
+        "power": _power_view,
+    }
+    return {method: views[method](context, query) for method in methods}
+
+
+def _fitted_v1_0(context: Any, method: str) -> Any:
+    """Upstream's 1.0 ``Normalizer`` of ``method``, fitted on the context.
+
+    Fitted on the context of the pass, without a gradient, as upstream
+    fits it on the context of a fit. Upstream's table of the context is
+    its encoded table indexed by a mask of the columns it retained, which
+    numpy lays out column by column; the table here is laid out as that
+    one, since numpy's sums, and so the fitted statistics, round by the
+    layout.
+
+    Args:
+        context: Context features, a float64 torch tensor of shape
+            (n_rows, n_features), ``NaN`` where a value is missing.
+        method: One of upstream's methods, such as ``"power"``.
+
+    Returns:
+        The fitted ``Normalizer``.
+    """
+    from causilo.v1_0.data import normalization  # noqa: PLC0415
+
+    values = np.ascontiguousarray(context.detach().cpu().numpy())
+    # Upstream's FeatureEncoder.fit: numeric[:, retained].
+    table = values[:, np.ones(values.shape[1], dtype=bool)]
+    return normalization.Normalizer.fit(table, method)
+
+
+def _pinned(value: Any, graph: Any) -> Any:
+    """Upstream's fitted ``value``, with the gradient of ``graph``.
+
+    The pass's own arithmetic of a statistic can round apart from
+    upstream's in float64, by the order of a sum; upstream's value, with
+    the gradient of the same statistic on the graph, keeps each view
+    upstream's to the bit.
+
+    Args:
+        value: Upstream's statistic, a numpy array of shape (n_features,).
+        graph: The same statistic computed on the graph, a finite torch
+            tensor of its shape.
+
+    Returns:
+        A tensor equal to ``value``, whose gradient is that of ``graph``.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    return torch.as_tensor(value, dtype=graph.dtype) + (graph - graph.detach())
+
+
+def _scaled_v1_0(context: Any, query: Any, fitted: Any) -> tuple[Any, Any]:
+    """Causilo 1.0's filled and standardized tables, on the graph.
+
+    As upstream's ``Normalizer`` of every method but ``"rank2gaussian"``
+    makes them: a missing value filled by its column's observed mean (0 for
+    a column with none), then each column standardized by the mean and
+    population standard deviation of the filled context (1 where that
+    deviation is within float64 rounding of 0). The fill, mean and
+    deviation are ``fitted``'s (:func:`_pinned`). No ``NaN`` reaches the
+    arithmetic, so a missing value's gradient is 0.
+
+    Args:
+        context: Context features, a float64 torch tensor of shape
+            (n_rows, n_features), ``NaN`` where a value is missing.
+        query: Query features, shape (n_queries, n_features), the same.
+        fitted: Upstream's ``Normalizer`` fitted on the context
+            (:func:`_fitted_v1_0`).
+
+    Returns:
+        A tuple (context, query), standardized, with no ``NaN``.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    present, _, mean = _differentiable.observed_mean(context)
+    fill = _pinned(fitted.fill, mean)
+    filled = torch.where(present, context, fill)
+    filled_query = torch.where(query.isnan(), fill, query)
+    center = filled.mean(dim=0)
+    variance = (filled - center).square().mean(dim=0)
+    spread = _arrays.deviation(variance, 0.0)
+    tolerance = float(np.finfo(np.float64).eps) * center.abs().clamp(min=1.0)
+    spread = torch.where(spread <= tolerance, 1.0, spread)
+    center = _pinned(fitted.center, center)
+    spread = _pinned(fitted.spread, spread)
+    return (filled - center) / spread, (filled_query - center) / spread
+
+
+def _restored(
+    normal: tuple[Any, Any], context: Any, query: Any, fitted: Any
+) -> tuple[Any, Any]:
+    """Causilo 1.0's last steps of a view: bounds, compression, gaps.
+
+    As upstream's ``Normalizer`` ends every view: each tail beyond the
+    bounds of the context's view (:func:`_outlier_bounds`, the values
+    ``fitted``'s) is compressed by an arcsinh (:func:`_compressed`), and a
+    missing value is ``NaN`` again, which the network embeds as missing.
+    A value that the view leaves undefined, ``NaN``, stays so, and the
+    bounds of its column are those of the column's other values.
+
+    Args:
+        normal: The view of both tables before its bounds, a tuple
+            (context, query) of the shapes of ``context`` and ``query``.
+        context: The context features, ``NaN`` where a value is missing.
+        query: The query features, the same.
+        fitted: Upstream's ``Normalizer`` fitted on the context.
+
+    Returns:
+        A tuple (context, query), the view.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    values, query_values = normal
+    defined = ~values.isnan()
+    if defined.all():
+        lower, upper = _outlier_bounds(values)
+    else:
+        # Upstream's bounds of a column with undefined values: those of its
+        # other values, or 0 and 0 if it has none.
+        bounds = [
+            _outlier_bounds(column[kept, None])
+            if kept.any()
+            else (column.new_zeros(1), column.new_zeros(1))
+            for column, kept in zip(values.T, defined.T, strict=True)
+        ]
+        lower = torch.cat([bound[0] for bound in bounds])
+        upper = torch.cat([bound[1] for bound in bounds])
+    lower = _pinned(fitted.lower, lower)
+    upper = _pinned(fitted.upper, upper)
+
+    def bounded(view: Any, original: Any) -> Any:
+        """The view of a table, compressed, ``NaN`` where undefined."""
+        keep = ~(original.isnan() | view.isnan())
+        compressed = _compressed(torch.where(keep, view, 0.0), lower, upper)
+        return torch.where(keep, compressed, torch.nan)
+
+    return bounded(values, context), bounded(query_values, query)
+
+
+def _none_view(context: Any, query: Any) -> tuple[Any, Any]:
+    """Causilo 1.0's ``"none"`` view of both tables, on the graph.
+
+    As upstream's ``Normalizer`` fits it on the context and applies it: the
+    tables filled and standardized (:func:`_scaled_v1_0`), then bounded and
+    compressed, with a missing value ``NaN`` again (:func:`_restored`).
+
+    Args:
+        context: Context features, a float64 torch tensor of shape
+            (n_rows, n_features), ``NaN`` where a value is missing.
+        query: Query features, shape (n_queries, n_features), the same.
+
+    Returns:
+        A tuple (context, query), normalized, float64.
+    """
+    fitted = _fitted_v1_0(context, "none")
+    return _restored(
+        _scaled_v1_0(context, query, fitted), context, query, fitted
+    )
+
+
+def _robust_view_v1_0(context: Any, query: Any) -> tuple[Any, Any]:
+    """Causilo 1.0's ``"robust"`` view of both tables, on the graph.
+
+    As upstream's ``Normalizer`` fits it on the context and applies it: the
+    tables filled and standardized (:func:`_scaled_v1_0`), then each column
+    less its context median, over its interquartile range divided by
+    ``ndtri(3/4) - ndtri(1/4)``, as scikit-learn's
+    ``RobustScaler(unit_variance=True)`` fits them (a range below ten times
+    the machine epsilon counts as 1), then bounded (:func:`_restored`). The
+    median and the range are upstream's, with the gradient of
+    :func:`_quartiles`, which reaches the two context values on either side
+    of each quartile.
+
+    Args:
+        context: Context features, a float64 torch tensor of shape
+            (n_rows, n_features), ``NaN`` where a value is missing.
+        query: Query features, shape (n_queries, n_features), the same.
+
+    Returns:
+        A tuple (context, query), normalized, float64.
+    """
+    from scipy import special  # noqa: PLC0415 - as scikit-learn's.
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    fitted = _fitted_v1_0(context, "robust")
+    scaled, query_scaled = _scaled_v1_0(context, query, fitted)
+    lower, median, upper = _quartiles(
+        scaled, torch.ones_like(scaled, dtype=torch.bool)
+    )
+    spread = upper - lower
+    spread = torch.where(
+        spread < 10 * np.finfo(np.float64).eps, 1.0, spread
+    ) / float(special.ndtri(0.75) - special.ndtri(0.25))
+    center = _pinned(fitted.normalizer.center_, median)
+    scale = _pinned(fitted.normalizer.scale_, spread)
+    return _restored(
+        ((scaled - center) / scale, (query_scaled - center) / scale),
+        context,
+        query,
+        fitted,
+    )
+
+
+def _power_view(context: Any, query: Any) -> tuple[Any, Any]:
+    """Causilo 1.0's ``"power"`` view of both tables, on the graph.
+
+    As upstream's ``Normalizer`` fits it on the context and applies it: the
+    tables filled and standardized (:func:`_scaled_v1_0`), then each column's
+    Yeo-Johnson power (:func:`lazy.models._differentiable.yeo_johnson`),
+    standardized on the context, then bounded (:func:`_restored`). A value
+    whose power is not finite is undefined, ``NaN``, as upstream's, and the
+    standardization leaves it out. The powers, means and scales are
+    upstream's; the powers carry the gradient of their fit
+    (:func:`lazy.models._differentiable.yeo_johnson_lambda`), and the means
+    and scales that of their arithmetic.
 
     Args:
         context: Context features, a float64 torch tensor of shape
@@ -785,22 +1059,50 @@ def _none_view(context: Any, query: Any) -> tuple[Any, Any]:
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
-    filled, filled_query = _differentiable.mean_filled(context, query)
-    center = filled.mean(dim=0)
-    variance = (filled - center).square().mean(dim=0)
-    spread = _arrays.deviation(variance, 0.0)
-    tolerance = float(np.finfo(np.float64).eps) * center.abs().clamp(min=1.0)
-    spread = torch.where(spread <= tolerance, 1.0, spread)
-    scaled = (filled - center) / spread
-    lower, upper = _outlier_bounds(scaled)
-    query_scaled = (filled_query - center) / spread
-    return (
-        torch.where(
-            context.isnan(), torch.nan, _compressed(scaled, lower, upper)
+    fitted = _fitted_v1_0(context, "power")
+    scaled, query_scaled = _scaled_v1_0(context, query, fitted)
+    lmbda = _differentiable.yeo_johnson_lambda(
+        scaled, fitted.normalizer.power.lambdas_
+    )
+
+    def powered(values: Any) -> tuple[Any, Any]:
+        """The power of each value, 0 where it is not finite, and where."""
+        with torch.no_grad():
+            finite = _differentiable.yeo_johnson(values, lmbda).isfinite()
+        # The powers of the finite ones only, so that no infinity or NaN
+        # reaches the gradient.
+        out = _differentiable.yeo_johnson(
+            torch.where(finite, values, 0.0), lmbda
+        )
+        return torch.where(finite, out, 0.0), finite
+
+    (values, finite), (query_values, query_finite) = (
+        powered(scaled),
+        powered(query_scaled),
+    )
+    count = finite.sum(dim=0).clamp(min=1)
+    mean = values.sum(dim=0) / count
+    variance = (
+        torch.where(finite, values - mean, 0.0).square().sum(dim=0) / count
+    )
+    deviation = _arrays.deviation(variance, 0.0)
+    # scikit-learn's scale of 1 for a column of no spread.
+    deviation = torch.where(
+        deviation < 10 * np.finfo(np.float64).eps, 1.0, deviation
+    )
+    scale = fitted.normalizer.scale
+    center = _pinned(scale.mean_, mean)
+    deviation = _pinned(scale.scale_, deviation)
+    return _restored(
+        (
+            torch.where(finite, (values - center) / deviation, torch.nan),
+            torch.where(
+                query_finite, (query_values - center) / deviation, torch.nan
+            ),
         ),
-        torch.where(
-            query.isnan(), torch.nan, _compressed(query_scaled, lower, upper)
-        ),
+        context,
+        query,
+        fitted,
     )
 
 
@@ -1086,11 +1388,12 @@ def _quartiles(values: Any, present: Any) -> tuple[Any, Any, Any]:
     return quartiles[0], quartiles[1], quartiles[2]
 
 
-def _rank_view(context: Any, query: Any) -> tuple[Any, Any]:
-    """Causilo 1.5's view of Gaussian ranks of both tables, on the graph.
+def _rank_view(context: Any, query: Any, fitted: Any = None) -> tuple[Any, Any]:
+    """Causilo's view of Gaussian ranks of both tables, on the graph.
 
-    As upstream's ``FeatureViews`` fits its view 2 on the context, with 1.0's
-    ``Normalizer`` of the method ``"rank2gaussian"``: each missing value is
+    Causilo 1.0's ``Normalizer`` of the method ``"rank2gaussian"``, which
+    1.0's members read and 1.5's ``FeatureViews`` fits as its view 2: each
+    missing value is
     filled by its column's mean, a value is mapped to its midrank among the
     filled context, interpolated linearly between the context's distinct
     values and held at the extreme ones beyond them, then to the normal
@@ -1098,7 +1401,8 @@ def _rank_view(context: Any, query: Any) -> tuple[Any, Any]:
     1.0's bounds (:func:`_compressed`), and ``NaN`` again where it was
     missing.
 
-    Upstream fits that normalizer on the context here, without a gradient.
+    Upstream fits that normalizer on the context, without a gradient; here
+    it is fitted on the context of the pass, unless ``fitted`` is given.
     The context's view is upstream's: it depends only on the ranks of the
     context's values, so its gradient is 0, and so are those of the
     midranks, the standardization and the bounds. The query's view is
@@ -1110,6 +1414,8 @@ def _rank_view(context: Any, query: Any) -> tuple[Any, Any]:
         context: Context features, a float64 torch tensor of shape
             (n_rows, n_features), ``NaN`` where a value is missing.
         query: Query features, shape (n_queries, n_features), the same.
+        fitted: Upstream's ``Normalizer`` of ``"rank2gaussian"``, fitted on
+            the context, or None to fit it on the context as 1.5 does.
 
     Returns:
         A tuple (context, query), normalized, float64; the context's has no
@@ -1119,7 +1425,8 @@ def _rank_view(context: Any, query: Any) -> tuple[Any, Any]:
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     values = context.detach().cpu().numpy()
-    fitted = normalization.Normalizer.fit(values, "rank2gaussian")
+    if fitted is None:
+        fitted = normalization.Normalizer.fit(values, "rank2gaussian")
     present, _, mean = _differentiable.observed_mean(context)
     # Upstream's fill, which it sums exactly, with the mean's gradient.
     fill = torch.as_tensor(fitted.fill) + (mean - mean.detach())
@@ -1237,7 +1544,7 @@ def _outlier_bounds_v1_5(values: Any, present: Any) -> tuple[Any, Any]:
 
 @dataclasses.dataclass(frozen=True)
 class _GraphPass:
-    """A differentiable pass of Causilo 1.5's network.
+    """A differentiable pass of Causilo's network, of either version.
 
     Attributes:
         n_context: Its context rows.
@@ -1258,7 +1565,7 @@ class _GraphPass:
     )
 
 
-# The differentiable pass of Causilo 1.5 that runs in this context, or None
+# The differentiable pass of Causilo that runs in this context, or None
 # outside one: a context variable, so that a pass in another thread or task
 # changes nothing in this one.
 _GRAPH_PASS: contextvars.ContextVar[_GraphPass | None] = contextvars.ContextVar(
@@ -1272,7 +1579,7 @@ _HOOKS_LOCK = threading.Lock()
 
 @contextlib.contextmanager
 def _graph_pass(graph: _GraphPass) -> Iterator[None]:
-    """Runs Causilo 1.5's network on the graph inside the block.
+    """Runs Causilo's network on the graph inside the block.
 
     Args:
         graph: The pass.
@@ -1289,16 +1596,18 @@ def _graph_pass(graph: _GraphPass) -> Iterator[None]:
 
 
 def _install_graph_hooks() -> None:
-    """Wraps three of upstream's 1.5 functions, once per process.
+    """Wraps four of upstream's functions, once per process.
 
-    Upstream runs each stage of the network through ``run_inference`` of
-    its module ``execution.chunks``, under ``torch.no_grad()``, in chunks
-    that it sizes by ``execution_budget`` of the same module, from the free
-    memory; and it ranks each cell through ``ecdf_ranks`` of its module
-    ``nn.embeddings``. The wrappers (:func:`_graph_inference`,
-    :func:`_pinned_budget`, :func:`_ranked`) change nothing outside
-    :func:`_graph_pass`, so every prediction runs as upstream's.
+    Upstream 1.5 runs each stage of the network through ``run_inference``
+    of its module ``execution.chunks``, under ``torch.no_grad()``, and it
+    ranks each cell through ``ecdf_ranks`` of its module ``nn.embeddings``.
+    Both versions chunk each stage by ``execution_budget`` of their module
+    ``execution.chunks``, from the free memory. The wrappers
+    (:func:`_graph_inference`, :func:`_ranked`, :func:`_pinned_budget`)
+    change nothing outside :func:`_graph_pass`, so every prediction runs as
+    upstream's.
     """
+    from causilo.v1_0.execution import chunks as chunks10  # noqa: PLC0415
     from causilo.v1_5.execution import chunks  # noqa: PLC0415
     from causilo.v1_5.nn import embeddings  # noqa: PLC0415
 
@@ -1307,10 +1616,12 @@ def _install_graph_hooks() -> None:
             chunks.run_inference = functools.partial(
                 _graph_inference, chunks.run_inference
             )
-        if getattr(chunks.execution_budget, "func", None) is not _pinned_budget:
-            chunks.execution_budget = functools.partial(
-                _pinned_budget, chunks.execution_budget
-            )
+        for module in (chunks, chunks10):
+            budget = module.execution_budget
+            if getattr(budget, "func", None) is not _pinned_budget:
+                module.execution_budget = functools.partial(
+                    _pinned_budget, budget
+                )
         if getattr(embeddings.ecdf_ranks, "func", None) is not _ranked:
             embeddings.ecdf_ranks = functools.partial(
                 _ranked, embeddings.ecdf_ranks
@@ -1322,8 +1633,9 @@ def _pinned_budget(upstream: Callable[..., Any], device: Any) -> int:
 
     Inside :func:`_graph_pass`, the first reading of a device's budget is
     kept on the pass and returned again, so that the backward pass, which
-    runs each batch of members again (:func:`_forward_v1_5`), chunks every
-    stage as the forward pass did, and so builds the same graph.
+    runs each batch of members again (:func:`_forward_v1_0`,
+    :func:`_forward_v1_5`), chunks every stage as the forward pass did, and
+    so builds the same graph.
 
     Args:
         upstream: Upstream's ``execution_budget``.
