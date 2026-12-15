@@ -11,6 +11,8 @@ answering from the context it was fitted on.
 
 It replaces the private lazy names in ``LAZY_SEAMS``, and upstream's
 ``engine_for_fit``, whose engine would read the checkpoint's config.
+:func:`install_random_network` instead keeps upstream's regressor and runs
+it on a small random network of Causilo 1.0's architecture.
 """
 
 import inspect
@@ -123,3 +125,88 @@ def install(monkeypatch, recorder):
     monkeypatch.setattr(Regressor, "recorder", recorder)
     monkeypatch.setattr(upstream, "CausiloRegressor", Regressor)
     return causilo.CausiloQuantile
+
+
+SMALL_CONFIG = {
+    "task": "regression",
+    "width": 8,
+    "expansion": 2,
+    "group_size": 3,
+    "frequencies": 2,
+    "column_latents": 4,
+    "column_heads": 2,
+    "column_depths": (1, 1),
+    "row_heads": 2,
+    "row_latents": 2,
+    "row_depths": (1, 1),
+    "prediction_heads": 2,
+    "prediction_depth": 1,
+    "outputs": 999,
+}
+"""A Causilo 1.0 regression network, small enough for a CPU test."""
+
+
+def install_random_network(monkeypatch, folder):
+    """Runs upstream's own regressor on a seeded random 1.0 network.
+
+    The checkpoint is ``folder``, holding the release's architecture tag and
+    empty weights, which upstream reads only to choose its 1.0 runtime; the
+    network the backend loads is built, not read, every parameter drawn
+    from a seeded normal scaled by its fan-in, since upstream leaves some
+    empty for the checkpoint to fill. The head's bias puts the quantiles at
+    a normal's, of standard deviation 3 in the standardized target, so they
+    span the targets and every log-likelihood is finite.
+
+    Args:
+        monkeypatch: The test's ``monkeypatch`` fixture.
+        folder: An empty directory, a :class:`pathlib.Path`.
+
+    Returns:
+        The networks the backend loaded, a list.
+    """
+    pytest.importorskip("causilo")
+    torch = pytest.importorskip("torch")
+    from causilo.v1_0 import model  # noqa: PLC0415 - optional extra.
+
+    weights = folder / "regressor"
+    weights.mkdir()
+    (weights / "config.json").write_text('{"architecture": "causilo-v1.0"}')
+    (weights / "model.safetensors").write_bytes(b"")
+    loaded = []
+
+    def load(path, model_version, device, bf16_output):
+        del path, bf16_output  # Unused: nothing is read.
+        assert model_version == "1.0"
+        network = model.Model(model.ModelConfig(**SMALL_CONFIG))
+        generator = torch.Generator().manual_seed(0)
+        levels = torch.linspace(0.001, 0.999, SMALL_CONFIG["outputs"])
+        with torch.no_grad():
+            for parameter in network.parameters():
+                fan_in = parameter.shape[-1] if parameter.ndim > 1 else 1
+                parameter.copy_(
+                    torch.randn(parameter.shape, generator=generator)
+                    / fan_in**0.5
+                )
+            network.head.output.bias.copy_(3 * torch.special.ndtri(levels))
+        loaded.append(network.eval().to(device))
+        return loaded[-1]
+
+    fakes.patch(
+        monkeypatch,
+        fakes.SHARED_SEAMS,
+        {
+            "lazy.models._weights._NETWORKS": {},
+            "lazy.models._hub.Checkpoint.download": (
+                lambda checkpoint, **kwargs: folder
+            ),
+        },
+    )
+    fakes.patch(
+        monkeypatch,
+        LAZY_SEAMS,
+        {
+            "lazy.models.causilo._N_QUANTILES": SMALL_CONFIG["outputs"],
+            "lazy.models.causilo._load_network": load,
+        },
+    )
+    return loaded

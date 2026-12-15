@@ -58,6 +58,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from lazy import _arrays
 from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
@@ -352,13 +353,9 @@ class CausiloQuantile(
 
         Raises:
             NotImplementedError: For Causilo 1.5.
-            ValueError: If the group runs more than the one member of an
-                explicit ``transforms``.
         """
         del y, group  # Unused: the regressor holds the encoded targets.
-        if self._pinned_recipe(self.version)["regressor"]["model_version"] != (
-            "1.0"
-        ):
+        if self.version != "v1.0":
             raise NotImplementedError(
                 f"{self.display_name} {self.version} has no differentiable "
                 "forward pass yet"
@@ -366,21 +363,20 @@ class CausiloQuantile(
         from causilo.v1_0.execution import runner  # noqa: PLC0415
         import torch  # noqa: PLC0415 - torch comes with the extra.
 
-        # An unpickled model refits its regressors before it first predicts.
-        self._restore_caches()
-        dataset = handle.regressor._engine.state.dataset  # noqa: SLF001
-        member = _the_member(dataset)
-        # On the CPU for float64, which an Apple GPU lacks; upstream's
-        # statistics are float64, and its tables float32.
+        dataset = _dataset(handle.regressor)
+        # Under an explicit transforms upstream runs one member, its first.
+        (member,) = dataset.members
         columns = torch.as_tensor(
             np.flatnonzero(dataset.encoder.retained)[
                 np.asarray(member.feature_order)
             ]
         )
+        # On the CPU for float64, which an Apple GPU lacks; upstream's
+        # statistics are float64, and its tables float32.
         context, queries = (
             part.float().to(self.device_)
             for part in _none_view(
-                X.cpu().double()[:, columns], query.cpu().double()[:, columns]
+                X.cpu()[:, columns].double(), query.cpu()[:, columns].double()
             )
         )
         targets = torch.as_tensor(
@@ -544,27 +540,9 @@ def _table(X: _typing.FloatArray, categorical: npt.NDArray[np.bool_]) -> Any:
     )
 
 
-def _the_member(dataset: Any) -> Any:
-    """The one member of a fitted 1.0 regressor under an explicit transforms.
-
-    Args:
-        dataset: Upstream's fitted ``PreparedDataset``.
-
-    Returns:
-        The member, upstream's ``EnsembleMember``.
-
-    Raises:
-        ValueError: If upstream runs more than one member, or one whose
-            normalization is not ``"none"``: Causilo's own recipe, which the
-            pass does not reproduce.
-    """
-    members = tuple(dataset.members)
-    if len(members) != 1 or members[0].normalization != "none":
-        raise ValueError(
-            "Causilo's own recipe (transforms='auto') has no differentiable "
-            "pass; pass an explicit transforms, such as ('none',)"
-        )
-    return members[0]
+def _dataset(regressor: Any) -> Any:
+    """Upstream's fitted ``PreparedDataset`` of a ``CausiloRegressor``."""
+    return regressor._engine.state.dataset  # noqa: SLF001 - upstream's.
 
 
 def _none_view(context: Any, query: Any) -> tuple[Any, Any]:
@@ -577,7 +555,9 @@ def _none_view(context: Any, query: Any) -> tuple[Any, Any]:
     within float64 rounding of 0), each tail beyond the bounds of
     :func:`_outlier_bounds` compressed by an arcsinh
     (:func:`_compressed`), and a missing value restored as ``NaN``. No
-    ``NaN`` reaches the arithmetic, so a missing value's gradient is 0.
+    ``NaN`` reaches the arithmetic, so a missing value's gradient is 0. The
+    pass refuses a missing value for now (``differentiable_missing`` is
+    False), until the network's reading of one is checked on the graph.
 
     Args:
         context: Context features, a float64 torch tensor of shape
@@ -592,9 +572,7 @@ def _none_view(context: Any, query: Any) -> tuple[Any, Any]:
     filled, filled_query = _differentiable.mean_filled(context, query)
     center = filled.mean(dim=0)
     variance = (filled - center).square().mean(dim=0)
-    spread = torch.where(
-        variance > 0, torch.where(variance > 0, variance, 1.0).sqrt(), 0.0
-    )
+    spread = _arrays.deviation(variance, 0.0)
     tolerance = float(np.finfo(np.float64).eps) * center.abs().clamp(min=1.0)
     spread = torch.where(spread <= tolerance, 1.0, spread)
     scaled = (filled - center) / spread
@@ -616,8 +594,8 @@ def _outlier_bounds(values: Any) -> tuple[Any, Any]:
     As upstream's ``outlier_bounds``: the values more than four standard
     deviations (the N-1 one, at least 1e-6) from their column's mean are
     left out, and the bounds are the mean of the rest plus and minus four
-    of their standard deviations (at least 1e-6; 1 where too few values
-    are left for one). A context of one row takes no N-1 correction.
+    of their standard deviations (at least 1e-6). A context of one row
+    takes no N-1 correction.
 
     Args:
         values: The standardized context, a torch tensor of shape (n_rows,
@@ -631,23 +609,18 @@ def _outlier_bounds(values: Any) -> tuple[Any, Any]:
     correction = int(len(values) > 1)
 
     def spread(deviation: Any, count: Any) -> Any:
-        """The standard deviation, 1 with no degree of freedom."""
-        dof = count - correction
-        variance = deviation.square().sum(dim=0) / dof.clamp(min=1)
-        std = torch.where(
-            variance > 0, torch.where(variance > 0, variance, 1.0).sqrt(), 0.0
-        )
-        return torch.where(dof > 0, std, 1.0).clamp(min=1e-6)
+        """The standard deviation with the correction, at least 1e-6."""
+        variance = deviation.square().sum(dim=0) / (count - correction)
+        return _arrays.deviation(variance, 0.0).clamp(min=1e-6)
 
-    n_rows = torch.full(values.shape[1:], len(values), device=values.device)
-    mean = values.mean(dim=0)
-    preliminary = spread(values - mean, n_rows)
-    kept = ((values - mean).abs() <= 4 * preliminary).detach()
+    offset = values - values.mean(dim=0)
+    kept = (offset.abs() <= 4 * spread(offset, len(values))).detach()
+    # At most (n - 1) / 16 of n values lie beyond four standard deviations,
+    # so the second pass keeps two or more, or the one row of a context of
+    # one: upstream's guards for an empty column never apply.
     count = kept.sum(dim=0)
-    center = torch.where(kept, values, 0.0).sum(dim=0) / count.clamp(min=1)
-    center = torch.where(count > 0, center, 0.0)
-    deviation = torch.where(kept, values - center, 0.0)
-    final = spread(deviation, count)
+    center = torch.where(kept, values, 0.0).sum(dim=0) / count
+    final = spread(torch.where(kept, values - center, 0.0), count)
     return center - 4 * final, center + 4 * final
 
 
@@ -682,7 +655,7 @@ def _members_run(regressor: Any) -> int:
     Read from upstream's fitted state: 1.5's plan of sign flips, or 1.0's
     list of members.
     """
-    dataset = regressor._engine.state.dataset  # noqa: SLF001 - upstream's.
+    dataset = _dataset(regressor)
     plan = getattr(dataset, "ensemble", None)
     if plan is not None:
         return len(plan.feature_signs)

@@ -727,6 +727,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         """
         validation.check_is_fitted(self)
         self._check_differentiable(context_moves)
+        self._restore_caches()
         y = np.asarray(y, dtype=np.float64)
         shapes = (tuple(query.shape[1:]), tuple(X.shape), y.shape)
         expected = (
@@ -1829,11 +1830,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     def _rebuild_caches(self) -> None:
         """Records again the caches :meth:`_pickled_handle` left out.
 
-        Called on an unpickled estimator before its first prediction, on
-        ``device_``, under the estimator's lock, so that threads predicting
-        at once rebuild once. A call that raises is retried by the next
-        prediction, so it must be safe to run again after a partial
-        rebuild. The default does nothing.
+        Called on an unpickled estimator before its first prediction or
+        differentiable pass, on ``device_``, under the estimator's lock, so
+        that threads predicting at once rebuild once. A call that raises is
+        retried by the next prediction, so it must be safe to run again
+        after a partial rebuild. The default does nothing.
         """
 
     def _restore_caches(self) -> None:

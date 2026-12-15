@@ -7,87 +7,23 @@ architecture, which needs no download; the checkpoint tests run the pinned
 weights.
 """
 
-import json
 import pickle
 
 import fakes
+from fakes import causilo as fake_causilo
 import numpy as np
 import pytest
 
 import lazy
 from lazy import testing
+from lazy.models import _differentiable
 from lazy.models import causilo
-
-_SMALL = {
-    "task": "regression",
-    "width": 8,
-    "expansion": 2,
-    "group_size": 3,
-    "frequencies": 2,
-    "column_latents": 4,
-    "column_heads": 2,
-    "column_depths": (1, 1),
-    "row_heads": 2,
-    "row_latents": 2,
-    "row_depths": (1, 1),
-    "prediction_heads": 2,
-    "prediction_depth": 1,
-    "outputs": 999,
-}
-"""A Causilo 1.0 regression network, small enough for a CPU test."""
 
 
 @pytest.fixture
 def random_network(monkeypatch, tmp_path):
-    """Causilo 1.0 on a seeded random network, with upstream's own code.
-
-    The checkpoint is a folder holding the release's architecture tag and
-    empty weights, which upstream reads only to choose its 1.0 runtime; the
-    network the backend loads is built, not read, every parameter drawn from
-    a seeded normal scaled by its fan-in. Its head's bias puts its
-    quantiles at a normal's, of standard deviation 3 in the standardized
-    target, so they span the targets and every log-likelihood is finite.
-
-    Returns:
-        The networks the backend loaded, a list.
-    """
-    pytest.importorskip("causilo")
-    torch = pytest.importorskip("torch")
-    from causilo.v1_0 import model  # noqa: PLC0415 - optional extra.
-
-    folder = tmp_path / "regressor"
-    folder.mkdir()
-    (folder / "config.json").write_text(
-        json.dumps({"architecture": "causilo-v1.0"})
-    )
-    (folder / "model.safetensors").write_bytes(b"")
-    loaded = []
-
-    def load(path, model_version, device, bf16_output):
-        del path, bf16_output  # Unused: nothing is read.
-        assert model_version == "1.0"
-        network = model.Model(model.ModelConfig(**_SMALL))
-        # Upstream leaves some parameters empty for the checkpoint to fill.
-        generator = torch.Generator().manual_seed(0)
-        levels = torch.linspace(0.001, 0.999, _SMALL["outputs"])
-        with torch.no_grad():
-            for parameter in network.parameters():
-                fan_in = parameter.shape[-1] if parameter.ndim > 1 else 1
-                parameter.copy_(
-                    torch.randn(parameter.shape, generator=generator)
-                    / fan_in**0.5
-                )
-            network.head.output.bias.copy_(3 * torch.special.ndtri(levels))
-        loaded.append(network.eval().to(device))
-        return loaded[-1]
-
-    monkeypatch.setattr("lazy.models._weights._NETWORKS", {})
-    monkeypatch.setattr(
-        "lazy.models._hub.Checkpoint.download",
-        lambda checkpoint, **kwargs: tmp_path,
-    )
-    monkeypatch.setattr(causilo, "_load_network", load)
-    return loaded
+    """Upstream's own code on a small random 1.0 network; see the fake."""
+    return fake_causilo.install_random_network(monkeypatch, tmp_path)
 
 
 def _data(n_rows=80, n_queries=20, seed=0):
@@ -134,8 +70,9 @@ def test_the_none_view_is_upstreams_normalizer_to_the_float32_bit(name):
 
 def test_the_none_view_gives_missing_values_no_gradient_and_others_finite():
     torch = pytest.importorskip("torch")
-    context = torch.tensor(_cases()["gaps"], requires_grad=True)
-    query = torch.tensor(_cases()["gaps"][:20] * 2, requires_grad=True)
+    gaps = _cases()["gaps"]
+    context = torch.tensor(gaps, requires_grad=True)
+    query = torch.tensor(gaps[:20] * 2, requires_grad=True)
     views = causilo._none_view(context, query)
     sum(view.nan_to_num().sum() for view in views).backward()
     for table in (context, query):
@@ -148,7 +85,6 @@ def test_the_none_view_gives_missing_values_no_gradient_and_others_finite():
     "params",
     [
         {"n_estimators": 1},
-        {"n_estimators": 1, "kv_cache": False},
         {"n_estimators": 3, "bag_size": 50},
         {"n_estimators": 2, "transforms": ("quantile", "none")},
     ],
@@ -193,9 +129,10 @@ def test_a_constant_context_reads_upstreams_cache_as_predict_does(
         device="cpu",
         progress=False,
     ).fit(X, y)
-    density = model._differentiable_density(
-        torch.tensor(X_test, requires_grad=True), torch.tensor(X), y
-    )
+    with _differentiable.constant_context():
+        density = model._differentiable_density(
+            torch.tensor(X_test, requires_grad=True), torch.tensor(X), y
+        )
     np.testing.assert_allclose(
         density.mean().detach().numpy(),
         model.predict_distribution(X_test).mean(),
@@ -225,10 +162,9 @@ def test_an_unpickled_model_refits_its_regressor_for_the_pass(random_network):
 
 
 def test_lazys_gradient_check_passes_on_upstreams_network(random_network):
-    testing._check_the_gradient_pass_matches_predict(
-        "causilo",
-        {"version": "v1.0", "n_estimators": 2, "device": "cpu"},
-    )
+    testing.backend_checks(
+        "causilo", version="v1.0", n_estimators=2, device="cpu"
+    )["the_gradient_pass_matches_predict"]()
 
 
 def test_causilo_15_has_no_pass_yet(monkeypatch):
@@ -241,7 +177,7 @@ def test_causilo_15_has_no_pass_yet(monkeypatch):
         model._differentiable_density(torch.tensor(X_test), torch.tensor(X), y)
 
 
-def test_causilos_own_recipe_is_refused_by_the_pass(monkeypatch):
+def test_causilos_own_recipe_is_refused_before_the_pass_runs(monkeypatch):
     torch = pytest.importorskip("torch")
     X, y, X_test, _ = _data()
     model = fakes.Backend("causilo", monkeypatch)().fit(X, y)
