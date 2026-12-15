@@ -99,7 +99,7 @@ Each step reads the network's support columns as constants, so the gradient
 reaches $\theta$ through the queries' columns alone, and each step draws other
 queries. The model reads its support once without autograd: every backend
 encodes the support rows into a cache (upstream's cache of attention keys and
-values for TabPFN, TabICL, Kumo and Causilo 1.0, upstream's prefill for TabFM,
+values for TabPFN, TabICL, Kumo and Causilo, upstream's prefill for TabFM,
 and lazy's own for LimiX), then reads the queries against it, to float
 rounding. The graph
 of a step then holds its $|Q|$ queries, and the cache costs about what a
