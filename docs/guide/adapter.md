@@ -56,11 +56,13 @@ width of the network's output; they do not cut its input:
 | `columns=None`, or `table="keep"` | passes whole, outside the budget | passes whole, beside the network; a table can, a column of items is refused |
 | `weight` | its claim on the budget | its claim on the budget, and its factor in the network's input (0 read as 1) |
 
-A table that the default selects from, with `table="corr"` for example, is
-read by the network whole: the network reads every column of the table, and
-gives in place of the $k$ columns that the floor keeps raw $k$ columns of its
-own. Nothing in the Tabularizer selects columns before the network; to leave a
-column out, drop it from `X`.
+A table that the default selects from, with `table="corr"`, the default, for
+example, is read by the network whole: the network reads every column of the
+table, and gives in place of the $k$ columns that the floor keeps raw $k$
+columns of its own. So it is when the floor keeps every column of the table,
+as when the selection's share or a budget of its own covers them: only
+`columns=None` passes a source beside the network. Nothing in the Tabularizer
+selects columns before the network; to leave a column out, drop it from `X`.
 
 ```{figure} ../figures/figs/adaptive_reducer.svg
 :class: lazy-figure
@@ -68,8 +70,8 @@ column out, drop it from `X`.
 :width: 100%
 
 **Figure 1.** The same sources under the default reduction (a) and the trained
-reducer (b), with `n_columns=8`, `table="corr"` and a block of statistics for
-the image column, `statistics=lazy.Source(method="pca")`. The default cuts each source by its method to its share: PCA keeps 3, 2 and 1
+reducer (b), with `n_columns=8` and the defaults otherwise: `table="corr"`, and
+a block of statistics for the image column, cut by PCA. The default cuts each source by its method to its share: PCA keeps 3, 2 and 1
 components of the two embeddings and the block of statistics, and `"corr"`
 selects 2 of the table's 10 columns, raw. The network reads all 384, 768, 12
 and 10 columns, and its output has the floor's width: 8 columns of its own
@@ -110,11 +112,13 @@ columns within `n_columns`, and $k_s$ those of source $s$; the network gives
 $k$ columns in their place. A {class}`~lazy.Source` with a method or a budget
 of its own sets the default's cut of its source, and so the $k_s$ of the
 `"separate"` design below. A column of items cannot pass unchanged beside the
-network (`columns=None`). The table can: where the default passes it whole,
-with `table="keep"`, `table=lazy.Source(columns=None)`, a budget of its own
-that covers its columns, or a selection (`"corr"`, `"qr"` or `"leverage"`)
-whose share covers them, it passes whole beside the network too, and the
-network reads the embeddings alone, in every design.
+network (`columns=None`). The table can, with `table="keep"` or
+`table=lazy.Source(columns=None)`: it passes whole beside the network, and the
+network reads the embeddings alone, in every design. A table that the default
+passes whole only because a budget of its own, or the share of a selection
+(`"corr"`, `"qr"` or `"leverage"`), covers its columns is a source of the
+network as any other: the network reads it, and gives as many columns for it
+as the default keeps.
 
 The default that the Tabularizer keeps is fitted on every row of the context.
 The default that the network is compared with is fitted again, on the rows
@@ -150,8 +154,8 @@ but to which the default still gives columns, as `weight=0` beside a shared
 budget gives it the columns that no other source claims, has $w_s = 1$ here:
 its weight sets its claim on the budget, and the network still reads it. Let
 $m$ be the row's mask:
-one entry per column of items, 1 if the row has that item and 0 if it is
-missing. `AdaptiveReducer(architecture=...)` sets the design, each with
+one entry per source of items, an embedding or a block of statistics, 1 if the
+row has that source's item and 0 if it is missing. `AdaptiveReducer(architecture=...)` sets the design, each with
 hidden layers of `hidden` units (32 by default):
 
 - `"separate"` (the default): one network per source, of the source alone,
@@ -195,8 +199,9 @@ itself. These settings are a first choice, which the pilot will revisit.
 `AdaptiveReducer(network=module)`, or a `torch.nn.Module` given as `reducer`,
 trains that module instead, with no default to beat. It maps the standardized
 sources without the factors, then the mask, $[z_1, \dots, z_S, m]$, of shape
-(rows, $d + r + K$) for $d$ embedding columns, $r$ columns of the table and
-$K$ columns of items, to every column it reduces to, at most `n_columns`,
+(rows, $d + r + K$) for $d$ columns of the embeddings and blocks of
+statistics, $r$ columns of the table and $K$ sources of items (an embedding or
+a block of statistics, each), to every column it reduces to, at most `n_columns`,
 named `embedding__z0` onwards, and it starts as it is given: step 0 is the
 module itself. A copy of the module is trained, by Adam without weight decay
 unless `weight_decay` is given, and the one given is left as it is. A
@@ -350,10 +355,10 @@ its best step is kept, and step 0 is the module as given.
   default. A missing or infinite value is read as its column's mean, and an
   item may be missing. A column that the default selects raw, a category
   too, reaches the model only in the default's score, which runs `predict`.
-  A table that passes whole beside the network reaches the model's
-  differentiable pass as it is, so its columns must be numeric and finite,
-  but for a missing value where the model's pass reads one; `fit` refuses
-  another.
+  A table that passes whole beside the network, by `columns=None`, reaches the
+  model's differentiable pass as it is, so its columns must be numeric and
+  finite, but for a missing value where the model's pass reads one; `fit`
+  refuses another.
 - Under the NLL, a query whose target falls outside the model's buckets has an
   infinite NLL. A step whose validation loss is infinite is never kept.
 - The model's own limits hold for the new columns too. TabPFN, for example,

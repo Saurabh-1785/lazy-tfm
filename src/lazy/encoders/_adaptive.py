@@ -97,9 +97,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     columns fit in it, which ``"pca"`` passes unchanged. The network
     removes no information before it reads it: the default's methods and
     budgets set its width, not its input, which holds every column of every
-    source but a table that the default passes whole. The Tabularizer
-    keeps the network's best step only if its validation loss is lower
-    than the default's by more than one standard error of their
+    source but a table that passes unchanged by ``columns=None``. The
+    Tabularizer keeps the network's best step only if its validation loss
+    is lower than the default's by more than one standard error of their
     difference over the validation queries, the default fitted again
     without them; otherwise it keeps the default. A module starts as it
     is given, and its best step is kept, as step 0 is the module itself.
@@ -130,9 +130,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             but for ``"separate"``, the mask of the items a row has. It
             gives as many columns as the default reduction does within
             ``n_columns``. A module reads the standardized sources without
-            the factors, then the mask, shape (n_rows, n_embedding_columns
-            + n_tabular_columns + n_item_columns), and gives every column
-            the model reads, at most ``n_columns`` of the Tabularizer.
+            the factors, then the mask, one column per source of items (an
+            embedding or a block of statistics), shape (n_rows,
+            n_embedding_columns + n_tabular_columns + n_item_sources), and
+            gives every column the model reads, at most ``n_columns`` of
+            the Tabularizer.
         architecture: The design of the ``"mlp"`` network: ``"separate"``,
             one network per source, each giving the columns that the
             default reduction gives of that source, so that each column

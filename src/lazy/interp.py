@@ -2775,7 +2775,7 @@ def _crops_of(
                 ) or (
                     name in tab.statistics_
                     if hasattr(tab, "statistics_")
-                    else tab._statistics_of(name, encoder.modality) is not None  # noqa: SLF001 - the Tabularizer's reading of its columns.
+                    else tab._statistics_of(name, encoder) is not None  # noqa: SLF001 - the Tabularizer's reading of its columns.
                 )
                 crops.setdefault(str(name), []).append(
                     None if moved else encoder._crop(shapes[str(name)])  # noqa: SLF001 - the encoders' contract.

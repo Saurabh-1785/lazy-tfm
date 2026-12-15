@@ -595,7 +595,7 @@ A *stage* is a table whose columns can be the features. `at` names one, and
 | a step's name, as `"scale"` | The output of that step of a {class}`~lazy.LazyPipeline`, the user's own steps included, named as the table it returns names them (`x0` onwards for a step that returns an array). A step of a pipeline at the end of a pipeline is `<pipeline>__<step>`. |
 | `"<step>['<column>']"`, as `"tabularizer['poster']"` | The input of a {class}`~lazy.Tabularizer`, with the embedding of that column of items, before any reduction, in place of the items: its columns are `<column>__<name>`, as `poster__image_pixels_y0x0c0`. The other columns stay as the Tabularizer takes them. |
 | `"<step>[*]"`, as `"tabularizer[*]"` | The encodings: the input of a Tabularizer with every column of items at its embedding, right after the encoders and before any reduction. The tabular columns stay raw. |
-| the Tabularizer's own name, as `"tabularizer"` | The Tabularizer's output, which the model reads: the reduced embeddings and table, by the fixed or the trained reducer. A reduced column of the table mixes the tabular columns, so it is a feature of its own. |
+| the Tabularizer's own name, as `"tabularizer"` | The Tabularizer's output, which the model reads: the reduced embeddings, and the table's columns selected raw, `remainder__<column>`, by default. A column of the table reduced by a projection, as `table="reduce"` gives it, mixes the tabular columns, so it is a feature of its own. |
 
 ```python
 interp.stages(model)
@@ -755,7 +755,9 @@ outside none of the attribution: `explanation.crops` records the rows and
 columns that it reads, and the captions of `plot_importance` and `plot_row`
 name them. A column behind an augmentation that moves its pixels, such as a
 crop or a turn, gets no window, nor does an entry of `item_values` kept per
-member of an ensemble.
+member of an ensemble. Nor does a column with a block of statistics, the
+default for images, as the block reads every pixel; `statistics=False`
+restores the window.
 {meth}`~lazy.interp.Explanation.patches` gives those patches as an
 `Explanation` of their own, whose `importance()` and bootstrap interval
 apply to each patch. A removal

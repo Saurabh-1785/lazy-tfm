@@ -464,6 +464,8 @@ def test_a_removal_method_at_a_stage_is_that_method_on_the_rest(items):
         {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
         n_columns=2,
         remainder="drop",
+        table="reduce",
+        statistics=False,
     )
     model = lazy.make_pipeline(
         tab, standins.HistogramStandIn(n_estimators=2, progress=False)
@@ -515,7 +517,9 @@ def test_context_gradients_stop_at_the_embeddings_unless_asked(backend, images):
     # row's gradient times input is the same in its pixels and in its
     # embedding.
     X_context, y_context, X, y = images
-    model = _tabularized(backend, n_columns=None).fit(X_context, y_context)
+    model = _tabularized(
+        backend, n_columns=None, table="reduce", statistics=False
+    ).fit(X_context, y_context)
     args = (model, X[:3], y[:3], X_context, y_context)
     at_embeddings = interp.explain_context(*args)
     at_pixels = interp.explain_context(*args, through_encoders=True)
@@ -763,7 +767,9 @@ def _series(items):
 def test_integrated_gradients_start_at_every_stage_and_sum_to_the_gain(
     backend, series, n_columns
 ):
-    model = _three_items(backend, n_columns=n_columns).fit(*series[:2])
+    model = _three_items(
+        backend, n_columns=n_columns, table="reduce", statistics=False
+    ).fit(*series[:2])
     for at in interp.stages(model):
         explanation = _integrated(model, series, at=at)
         # Each source column is one feature at every stage, but the
@@ -789,7 +795,9 @@ def test_a_linear_encoders_embedding_gets_what_its_pixels_get(backend, images):
     # Pixels averages areas, a linear map, and the baselines are means, so
     # gradient times input is the same in the pixels and in the embedding.
     X_context, y_context, X, y = images
-    model = _tabularized(backend, n_columns=3).fit(X_context, y_context)
+    model = _tabularized(
+        backend, n_columns=3, table="reduce", statistics=False
+    ).fit(X_context, y_context)
     args = (model, X, y, X_context, y_context)
     pixels = interp.explain(*args, method="gradient")
     for at in ("tabularizer['cutout']", "tabularizer[*]"):
@@ -815,8 +823,8 @@ def test_a_linear_encoders_embedding_gets_what_its_pixels_get(backend, images):
 @pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
 def test_an_ensemble_attributes_at_its_members_embedding(backend, images):
     members = [
-        _tabularized(backend, n_columns=3),
-        _tabularized(backend, n_columns=None),
+        _tabularized(backend, n_columns=3, table="reduce", statistics=False),
+        _tabularized(backend, n_columns=None, table="reduce", statistics=False),
     ]
     model = lazy.LazyEnsembleModel(members).fit(*images[:2])
     # The members are alike up to the embedding, whose columns are then
@@ -964,7 +972,9 @@ def test_a_frozen_fit_keeps_the_columns_of_a_source_still_present(
     # patch, its pixels take their mean, so its column is the same in
     # every row; but the image is still present, so the column stays.
     X_context, y_context, X, y = images
-    model = _tabularized(backend, n_columns=None).fit(X_context, y_context)
+    model = _tabularized(
+        backend, n_columns=None, table="reduce", statistics=False
+    ).fit(X_context, y_context)
     widths = []
     fit = type(model[-1]).fit
 
@@ -1015,7 +1025,9 @@ def test_a_buildup_by_modality_adds_each_group_whole(backend, series):
 
 
 def test_a_buildup_at_an_embedding_adds_its_dimensions(backend, images):
-    model = _tabularized(backend, n_columns=3).fit(*images[:2])
+    model = _tabularized(
+        backend, n_columns=3, table="reduce", statistics=False
+    ).fit(*images[:2])
     built = _builds_up_from_shapleys_ends(
         model, images, at="tabularizer[*]", expand={"cutout": "embedding"}
     )
@@ -1146,6 +1158,7 @@ def _selecting(images, method):
         },
         n_columns=4,
         table=method,
+        statistics=False,
     )
     return tab, parts
 

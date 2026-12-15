@@ -16,9 +16,10 @@ change the API.
   a category as a category and a missing value as `NaN`, as it would without
   a Tabularizer. Every reducer takes it; an adaptive reducer's network then
   reads no column of the table, and the model reads the table beside the
-  network's columns in training, so the table must be numeric. The default,
-  `table="reduce"`, reduces the table with the embeddings, as before, and a
-  Tabularizer pickled before `table` existed loads with it. A fit whose
+  network's columns in training, so the table must be numeric.
+  `table="reduce"` reduces the table with the embeddings, as before, and a
+  Tabularizer pickled before `table` existed loads with it; the default is
+  now `"corr"` (see Changed). A fit whose
   output would name two columns alike, such as a column of items
   `remainder` beside a table's column `pc0`, raises an error. The encoder
   benchmark takes `--table reduce keep`
@@ -70,9 +71,9 @@ change the API.
   column's number of channels), an encoder or its name, or a `Source` of
   the block with its own encoder, method, budget and weight, and
   `Tabularizer(statistics=...)` sets the block of every column of images
-  whose `Source` sets none. The default is `False`, which gives the same
-  output as before, to the bit, and a Tabularizer pickled before
-  `statistics` existed loads with it. `Source(statistics=...)` now
+  whose `Source` sets none. `False` gives the same output as before, to
+  the bit, and a Tabularizer pickled before `statistics` existed loads with
+  it; the default is now `True` (see Changed). `Source(statistics=...)` now
   defaults to `None`, which takes the Tabularizer's setting, rather than
   `False`: a `Source` pickled before this change still holds `False`, and
   so opts its column out of a Tabularizer's `statistics=True`. The block
@@ -81,8 +82,8 @@ change the API.
   when its column's encoder files its embeddings, as `image.Pretrained`
   does by default, so a second fit reads no raw item again
   ([#683](https://github.com/biprateep/lazy-tfm/issues/683)). It is
-  reduced as any source: its method is its `Source`'s,
-  else the table's, else `reducer`; its weight its `Source`'s, else its
+  reduced as any source: its method is its `Source`'s, else `reducer`, as
+  an embedding's is (see Changed); its weight its `Source`'s, else its
   column's `Source`'s, else the column's entry of `weights`; its random
   directions are drawn from `SeedSequence([random_state, k, 1])`.
   Its columns are named `<column>__statistics__<name>`; `methods_`,
@@ -98,8 +99,8 @@ change the API.
   measured the idea with two columns of items, `image.Pretrained` beside
   an `image_statistics` column, on one fold of mango_mass (182 test rows):
   CRPS was 29% to 44% lower than with `append=("mean", "std")` reduced
-  with the embedding. The block itself has not been measured. The encoder
-  benchmark takes `--statistics off on`
+  with the embedding; #685 measured the block itself (see Changed). The
+  encoder benchmark takes `--statistics off on`
   ([#675](https://github.com/biprateep/lazy-tfm/issues/675)).
 - The budget per source that this release first took as a mapping in
   `n_columns`
@@ -293,6 +294,43 @@ change the API.
 
 ### Changed
 
+- The `Tabularizer`'s defaults are now `table="corr"` and
+  `statistics=True`: the table's own columns are selected, raw, by their
+  association with the targets' ranks, in place of being reduced by
+  `reducer` beside the embeddings, and each column of images gets a block
+  of statistics beside its embedding. Columns of text and of time series
+  get no block, as before, nor does a column whose encoder is already
+  `"image_statistics"`, which the block would repeat, unless its own
+  `Source` asks for one. The block reads arrays of shape (height, width)
+  or (height, width, channels), files and Pillow images; a column of other
+  items, such as arrays with the channels first, raises a `ValueError`
+  naming the column and `statistics=False`. A block whose `Source` sets no
+  method is now reduced by `reducer`, PCA by default, in the shared
+  budget, as an embedding is; it no longer takes the table's method, and
+  its own `Source` still sets any. `"corr"` reads targets that are not
+  numbers, such as strings, booleans or a pandas categorical, as classes:
+  a numeric column by the Kruskal-Wallis test of its ranks over the
+  classes, and a category by the chi-squared test of independence, on the
+  same scale of log p-values; integers stay numbers. A `fit` without
+  targets, outside a pipeline, reduces the table by `"pca"` instead, with
+  a warning that names `table='corr'` and the ways out, as `"corr"` does.
+  This changes the output of every Tabularizer that left `table` or
+  `statistics` unset; `table="reduce", statistics=False` gives the former
+  output, to the bit, except a `"pls"` fit that keeps no column of its
+  sources (below). A Tabularizer pickled before this change keeps the
+  settings it was built with, and transforms as before. A torch module as
+  `reducer`, which sets no method of any source, now needs
+  `table="reduce", statistics=False` to keep the input it was sized for:
+  the default table's method is refused, with an error that names both
+  ways out, and a module that cannot read the input that a block of
+  statistics widens raises an error that gives each source's width. On 8 MulTaBench
+  regression tables (fold 0, at most 5,000 training and 2,000 test rows,
+  seeds 42 to 44, TabPFN v3.5 and TabICL v2, CLIP ViT-B/16 and
+  E5-small-v2, `n_columns=120`, equal weights), the table selected by
+  `"corr"` beside a block selected by `"corr"` lowered the mean CRPS by
+  5.3% against the former default, and on the 4 tables with images the
+  block reduced by PCA lowered it by 11.1%; the encoders guide gives the
+  figures ([#685](https://github.com/biprateep/lazy-tfm/issues/685)).
 - For backend authors: `_forward_group` and `_forward_members` take a
   keyword `context_moves`, true when the context may hold other values than
   the fit's, as while an adaptive reducer trains; a step that the backend's
@@ -339,10 +377,13 @@ change the API.
   columns follow the default's order; a block of statistics is one more
   source, named `<column>__statistics__z0` by `"separate"`; a column of
   items or a block cannot pass unchanged (`columns=None`) beside
-  `reducer="mlp"`. A table that the
-  default passes whole, by `columns=None` or by a budget or a selection
-  that covers its columns, passes whole beside the network, which reads
-  none of its columns in any design, and its columns must then be numeric.
+  `reducer="mlp"`. A table that passes unchanged by `columns=None`
+  (`table="keep"`) passes whole beside the network, which reads none of
+  its columns in any design, and its columns must then be numeric; one
+  that the default passes whole only because a budget of its own or a
+  selection's share covers its columns is a source of the network as any
+  other, which reads it, a category one-hot, and gives as many columns for
+  it as the default keeps.
   A source of weight 0 to which the default still gives columns is read by
   the network as if its weight were 1: a weight sets a source's claim on
   the budget. If the default cannot be fitted again without the validation
@@ -365,13 +406,13 @@ change the API.
   yet; the encoder benchmark runs each as `--reducers mlp:<architecture>`
   and records `kept_`
   ([#678](https://github.com/biprateep/lazy-tfm/issues/678)).
-- With `"pls"`, when no source reduced keeps a column and no other column
-  is left, those sources are reduced by `"pca"` instead, with a warning,
-  where the first kept one column of zeros, which TabPFN refuses. Beside a
-  column that passes or is selected, the output is those columns alone, as
-  before. The warning and the error of `"pls"` name what set it,
-  `reducer='pls'` as before, or the `Source` or `table` shortcut. This
-  changes the output of such fits
+- With `"pls"`, when it keeps no column of any source it reduces, though
+  the budget gave one of them room, those sources are reduced by `"pca"`
+  instead, with a warning, whatever passes, is kept or is selected beside
+  them, where the first kept one column of zeros, which TabPFN refuses.
+  The warning and the error of `"pls"` name what set it, `reducer='pls'`
+  as before, or the `Source` or `table` shortcut. This changes the output
+  of such fits
   ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
 - On a CUDA GPU with memory of its own, TabICL sets upstream's `batch_size`,
   the most members per pass, to the largest of 8, 4, 2 or 1 whose column

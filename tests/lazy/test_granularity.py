@@ -117,7 +117,7 @@ def _explain(model, films, method, **options):
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
 def test_each_source_column_is_one_feature_at_every_stage(films, method):
-    model = _pipeline()
+    model = _pipeline(table="reduce", statistics=False)
     assert interp.stages(model) == (
         "input",
         "tabularizer['poster']",
@@ -143,7 +143,7 @@ def test_a_budget_per_source_holds_in_every_refit_at_every_stage(
     columns = _encoders()
     columns["views"] = lazy.Source(columns["views"], columns=2)
     columns["tagline"] = lazy.Source(columns["tagline"], columns=None)
-    model = _pipeline(columns=columns)
+    model = _pipeline(columns=columns, table="reduce", statistics=False)
     fit = tabularizer_lib.Tabularizer._fit_table
     widths = []
 
@@ -167,7 +167,7 @@ def test_a_budget_per_source_holds_in_every_refit_at_every_stage(
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
 def test_expand_opens_a_column_at_a_stage_that_holds_it(films, method):
-    model = _pipeline()
+    model = _pipeline(table="reduce", statistics=False)
     for at, how, opened, level in [
         (None, ("elements", 2), PATCHES, "patch"),
         ("tabularizer['poster']", "embedding", POSTER, "embedding"),
@@ -337,7 +337,7 @@ def test_modalities_group_unnamed_columns_by_their_names_as_features():
 
 
 def test_modalities_are_groups_of_source_columns_at_any_stage(films):
-    model = _pipeline()
+    model = _pipeline(table="reduce", statistics=False)
     groups = interp.groups_by(model, films[2])
     assert groups == {
         "tabular": ["year", "runtime"],
@@ -629,7 +629,9 @@ class TestGradients:
     def test_each_source_column_is_one_feature_at_every_stage(
         self, backend, films, method
     ):
-        model = _pipeline(backend()).fit(*films[:2])
+        model = _pipeline(backend(), table="reduce", statistics=False).fit(
+            *films[:2]
+        )
         for at in interp.stages(model):
             explanation = _explain(model, films, method, at=at)
             assert dict(
@@ -644,7 +646,9 @@ class TestGradients:
         self, backend, films, method, beaten
     ):
         reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
-        model = _pipeline(backend(), reducer=reducer).fit(*films[:2])
+        model = _pipeline(
+            backend(), reducer=reducer, table="reduce", statistics=False
+        ).fit(*films[:2])
         assert model[0].kept_ == "network" and not model[0].mixes_columns
         options = {"n_permutations": 2} if method == "shapley" else {}
         for at in ("tabularizer", "tabularizer[*]"):
@@ -877,6 +881,7 @@ class TestGradients:
                 n_columns=2,
                 reducer=reducer,
                 table="keep",
+                statistics=False,
             ),
             backend(),
         )

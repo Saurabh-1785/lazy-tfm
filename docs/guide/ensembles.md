@@ -51,6 +51,12 @@ model = lazy.LazyEnsembleModel(
 model.fit(X_train, y_train)  # the raw table, items included
 ```
 
+By default each column of images gets a block of statistics beside its
+embedding, so the pretrained member also reads the image's statistics, which
+are the classical member's view of it; the classical member gets no second
+block, as its encoder is already the statistics. For members whose views of
+the image share nothing, give the pretrained Tabularizer `statistics=False`.
+
 A pipeline gets the table as it was given, while every other member gets it
 as numbers, as before, so a pool that mixes them fails on a column of items
 before any member fits. A pipeline is named after the model at its end, and labeled with its

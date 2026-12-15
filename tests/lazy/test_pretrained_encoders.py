@@ -476,6 +476,8 @@ def test_an_augmentation_shows_the_network_another_view(fakes):
     turned = lazy.Tabularizer(
         {"cutout": [lazy.augment.Dihedral("rotate_90"), encoder]},
         n_columns=None,
+        table="reduce",
+        statistics=False,
     ).fit_transform(table)
     plain = encoder.fit_transform([np.rot90(image) for image in images])
     np.testing.assert_allclose(turned.to_numpy(), plain)
@@ -1608,6 +1610,8 @@ def test_an_explanation_records_the_pixels_a_networks_crop_reads(
         {"cutout": _encoder("image:dinov2-with-registers-small")},
         n_columns=4,
         remainder="drop",
+        table="reduce",
+        statistics=False,
     )
     model = lazy.make_pipeline(tab, backend).fit(X[:16], y[:16])
     explanation = lazy.interp.explain(
@@ -1638,6 +1642,16 @@ def test_an_explanation_records_the_pixels_a_networks_crop_reads(
         model, X[16:], y[16:], X[:16], y[:16], method="gradient"
     )
     assert beside.crops is None
+    # So it is with the defaults, which give each column of images a block.
+    default = lazy.make_pipeline(
+        lazy.Tabularizer({"cutout": encoder}, n_columns=4, remainder="drop"),
+        backend,
+    ).fit(X[:16], y[:16])
+    assert list(default[0].statistics_) == ["cutout"]
+    by_default = lazy.interp.explain(
+        default, X[16:], y[16:], X[:16], y[:16], method="gradient"
+    )
+    assert by_default.crops is None
 
 
 @pytest.mark.parametrize("bands", [1, 3])

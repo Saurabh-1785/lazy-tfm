@@ -4,6 +4,7 @@
 
 import dataclasses
 import pickle
+import re
 
 import fakes
 from fakes import causilo as fake_causilo
@@ -61,6 +62,8 @@ def _pipeline(model, **reducer):
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=3,
         reducer=encoders.AdaptiveReducer(**reducer) if reducer else "pca",
+        table="reduce",
+        statistics=False,
     )
     return lazy.make_pipeline(tab, sklearn_base.clone(model))
 
@@ -159,11 +162,15 @@ def test_the_separate_networks_columns_follow_the_defaults_order(
     # "corr" keeps some of the curve's columns raw, after the table's
     # component.
     curve = lazy.Source(lazy.image.Pixels(size=1, n_channels=6), method="corr")
-    fixed = lazy.Tabularizer({"curve": curve}, n_columns=3).fit(X, y)
+    fixed = lazy.Tabularizer(
+        {"curve": curve}, n_columns=3, table="reduce", statistics=False
+    ).fit(X, y)
     tab = lazy.Tabularizer(
         {"curve": curve},
         n_columns=3,
         reducer=encoders.AdaptiveReducer(n_steps=2),
+        table="reduce",
+        statistics=False,
     )
     trained = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)[0]
     assert fixed.sources_ == [
@@ -184,14 +191,18 @@ def test_the_separate_networks_columns_follow_the_defaults_order(
 
 @pytest.mark.parametrize("kept", ["network", "default"])
 @pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
-def test_a_table_within_its_own_budget_passes_beside_each_network(
+def test_a_table_within_its_own_budget_is_read_by_each_network(
     model, data, monkeypatch, architecture, kept
 ):
     X, y = _as_images(data[0]), data[1]
     monkeypatch.setattr(
         _adaptive, "improves", lambda losses, floor: kept == "network"
     )
-    settings = {"n_columns": 3, "table": lazy.Source(columns=5)}
+    settings = {
+        "n_columns": 3,
+        "table": lazy.Source(columns=5),
+        "statistics": False,
+    }
     curve = {"curve": lazy.image.Pixels(size=1, n_channels=6)}
     fixed = lazy.Tabularizer(curve, **settings).fit(X, y)
     reducer = encoders.AdaptiveReducer(architecture=architecture, n_steps=2)
@@ -200,52 +211,77 @@ def test_a_table_within_its_own_budget_passes_beside_each_network(
         sklearn_base.clone(model),
     ).fit(X, y)[0]
     out = tab.transform(X)
-    # The budget covers the table's one column, so it passes whole, and
-    # the network gives the curve's 2 columns.
+    # The budget covers the table's one column, which the default passes
+    # whole; a budget sets only the default, so the network reads the
+    # table too, and gives as many columns as the default.
     assert tab.kept_ == kept
-    assert tab.methods_["table", None] == ("pass", 1)
-    np.testing.assert_array_equal(out["remainder__number"], X["number"])
+    assert fixed.methods_["table", None] == ("pass", 1)
     if kept == "default":
         pd.testing.assert_frame_equal(out, fixed.transform(X))
         return
-    assert list(out.columns[:2]) == (
-        ["curve__z0", "curve__z1"]
-        if architecture == "separate"
-        else ["embedding__z0", "embedding__z1"]
+    assert out.shape[1] == len(fixed.get_feature_names_out()) == 3
+    assert tab.methods_["table", None] == (
+        ("mlp", 1) if architecture == "separate" else ("mlp", None)
     )
-    # The network reads the curve alone.
-    moved = tab.transform(X.assign(number=X["number"] + 1.0))
-    pd.testing.assert_frame_equal(moved.iloc[:, :2], out.iloc[:, :2])
+    assert _reads(tab, X, "number")
+    if architecture == "separate":
+        assert tab.origins_ == fixed.origins_
 
 
 @pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
-def test_a_selection_that_keeps_the_whole_table_passes_it_beside_each_network(
+def test_a_selection_that_keeps_the_whole_table_is_read_by_each_network(
     model, data, beaten, architecture
 ):
     X, y = _as_images(data[0]), data[1]
     X = X.assign(other=np.random.default_rng(4).normal(size=len(X)))
+    settings = {"n_columns": 8, "table": "corr", "statistics": False}
+    curve = {"curve": lazy.image.Pixels(size=1, n_channels=6)}
+    fixed = lazy.Tabularizer(curve, **settings).fit(X, y)
+    reducer = encoders.AdaptiveReducer(architecture=architecture, n_steps=2)
     tab = lazy.make_pipeline(
-        lazy.Tabularizer(
-            {"curve": lazy.image.Pixels(size=1, n_channels=6)},
-            n_columns=8,
-            table="corr",
-            reducer=encoders.AdaptiveReducer(
-                architecture=architecture, n_steps=2
-            ),
-        ),
+        lazy.Tabularizer(curve, reducer=reducer, **settings),
         sklearn_base.clone(model),
     ).fit(X, y)[0]
-    out = tab.transform(X)
-    # "corr"'s share covers the table's 2 columns, which pass whole beside
-    # the network, and the network reads the curve alone.
-    assert list(out.columns[-2:]) == ["remainder__number", "remainder__other"]
-    assert tab.origins_[-2:] == [("table", None)] * 2
-    assert ("table", None) not in tab.origins_[:-2]
-    moved = tab.transform(X.assign(number=X["number"] * 4.0 + 3.0))
-    pd.testing.assert_frame_equal(moved.iloc[:, :-2], out.iloc[:, :-2])
-    np.testing.assert_array_equal(
-        moved["remainder__number"], X["number"] * 4 + 3
+    # "corr"'s share covers the table's 2 columns, which the default passes
+    # whole. A selection sets only the default: the network reads the
+    # table as a source, and gives as many columns as the default.
+    assert list(fixed.get_feature_names_out()[-2:]) == [
+        "remainder__number",
+        "remainder__other",
+    ]
+    assert tab.kept_ == "network"
+    names = list(tab.get_feature_names_out())
+    assert len(names) == len(fixed.get_feature_names_out())
+    assert not any(name.startswith("remainder__") for name in names)
+    if architecture == "separate":
+        assert tab.origins_ == fixed.origins_
+    for column in ("number", "other"):
+        assert _reads(tab, X, column), column
+
+
+def test_a_category_of_a_table_that_a_selection_covers_is_read_by_the_network(
+    model, data, beaten
+):
+    # The table, a number and a category, is covered by "corr"'s share:
+    # the network reads the category, one-hot, as it reads that of a
+    # table it selects from, and the model reads no column of it raw.
+    X = _as_images(data[0]).assign(kind=pd.Categorical(["a", "b"] * 60))
+    settings = {"n_columns": 4, "statistics": False}
+    curve = {"curve": lazy.image.Pixels(size=1, n_channels=6)}
+    fixed = lazy.Tabularizer(curve, **settings).fit(X, data[1])
+    # The default, "corr", keeps both columns, so it passes them whole.
+    assert fixed.methods_["table", None] == ("pass", 2)
+    tab = lazy.make_pipeline(
+        lazy.Tabularizer(curve, reducer="mlp", **settings),
+        sklearn_base.clone(model),
+    ).fit(X, data[1])[0]
+    assert tab.kept_ == "network"
+    assert tab.transform(X).dtypes.eq(np.float64).all()
+    flipped = X.assign(
+        kind=X["kind"].map({"a": "b", "b": "a"}).astype(X["kind"].dtype)
     )
+    change = (tab.transform(flipped) - tab.transform(X)).abs()
+    assert change.to_numpy().max() > 1e-9
 
 
 def _reads(tab, X, column, part=None):
@@ -288,7 +324,7 @@ def test_each_network_reads_every_column_of_a_table_the_default_selects_from(
     model, data, beaten, architecture, table
 ):
     X, y = _with_a_wider_table(_as_images(data[0]), data[1])
-    settings = _SELECTED_TABLES[table]
+    settings = _SELECTED_TABLES[table] | {"statistics": False}
     curve = {"curve": lazy.image.Pixels(size=1, n_channels=6)}
     fixed = lazy.Tabularizer(curve, **settings).fit(X, y)
     # The default keeps 2 of the table's 4 columns, raw.
@@ -399,19 +435,30 @@ def test_a_default_that_cannot_be_fitted_without_the_validation_rows_is_kept(
     pd.testing.assert_frame_equal(tab.transform(X), fixed.transform(X))
 
 
-def test_a_refit_with_no_item_beside_a_table_passing_whole_trains_nothing(
-    model, data, beaten
-):
+def _refits_without_the_curve(model, data, monkeypatch, table):
+    """The networks that loco's refits build, by the columns they encode.
+
+    Returns:
+        A tuple (built, explanation): the columns of items of each fit
+        that built a network, the full fit's first; and loco's
+        explanation at the encodings.
+    """
     X, y = _as_images(data[0]), data[1]
+    built = []
+    network = tabularizer.Tabularizer._network
+
+    def counted(self, *args):
+        built.append(list(self.encoders_))
+        return network(self, *args)
+
+    monkeypatch.setattr(tabularizer.Tabularizer, "_network", counted)
     tab = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=3,
-        table="corr",
+        table=table,
         reducer=encoders.AdaptiveReducer(n_steps=2),
     )
     fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
-    # Without the curve, "corr" keeps the table's one column, which
-    # passes whole, beside a network of no column.
     explanation = interp.explain(
         fitted,
         X[:4],
@@ -424,6 +471,28 @@ def test_a_refit_with_no_item_beside_a_table_passing_whole_trains_nothing(
     )
     assert explanation.feature_names == ("curve", "number")
     assert np.isfinite(explanation.values).all()
+    return built, explanation
+
+
+def test_a_refit_with_no_item_beside_a_kept_table_trains_nothing(
+    model, data, monkeypatch, beaten
+):
+    built, _ = _refits_without_the_curve(model, data, monkeypatch, "keep")
+    # Without the curve, the kept table passes beside no network, so the
+    # refit builds none; the refits with the curve each build one.
+    assert built[0] == ["curve"]
+    assert [] not in built
+
+
+def test_a_refit_with_no_item_beside_a_selected_table_trains_on_the_table(
+    model, data, monkeypatch, beaten
+):
+    built, _ = _refits_without_the_curve(model, data, monkeypatch, "corr")
+    # Without the curve, "corr" keeps the table's one column, which the
+    # network reads, as it reads a table that a selection covers: the
+    # refit trains on the table alone.
+    assert built[0] == ["curve"]
+    assert [] in built
 
 
 @pytest.mark.parametrize("kept", ["network", "default"])
@@ -477,10 +546,11 @@ def test_a_block_of_statistics_is_one_more_source_of_each_network(
     X = data[0][["number"]].assign(poster=posters)
     y = data[1] + np.array([0.0 if p is None else p.mean() for p in posters])
     columns = {"poster": lazy.Source("image_pixels", statistics=True)}
-    fixed = lazy.Tabularizer(columns, n_columns=4).fit(X, y)
+    # The table reduced, as the networks' sources.
+    fixed = lazy.Tabularizer(columns, n_columns=4, table="reduce").fit(X, y)
     reducer = encoders.AdaptiveReducer(architecture=architecture, n_steps=2)
     tab = lazy.make_pipeline(
-        lazy.Tabularizer(columns, n_columns=4, reducer=reducer),
+        lazy.Tabularizer(columns, n_columns=4, reducer=reducer, table="reduce"),
         sklearn_base.clone(model),
     ).fit(X, y)[0]
     out = tab.transform(X)
@@ -582,6 +652,8 @@ def test_a_module_is_trained_as_the_reducer_and_the_given_one_is_not(
         reducer=encoders.AdaptiveReducer(
             module, n_steps=10, learning_rate=1e-2
         ),
+        table="reduce",
+        statistics=False,
     )
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     # The module given is left as it is; a copy of it is trained.
@@ -598,6 +670,8 @@ def test_a_module_is_trained_as_the_reducer_and_the_given_one_is_not(
             {"curve": lazy.image.Pixels(size=1, n_channels=6)},
             n_columns=1,
             reducer=module,
+            table="reduce",
+            statistics=False,
         ).fit(X)
 
 
@@ -706,6 +780,8 @@ def test_the_reducer_trains_and_reduces_outside_the_callers_autocast(
             {"curve": lazy.image.Pixels(size=1, n_channels=6)},
             n_columns=None,
             reducer=encoders.AdaptiveReducer(torch.nn.Linear(8, 3), n_steps=2),
+            table="reduce",
+            statistics=False,
         )
         pipe = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
         return pipe[0].transform(X_test)
@@ -800,11 +876,117 @@ def test_a_module_of_the_wrong_width_leaves_the_tabularizer_unfitted(data):
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=None,
         reducer=torch.nn.Linear(5, 3).double(),
+        table="reduce",
+        statistics=False,
     )
-    with pytest.raises(RuntimeError):
+    # 6 columns of the curve, 1 of the table and 1 of the mask.
+    with pytest.raises(
+        ValueError,
+        match=r"cannot read its input, of 8 columns per row: the standardized"
+        r" sources \('curve' 6, 'table' 1\) and the mask, one column per"
+        r" source of items, 1; its first layer reads 5\..*statistics=False",
+    ):
         tab.fit(X)
     with pytest.raises(exceptions.NotFittedError):
         tab.transform(X)
+
+
+def test_a_module_sized_without_the_default_block_says_so(data):
+    X = _as_images(data[0])
+    # Sized for the curve, the table and the mask, without the curve's
+    # block of statistics, which the defaults add.
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=None,
+        reducer=torch.nn.Linear(8, 3).double(),
+        table="reduce",
+    )
+    # 6 columns of the curve, 48 of its block, 1 of the table, and the
+    # mask's 2, one per source of items.
+    with pytest.raises(
+        ValueError,
+        match=r"of 57 columns per row: the standardized sources \('curve' 6,"
+        r" 'curve__statistics' 48, 'table' 1\) and the mask, one column per"
+        r" source of items, 2; its first layer reads 8\..*statistics=False",
+    ):
+        tab.fit(X)
+    tab.set_params(reducer=torch.nn.Linear(57, 3).double()).fit(X)
+    assert tab.transform(X).shape == (len(X), 3)
+    tab.set_params(
+        reducer=torch.nn.Linear(8, 3).double(), statistics=False
+    ).fit(X)
+
+
+@pytest.mark.parametrize(
+    ("options", "offenders", "advice"),
+    [
+        (
+            {"table": "corr"},
+            "['table'] (table='corr', the default)",
+            "give the table table='reduce', for the module to read it, or"
+            " table='keep', for it to pass beside the module",
+        ),
+        (
+            {
+                "columns": {
+                    "curve": lazy.Source(
+                        lazy.image.Pixels(size=1, n_channels=6),
+                        method="pca",
+                    )
+                }
+            },
+            "[\"columns['curve']\"]",
+            "give the other sources' Source no method and columns='share'",
+        ),
+        (
+            {"statistics": lazy.Source(columns=2)},
+            "['statistics']",
+            "give the other sources' Source no method and columns='share'",
+        ),
+    ],
+    ids=["table", "column", "block"],
+)
+def test_a_module_refuses_each_source_with_a_method_of_its_own_and_says_how(
+    data, options, offenders, advice
+):
+    X = _as_images(data[0])
+    options = {
+        "columns": {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        "table": "reduce",
+        "statistics": False,
+    } | options
+    tab = lazy.Tabularizer(
+        n_columns=None, reducer=torch.nn.Linear(8, 3).double(), **options
+    )
+    with pytest.raises(ValueError) as raised:
+        tab.fit(X)
+    message = str(raised.value)
+    assert f"so {offenders} can set no method and no budget" in message
+    assert message.endswith(f"of its own: {advice}")
+
+
+def test_a_modules_own_error_of_a_right_width_is_raised_as_it_is(data):
+    X = _as_images(data[0])
+
+    class Refuses(torch.nn.Module):
+        """A module of the right width that refuses to run."""
+
+        def __init__(self):
+            super().__init__()
+            self.layer = torch.nn.Linear(8, 3).double()
+
+        def forward(self, inputs):
+            raise RuntimeError("this module is not ready")
+
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=None,
+        reducer=Refuses(),
+        table="reduce",
+        statistics=False,
+    )
+    with pytest.raises(RuntimeError, match="^this module is not ready$"):
+        tab.fit(X)
 
 
 def test_a_refit_at_a_stage_trains_the_reducer_through_the_model(model, data):
@@ -873,7 +1055,11 @@ def test_a_network_reads_a_mask_or_leaves_a_missing_items_columns_nan(
         block_dropout=0.3,
     )
     tab = lazy.Tabularizer(
-        {"left": pixels, "right": pixels}, n_columns=4, reducer=reducer
+        {"left": pixels, "right": pixels},
+        n_columns=4,
+        reducer=reducer,
+        table="reduce",
+        statistics=False,
     )
     fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, data[1])
     network = fitted[0].network_
@@ -1029,6 +1215,8 @@ def test_a_module_is_in_training_mode_for_the_training_pass_alone(model, data):
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=None,
         reducer=encoders.AdaptiveReducer(_Recorder(), n_steps=2),
+        table="reduce",
+        statistics=False,
     )
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     modes = fitted[0].network_.modes
@@ -1120,6 +1308,8 @@ def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
         reducer=encoders.AdaptiveReducer(
             module, n_steps=3, learning_rate=1e-2, validate_every=1
         ),
+        table="reduce",
+        statistics=False,
     )
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     # Recorded with every row mapped in each pass of training; mapping
@@ -1156,6 +1346,8 @@ def test_a_missing_tabular_value_trains_as_its_mean(model, data):
         reducer=encoders.AdaptiveReducer(
             torch.nn.Linear(8, 3).double(), n_steps=1
         ),
+        table="reduce",
+        statistics=False,
     )
     # The table is a source of the reduction, which reads a missing value
     # as its mean, 0 once standardized, at training as at prediction.
@@ -1677,6 +1869,7 @@ def test_a_kept_table_is_read_by_the_model_beside_the_network_in_training(
         n_columns=3,
         table="keep",
         reducer=encoders.AdaptiveReducer(**settings),
+        statistics=False,
     )
     fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
     out = fitted[0].transform(X)
@@ -1714,6 +1907,7 @@ def test_a_table_source_of_no_budget_trains_as_a_kept_table(
         tab = lazy.Tabularizer(
             {"curve": lazy.image.Pixels(size=1, n_channels=6)},
             reducer=encoders.AdaptiveReducer(**settings),
+            statistics=False,
             **budget,
         )
         return lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
@@ -1751,21 +1945,22 @@ def test_a_pickle_from_before_table_reduces_the_table_and_explains(model, data):
     assert explanation.feature_names == ("curve", "number")
 
 
-@pytest.mark.parametrize("table", ["keep", "corr"])
+@pytest.mark.parametrize("table", ["keep", lazy.Source(columns=None)])
 def test_a_table_passing_whole_beside_a_network_must_be_numeric(data, table):
-    # With "corr", the table's share covers its two columns, which then
-    # pass whole.
+    # Only a table that passes by columns=None goes beside the network; one
+    # that a selection covers is read by it (above).
     X = _as_images(data[0]).assign(kind=pd.Categorical(["a", "b"] * 60))
     tab = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=3,
         table=table,
         reducer="mlp",
+        statistics=False,
     )
     with pytest.raises(
         ValueError,
-        match=rf"table='{table}', whose table passes whole beside the"
-        r" network.*these are not: \['k",
+        match=re.escape(f"table={table!r}, whose table passes whole beside")
+        + r" the network.*these are not: \['k",
     ):
         tab.fit(X, data[1])
     # A fixed reducer passes the category for the model to read.
@@ -1830,7 +2025,10 @@ def test_a_pickle_of_the_former_residual_network_transforms_as_it_did(data):
     # standardized sources and the mask; its reducer lacks the settings
     # added since.
     tab = lazy.Tabularizer(
-        {"curve": lazy.image.Pixels(size=1, n_channels=6)}, n_columns=3
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=3,
+        table="reduce",
+        statistics=False,
     ).fit(X)
     rng = np.random.default_rng(0)
     network = {

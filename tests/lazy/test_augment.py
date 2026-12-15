@@ -189,7 +189,12 @@ def test_a_tabularizer_augments_a_column_before_its_encoder():
     table = pd.DataFrame({"cutout": images, "number": np.arange(12.0)})
     pixels = image_lib.Pixels(size=4, n_channels=1)
     step = augment.Dihedral("flip_left_right")
-    tab = lazy.Tabularizer({"cutout": [step, pixels]}, n_columns=None)
+    tab = lazy.Tabularizer(
+        {"cutout": [step, pixels]},
+        n_columns=None,
+        table="reduce",
+        statistics=False,
+    )
     out = tab.fit_transform(table)
     flipped = pixels.fit_transform([image[:, ::-1] for image in images])
     np.testing.assert_array_equal(out.iloc[:, :-1], flipped)
@@ -199,7 +204,9 @@ def test_a_tabularizer_augments_a_column_before_its_encoder():
         (["flip", "image_pixels"], TypeError),
     ):
         with pytest.raises(error, match=r"columns\['cutout'\] must"):
-            lazy.Tabularizer({"cutout": spec}).fit(table)
+            lazy.Tabularizer(
+                {"cutout": spec}, table="reduce", statistics=False
+            ).fit(table)
 
 
 def test_a_tabularizers_seed_seeds_each_columns_augmentations():
@@ -262,7 +269,10 @@ def test_a_file_is_read_in_the_encoders_mode_before_it_is_augmented(tmp_path):
     table = pd.DataFrame({"cutout": paths})
     encoder = image_lib.Statistics(n_channels=3)
     augmented = lazy.Tabularizer(
-        {"cutout": [augment.Dihedral("identity"), encoder]}, n_columns=None
+        {"cutout": [augment.Dihedral("identity"), encoder]},
+        n_columns=None,
+        table="reduce",
+        statistics=False,
     ).fit_transform(table)
     np.testing.assert_allclose(augmented, encoder.fit_transform(paths))
 
