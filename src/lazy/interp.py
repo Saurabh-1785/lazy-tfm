@@ -4888,11 +4888,10 @@ def _backends(model: Any) -> list[Any]:
     if isinstance(model, pipeline.LazyPipeline):
         model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
     if isinstance(model, ensemble.LazyEnsembleModel):
-        return [
-            backend
-            for member in model.estimators_
-            for backend in _backends(member)
-        ]
+        backends = []
+        for member in model.estimators_:
+            backends.extend(_backends(member))
+        return backends
     return [getattr(model, "estimator_", model)]
 
 
