@@ -536,7 +536,7 @@ A `Source` has four settings:
 | `method` | how the source is cut to its share | the Tabularizer's `reducer` |
 | `columns` | a budget of its own, or `None` to pass the source unchanged | `"share"`: a share of `n_columns` |
 | `weight` | its claim on the shared budget | its entry of `weights` |
-| `statistics` | for a column of images, a block of statistics as a source | off; not implemented yet (#675) |
+| `statistics` | for a column of items, a block of statistics beside its embedding, a source of its own (see [A block of statistics](#a-block-of-statistics)) | the Tabularizer's `statistics`, `False` |
 
 The methods come in three families:
 
@@ -687,6 +687,64 @@ So `"corr"` suits a wide table that predicts the target through some of
 its columns, when the targets are known at `fit`; `"keep"` passes every
 column when the budget can hold them; and a projection keeps the table's
 variance when no few columns carry it.
+
+### A block of statistics
+
+A column of items can have a block of statistics of its items beside its
+embedding, a source of its own. `statistics` sets it, on the column's
+`Source` or, for every column of images whose `Source` sets none, on the
+Tabularizer:
+
+```python
+lazy.Tabularizer(
+    {
+        "poster": "image",
+        "cover": lazy.Source("image", statistics=False),
+        "curve": lazy.Source("time", statistics=True),
+    },
+    statistics=True,  # the poster's block; the cover has none
+    n_columns=120,
+)
+```
+
+It takes `False`, for no block; `True`, for the statistics encoder of the
+column's modality with its defaults ({class}`lazy.image.Statistics`,
+{class}`lazy.text.Statistics` or {class}`lazy.time.Statistics`); an
+encoder, or its name, for another; or a `Source` of the block, whose
+`encoder` is that encoder (`None` for the modality's) and whose `method`,
+`columns` and `weight` are the block's. The Tabularizer's `statistics`
+reaches columns of images alone; a column of text or of time series has a
+block only through its own `Source`. The default is `False`, so no column
+has a block unless it is asked for, until a block is measured against none
+on the eight MulTaBench tables of #608 and on astronomical cutouts.
+
+The block reads the column's items after the column's augmentations, once
+for both encoders, and it is reduced as every source is: standardized,
+weighted, given a share of `n_columns` and cut to it. Its method is its
+`Source`'s, or else the table's `Source`'s, or else `reducer`, so
+`table="corr"` selects the statistics, raw, as it selects the table's
+columns. Its weight is its `Source`'s, or else the column's entry of
+`weights`, which weighs both the embedding and the block. Its columns are
+named `<column>__statistics__<name>`, as `poster__statistics__mean0`, or
+`poster__statistics__pc0` onwards when projected, and reach the output
+where step 5 above puts a source's; `embedding_names_` lists them after
+the embedding's. `methods_` and `origins_` key the block `("statistics",
+column)` beside the embedding's `("items", column)`; `statistics_` holds
+its fitted encoder; `sources_` gives `("items", column)` for both, so that
+removing the column at the Tabularizer's output removes both blocks.
+Groups of the names, or of `origins_`, separate them (see
+{doc}`interpretability`).
+
+Beside a block, {class}`lazy.image.Pretrained` with `append=None` (its
+default) appends nothing of its own but the fraction clipped under
+`stretch="context"`, `clipped0` to `clipped2`, which joins the block:
+under `"context"` the block has the clipped fraction first, then the
+statistics, and the embedding has the network's columns alone. An `append`
+given is kept in the embedding. The encoder used alone appends as above.
+
+On mango_mass (#669), giving the image a second source of statistics
+lowered CRPS by 35% to 44% against reducing the appended statistics with
+the embedding.
 
 ### Partial least squares and random directions
 

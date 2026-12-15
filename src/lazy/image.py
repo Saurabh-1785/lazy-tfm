@@ -793,7 +793,10 @@ class Pretrained(_pretrained.PretrainedEncoder):
             ``"clipped"``, in order; ``None`` (the default) for those of
             ``stretch``. The cache holds every statistic with the network's
             embedding, so a change of ``append`` reads the cache all the
-            same.
+            same. In a :class:`~lazy.Tabularizer` that gives the column a
+            block of statistics, ``None`` appends only ``"clipped"`` at
+            ``"context"``, whose columns join the block, and nothing at
+            ``"item"``.
         stretch_percentiles: The percentiles of a band that the stretch
             maps to 0 and 1; ``(1, 99)`` by default.
         stretch_softening: The softening :math:`s` of the asinh; 20 by
@@ -1046,6 +1049,23 @@ class Pretrained(_pretrained.PretrainedEncoder):
         for name in appended:
             names.extend(f"{name}{band}" for band in range(3))
         return names
+
+    def _beside_statistics(self) -> tuple[Pretrained, int]:
+        """The encoder beside a Tabularizer's block of statistics.
+
+        With ``append=None``, it appends only the fraction clipped under
+        ``stretch="context"``, which the block lacks, and leaves those
+        columns to the block; at ``"item"``, nothing. An ``append`` given
+        is kept, with its columns.
+
+        Returns:
+            A tuple (encoder, moved): itself, and the number of columns
+            that join the block.
+        """
+        if self.append is not None:
+            return self, 0
+        moved = ("clipped",) if self.stretch == "context" else ()
+        return self.set_params(append=moved), 3 * len(moved)
 
     def _appended(self) -> tuple[str, ...]:
         """The statistics of each band that the embedding ends with."""

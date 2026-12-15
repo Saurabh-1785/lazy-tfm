@@ -260,6 +260,21 @@ class BaseEncoder(
                 " _output_columns, which they set"
             )
 
+    def _beside_statistics(self) -> tuple[BaseEncoder, int]:
+        """The encoder as a Tabularizer runs it beside a block of statistics.
+
+        A :class:`~lazy.Tabularizer` calls it on its own unfitted copy of
+        the encoder of a column that has a block of statistics, so it may
+        change the copy's parameters. An encoder that appends statistics
+        to its embedding by default may append fewer there, and leave some
+        of its last columns to the block.
+
+        Returns:
+            A tuple (encoder, moved): the encoder to run, itself by default;
+            and how many of its last columns join the block, 0 by default.
+        """
+        return self, 0
+
     def _length(self, item: Any) -> int:
         """How long an item is; items of similar length share a batch.
 

@@ -1630,6 +1630,53 @@ def test_an_explanation_records_the_pixels_a_networks_crop_reads(
             model, X[16:], y[16:], X[:16], y[:16], method="gradient"
         )
         assert behind.crops == crops
+    # A block of statistics reads every pixel, so no window is recorded.
+    tab.set_params(columns={"cutout": encoder}, statistics=True)
+    model.fit(X[:16], y[:16])
+    beside = lazy.interp.explain(
+        model, X[16:], y[16:], X[:16], y[:16], method="gradient"
+    )
+    assert beside.crops is None
+
+
+@pytest.mark.parametrize("stretch", ["item", "context"])
+def test_beside_a_block_of_statistics_only_the_fraction_clipped_is_appended(
+    fakes, stretch
+):
+    images = list(np.random.default_rng(16).lognormal(size=(12, 8, 8, 3)))
+    X = pd.DataFrame({"cutout": images})
+    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    tab = lazy.Tabularizer(
+        {"cutout": encoder}, statistics=True, n_columns=None
+    ).fit(X)
+    width = encoder._recipe().width
+    moved = ("clipped",) if stretch == "context" else ()
+    assert tab.encoders_["cutout"].append == moved
+    clipped = [f"clipped{band}" for band in range(3)] if moved else []
+    statistics = [
+        name.removeprefix("image_statistics_")
+        for name in lazy.image.Statistics().fit([]).get_feature_names_out()
+    ]
+    block = [f"cutout__statistics__{name}" for name in clipped + statistics]
+    out = tab.transform(X)
+    assert list(out.columns[width:]) == block
+    # The network's columns and the fraction clipped are the encoder's.
+    alone = sklearn_base.clone(encoder).set_params(append=("clipped",))
+    rows = alone.fit(images).transform(images)
+    np.testing.assert_array_equal(out.iloc[:, :width], rows[:, :width])
+    np.testing.assert_array_equal(
+        out[block[: len(clipped)]], rows[:, width:][:, : len(clipped)]
+    )
+    # Alone, the encoder appends as before; an append given is kept.
+    assert encoder.append is None
+    given = sklearn_base.clone(encoder).set_params(append=("mean",))
+    kept = lazy.Tabularizer(
+        {"cutout": given}, statistics=True, n_columns=None
+    ).fit(X)
+    assert kept.encoders_["cutout"].append == ("mean",)
+    assert (
+        kept.get_feature_names_out()[width] == "cutout__image_pretrained_mean0"
+    )
 
 
 def _forward_cases():

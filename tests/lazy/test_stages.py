@@ -193,6 +193,78 @@ def test_a_columns_embedding_taken_as_one_feature_is_the_column(
         np.testing.assert_allclose(embedded.values, raw.values, atol=1e-9)
 
 
+# The cutout's embedding beside a block of its statistics.
+BLOCKED = {
+    "cutout": lazy.Source(
+        lazy.image.Pixels(size=2, n_channels=1),
+        statistics=lazy.image.Statistics(n_channels=1),
+    )
+}
+
+
+@pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
+@pytest.mark.parametrize("n_columns", [4, None])
+def test_a_column_and_its_block_of_statistics_are_removed_together(
+    items, method, n_columns
+):
+    # Removing every column of the cutout's encoding, its statistics too,
+    # removes its items, with the same draws.
+    model = _pipeline(columns=BLOCKED, n_columns=n_columns)
+    grid = _grid(items)
+    raw = _explain(model, items, method, y_grid=grid, n_permutations=None)
+    for at in ("tab['cutout']", "tab[*]"):
+        embedded = _explain(
+            model, items, method, at=at, y_grid=grid, n_permutations=None
+        )
+        assert embedded.feature_names == raw.feature_names
+        np.testing.assert_allclose(embedded.values, raw.values, atol=1e-9)
+    output = _explain(model, items, method, at="tab", y_grid=grid)
+    assert output.feature_names[0] == "cutout"
+
+
+@pytest.mark.parametrize("at", ["tab[*]", "tab"])
+def test_groups_of_a_columns_blocks_attribute_to_each_block(items, at):
+    model = _pipeline(columns=BLOCKED, n_columns=6)
+    tab = sklearn_base.clone(model).fit(*items[:2])["tab"]
+    if at == "tab":
+        # The reduced columns of the cutout, by the block each comes from.
+        blocks = {
+            name: of
+            for name, (of, column) in zip(
+                tab.get_feature_names_out(), tab.origins_, strict=True
+            )
+            if column == "cutout"
+        }
+        expand = "components"
+    else:
+        blocks = {
+            name: "statistics" if "__statistics__" in name else "items"
+            for name in tab.embedding_names_["cutout"]
+        }
+        expand = "embedding"
+    names = list(blocks)
+    groups = {
+        "cutout's embedding": [
+            name for name in names if blocks[name] == "items"
+        ],
+        "cutout's statistics": [
+            name for name in names if blocks[name] == "statistics"
+        ],
+    }
+    assert all(groups.values())
+    explanation = _explain(
+        model,
+        items,
+        "loco",
+        at=at,
+        y_grid=_grid(items),
+        expand={"cutout": expand},
+        groups=groups,
+    )
+    assert set(groups) <= set(explanation.feature_names)
+    assert np.isfinite(explanation.values).all()
+
+
 def test_an_embedding_with_no_items_left_reduces_the_table_or_is_noise():
     X = pd.DataFrame({"number": np.arange(5.0)})
     kept = _reading.reading(_tab(), {"cutout": CUTOUT}).fit_transform(X)
@@ -335,6 +407,27 @@ def test_a_refit_at_an_embedding_encodes_each_item_once(items, monkeypatch):
     )
     _stages.cut(model, "tab['cutout']", X, X_context, y_context, True)
     assert sum(counted) == 2 * (N_CONTEXT + N_ROWS)
+
+
+def test_a_refit_at_an_embedding_encodes_each_item_once_per_block(
+    items, monkeypatch
+):
+    X_context, y_context, X, _ = items
+    counted = _counted(monkeypatch)
+    statistics = []
+    encode = lazy.image.Statistics._encode
+
+    def counting(self, items):
+        statistics.append(len(items))
+        return encode(self, items)
+
+    monkeypatch.setattr(lazy.image.Statistics, "_encode", counting)
+    model = _pipeline(columns=BLOCKED)
+    for at in ("tab['cutout']", "tab[*]"):
+        counted.clear()
+        statistics.clear()
+        _stages.cut(model, at, X, X_context, y_context, True)
+        assert sum(counted) == sum(statistics) == N_CONTEXT + N_ROWS
 
 
 @pytest.mark.parametrize(
