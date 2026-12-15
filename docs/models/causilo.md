@@ -140,6 +140,12 @@ over $u$, clipped to $\pm m/u$, times $u$. Its scale $s$ is the standard
 deviation of those values about $r$, the mean of their deviations from
 $c/u$, at most $m/u$, times $u$, plus $10^{-6}$. A value $x$ becomes
 $(x/2 - c/2)/(s/2) - r u/s$. The unit and the bound take no gradient.
+Where the standardized value of a query value $x$ overflows float64, as
+that of $10^{306}$ in a column of a standard deviation of $10^{-3}$ does,
+the standardized view is the bound of its sign plus or minus
+$\log|x/2 - c/2| - \log s + \log 4$, with $c$ and $s$ the column's center
+and scale, as upstream computes it, and the robust view is 3 of its sign
+before its bounds, with a gradient of 0 in $x$.
 LAZY flips the signs of each member's columns and target as upstream's plan
 says, runs every member through upstream's network, and combines their
 quantiles as `predict` does: it negates and reverses the quantiles of a
