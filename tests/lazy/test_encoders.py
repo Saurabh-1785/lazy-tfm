@@ -295,6 +295,14 @@ def test_a_class_with_parameters_after_the_cache_but_no_hook_is_refused():
             _AFTER_CACHE = ("letter",)
 
 
+@pytest.mark.parametrize("position", [3, -1])
+def test_a_position_outside_the_cached_row_is_refused(monkeypatch, position):
+    encoder = _Picked().fit(TEXTS)
+    monkeypatch.setattr(_Picked, "_output_columns", lambda self: [0, position])
+    with pytest.raises(ValueError, match=f"position {position}.*from 0 to 2"):
+        encoder.transform(TEXTS)
+
+
 class _Wide(_Counts):
     """The counts, repeated to ``width`` columns; counts calls of _width."""
 

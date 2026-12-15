@@ -639,17 +639,28 @@ class BaseEncoder(
             cached rows themselves.
 
         Raises:
-            ValueError: If it gives another number of positions.
+            ValueError: If it gives another number of positions, or a
+                position outside the cached row.
         """
         columns = self._output_columns()
         if columns is None:
             return None
+        name = type(self).__name__
         if len(columns) != self._n_features_out:
             raise ValueError(
-                f"{type(self).__name__}._output_columns gave {len(columns)}"
+                f"{name}._output_columns gave {len(columns)}"
                 f" columns; expected {self._n_features_out}"
             )
-        return np.asarray(columns, dtype=np.intp)
+        positions = np.asarray(columns, dtype=np.intp)
+        width = self._cached_width()
+        outside = (positions < 0) | (positions >= width)
+        if outside.any():
+            raise ValueError(
+                f"{name}._output_columns gave the position"
+                f" {int(positions[outside][0])}; the cached rows have"
+                f" {width} columns, from 0 to {width - 1}"
+            )
+        return positions
 
     def get_feature_names_out(
         self, input_features: npt.ArrayLike | None = None
