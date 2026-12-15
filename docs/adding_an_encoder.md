@@ -141,11 +141,24 @@ An embedding is filed under two keys.
   the file.
 - The identity of the encoder: `_identity_head` (by default the version of
   `lazy`), the class and every parameter but those in `_UNKEYED` (by default
-  `batch_size` and `cache`). An encoder whose output depends on more, such as
+  `batch_size` and `cache`) and those in `_AFTER_CACHE` (described below). An
+  encoder whose output depends on more, such as
   the revision of its weights, adds it to `_identity_head`. One with a
   parameter that is not a number, text, `None`, or a list or dict of those
   names it in `_UNKEYED` and keys what it sets in `_identity_head`. Each encoder's folder holds its identity
   as text, in `identity.json`.
+
+An encoder whose output is some of the columns it caches can choose them
+after the cache. `_encode` then returns `_cached_width` columns, which the
+cache holds, and `_output_columns()` gives the positions of the output's
+columns among them, in order; `transform` takes them from each row as it reads
+or computes it. A parameter that sets only this choice goes in
+`_AFTER_CACHE`: it is left out of the identity, so a change of it reads the
+cache. Unlike one in `_UNKEYED`, it still changes what the encoder computes,
+so it shows in the encoder's label and splits its groups. A class that names
+one must implement `_output_columns`, or it cannot be defined. The encoder's
+`forward` gives the output itself. `lazy.image.Pretrained` caches every
+statistic of each band, and `append` chooses among them this way.
 
 A change to an encoder's code that changes its output, with no change of
 version or parameters, leaves stale embeddings in the cache; clear the cache

@@ -730,6 +730,15 @@ def test_an_8_bit_image_appends_its_statistics_and_nothing_clipped(fakes):
     )
 
 
+def test_the_std_of_a_band_of_huge_values_does_not_overflow(fakes):
+    base = np.random.default_rng(16).lognormal(size=(12, 9))
+    huge = base * 2.0**660  # About 1e199: its squares overflow float64.
+    key = "image:dinov2-with-registers-small"
+    assert np.isfinite(_encoder(key).fit_transform([huge])).all()
+    row = _encoder(key, append=("std",)).fit_transform([huge])[0, -3:]
+    np.testing.assert_allclose(row, base.std() * 2.0**660, rtol=1e-12)
+
+
 def test_a_band_of_one_value_gets_a_finite_gradient_through_its_std():
     torch = pytest.importorskip("torch")
     images = torch.ones((2, 6, 5, 3), dtype=torch.float64, requires_grad=True)
@@ -789,6 +798,46 @@ def test_the_stretchs_defaults_keep_the_caches_filed_before_them(fakes):
     assert "append" not in default._cache_identity()
     other = sklearn_base.clone(default).set_params(stretch_percentiles=(2, 98))
     assert other.fit([image])._cache_identity() != default._cache_identity()
+
+
+def test_a_change_of_append_reads_the_networks_embeddings_from_the_cache(
+    fakes, tmp_path
+):
+    images = [*np.random.default_rng(14).lognormal(size=(3, 8, 8, 3)), None]
+    encoder = _encoder("image:dinov2-with-registers-small", cache=tmp_path)
+    first = encoder.fit(images).transform(images)
+    calls = encoder._network().calls
+    passes = len(calls)
+    other = sklearn_base.clone(encoder).set_params(append=("mean", "clipped"))
+    rows = other.fit(images).transform(images)
+    assert len(calls) == passes
+    width = encoder._recipe().width
+    np.testing.assert_array_equal(rows[:, :width], first[:, :width])
+    assert np.isnan(rows[3]).all()
+    uncached = sklearn_base.clone(other).set_params(cache=False)
+    np.testing.assert_array_equal(rows, uncached.fit(images).transform(images))
+
+
+def test_the_cache_files_every_statistic_so_a_cached_call_stretches_nothing(
+    fakes, tmp_path, monkeypatch
+):
+    images = list(np.random.default_rng(15).lognormal(size=(3, 8, 8)))
+    encoder = _encoder("image:dinov2-with-registers-small", cache=tmp_path)
+    rows = encoder.fit(images).transform(images)
+    width = encoder._recipe().width
+    files = sorted(tmp_path.rglob("*.npy"))
+    assert {np.load(file).shape for file in files} == {(width + 15,)}
+    every = sklearn_base.clone(encoder).set_params(
+        append=("high", "low", "mean", "std", "clipped")
+    )
+    # Every image is filed: neither call reads one again.
+    monkeypatch.setattr(lazy.image, "_stacks", None)
+    np.testing.assert_array_equal(encoder.transform(images), rows)
+    cached = every.fit(images).transform(images)
+    np.testing.assert_array_equal(cached[:, width : width + 3], rows[:, -3:])
+    np.testing.assert_array_equal(
+        cached[:, width + 3 : width + 6], rows[:, -6:-3]
+    )
 
 
 def test_a_failed_context_fit_leaves_the_encoder_unfitted(fakes):

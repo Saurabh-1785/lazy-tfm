@@ -750,3 +750,6 @@ on disk and never computed twice ({doc}`../adding_an_encoder` describes the
 files). The pretrained encoders default to `cache=True`, so a cross-validation
 or a second session runs each network once per item. The classical encoders
 default to `cache=False`: computing a row costs less than reading its file.
+`image.Pretrained` caches every statistic of each band with the network's
+embedding, and `append` chooses among them after the cache, so a change of
+`append` runs no network again.
