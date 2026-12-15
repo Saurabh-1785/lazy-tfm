@@ -42,7 +42,6 @@ import collections
 from collections.abc import Callable, Iterator
 import contextlib
 import dataclasses
-import functools
 import itertools
 import math
 from typing import Any
@@ -482,7 +481,10 @@ class TabICLQuantile(
             load,
         )
         network, config, path = _weights.network(
-            cache_key, functools.partial(_load_network, regressor, load)
+            cache_key,
+            lambda: _differentiable.frozen_on_load(
+                _load_network(regressor, load)
+            ),
         )
 
         def shared() -> None:

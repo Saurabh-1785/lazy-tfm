@@ -825,6 +825,13 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                     engine._set_models([network])  # noqa: SLF001 - upstream's.
             if len(self.handles_) == 1:
                 self.regressor_ = self.handles_[0]
+        else:
+            # Whole regressors bring their own networks, frozen as a loaded
+            # network is, so the pass and predict run the same kernels.
+            for regressor in self.handles_:
+                _differentiable.frozen_on_load(
+                    getattr(regressor, "models_", [])
+                )
         precision = self._inference_precision()
         for regressor in self.handles_:
             regressor.inference_precision = precision
