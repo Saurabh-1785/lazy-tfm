@@ -92,6 +92,7 @@ from importlib import metadata
 import types
 import typing
 
+from lazy import _compat
 from lazy import _namespace
 from lazy import augment
 from lazy import encoders
@@ -144,6 +145,8 @@ except metadata.PackageNotFoundError:  # pragma: no cover - a source tree only.
     __version__ = "0.0.0.dev0"
 
 _namespace.warn_if_shared()  # noqa: GS026 - the check must run at import.
+# Before any backend's package is imported, by lazy, the user or a test.
+_compat.apply()  # noqa: GS026 - the patches must run at import.
 
 __all__ = [
     "BaseDensityRegressor",

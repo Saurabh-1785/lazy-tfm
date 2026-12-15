@@ -434,6 +434,7 @@ start.
 | A real-weights entry in the shared-network test | `_REAL` in `tests/lazy/test_weights_cache.py` | `test_backend_completeness.py` |
 | A checkpoint run on an Apple silicon Mac, where MPS agrees with the CPU, and a row in its table | `docs/guide/hardware.md` | `test_golden.py` on a Mac or in the Apple-GPU workflow, review |
 | A row in the hand-written model list | `docs/installation.md` | review |
+| The quantile method the model expects, if not numpy's `"linear"` | the backend's `quantile_method`, and its `_import_backend` for upstream's quantile steps | review, `test_compat.py` |
 | A line in the changelog | `CHANGELOG.md`, under `[Unreleased]` | review |
 
 The fake replaces what the backend needs from outside the package (the
@@ -456,6 +457,29 @@ runner with the checkpoint workflow's `record` input (see the contributing
 guide), so that CI can check it. The tests that load a checkpoint run
 only with `LAZY_RUN_CHECKPOINT_TESTS=1`, so a new backend is finished when
 both the default suite and that run pass, on a CUDA machine and on a Mac.
+
+## When a dependency's release breaks a backend
+
+lazy runs every backend in one environment, so a user can switch models
+without a new one. When a new release of a shared dependency, such as
+scikit-learn, breaks an upstream package that has no fixed release yet, lazy
+patches the break in `src/lazy/_compat.py` rather than capping the
+dependency. A patch checks for the break itself (a missing name, an earlier
+signature), never a version number, so that it does nothing where the break
+is absent. Its test in `tests/lazy/test_compat.py` shows that the outputs are
+as before, and its docstring names the upstream issue. Remove the patch once
+lazy requires the upstream release with the fix.
+
+A quantile transform is the one case where a release changes outputs and not
+only imports: scikit-learn 1.10 computes quantiles by numpy's
+`"averaged_inverted_cdf"` method, where earlier releases took `"linear"`. A
+backend sets `quantile_method` to the method its model was trained with;
+every model so far expects `"linear"`. lazy's own quantile transforms take
+it. Where the model's own steps fit a subclass of scikit-learn's
+`QuantileTransformer`, the backend's `_import_backend` passes the class to
+`lazy._compat.use_quantile_method`, as TabPFN's does for its
+`AdaptiveQuantileTransformer`. A subclass that computes its own quantiles,
+as LimiX's does, needs nothing.
 
 ## A backend in its own package
 

@@ -57,6 +57,7 @@ import numpy.typing as npt
 from sklearn import preprocessing
 
 from lazy import _arrays
+from lazy import _compat
 from lazy import _steps
 from lazy import _typing
 
@@ -165,6 +166,8 @@ class ScaffoldTransform:
         seed: The seed for its randomness (quantile subsampling, noise).
         categorical: Which columns are categorical, shape (n_features,);
             ``None`` for none.
+        quantile_method: The method of :func:`numpy.percentile` a quantile
+            transform's quantiles take: the backend's ``quantile_method``.
     """
 
     gradient_kind = "differentiable"
@@ -174,11 +177,13 @@ class ScaffoldTransform:
         spec: TransformSpec,
         seed: int,
         categorical: npt.NDArray[np.bool_] | None = None,
+        quantile_method: _compat.QuantileMethod = "linear",
     ):
         """Initializes an unfitted transform."""
         self.spec = spec
         self.seed = seed
         self.categorical = categorical
+        self.quantile_method = quantile_method
         self._transformer: object | None = None
         # Columns the transformer is fitted on and applied to; None for all.
         self._columns: _typing.IntArray | None = None
@@ -223,7 +228,11 @@ class ScaffoldTransform:
                 0.0, 1e-3, features.shape
             ) * np.nanstd(features, axis=0)
             self._transformer = _quantile(
-                "normal", max(min(n_rows // 30, 1000), 10), n_rows, self.seed
+                "normal",
+                max(min(n_rows // 30, 1000), 10),
+                n_rows,
+                self.seed,
+                self.quantile_method,
             ).fit(noisy)
         else:
             # The uniform settings are LimiX-2's (quantile_uniform_all_data).
@@ -234,7 +243,11 @@ class ScaffoldTransform:
                 else min(1000, n_rows)
             )
             self._transformer = _quantile(
-                distribution, n_quantiles, n_rows, self.seed
+                distribution,
+                n_quantiles,
+                n_rows,
+                self.seed,
+                self.quantile_method,
             ).fit(features)
         return self
 
@@ -392,10 +405,18 @@ class SoftClip:
 
 
 def _quantile(
-    distribution: str, n_quantiles: int, n_rows: int, seed: int
-) -> preprocessing.QuantileTransformer:
-    """A quantile transformer fitted on all context rows (no subsampling)."""
-    return preprocessing.QuantileTransformer(
+    distribution: str,
+    n_quantiles: int,
+    n_rows: int,
+    seed: int,
+    method: _compat.QuantileMethod,
+) -> _compat.QuantileTransformer:
+    """A quantile transformer fitted on all context rows (no subsampling).
+
+    Its quantiles take numpy's ``method``, whatever scikit-learn's release.
+    """
+    return _compat.QuantileTransformer(
+        method=method,
         n_quantiles=max(min(n_quantiles, n_rows), 1),
         output_distribution=distribution,
         subsample=max(n_rows, 1),

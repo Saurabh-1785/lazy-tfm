@@ -48,6 +48,7 @@ import numpy.typing as npt
 import pandas as pd
 from sklearn.utils import validation
 
+from lazy import _compat
 from lazy import _typing
 from lazy import _warnings
 from lazy import base
@@ -362,6 +363,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ``mixed_precision``, ``"float16"`` or ``"bfloat16"``. The
             context check of :mod:`lazy.interp` allows the model's pass
             and ``predict`` to differ by 8 of its unit roundoffs.
+        quantile_method: How the model expects a quantile transform's
+            quantiles to be computed, a method of :func:`numpy.percentile`.
+            lazy's quantile transforms take it, and so do upstream's where
+            the backend's :meth:`_import_backend` points them at it
+            (:func:`lazy._compat.use_quantile_method`). The default,
+            ``"linear"``, is scikit-learn's method before 1.10.
         cpu_note: What the CPU warning adds after "runs slowly on CPU", as a
             clause starting with a space; empty for nothing.
         method_note: How the model gives a distribution, in one sentence,
@@ -407,6 +414,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     ranking_versions: ClassVar[tuple[str, ...]] = ()
     differentiable_missing: ClassVar[bool] = False
     mixed_precision_dtype: ClassVar[Literal["float16", "bfloat16"]] = "float16"
+    quantile_method: ClassVar[_compat.QuantileMethod] = "linear"
     cpu_note: ClassVar[str] = ""
     method_note: ClassVar[str] = ""
     upstream_package: ClassVar[str] = ""
@@ -1147,6 +1155,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     group.scaffold,
                     group.seed,
                     _subset(self.is_categorical_, group),
+                    self.quantile_method,
                 ).fit(columns)
             )
             self.transformers_.append(transformer)
@@ -1959,7 +1968,9 @@ def import_extra(
         raise ImportError(
             f"{needed_by} needs the {module} backend: {install}"
         ) from error
-    return sys.modules[module]
+    package = sys.modules[module]
+    _compat.bind_submodules(package)
+    return package
 
 
 def _resolve_seed(random_state: int | None) -> int:

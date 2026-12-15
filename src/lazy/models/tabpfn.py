@@ -48,6 +48,7 @@ import contextvars
 import copy
 import dataclasses
 import functools
+import importlib
 import io
 import itertools
 import os
@@ -59,6 +60,7 @@ from typing import Any
 
 import numpy as np
 
+from lazy import _compat
 from lazy import _typing
 from lazy import _warnings
 from lazy import distributions
@@ -556,6 +558,23 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         cached = model_loading._load_checkpoint_cached  # noqa: SLF001 - upstream's.
         cached.cache_clear()
         model_loading.clear_built_model_cache()
+
+    def _import_backend(self) -> types.ModuleType:
+        """Imports ``tabpfn``, its quantiles fitted by ``quantile_method``.
+
+        TabPFN's torch quantile transformer, its GPU path, computes linear
+        quantiles, as scikit-learn did before 1.10, so the model expects
+        ``"linear"``; its CPU path fits ``AdaptiveQuantileTransformer``, a
+        subclass of scikit-learn's, by the installed scikit-learn's method.
+        """
+        tabpfn = super()._import_backend()
+        steps = importlib.import_module(
+            "tabpfn.preprocessing.steps.adaptive_quantile_transformer"
+        )
+        _compat.use_quantile_method(
+            steps.AdaptiveQuantileTransformer, self.quantile_method
+        )
+        return tabpfn
 
     def _check_backend_params(self) -> None:
         if not isinstance(self.ignore_pretraining_limits, bool):

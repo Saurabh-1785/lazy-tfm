@@ -60,6 +60,7 @@ import types
 from typing import NoReturn
 import urllib.request
 
+from lazy import _compat
 from lazy import _home
 from lazy import _warnings
 
@@ -345,6 +346,7 @@ def load() -> types.SimpleNamespace:
                     ),
                     source=source,
                 )
+            _compat.patch_quantile_transformers(namespace.preprocess)
         except ModuleNotFoundError as error:
             if (error.name or "").partition(".")[0] not in _DEPENDENCIES:
                 raise
