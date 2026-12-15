@@ -156,16 +156,18 @@ its cache. The pass runs the members one at a time, and the backward pass
 runs each member again rather than keep its activations, so its memory does
 not grow with `n_estimators`: on a CPU, with the checkpoint on 200 context
 and 200 query rows of 8 columns, the backward pass of the log-likelihood
-peaked 3.4 GiB above the loaded model with 1 member and 3.6 GiB with 8,
-where keeping every member's activations took 3.2 GiB with 1 and 5.4 GiB
-with 2. On an RTX 5080 GPU, with 200 query rows of 8 columns, the pass with
+peaked 3.4 GiB above the loaded model with 1 member and 3.6 GiB with 8. On
+an RTX 5080 GPU, with 200 query rows of 8 columns, the pass with
 8 members peaked at 3.5 GiB on 200 context rows, against 3.2 GiB with 1, and
 at 7.0 GiB on 1,000 context rows; on 3,000 context rows it ran out of the
 GPU's 16 GB with the context on the graph, which one member's attention
 fills, and peaked at 4.8 GiB with a constant context, which upstream's cache
 holds once per member, as when the adaptive reducer trains. Upstream sizes its chunks of each stage by the free memory; within
 a pass LAZY reads that budget once, so the backward pass chunks each member
-as the forward pass did. Causilo 1.0's own recipe has no differentiable
+as the forward pass did. For the same reason the pass builds a constant
+context's cache through upstream's direct path, on the device, and never
+streams it from the host, which upstream's `predict` may do on a GPU for a
+large context. Causilo 1.0's own recipe has no differentiable
 pass yet: fit it with `transforms=("none",)`.
 
 The pass reads a missing value, `NaN`, in the context or in the queries, as

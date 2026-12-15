@@ -391,9 +391,11 @@ def _differentiable_fit(
     """A fit whose prediction is differentiable; skips if there is none.
 
     ``X`` replaces the checks' context features, as in :func:`_fit`. The
-    fit is under ``transforms=("none",)`` and ``outlier_threshold=None``
-    unless ``params`` sets them, as to check a backend's own recipe, and
-    without a key/value cache.
+    fit is without a key/value cache, and under ``transforms=("none",)``
+    and ``outlier_threshold=None``, unless ``params`` sets either and the
+    pass runs the steps of the model's own package for that fit
+    (``_differentiates_own_recipe``): so the checks run on a backend's own
+    recipe where its pass covers it, and on ``"none"`` elsewhere.
     """
     cls = registry.ESTIMATORS[name]
     hooks = ("_forward_group", "_forward_members", "_differentiable_density")
@@ -403,14 +405,13 @@ def _differentiable_fit(
         import torch  # noqa: F401, PLC0415 - only to skip without it.
     except ImportError:
         raise unittest.SkipTest("torch is not installed") from None
-    model = _fit(
-        name,
-        {"transforms": ("none",), "outlier_threshold": None, **params},
-        X=X,
-        kv_cache=False,
-    )
+    plain: dict[str, Any] = {"transforms": ("none",), "outlier_threshold": None}
+    model = _fit(name, {**plain, **params}, X=X, kv_cache=False)
     if not isinstance(model, _ensemble.ContextEnsembleEstimator):
         raise AssertionError(f"{name} is not a ContextEnsembleEstimator")
+    own = model._differentiates_own_recipe()  # noqa: SLF001 - lazy's own.
+    if plain.keys() & params.keys() and not own:
+        model = _fit(name, params, X=X, kv_cache=False, **plain)
     versions = model.differentiable_versions
     if versions is not None and model.version not in versions:
         raise unittest.SkipTest(

@@ -676,9 +676,10 @@ def _forward_v1_5(
     on a CPU, through upstream's direct path; inside, :func:`_graph_pass`
     keeps autograd on and smooths the ranks of the query cells if asked. A
     constant context goes into upstream's cache without autograd, as at
-    fit, one batch's cache at a time. Each batch is checkpointed: the
-    backward pass runs it again, inside a pass of the same budget, rather
-    than keep its activations, so the graph holds one batch's at a time.
+    fit, one batch's cache at a time, on the device. Each batch is
+    checkpointed: the backward pass runs it again, inside a pass of the
+    same budget, rather than keep its activations, so the graph holds one
+    batch's at a time.
     Under an explicit ``transforms`` upstream's plan is one member: the
     identity view, with no sign flips.
 
@@ -734,8 +735,11 @@ def _forward_v1_5(
                 torch.no_grad(),
                 _graph_pass(dataclasses.replace(graph, n_points=None)),
             ):
-                cache = model.build_cache(
-                    tables[:, : len(X)], labels, num_classes=0
+                # Upstream's direct builder, on the device: its
+                # build_cache may keep a cache on the host on CUDA, which
+                # predict_cached streams through reused buffers.
+                cache = model._build_cache_direct(  # noqa: SLF001 - upstream's.
+                    tables[:, : len(X)], labels, num_classes=0, weights=None
                 )
             with _graph_pass(graph):
                 rows = model._encode_cached_rows(tables[:, len(X) :], cache)  # noqa: SLF001 - upstream's.
@@ -1011,9 +1015,14 @@ def _robust_view(context: Any, query: Any) -> tuple[Any, Any]:
     applies it: each standardized column (:func:`_standardized`) less the
     median of its present context values, over their interquartile range
     (1 where it is 0), as :func:`_quartiles` finds them; then soft-clipped
-    at 3, ``v / hypot(1, v / 3)``, and bounded as the identity view is
-    (:func:`_bounded`). A column with no present context value has no
-    median, and its view is ``NaN``, as upstream's is, with a gradient of 0.
+    at 3, ``v / hypot(1, v / 3)``, or 3 of its sign where it overflows, and
+    bounded as the identity view is (:func:`_bounded`). A column with no
+    present context value has no median, and its view is ``NaN``, as
+    upstream's is, with a gradient of 0. Upstream standardizes a column
+    whose sum or sum of squares overflows float64 (values beyond about
+    1e154 in magnitude) in scaled units (its ``_scaled_moments``); this
+    does not, nor does :func:`_identity_view`, so such a column's views
+    differ from upstream's.
 
     Args:
         context: Context features, a float64 torch tensor of shape
@@ -1032,9 +1041,21 @@ def _robust_view(context: Any, query: Any) -> tuple[Any, Any]:
     spread = torch.where(observed & (upper != lower), upper - lower, 1.0)
 
     def clipped(values: Any) -> Any:
-        """Upstream's ``_robust``: scaled, then soft-clipped at 3."""
-        robust = (values - median) / spread
-        return robust / torch.hypot(torch.ones_like(robust), robust / 3)
+        """Upstream's ``_robust``: scaled, then soft-clipped at 3.
+
+        A value that overflows the scaling is 3 of its sign, as upstream
+        makes it, with a gradient of 0.
+        """
+        offset = values - median
+        overflow = (offset / spread).detach()
+        infinite = overflow.isinf()
+        # No infinity reaches the arithmetic, so no gradient is NaN.
+        robust = torch.where(infinite, 0.0, offset) / spread
+        return torch.where(
+            infinite,
+            3 * overflow.sign(),
+            robust / torch.hypot(torch.ones_like(robust), robust / 3),
+        )
 
     views = _bounded(
         clipped(scaled), present, clipped(query_scaled), query_present
@@ -1153,8 +1174,11 @@ def _interpolated(values: Any, context: Any, knots: Any) -> Any:
     value or at its largest or above gets the midrank there; one between
     two distinct values ``x_j <= v < x_{j+1}`` gets ``s (v - x_j) + p_j``,
     with the slope ``s = (p_{j+1} - p_j) / (x_{j+1} - x_j)``, which is
-    ``p_j`` itself at ``v = x_j``. The distinct values are the context's,
-    on the graph, so the gradient reaches both of them.
+    ``p_j`` itself at ``v = x_j``, or ``s (v - x_{j+1}) + p_{j+1}`` where
+    the first is ``NaN``, as where ``v - x_j`` overflows. The distinct
+    values are the context's, on the graph, so the gradient reaches both
+    of them. Near the float64 limit, where ``v - x_j`` is about 1e308, the
+    gradient of ``s`` overflows, and the gradients can be ``NaN``.
 
     Args:
         values: The query values of one column, a float64 torch tensor of
@@ -1189,7 +1213,13 @@ def _interpolated(values: Any, context: Any, knots: Any) -> Any:
     )
     inside = j.clamp(0, len(x) - 2)
     slope = (p[inside + 1] - p[inside]) / (x[inside + 1] - x[inside])
-    between = slope * (values - x[inside]) + p[inside]
+    # Where v - x_j overflows, numpy interpolates from x_{j+1} instead.
+    upper = (slope * (values - x[inside]) + p[inside]).detach().isnan()
+    between = torch.where(
+        upper,
+        slope * torch.where(upper, values - x[inside + 1], 0.0) + p[inside + 1],
+        slope * torch.where(upper, 0.0, values - x[inside]) + p[inside],
+    )
     return torch.where(
         j < 0, p[0], torch.where(j >= len(x) - 1, p[-1], between)
     )
@@ -1289,15 +1319,18 @@ def _graph_pass(graph: _GraphPass) -> Iterator[None]:
 
 
 def _install_graph_hooks() -> None:
-    """Wraps three of upstream's 1.5 functions, once per process.
+    """Wraps four of upstream's 1.5 functions, once per process.
 
     Upstream runs each stage of the network through ``run_inference`` of
     its module ``execution.chunks``, under ``torch.no_grad()``, in chunks
     that it sizes by ``execution_budget`` of the same module, from the free
-    memory; and it ranks each cell through ``ecdf_ranks`` of its module
+    memory; it streams the layers of a cache held on the host through two
+    reused device buffers where ``streamable_layers`` of that module says
+    so; and it ranks each cell through ``ecdf_ranks`` of its module
     ``nn.embeddings``. The wrappers (:func:`_graph_inference`,
-    :func:`_pinned_budget`, :func:`_ranked`) change nothing outside
-    :func:`_graph_pass`, so every prediction runs as upstream's.
+    :func:`_pinned_budget`, :func:`_unstreamed`, :func:`_ranked`) change
+    nothing outside :func:`_graph_pass`, so every prediction runs as
+    upstream's.
     """
     from causilo.v1_5.execution import chunks  # noqa: PLC0415
     from causilo.v1_5.nn import embeddings  # noqa: PLC0415
@@ -1306,6 +1339,10 @@ def _install_graph_hooks() -> None:
         if getattr(chunks.run_inference, "func", None) is not _graph_inference:
             chunks.run_inference = functools.partial(
                 _graph_inference, chunks.run_inference
+            )
+        if getattr(chunks.streamable_layers, "func", None) is not _unstreamed:
+            chunks.streamable_layers = functools.partial(
+                _unstreamed, chunks.streamable_layers
             )
         if getattr(chunks.execution_budget, "func", None) is not _pinned_budget:
             chunks.execution_budget = functools.partial(
@@ -1339,6 +1376,28 @@ def _pinned_budget(upstream: Callable[..., Any], device: Any) -> int:
     if key not in graph.budgets:
         graph.budgets[key] = int(upstream(device))
     return graph.budgets[key]
+
+
+def _unstreamed(upstream: Callable[..., Any], *args: Any) -> bool:
+    """Upstream's ``streamable_layers``, False in a pass on the graph.
+
+    Upstream streams the layers of a cache on the host through two device
+    buffers that each layer overwrites, so the attention would read on the
+    backward pass what a later layer wrote. The pass keeps its caches on
+    the device, which upstream does not stream either; this holds that
+    choice whatever the cache.
+
+    Args:
+        upstream: Upstream's ``streamable_layers``.
+        *args: Its arguments.
+
+    Returns:
+        Whether to stream: upstream's answer outside :func:`_graph_pass`,
+        and False inside it.
+    """
+    if _GRAPH_PASS.get() is not None:
+        return False
+    return bool(upstream(*args))
 
 
 def _graph_inference(

@@ -61,9 +61,10 @@ change the API.
   ([#397](https://github.com/biprateep/lazy-tfm/issues/397),
   [#618](https://github.com/biprateep/lazy-tfm/issues/618)).
 - The gradient checks of `lazy.testing.backend_checks` fit under the
-  caller's `transforms` and `outlier_threshold` when it gives them, so that
-  they check a backend's own recipe; by default they fit under
-  `transforms=("none",)` and `outlier_threshold=None`, as before.
+  caller's `transforms` and `outlier_threshold` when it gives them and the
+  backend's pass runs that recipe, so that they check a backend's own
+  recipe; otherwise they fit under `transforms=("none",)` and
+  `outlier_threshold=None`, as before.
 - `lazy.encoders.AdaptiveReducer` takes `objective`: `"nll"`, `"crps"` or
   `"auto"`, the default, which trains a model that predicts quantiles, such as
   TabICL, on the CRPS and another on the NLL. `history_` names its columns

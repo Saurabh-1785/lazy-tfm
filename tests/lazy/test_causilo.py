@@ -501,6 +501,31 @@ def test_15s_own_recipe_pass_matches_predict_on_upstreams_network(
 
 
 @pytest.mark.parametrize("version", ["v1.5"])
+@pytest.mark.parametrize("n_estimators", [2, 3])
+def test_15s_untrimmed_own_recipe_pass_gives_predicts_every_quantile(
+    random_network, n_estimators
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test, _ = _gaps()
+    model = lazy.CausiloQuantile(
+        n_estimators=n_estimators, version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    plan = causilo._dataset(model.handles_[0].regressor).ensemble
+    # A member with its target flipped, and no trim, which would hide a
+    # quantile function that is not reversed.
+    assert plan.trim_count == 0 and (plan.target_signs < 0).any()
+    density = model._differentiable_density(
+        torch.tensor(X_test), torch.tensor(X), y
+    )
+    np.testing.assert_allclose(
+        density.locs.numpy(),
+        model.predict_distribution(X_test).locs,
+        rtol=0,
+        atol=1e-6 * y.std(),
+    )
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
 def test_15s_own_recipe_follows_a_context_that_moves(random_network):
     torch = pytest.importorskip("torch")
     X, y, X_test, _ = _gaps()
@@ -630,6 +655,55 @@ def test_15s_pass_reads_upstreams_budget_once_for_forward_and_backward(
     smallest = _own_recipe_gradients(model)
     for part, expected in zip(changed, smallest, strict=True):
         torch.testing.assert_close(part, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
+def test_15s_pass_caches_on_the_device_and_streams_no_layer_outside_predict(
+    random_network, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    runner = pytest.importorskip("causilo.v1_5.execution.runner")
+    chunks = pytest.importorskip("causilo.v1_5.execution.chunks")
+    calls = []
+
+    def spy(name, upstream):
+        """Upstream's function, recording each call by ``name``."""
+
+        def recorded(*args, **kwargs):
+            calls.append(name)
+            return upstream(*args, **kwargs)
+
+        return recorded
+
+    for name in ("build_cache", "_build_cache_direct"):
+        monkeypatch.setattr(
+            runner.ModelRunner,
+            name,
+            spy(name, getattr(runner.ModelRunner, name)),
+        )
+    monkeypatch.setattr(
+        chunks,
+        "streamable_layers",
+        spy("streamable_layers", chunks.streamable_layers),
+    )
+    X, y, X_test, _ = _gaps()
+    model = lazy.CausiloQuantile(
+        n_estimators=2, version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    # Upstream's own fit chooses its cache, which it may keep on the host.
+    assert "build_cache" in calls
+    calls.clear()
+    with _differentiable.constant_context():
+        model._differentiable_density(
+            torch.tensor(X_test, requires_grad=True), torch.tensor(X), y
+        ).mean().sum().backward()
+    # The pass's caches, in the forward pass and again in the backward,
+    # are upstream's direct ones, on the device, and none is streamed.
+    assert calls == ["_build_cache_direct"] * 4
+    calls.clear()
+    model.predict_distribution(X_test)
+    # Upstream's own predict still asks whether to stream.
+    assert "streamable_layers" in calls
 
 
 @pytest.mark.parametrize("version", ["v1.5"])
