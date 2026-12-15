@@ -168,23 +168,32 @@ class _ImageEncoder(_base.BaseEncoder):
         Args:
             encoder: The column's encoder. Its ``n_channels``, if it has
                 one, is the block's.
-            items: The column's images. Without ``n_channels`` beside it,
-                the first image not missing sets the block's: 1 for an
-                array of two dimensions or a file or Pillow image of one
-                band, the length of the last axis for an array of three,
-                and 3 for a file or Pillow image of more bands, which
-                reads as RGB.
+            items: The column's images: files, Pillow images or arrays of
+                shape (height, width) or (height, width, channels). Without
+                ``n_channels`` beside it, the first image not missing sets
+                the block's: 1 for an array of two dimensions or a file or
+                Pillow image of one band, the length of the last axis for
+                an array of three, and 3 for a file or Pillow image of more
+                bands, which reads as RGB.
 
         Returns:
             The encoder, its ``n_channels`` set; as it was if every image
             is missing.
+
+        Raises:
+            ValueError: If an item that is not missing, a file or a Pillow
+                image is not an array of two or three dimensions, or is one
+                of three whose first axis looks like its channels: of
+                length 1, 3 or 4, before two longer than 4.
         """
+        present = [item for item in items if not _base._is_missing(item)]  # noqa: SLF001 - the encoders' reading of a missing item.
+        for item in present:
+            _check_layout(item)
         channels = getattr(encoder, "n_channels", None)
         if isinstance(channels, int):
             return self.set_params(n_channels=channels)
-        for item in items:
-            if not _base._is_missing(item):  # noqa: SLF001 - the encoders' reading of a missing item.
-                return self.set_params(n_channels=_channels(item))
+        if present:
+            return self.set_params(n_channels=_channels(present[0]))
         return self
 
     def _item_bytes(self, item: Any) -> bytes:
@@ -196,6 +205,36 @@ class _ImageEncoder(_base.BaseEncoder):
         if isinstance(item, Image.Image):
             item = self._converted(item)
         return _image_bytes(item) or super()._item_bytes(item)
+
+
+def _check_layout(item: Any) -> None:
+    """Checks that an image is a file, a Pillow image or a channels-last array.
+
+    Args:
+        item: An image, not missing.
+
+    Raises:
+        ValueError: If it is neither a file nor a Pillow image, and not an
+            array of shape (height, width) or (height, width, channels); or
+            if it is an array of three dimensions whose first axis, of
+            length 1, 3 or 4, before two longer than 4, looks like its
+            channels.
+    """
+    if isinstance(item, (str, os.PathLike, Image.Image)):
+        return
+    shape = item.shape if hasattr(item, "shape") else np.shape(item)
+    if len(shape) not in (2, 3):
+        raise ValueError(
+            "an image must be a file, a Pillow image or an array of shape"
+            " (height, width) or (height, width, channels); got an item of"
+            f" type {type(item).__name__} and shape {tuple(shape)}"
+        )
+    if len(shape) == 3 and shape[0] in (1, 3, 4) and min(shape[1:]) > 4:
+        raise ValueError(
+            "an image must be an array of shape (height, width) or (height,"
+            f" width, channels); got shape {tuple(shape)}, which looks like"
+            " (channels, height, width): move its channels last"
+        )
 
 
 def _channels(item: Any) -> int:

@@ -1642,6 +1642,16 @@ def test_an_explanation_records_the_pixels_a_networks_crop_reads(
         model, X[16:], y[16:], X[:16], y[:16], method="gradient"
     )
     assert beside.crops is None
+    # So it is with the defaults, which give each column of images a block.
+    default = lazy.make_pipeline(
+        lazy.Tabularizer({"cutout": encoder}, n_columns=4, remainder="drop"),
+        backend,
+    ).fit(X[:16], y[:16])
+    assert list(default[0].statistics_) == ["cutout"]
+    by_default = lazy.interp.explain(
+        default, X[16:], y[16:], X[:16], y[:16], method="gradient"
+    )
+    assert by_default.crops is None
 
 
 @pytest.mark.parametrize("bands", [1, 3])

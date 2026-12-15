@@ -506,7 +506,8 @@ much worse on one table. These measurements predate the table's share of the
 budget, when the tabular columns passed unreduced beside it.
 
 The output is a DataFrame with the index of the input, and its columns carry
-the names of `get_feature_names_out`, such as `notes__pc0` or `table__pc0`,
+the names of `get_feature_names_out`, such as `notes__pc0` for a reduced
+column or `remainder__price` for a column of the table that is selected raw,
 so the model after it knows each column by name. The reduced columns are
 float64. A search tunes the Tabularizer as any step, for example over
 `tabularizer__n_columns`.
@@ -534,7 +535,11 @@ equations.
 - the table: the other columns, as `remainder` gives them.
 
 A column of text or of time series has no block unless its `Source` asks for
-one.
+one, and neither has a column whose encoder is already `"image_statistics"`,
+which the block would repeat. The block reads each image as a file, a Pillow
+image or an array of shape (height, width) or (height, width, channels); a
+column of other items, such as arrays with the channels first, raises a
+`ValueError` at `fit` unless its block is off.
 
 **Settings.** Each source has four settings, which a {class}`lazy.Source`
 sets (see [Sources](#sources-budgets-methods-and-weights)). Their defaults:
@@ -558,7 +563,11 @@ whatever its width.
   those most associated with the ranks of the targets: by Spearman's test for
   a number, and by the Kruskal-Wallis test for a category of the table, whose
   statistic is $(n - 1)\,\eta^2$ with $\eta^2$ the correlation ratio of the
-  ranks. `"qr"` and `"leverage"` keep the columns that span the source best,
+  ranks. Targets that are classes, given as strings, booleans or a pandas
+  categorical, are read as classes: a number by the Kruskal-Wallis test of
+  its ranks over the classes, a category by the chi-squared test of
+  independence. Integers are numbers; pass classes of integers as a
+  categorical, `pd.Series(y, dtype="category")`. `"qr"` and `"leverage"` keep the columns that span the source best,
   without the targets.
 - **Pass** (`columns=None`) leaves the source unchanged, outside
   `n_columns`.
@@ -628,7 +637,8 @@ shortcut for one:
 
 `"corr"` reads the targets, which a pipeline gives the Tabularizer. A `fit`
 without them, outside a pipeline, reduces those sources by `"pca"` instead,
-with a warning.
+with a warning that names `table='corr'` and the ways out: pass `y`, or set
+`table="reduce"`.
 
 **Changing it.** Each part has a setting:
 
@@ -738,7 +748,13 @@ The methods of each family, in detail:
     category of $g$ values, it is the p-value of the Kruskal-Wallis test of
     the targets' ranks over its values, $H = (n - 1)\,\eta^2$ with
     $\eta^2$ the share of the ranks' variance between its values (corrected
-    for ties), under $\chi^2$ with $g - 1$ degrees of freedom, as `scipy.stats.kruskal` gives it. The log of each
+    for ties), under $\chi^2$ with $g - 1$ degrees of freedom, as `scipy.stats.kruskal` gives it.
+    For targets that are classes, $c$ of them, a number takes the p-value of
+    the Kruskal-Wallis test of its own ranks over the classes, under
+    $\chi^2$ with $c - 1$ degrees of freedom, and a category the p-value of
+    Pearson's $\chi^2$ test of independence of its values and the classes,
+    under $\chi^2$ with $(g - 1)(c - 1)$, as
+    `scipy.stats.chi2_contingency(..., correction=False)` gives it. The log of each
     is ranked, so that a p-value below the smallest float64 still ranks: a
     continued fraction for the incomplete beta or gamma function gives it
     where scipy's log rounds to $-\infty$. Ties go in the columns' order,

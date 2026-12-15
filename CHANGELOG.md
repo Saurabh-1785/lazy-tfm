@@ -298,14 +298,25 @@ change the API.
   association with the targets' ranks, in place of being reduced by
   `reducer` beside the embeddings, and each column of images gets a block
   of statistics beside its embedding. Columns of text and of time series
-  get no block, as before. A block whose `Source` sets no method is now
-  reduced by `reducer`, PCA by default, in the shared budget, as an
-  embedding is; it no longer takes the table's method, and its own
-  `Source` still sets any. A `fit` without targets, outside a pipeline,
-  reduces the table by `"pca"` instead, with a warning, as `"corr"` does.
+  get no block, as before, nor does a column whose encoder is already
+  `"image_statistics"`, which the block would repeat, unless its own
+  `Source` asks for one. The block reads arrays of shape (height, width)
+  or (height, width, channels), files and Pillow images; a column of other
+  items, such as arrays with the channels first, raises a `ValueError`
+  naming the column and `statistics=False`. A block whose `Source` sets no
+  method is now reduced by `reducer`, PCA by default, in the shared
+  budget, as an embedding is; it no longer takes the table's method, and
+  its own `Source` still sets any. `"corr"` reads targets that are not
+  numbers, such as strings, booleans or a pandas categorical, as classes:
+  a numeric column by the Kruskal-Wallis test of its ranks over the
+  classes, and a category by the chi-squared test of independence, on the
+  same scale of log p-values; integers stay numbers. A `fit` without
+  targets, outside a pipeline, reduces the table by `"pca"` instead, with
+  a warning that names `table='corr'` and the ways out, as `"corr"` does.
   This changes the output of every Tabularizer that left `table` or
   `statistics` unset; `table="reduce", statistics=False` gives the former
-  output, to the bit. A Tabularizer pickled before this change keeps the
+  output, to the bit, except a `"pls"` fit that keeps no column of its
+  sources (below). A Tabularizer pickled before this change keeps the
   settings it was built with, and transforms as before. On 8 MulTaBench
   regression tables (fold 0, at most 5,000 training and 2,000 test rows,
   seeds 42 to 44, TabPFN v3.5 and TabICL v2, CLIP ViT-B/16 and
@@ -314,9 +325,10 @@ change the API.
   5.3% against the former default, and on the 4 tables with images the
   block reduced by PCA lowered it by 11.1%; the encoders guide gives the
   figures ([#685](https://github.com/biprateep/lazy-tfm/issues/685)).
-- With `"pls"`, when it keeps no column of any source it reduces, those
-  sources are reduced by `"pca"` instead, with a warning, whatever passes,
-  is kept or is selected beside them, where the first kept one column of
+- With `"pls"`, when it keeps no column of any source it reduces, though
+  the budget gave one of them room, those sources are reduced by `"pca"`
+  instead, with a warning, whatever passes, is kept or is selected beside
+  them, where the first kept one column of
   zeros, which TabPFN refuses. The warning and the error of `"pls"` name
   what set it, `reducer='pls'` as before, or the `Source` or `table`
   shortcut. This changes the output of such fits

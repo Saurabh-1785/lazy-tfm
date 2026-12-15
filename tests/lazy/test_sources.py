@@ -572,8 +572,9 @@ def test_corr_without_targets_falls_back_to_pca_and_says_so(data):
     tab = lazy.Tabularizer(ITEMS, n_columns=10, table="corr")
     with pytest.warns(
         lazy.LazyWarning,
-        match=r"method 'corr' of \['table'\] reads the targets, which fit was"
-        r" not given, so those sources are reduced by 'pca' instead",
+        match=r"'corr', from table='corr' \(the default\), reads the targets,"
+        r" which fit was not given, so \['table'\] are reduced by 'pca'"
+        r" instead; for 'corr', pass y to fit, or set table='reduce'",
     ):
         out = tab.fit_transform(X)
     expected = lazy.Tabularizer(ITEMS, n_columns=10).fit_transform(X)
@@ -586,8 +587,205 @@ def test_corr_refuses_targets_that_are_not_finite(data):
     y = y.copy()
     y[3] = np.nan
     tab = lazy.Tabularizer(ITEMS, n_columns=10, table="corr")
-    with pytest.raises(ValueError, match="method 'corr' needs the targets"):
+    with pytest.raises(
+        ValueError,
+        match=r"'corr', from table='corr' \(the default\), needs the targets",
+    ):
         tab.fit(X, y)
+    with pytest.raises(ValueError, match="y contains missing classes"):
+        tab.fit(X, np.where(np.isnan(y), None, "lo").astype(object))
+
+
+def test_corr_without_targets_names_a_sources_way_out():
+    X = pd.DataFrame({"x": np.arange(30.0), "curve": [np.arange(5.0)] * 30})
+    tab = lazy.Tabularizer(
+        {"curve": lazy.Source("time_statistics", "corr")},
+        n_columns=3,
+        table="reduce",
+    )
+    with pytest.warns(
+        lazy.LazyWarning,
+        match=r"'corr', from columns\['curve'\]=Source\(method='corr'\),"
+        r" reads .*; for 'corr', pass y to fit, or give their Source another"
+        r" method",
+    ):
+        tab.fit(X)
+
+
+# A column of items that passes unchanged, beside the table, which is
+# selected alone.
+_ASIDE = {"curve": lazy.Source("time_statistics", columns=None)}
+
+
+def _classes(n_rows, seed):
+    """Rows of numbers and categories, some of them tied to three classes.
+
+    Returns:
+        A tuple (numbers, kinds, classes): numbers, shape (n_rows, 3), the
+        second shifted by each row's class; a category of four values,
+        shape (n_rows,), that follows the class; and the classes, 0 to 2,
+        shape (n_rows,).
+    """
+    rng = np.random.default_rng(seed)
+    classes = rng.integers(0, 3, size=n_rows)
+    # Rounded, so that the numbers have ties.
+    numbers = np.round(rng.normal(size=(n_rows, 3)), 1)
+    numbers[:, 1] += 0.4 * classes
+    kinds = np.where(rng.uniform(size=n_rows) < 0.4, classes, 3)
+    return numbers, kinds, classes
+
+
+def _with_curves(X):
+    """``X`` with a column of series, ``curve``, last."""
+    curves = np.random.default_rng(0).normal(size=(len(X), 8))
+    return X.assign(curve=list(curves))
+
+
+def test_corr_scores_columns_against_classes_on_the_log_p_scale():
+    numbers, kinds, classes = _classes(150, 7)
+    onehot = (kinds[:, None] == np.arange(4)).astype(float)
+    source = np.column_stack([numbers, onehot])
+    owners = np.array([0, 1, 2, 3, 3, 3, 3])
+    log_p = tabularizer._association(
+        source, owners, {3}, classes, 4, np.ones(7, dtype=bool)
+    )
+    # Kruskal-Wallis of each number over the classes, with ties; Pearson's
+    # chi-squared of the category against them.
+    expected = [
+        np.log(stats.kruskal(*(c[classes == k] for k in range(3))).pvalue)
+        for c in numbers.T
+    ]
+    table = np.array(pd.crosstab(kinds, classes))
+    expected.append(
+        np.log(stats.chi2_contingency(table, correction=False).pvalue)
+    )
+    np.testing.assert_allclose(log_p, expected, rtol=1e-12)
+    assert np.argmin(log_p[:3]) == 1
+
+
+def test_corr_of_classes_ranks_what_underflows_by_its_log_p():
+    rng = np.random.default_rng(8)
+    classes = np.repeat([0, 1], 1000)
+    numbers = np.column_stack([classes + 0.05 * rng.normal(size=2000)])
+    category = (classes[:, None] == [0, 1]).astype(float)
+    source = np.column_stack([numbers, category])
+    log_p = tabularizer._association(
+        source,
+        np.array([0, 1, 1]),
+        {1},
+        classes,
+        2,
+        np.ones(3, dtype=bool),
+    )
+    # Each p-value is 0 in float64; the log p-values are finite, those of
+    # scipy's statistics.
+    kruskal = stats.kruskal(*(numbers[classes == k, 0] for k in (0, 1)))
+    table = np.array(pd.crosstab(classes, classes))
+    contingency = stats.chi2_contingency(table, correction=False)
+    assert kruskal.pvalue == contingency.pvalue == 0
+    assert np.isfinite(log_p).all()
+    np.testing.assert_allclose(
+        log_p,
+        [
+            tabularizer._log_chi2_tail(kruskal.statistic, 1),
+            tabularizer._log_chi2_tail(contingency.statistic, 1),
+        ],
+        rtol=1e-12,
+    )
+
+
+@pytest.mark.parametrize(
+    "spelled",
+    [
+        lambda c: np.array(["lo", "mid", "hi"])[c],
+        lambda c: pd.Series(np.array(["lo", "mid", "hi"])[c], dtype="category"),
+        lambda c: pd.Series(c).astype("category"),
+        lambda c: np.array(["lo", "mid", "hi"], dtype=object)[c],
+        lambda c: list(np.array(["lo", "mid", "hi"])[c]),
+    ],
+    ids=[
+        "strings",
+        "categorical",
+        "categorical-of-integers",
+        "objects",
+        "list",
+    ],
+)
+def test_corr_reads_targets_that_are_not_numbers_as_classes(spelled):
+    numbers, kinds, classes = _classes(120, 9)
+    X = _with_curves(pd.DataFrame(numbers, columns=["a", "b", "c"])).assign(
+        kind=pd.Categorical(kinds)
+    )
+    tab = lazy.Tabularizer(_ASIDE, n_columns=2).fit(X, spelled(classes))
+    owners = np.array([0, 1, 2, 3, 3, 3, 3])
+    onehot = (kinds[:, None] == np.arange(4)).astype(float)
+    log_p = tabularizer._association(
+        np.column_stack([numbers, onehot]),
+        owners,
+        {3},
+        classes,
+        4,
+        np.ones(7, dtype=bool),
+    )
+    best = np.argsort(log_p, kind="stable")[:2]
+    assert tab.methods_["table", None] == ("corr", 2)
+    assert list(tab.selected_["table", None]) == [
+        f"remainder__{['a', 'b', 'c', 'kind'][i]}" for i in best
+    ]
+
+
+def test_corr_reads_booleans_as_two_classes_and_integers_as_numbers():
+    numbers, _, classes = _classes(120, 10)
+    X = _with_curves(pd.DataFrame(numbers, columns=["a", "b", "c"]))
+    two = classes > 0
+    by_bool = lazy.Tabularizer(_ASIDE, n_columns=1).fit(X, two)
+    by_name = lazy.Tabularizer(_ASIDE, n_columns=1).fit(
+        X, np.where(two, "yes", "no")
+    )
+    assert by_bool.selected_ == by_name.selected_
+    # Integers are numbers, ranked by Spearman's test as before.
+    by_int = lazy.Tabularizer(_ASIDE, n_columns=1).fit(X, classes)
+    log_p = tabularizer._association(
+        numbers,
+        np.arange(3),
+        set(),
+        classes.astype(float),
+        3,
+        np.ones(3, dtype=bool),
+    )
+    assert list(by_int.selected_["table", None]) == [
+        f"remainder__{'abc'[int(np.argmin(log_p))]}"
+    ]
+
+
+def test_corr_of_classes_fits_in_pipelines_with_a_classifier():
+    linear_model = pytest.importorskip("sklearn.linear_model")
+    pipeline = pytest.importorskip("sklearn.pipeline")
+    numbers, kinds, classes = _classes(120, 11)
+    X = _with_curves(pd.DataFrame(numbers, columns=["a", "b", "c"])).assign(
+        kind=pd.Categorical(kinds)
+    )
+    names = np.array(["lo", "mid", "hi"])[classes]
+    for make in (pipeline.make_pipeline, lazy.make_pipeline):
+        pipe = make(
+            lazy.Tabularizer(_ASIDE, n_columns=2),
+            linear_model.LogisticRegression(max_iter=1000),
+        ).fit(X, names)
+        assert pipe[0].methods_["table", None] == ("corr", 2)
+        # LazyPipeline's predict is a density model's; the classifier's is
+        # its last step's.
+        assert set(pipe[-1].predict(pipe[:-1].transform(X))) <= set(names)
+
+
+def test_pls_refuses_classes_that_corr_reads():
+    numbers, _, classes = _classes(60, 12)
+    X = _with_curves(pd.DataFrame(numbers, columns=["a", "b", "c"]))
+    names = np.array(["lo", "mid", "hi"])[classes]
+    with pytest.raises(
+        ValueError,
+        match=r"from table='pls', needs the targets .* one finite number per",
+    ):
+        lazy.Tabularizer(_ASIDE, n_columns=2, table="pls").fit(X, names)
 
 
 def test_a_sources_weight_replaces_its_entry_of_weights(data):
@@ -862,6 +1060,132 @@ def test_the_pls_of_a_block_beside_a_pls_table_is_named_by_reducer(images):
         warnings.simplefilter("ignore", lazy.LazyWarning)
         tab.fit(X, bright)
     assert tab.methods_["statistics", "poster"][0] == "pls"
+
+
+def test_a_column_of_image_statistics_has_no_block_unless_its_source_asks(
+    images,
+):
+    X, y = images
+    X = _pictured(X)
+    # The block would repeat the column's own statistics, column for column.
+    for statistics in (True, lazy.Source(method="pls")):
+        tab = lazy.Tabularizer(
+            {"poster": "image_statistics"},
+            n_columns=None,
+            statistics=statistics,
+        ).fit(X, y)
+        assert tab.statistics_ == {}
+        assert list(tab.methods_) == [("items", "poster"), ("table", None)]
+
+    # A subclass is the same encoder; a Source of the column's own asks.
+    class Own(lazy.image.Statistics):
+        pass
+
+    assert lazy.Tabularizer({"poster": Own()}).fit(X, y).statistics_ == {}
+    asked = lazy.Tabularizer(
+        {"poster": lazy.Source("image_statistics", statistics=True)},
+        n_columns=None,
+    ).fit(X, y)
+    assert list(asked.statistics_) == ["poster"]
+
+
+def test_pls_with_no_room_keeps_its_method_and_no_column(images):
+    X, y = images
+    X = _pictured(X)
+    noise = np.random.default_rng(9).normal(size=len(y))
+    # The one column goes to the table; the sources of "pls" get none, so
+    # none falls back to "pca".
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        tab = lazy.Tabularizer(
+            {"poster": "image_pixels"}, n_columns=1, reducer="pls"
+        ).fit(X, noise)
+    assert tab.methods_ == {
+        ("items", "poster"): ("pls", 0),
+        ("statistics", "poster"): ("pls", 0),
+        ("table", None): ("corr", 1),
+    }
+    # Beside a source of "pca" that ranks first, likewise.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        tab = lazy.Tabularizer(
+            {"poster": lazy.Source("image_pixels", method="pls")},
+            n_columns=1,
+            table="pca",
+            statistics=False,
+        ).fit(X, noise)
+    assert tab.methods_["items", "poster"] == ("pls", 0)
+
+
+class _Bands(lazy.encoders.BaseEncoder):
+    """An encoder of images: each item's mean along its first two axes."""
+
+    modality = "image"
+
+    def __init__(self, width=3, batch_size=64, cache=False):
+        self.width = width
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _width(self):
+        return self.width
+
+    def _encode(self, items):
+        return np.stack(
+            [np.asarray(item, float).mean(axis=(0, 1)) for item in items]
+        )
+
+
+@pytest.mark.parametrize(
+    ("shape", "message"),
+    [
+        ((3, 16, 16), r"got shape \(3, 16, 16\), which looks like \(channels,"),
+        ((1, 8, 8), r"got shape \(1, 8, 8\), which looks like \(channels,"),
+        ((16,), r"type ndarray and shape \(16,\)"),
+    ],
+)
+def test_a_block_of_images_it_cannot_read_raises_naming_the_column(
+    shape, message
+):
+    rng = np.random.default_rng(3)
+    items = [rng.uniform(size=shape) for _ in range(20)]
+    X = pd.DataFrame({"x": rng.normal(size=20), "cube": items})
+    encoder = _Bands(width=shape[-1] if len(shape) == 3 else 1)
+    with pytest.raises(
+        ValueError,
+        match=r"columns\['cube'\] has a block of statistics.*" + message,
+    ) as raised:
+        lazy.Tabularizer({"cube": encoder}, n_columns=2).fit(X)
+    assert "statistics=False" in str(raised.value)
+    # Without the block, the column's own encoder reads them, channels
+    # first or not.
+    if len(shape) < 3:
+        return
+    for options in (
+        {"columns": {"cube": encoder}, "statistics": False},
+        {"columns": {"cube": lazy.Source(encoder, statistics=False)}},
+    ):
+        lazy.Tabularizer(n_columns=2, table="reduce", **options).fit(X)
+
+
+def test_a_block_reads_images_of_one_row_of_pixels_and_many_channels():
+    rng = np.random.default_rng(4)
+    # Channels last, a first axis of 1 or 3 before a short one.
+    for shape in ((1, 1, 5), (3, 4, 6)):
+        items = [rng.uniform(size=shape) for _ in range(20)]
+        X = pd.DataFrame({"x": rng.normal(size=20), "im": items})
+        tab = lazy.Tabularizer(
+            {"im": _Bands(width=shape[-1])}, n_columns=2, table="reduce"
+        ).fit(X)
+        assert tab.statistics_["im"].n_channels == shape[-1]
+
+
+def test_a_block_refuses_items_that_are_not_images():
+    X = pd.DataFrame({"x": np.arange(6.0), "im": [{"a": 1}] * 6})
+    with pytest.raises(
+        ValueError, match=r"columns\['im'\] .*type dict and shape \(\)"
+    ):
+        lazy.Tabularizer({"im": _Bands(width=1)}, n_columns=2).fit(X)
 
 
 def test_pls_of_the_defaults_that_keeps_nothing_leaves_the_table_no_more(

@@ -172,16 +172,21 @@ def test_a_block_of_image_statistics_reaches_the_model_when_on(
     rows, _ = _run(
         benchmark,
         tmp_path / "results.csv",
-        *("--arms", "classical"),
+        *("--arms", "classical", "encoders"),
+        *("--image-encoders", "image_pixels"),
+        *("--text-encoders", "text_statistics"),
         *("--n-columns", "none"),
         *("--statistics", "off", "on"),
     )
     assert rows["error"].isna().all(), rows["error"].dropna().tolist()
-    assert rows["statistics"].tolist() == ["off", "on"]
-    # The image's block adds its statistics, passed whole without a budget.
-    on, off = rows["n_features"].iloc[1], rows["n_features"].iloc[0]
+    assert rows["statistics"].tolist() == ["off", "on"] * 2
+    features = rows["n_features"].tolist()
+    # The pixels' block adds its statistics, passed whole without a budget;
+    # a column of image_statistics, the classical arm's, gets no block that
+    # would repeat it.
     width = len(lazy.image.Statistics().fit([]).get_feature_names_out())
-    assert on - off == width
+    assert features[1] == features[0]
+    assert features[3] - features[2] == width
 
 
 def test_a_table_selected_reaches_the_model_and_old_names_are_mapped(
