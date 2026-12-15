@@ -29,18 +29,28 @@ change the API.
   `"random"`, `"corr"`, `"qr"` or `"leverage"`. A `Source`'s `method` is a
   projection, `"pca"`, `"pls"` or `"random"`, as `reducer` makes it, or a
   selection, which keeps some of the source's own columns raw, as
-  `table="keep"` passes them: `"corr"` by the absolute Spearman correlation
-  with the targets (for a category of the table, the correlation ratio of
-  the targets' ranks), `"qr"` by a column-pivoted QR and `"leverage"` by
-  rank-k leverage; `None` takes `reducer`. Its `columns` is `"share"`, the
-  default, a positive integer, a budget of its own within `n_columns`, or
-  `None`, which passes the source unchanged outside `n_columns`;
-  `table="keep"` is `Source(columns=None)`. Its `weight` replaces the
-  source's entry of `weights`, which keeps its values. Its `statistics`
-  raises `NotImplementedError` for now
+  `table="keep"` passes them: `"corr"` by an effect size on the targets'
+  ranks corrected for chance (Spearman's rho squared for a number, the
+  Kruskal-Wallis epsilon squared for a category of the table), `"qr"` by a
+  column-pivoted QR and `"leverage"` by rank-k leverage, which read a
+  category of the table as one unit of its values less one dimensions;
+  `None` takes `reducer`. Its `columns` is `"share"`, the default, a
+  positive integer (a numpy one too), a budget of its own within
+  `n_columns`, or `None`, which passes the source unchanged outside
+  `n_columns`; `table="keep"` is `Source(columns=None)`. Its `weight`
+  replaces the source's entry of `weights`, which keeps its values, and is
+  refused beside a budget of its own. Its `statistics` raises
+  `NotImplementedError` for now
   ([#675](https://github.com/biprateep/lazy-tfm/issues/675)). The budget is
   allocated as before, and a selected source keeps as many columns as its
-  share. An adaptive reducer refuses every source's method and budget but
+  share; one whose share covers its columns passes whole, and the columns
+  it does not use go to the sources still sharing, ranked again until no
+  selected source covers its columns. Projections of one method rank by its
+  score, as before; of several, by the principal components' variance,
+  each share then cut by its own method. A selected table encodes none of
+  its columns at `transform`. A source of `"corr"` fitted without targets,
+  by a `fit` outside a pipeline, is reduced by `"pca"` instead, with a
+  warning. An adaptive reducer refuses every source's method and budget but
   the table's `columns=None`, naming
   [#678](https://github.com/biprateep/lazy-tfm/issues/678). `methods_` gives
   each source's method and number of columns, and `selected_` the columns
@@ -246,17 +256,10 @@ change the API.
   is left, those sources are reduced by `"pca"` instead, with a warning,
   where the first kept one column of zeros, which TabPFN refuses. Beside a
   column that passes or is selected, the output is those columns alone, as
-  before. The warning now begins `'pls' keeps no column`. This changes the
-  output of such fits
+  before. The warning and the error of `"pls"` name what set it,
+  `reducer='pls'` as before, or the `Source` or `table` shortcut. This
+  changes the output of such fits
   ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
-- A source of `"corr"` fitted without targets, by a `fit` outside a
-  pipeline, is reduced by `"pca"` instead, with a warning
-  ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
-- A selected source whose share of the budget covers its columns passes
-  whole, and the columns it does not use go to the sources still sharing,
-  ranked again until no selected source covers its columns. This changes
-  the output of a selection only; a projection keeps every component, as
-  before ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
 - The default network of `image.Pretrained`, and so of the `"image"` encoder,
   is CLIP ViT-B/16 (`model="clip-vit-base-patch16"`) where it was DINOv2-small
   with registers; `framing="crop"` stays the default. This changes the outputs

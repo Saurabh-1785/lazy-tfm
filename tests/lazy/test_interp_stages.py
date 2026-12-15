@@ -246,7 +246,9 @@ def test_an_exact_refit_gives_a_pls_reducer_its_targets(backend, items):
     assert np.isfinite(explanation.values).all()
 
 
-@pytest.mark.filterwarnings("ignore:'pls' keeps no column:lazy.LazyWarning")
+@pytest.mark.filterwarnings(
+    "ignore:reducer='pls' keeps no column:lazy.LazyWarning"
+)
 def test_opening_a_column_of_which_the_reducer_kept_none_says_so(backend):
     rng = np.random.default_rng(0)
     signal, noise = rng.normal(size=(60, 4)), rng.normal(size=(60, 30))

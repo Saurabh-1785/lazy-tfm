@@ -544,16 +544,36 @@ The methods come in three families:
   `"random"`, as `reducer` makes them (see
   [Partial least squares and random directions](#partial-least-squares-and-random-directions)).
 - **Select** keeps some of the source's own columns, raw, as `table="keep"`
-  passes them. `"corr"` keeps those of the largest absolute Spearman
-  correlation with the targets given to `fit`; for a category of the table,
-  the correlation ratio $\eta$ of the targets' ranks over its categories,
-  which is the absolute Spearman correlation for a category of two values.
-  `"qr"` keeps the columns that a column-pivoted QR of the standardized
-  source picks first, each new one the farthest from the span of those
-  before it. `"leverage"` keeps those of the largest rank-$k$ leverage, the
-  sum of a column's squared loadings on the source's first $k$ principal
-  directions. A category of the table counts as one column: it is selected
+  passes them. A category of the table counts as one column: it is selected
   whole, and reaches the model as a category.
+  - `"corr"` keeps the columns that go most with the ranks of the targets
+    given to `fit`, by an effect size corrected for chance, so that a column
+    independent of the targets scores about 0 whatever its number of values.
+    For a number of Spearman correlation $\rho$ over $n$ rows, it is
+    $((n - 1)\rho^2 - 1) / (n - 2)$. For a category of $g$ values, it is
+    $\varepsilon^2 = (H - (g - 1)) / (n - g)$, with $H$ the Kruskal-Wallis
+    statistic of the targets' ranks over its values. Without ties, a column
+    independent of the targets has $E[\rho^2] = 1 / (n - 1)$ and
+    $E[H] = g - 1$. Both are clipped at 0, and ties go in the columns'
+    order. A category of two values scores as its 0/1 column does, and a
+    column that standardizing reads as constant scores 0. Uncorrected, a
+    category of 60 values that is noise has a squared correlation ratio of
+    about $59 / (n - 1)$, more than a number of $\rho = 0.15$ has.
+  - `"qr"` keeps the columns that a column-pivoted QR of the standardized
+    source picks first, each new one the farthest from the span of those
+    before it.
+  - `"leverage"` keeps those of the largest rank-$k$ leverage, the sum of a
+    column's squared loadings on the source's first $k$ principal
+    directions.
+  - Beside a category, `"qr"` and `"leverage"` read each category as one
+    unit: an orthonormal basis of its columns, of $g - 1$ dimensions at unit
+    variance each, so that neither its number of values nor its scale sets
+    its weight. `"qr"` then picks, at each step, the column or category
+    whose residual has the largest squared norm per dimension, and
+    `"leverage"` scores a category by its leverage per dimension. A table of
+    numbers alone is read as it is. A category of many values that is
+    noise has a leverage per dimension close to the mean, and is kept less
+    often than a single column of noise.
 - **Pass**, `columns=None`, leaves the source unchanged and outside
   `n_columns`. `table="keep"` is this.
 
@@ -571,7 +591,9 @@ The Tabularizer fits the sources step by step:
    replaces its entry, so `weights=[1, 1, 1]` beside
    `"poster": lazy.Source("image", weight=3)` weighs the poster's
    embedding 3. A weight of 0 ranks every component of the source, its
-   first included, after every other source's.
+   first included, after every other source's. A weight only ranks
+   components within the shared budget, so a `Source` with a budget of
+   its own, or `columns=None`, refuses one.
 3. **Allocate** the budget. When every source fits in `n_columns`, every
    source passes unchanged. Otherwise the sources with a budget of their
    own take it first: an integer `columns` takes that many columns of
@@ -579,9 +601,14 @@ The Tabularizer fits the sources step by step:
    none, as it is outside the budget. The other sources share what is left
    by the rule above: their weighted principal components are ranked
    together, the top ones kept, and each source's share $k$ is how many of
-   its components are kept, at least one each if there is room. Under
-   `"pls"` or `"random"` alone, the components are ranked by those methods'
-   own scores instead, as `reducer` ranks them.
+   its components are kept, at least one each if there is room. When every
+   projection among them is of one method, its components are ranked by
+   that method's score, as `reducer` ranks them: `reducer="pls"` or
+   `"random"` gives what it gave before `Source`. When the projections are
+   of several methods, as `reducer="pls"` beside `table="pca"`, every
+   source is ranked by its principal components' variance, so that the
+   scores share one unit; each share is then cut by the source's own
+   method. A selection always takes its share from that ranking.
 4. **Reduce** each source to $k$ columns by its method. A selected source
    whose $k$ covers its columns, as `remainder` gives them before
    `categorical_encoder` widens a category, passes whole, and the columns
@@ -606,19 +633,42 @@ together, so it takes no source's method or budget but the table's
 `columns=None`; a reducer that reads every source at its full width is
 planned (#678).
 
-When to select or project the table: on MulTaBench's 8 tables with images,
-texts and a table (seeds 42 to 44, fold 0, at most 5,000 training and 2,000
-test rows, TabPFN v3.5 and TabICL v2, the embeddings of DINOv2-small with
-registers and E5-small-v2 reduced by PCA, `n_columns=120`, equal weights, an
-RTX 5080), the change in CRPS against `table="pca"`, by TabPFN and TabICL in
-turn:
+When to select or project the table: the measurements of
+[#608](https://github.com/biprateep/lazy-tfm/issues/608) compared, on
+MulTaBench's 8 tables, a prototype of `"corr"`, `"qr"` and `"leverage"`
+with `table="pca"` (the default) and `table="keep"`. Each of the 8 tables
+has tabular columns beside its columns of items: images in 4
+(amazon_bestseller, letterboxd_movies, mango_mass, painting_price), texts in
+6, both in 2 (letterboxd_movies, painting_price). The setup was fold 0, seeds
+42 to 44, at most 5,000 training and 2,000 test rows (364 to 5,000 training
+rows), TabPFN v3.5 and TabICL v2, the embeddings of DINOv2-small with
+registers and of E5-small-v2 reduced by PCA, `n_columns=120`, equal
+weights, and an RTX 5080. The prototype's `"corr"` scored each column read as
+numbers by its absolute Spearman correlation, a category by its columns'
+largest, and left unused the share of a table that passed whole, so that it
+gave 97 to 111 columns on three tables. The change in CRPS against
+`table="pca"`, the mean over the seeds, was:
 
-- `"corr"` matched `table="keep"` within the budget: -6.7% and -5.2% on
-  painting_price, -3.3% and -0.6% on amazon_bestseller, -1.6% and -1.5% on
-  letterboxd_movies, and within about 1% on the other five tables.
-- `"qr"` and `"leverage"` were much worse on painting_price, by +10.8% and
-  +17.7% with TabPFN: their picks fill the table's share with columns of 0/1
-  tags that are almost always 0.
+| Table | `"corr"`, TabPFN | `"corr"`, TabICL | `"keep"`, TabPFN | `"keep"`, TabICL |
+|---|---|---|---|---|
+| painting_price | -6.7% | -5.2% | | |
+| amazon_bestseller | -3.3% | -0.6% | -3.5% | -0.9% |
+| letterboxd_movies | -1.6% | -1.5% | | |
+| chocolate_bar_ratings | +0.1% | -1.5% | -0.2% | -1.5% |
+| book_price | -0.5% | -0.2% | -0.3% | -0.3% |
+| mango_mass | -0.5% | -0.4% | -1.1% | 0.0% |
+| rotten_tomatoes | +0.2% | 0.0% | +0.2% | -0.5% |
+| wine_vivino_spain | +0.3% | +0.9% | +0.2% | +1.6% |
+
+On the six tables where both were measured, `"corr"` came within 0.8
+percentage points of `"keep"`, within the budget. `"qr"` and `"leverage"`,
+measured on painting_price and letterboxd_movies alone, were much worse on
+painting_price: +10.8% and +17.7% with TabPFN, +9.8% and +16.1% with TabICL;
+on letterboxd_movies, -1.4% with TabPFN and -1.2% with TabICL, each. On
+each seed's training rows, this release's `"corr"`, corrected for chance,
+keeps the same columns of the table as the prototype on painting_price and
+letterboxd_movies, at the table's share of the budget there (68 to 71
+columns, and 21); the other six tables were not checked again.
 
 So `"corr"` suits a wide table that predicts the target through some of
 its columns, when the targets are known at `fit`; `"keep"` passes every

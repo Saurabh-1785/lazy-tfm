@@ -83,12 +83,15 @@ class Source:
             Projections make new columns: ``"pca"``, ``"pls"`` and
             ``"random"``, as the Tabularizer's ``reducer`` makes them.
             Selections keep some of the source's own columns, raw, as
-            ``table="keep"`` passes them: ``"corr"`` those of the largest
-            absolute Spearman correlation with the targets given to
-            ``fit`` (for a category of the table, the correlation ratio of
-            the targets' ranks), ``"qr"`` those that a column-pivoted QR of
-            the standardized source picks first, and ``"leverage"`` those of
-            the largest rank-``k`` leverage. ``None`` takes the
+            ``table="keep"`` passes them: ``"corr"`` those that go most
+            with the ranks of the targets given to ``fit``, by an effect
+            size corrected for chance (the squared Spearman correlation for
+            a number, the Kruskal-Wallis epsilon squared for a category of
+            the table); ``"qr"`` those that a column-pivoted QR of the
+            standardized source picks first; and ``"leverage"`` those of the
+            largest rank-``k`` leverage. ``"qr"`` and ``"leverage"`` read a
+            category of the table as one unit of as many dimensions as its
+            values less one, and score it per dimension. ``None`` takes the
             Tabularizer's ``reducer``.
         columns: The source's budget: ``"share"`` (the default) shares
             ``n_columns`` with the other sources that share it; a positive
@@ -97,14 +100,16 @@ class Source:
             wider; ``None`` passes it unchanged, outside ``n_columns``.
         weight: The source's claim on the shared budget, its total
             variance, a finite number of at least 0; ``None`` takes its
-            entry of the Tabularizer's ``weights``.
+            entry of the Tabularizer's ``weights``. Only a source that
+            shares the budget takes one.
         statistics: For a column of images, whether to add a block of
             statistics as a source; not implemented yet.
 
     Raises:
         ValueError: If ``method``, ``columns`` or ``weight`` is not one of
-            the values above, or ``method`` is given beside
-            ``columns=None``, which reduces nothing.
+            the values above, ``method`` is given beside ``columns=None``,
+            which reduces nothing, or ``weight`` beside a ``columns`` other
+            than ``"share"``, which shares no budget.
         NotImplementedError: If ``statistics`` is true.
     """
 
@@ -123,7 +128,12 @@ class Source:
                 f" method={self.method!r}"
             )
         if self.columns is not None and self.columns != _SHARE:
-            _base.positive_integer("Source's columns", self.columns)
+            # An int, so that a numpy integer budgets as one does.
+            object.__setattr__(
+                self,
+                "columns",
+                _base.positive_integer("Source's columns", self.columns),
+            )
         if self.columns is None and self.method is not None:
             raise ValueError(
                 "a Source with columns=None passes unchanged, so it takes no"
@@ -140,6 +150,13 @@ class Source:
             raise ValueError(
                 "Source's weight must be None or a finite number of at least"
                 f" 0: weight={weight!r}"
+            )
+        if weight is not None and self.columns != _SHARE:
+            raise ValueError(
+                "a Source's weight only ranks its components within the"
+                " shared budget, which a Source with"
+                f" columns={self.columns!r} does not share; leave its weight"
+                f" None: weight={weight!r}"
             )
         if self.statistics:
             raise NotImplementedError(
@@ -283,10 +300,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     source narrower than its share keeps all its columns, and the rest go
     to the others. A source's own budget bounds the components that
     ``"pls"`` cross-validates, and keeps the first directions of
-    ``"random"``. Sources of different projections rank their components
-    together by each method's score. A selection reads the principal
-    components' ranking for its share; ``"corr"`` falls back to PCA, with
-    a warning, when ``fit`` gets no targets.
+    ``"random"``. The sources that share the budget rank their
+    components by their method's score when every projection among them
+    is of one method, ``"pls"``, ``"random"`` or ``"pca"``; when their
+    projections are of several methods, all rank by the principal
+    components' variance, and each source's share is then cut by its own
+    method, so ``"pls"`` may keep fewer columns than its share. A
+    selection always takes its share from the principal components'
+    ranking; ``"corr"`` falls back to PCA, with a warning, when ``fit``
+    gets no targets.
 
     ``reducer="mlp"``, or a torch module, makes the reduction adaptive:
     a network that :meth:`lazy.pipeline.LazyPipeline.fit` trains through
@@ -966,7 +988,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     def _passing_table(self) -> str:
         """What passes the table unchanged, for the error of a category."""
-        return "an adaptive reducer with table='keep'"
+        return f"an adaptive reducer with table={self.table!r}"
 
     def _given(self, X: Any) -> tuple[Any, list[tuple[int, Hashable, Any]]]:  # noqa: GS030 - scikit-learn's X.
         """The table that a fit reads, and the columns of items it fits.
@@ -1245,28 +1267,46 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # The number of columns each source passes whole: the table's as
         # remainder gives them.
         sizes = [*widths, len(self._rest_names)]
-        found: dict[tuple[int, str], tuple[Any, Any, Any]] = {}
+        found: dict[tuple[int, str, int], tuple[Any, Any, Any]] = {}
+
+        def directions(
+            index: int, kind: str, cap: int
+        ) -> tuple[tuple[Any, Any], _typing.FloatArray]:
+            """A source's directions by ``kind``, at most ``cap``, cached."""
+            if (index, kind, cap) not in found:
+                rows = rows_of_source[index]
+                center, components, scores = self._directions(
+                    kind,
+                    sources[index],
+                    None if targets is None else targets[rows],
+                    cap,
+                    epsilons[index],
+                    (factors[index], totals[index]),
+                    places[index],
+                )
+                # A copy, which frees the rest of the decomposition.
+                found[index, kind, cap] = (center, components.copy(), scores)
+            center, components, scores = found[index, kind, cap]
+            return (center, components), scores
+
         while True:
+            # Projections that share the budget by one method rank by its
+            # score; by several, by the principal components' variance, a
+            # score of one unit, as selections do.
+            mixed = (
+                len({methods[i] for i in pooled if methods[i] in _FIXED}) > 1
+            )
             fits: dict[int, tuple[_typing.FloatArray, _typing.FloatArray]] = {}
             values: dict[int, _typing.FloatArray] = {}
             for index in reduced:
-                # A selection's share comes from the principal components.
-                kind = "pca" if methods[index] in _SELECT else methods[index]
-                if (index, kind) not in found:
-                    rows = rows_of_source[index]
-                    center, components, scores = self._directions(
-                        kind,
-                        sources[index],
-                        None if targets is None else targets[rows],
-                        plan.own.get(index, target),
-                        epsilons[index],
-                        (factors[index], totals[index]),
-                        places[index],
-                    )
-                    # A copy, which frees the rest of the decomposition.
-                    found[index, kind] = (center, components.copy(), scores)
-                center, components, scores = found[index, kind]
-                fits[index], values[index] = (center, components), scores
+                kind = (
+                    "pca"
+                    if methods[index] in _SELECT or (mixed and index in pooled)
+                    else methods[index]
+                )
+                fits[index], values[index] = directions(
+                    index, kind, plan.own.get(index, target)
+                )
             pool, budget, whole, (kept, scores_of, owners, numbers) = (
                 _allocated(
                     reduced,
@@ -1279,7 +1319,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     methods,
                 )
             )
-            allotted = kept
+            first = (kept, owners)
+            if mixed:
+                # Each source's share is then a budget of its own, which a
+                # projection other than PCA fills by its own method.
+                counts = collections.Counter(np.array(owners)[kept].tolist())
+                shares = {index: counts[index] for index in pool}
+                for index, share in shares.items():
+                    if share and methods[index] in ("pls", "random"):
+                        fits[index], values[index] = directions(
+                            index, methods[index], share
+                        )
+                kept, scores_of, owners, numbers = _ranked(
+                    reduced, values, varying, [], {**plan.own, **shares}, 0
+                )
             owned = np.array(owners, dtype=int)
             pls = {index for index in reduced if methods[index] == "pls"}
             if pls:
@@ -1295,6 +1348,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     sources[index],
                     int((owned[kept] == index).sum()),
                     None if targets is None else targets[rows_of_source[index]],
+                    moments[index][2] if index < len(blocks) else varies,
                 )
                 for index in reduced
                 if methods[index] in _SELECT
@@ -1327,7 +1381,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 "pca" if method == "pls" else method for method in methods
             ]
         if "pls" not in methods:
-            self._warn_short(allotted, owners, starts, pool, budget, plan)
+            self._warn_short(*first, starts, pool, budget, plan)
         # Only the kept components get a row over all the sources.
         rows_of = np.zeros((len(kept), starts[-1]))
         offsets = np.empty(len(kept))
@@ -1409,7 +1463,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Warns:
             LazyWarning: If ``"corr"`` falls back to ``"pca"``.
         """
-        labels = [*map(str, self.encoders_), _TABLE_KEY]
+        labels = list(map(str, self._source_labels()))
         correlated = [index for index, m in enumerate(methods) if m == "corr"]
         if correlated and y is None:
             _warnings.warn(
@@ -1426,7 +1480,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         try:
             return inputs_lib.check_target(y, n_rows)
         except ValueError as error:
-            words = "reducer='pls'" if reader == "pls" else "method 'corr'"
+            words = (
+                self._pls_origin(
+                    [index for index, m in enumerate(methods) if m == "pls"]
+                )
+                if reader == "pls"
+                else "method 'corr'"
+            )
             raise ValueError(
                 f"{words} needs the targets of the rows given to fit, one"
                 f" finite value per row: {error}"
@@ -1439,6 +1499,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         source: _typing.FloatArray,
         k: int,
         y: _typing.FloatArray | None,
+        varies: npt.NDArray[np.bool_],
     ) -> tuple[int, ...]:
         """The ``k`` columns of a source that a selection keeps.
 
@@ -1450,6 +1511,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 (n_rows, width).
             k: How many of its columns to keep, fewer than it has.
             y: Their targets, shape (n_rows,), for ``"corr"``.
+            varies: Whether each column of ``source`` varies, as
+                :func:`_finite_moments` finds it, shape (width,).
 
         Returns:
             The positions of the columns kept, in the embedding or in the
@@ -1462,7 +1525,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             owners = self._table_owners()
             grouped = {position for position, _, _ in self.table_encoders_}
             width = len(self._rest_names)
-        return tuple(_selection(method, source, owners, grouped, k, y, width))
+        return tuple(
+            _selection(method, source, owners, grouped, k, y, width, varies)
+        )
 
     def _table_owners(self) -> _typing.IntArray:
         """The column of the table that each column read as numbers encodes.
@@ -1482,6 +1547,48 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ],
             dtype=np.intp,
         )
+
+    def _source_labels(self) -> list[Hashable]:
+        """The label of each source in messages: its column, or the table's.
+
+        Returns:
+            The columns of items fitted, in order, then ``"table"``.
+        """
+        return [*self.encoders_, _TABLE_KEY]
+
+    def _pls_origin(self, pls: Sequence[int]) -> str:
+        """What sets ``"pls"`` for some sources, to begin a message.
+
+        Args:
+            pls: The places of the sources that ``"pls"`` reduces, the
+                table's after the columns of items.
+
+        Returns:
+            ``"reducer='pls'"`` when ``reducer`` sets it for them all;
+            else ``"'pls', from ...,"``, naming the ``reducer``, the
+            :class:`Source` or the ``table`` shortcut that sets it.
+        """
+        columns = list(self.encoders_)
+        origins: list[str] = []
+        for index in pls:
+            if index < len(columns):
+                spec = self._item_source(columns[index])
+                origin = (
+                    f"columns[{columns[index]!r}]=Source(method='pls')"
+                    if spec.method == "pls"
+                    else "reducer='pls'"
+                )
+            elif self._table_source().method != "pls":
+                origin = "reducer='pls'"
+            elif isinstance(self.table, str):
+                origin = f"table={self.table!r}"
+            else:
+                origin = "table=Source(method='pls')"
+            if origin not in origins:
+                origins.append(origin)
+        if origins == ["reducer='pls'"]:
+            return origins[0]
+        return f"'pls', from {' and '.join(origins)},"
 
     def _warn_short(
         self,
@@ -1509,7 +1616,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         spans = np.diff(starts).tolist()
         got = np.array(owners, dtype=int)[kept]
-        labels = [*self.encoders_, _TABLE_KEY]
+        labels = self._source_labels()
         # Each budget: its words, the columns it asks, those it keeps.
         budgets = [
             (
@@ -1565,7 +1672,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Warns:
             LazyWarning: If a source has no component of positive score.
         """
-        labels = [*map(str, self.encoders_), _TABLE_KEY]
+        labels = list(map(str, self._source_labels()))
         best: dict[int, float] = {}
         for owner, score in zip(owners, scores, strict=True):
             if owner in pls:
@@ -1586,7 +1693,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 f"{flat}, which have no direction that predicts the target"
                 " in cross-validation by more than one standard error"
             )
-        message = f"'pls' keeps no column of {', nor of '.join(reasons)}"
+        origin = self._pls_origin(sorted(pls))
+        message = f"{origin} keeps no column of {', nor of '.join(reasons)}"
         if fallback:
             message += (
                 "; as no source keeps one and no other column is left, they"
@@ -1776,7 +1884,23 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         if others is None:
             others = blocks[0][:, :0]
+        if self._selects_table():
+            # No component reads a selected table, whose columns pass raw:
+            # each reads as its mean.
+            others = _constant(
+                np.full((others.shape[0], len(self.remainder_mean_)), np.nan),
+                others,
+            )
         return self._map.reduce(blocks, others, self._moments())
+
+    def _selects_table(self) -> bool:
+        """Whether the fitted reduction keeps some of the table's columns raw.
+
+        Returns:
+            False before ``fit`` has a reduction, or if it does not.
+        """
+        reduction = getattr(self, "_map", None)
+        return getattr(reduction, "table_positions", None) is not None
 
     def _moments(self) -> Moments:
         """The fitted standardization, as the reductions take it."""
@@ -2157,8 +2281,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         if others is None or not self._map.table_passes:
             return self._reduced(blocks, others)
-        # The table passes beside the reduction, which reads it only as
-        # a source that keeps no component, if it is selected.
+        # The table passes beside the reduction, which reads none of its
+        # columns; some of them, if it is selected.
         reduced = self._reduced(blocks, others[:, : len(self.remainder_mean_)])
         positions = getattr(self._map, "table_positions", None)
         if positions is not None:
@@ -2205,11 +2329,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             rest: The columns that are not in ``columns``.
 
         Returns:
-            The table as numbers, float64, shape (n_rows, n_tabular).
+            The table as numbers, float64, shape (n_rows, n_tabular); all
+            ``NaN`` once a fit selects the table's columns, as
+            :meth:`_reduced` reads none of them.
         """
         # A table that passes unchanged is not read as numbers.
         if not (self.table_numeric_ or self.table_encoders_):
             return np.empty((len(rest), 0))
+        if self._selects_table():
+            # The reduction reads none of a selected table's columns, so
+            # none is encoded: a category unseen in a column not selected
+            # is no error.
+            return np.full((len(rest), len(self.remainder_mean_)), np.nan)
         kept = self._kept(rest)
         if kept is None:
             return np.empty((len(rest), 0))
@@ -2928,20 +3059,25 @@ def _selection(
     k: int,
     y: _typing.FloatArray | None,
     width: int,
+    varies: npt.NDArray[np.bool_],
 ) -> list[int]:
     """The ``k`` columns of a source that a selection keeps, in its order.
 
     Each column of the source, as given, may be encoded to several columns
     read as numbers, such as a category of the table; it is chosen once,
-    with all of them.
+    with all of them. Without such a column, ``"qr"`` and ``"leverage"``
+    read the standardized source as it is; with one, each category reads
+    as its unit: an orthonormal basis of its columns, at unit variance per
+    dimension, so that neither its number of values nor ``spread`` sets
+    its weight (:func:`_units`).
 
     Args:
-        method: ``"qr"``, the order of the pivots of the column-pivoted QR
-            of the columns read; ``"leverage"``, the sum of each one's
-            squared loadings on the ``k`` leading right singular vectors;
-            or ``"corr"``, the absolute Spearman correlation of a numeric
-            column with the targets, and the correlation ratio of the
-            targets' ranks over the values of a column of ``grouped``.
+        method: ``"qr"``, the order in which a column-pivoted QR picks the
+            columns, or a category's dimensions, of the largest residual
+            norm per dimension (:func:`_block_pivots`); ``"leverage"``, the
+            sum of each column's squared loadings on the ``k`` leading
+            right singular vectors, a category's over its dimensions; or
+            ``"corr"``, the effect size of :func:`_association`.
         source: The standardized rows, shape (n_rows, n_read).
         owners: The column that each column read encodes, shape (n_read,).
         grouped: The columns that are categories.
@@ -2949,24 +3085,152 @@ def _selection(
         y: The targets of the rows, shape (n_rows,), for ``"corr"``.
         width: The number of columns of the source, as given; one that is
             read as no column comes last.
+        varies: Whether each column read varies, shape (n_read,); a column
+            that does not, ``"corr"`` scores 0.
 
     Returns:
         The positions of the columns kept, from the first chosen; ties
         in the order of the columns.
     """
+    categories = bool(grouped & set(owners.tolist()))
+    if method == "corr":
+        assert y is not None  # Given for "corr".
+        scores = _association(source, owners, grouped, y, width, varies)
+        return np.argsort(-scores, kind="stable")[:k].tolist()
+    if categories:
+        units, unit_of, dimensions = _units(source, owners, grouped, width)
+        if method == "qr":
+            return _block_pivots(units, unit_of, dimensions, k)
+        _, _, vt = linalg.svd(units, full_matrices=False)
+        loadings = np.bincount(
+            unit_of, weights=(vt[:k] ** 2).sum(axis=0), minlength=width
+        )
+        scores = np.divide(
+            loadings,
+            dimensions,
+            out=np.zeros(width),
+            where=dimensions > 0,
+        )
+        return np.argsort(-scores, kind="stable")[:k].tolist()
     if method == "qr":
         _, pivots = linalg.qr(source, mode="r", pivoting=True)
         order = [*owners[pivots].tolist(), *range(width)]
         return list(dict.fromkeys(order))[:k]
-    if method == "leverage":
-        _, _, vt = linalg.svd(source, full_matrices=False)
-        scores = np.bincount(
-            owners, weights=(vt[:k] ** 2).sum(axis=0), minlength=width
-        )
-    else:
-        assert y is not None  # Given for "corr".
-        scores = _association(source, owners, grouped, y, width)
+    _, _, vt = linalg.svd(source, full_matrices=False)
+    scores = np.bincount(
+        owners, weights=(vt[:k] ** 2).sum(axis=0), minlength=width
+    )
     return np.argsort(-scores, kind="stable")[:k].tolist()
+
+
+def _units(
+    source: _typing.FloatArray,
+    owners: _typing.IntArray,
+    grouped: set[int],
+    width: int,
+) -> tuple[_typing.FloatArray, _typing.IntArray, _typing.IntArray]:
+    """A source with each category read as an orthonormal unit.
+
+    A numeric column stays as it is. A category's columns are replaced by
+    an orthonormal basis of their span, scaled to unit variance per
+    dimension, as a standardized column is: a category of ``g`` values
+    has ``g - 1`` dimensions, and one of two values reads as its 0/1
+    column standardized does, up to sign.
+
+    Args:
+        source: The standardized rows, shape (n_rows, n_read).
+        owners: The column that each column read encodes, shape (n_read,).
+        grouped: The columns that are categories.
+        width: The number of columns of the source, as given.
+
+    Returns:
+        A tuple (units, unit_of, dimensions): the rows, shape (n_rows,
+        n_units); the column that each column of ``units`` reads, shape
+        (n_units,); and the number of dimensions of each column of the
+        source, 0 for one that is constant or read as no column, shape
+        (width,).
+    """
+    n_rows = len(source)
+    parts: list[_typing.FloatArray] = []
+    unit_of: list[int] = []
+    dimensions = np.zeros(width, dtype=np.intp)
+    for owner in range(width):
+        columns = source[:, owners == owner]
+        if not columns.shape[1]:
+            continue
+        if owner not in grouped:
+            parts.append(columns)
+            unit_of.extend([owner] * columns.shape[1])
+            dimensions[owner] = columns.shape[1]
+            continue
+        centred = columns - columns.mean(axis=0)
+        left, singular, _ = linalg.svd(centred, full_matrices=False)
+        tolerance = singular[:1].max(initial=0.0) * max(centred.shape)
+        rank = int((singular > tolerance * np.finfo(np.float64).eps).sum())
+        parts.append(left[:, :rank] * math.sqrt(n_rows))
+        unit_of.extend([owner] * rank)
+        dimensions[owner] = rank
+    units = np.hstack(parts) if parts else np.empty((n_rows, 0))
+    return units, np.array(unit_of, dtype=np.intp), dimensions
+
+
+# The relative difference within which two residual norms tie.
+_TIE = 1e-9
+
+
+def _block_pivots(
+    units: _typing.FloatArray,
+    unit_of: _typing.IntArray,
+    dimensions: _typing.IntArray,
+    k: int,
+) -> list[int]:
+    """The first ``k`` columns that a QR pivoting by blocks picks.
+
+    Each step picks the column, a category with all its dimensions, whose
+    columns of ``units`` have the largest squared norm per dimension once
+    the span of those picked before is projected out, and adds their span.
+    Norms within a relative ``_TIE`` of each other tie, and the first
+    column wins. A column whose residual is rounding, or that has no
+    dimension, follows in the order of the columns.
+
+    Args:
+        units: The rows, as :func:`_units` gives them, shape (n_rows,
+            n_units).
+        unit_of: The column that each column of ``units`` reads, shape
+            (n_units,).
+        dimensions: The number of dimensions of each column, shape
+            (width,).
+        k: How many columns to pick.
+
+    Returns:
+        The positions of the columns picked, in the order picked.
+    """
+    width = len(dimensions)
+    residual = units.copy()
+    norms = np.bincount(
+        unit_of, weights=(residual**2).sum(axis=0), minlength=width
+    )
+    floor = norms.max(initial=0.0) * len(units) * np.finfo(np.float64).eps
+    left = [owner for owner in range(width) if dimensions[owner] > 0]
+    picked: list[int] = []
+    while left and len(picked) < k:
+        per = norms[left] / dimensions[left]
+        if per.max() <= floor:
+            break
+        # Norms equal but for rounding tie, and go in the columns' order.
+        best = int(np.flatnonzero(per >= per.max() * (1 - _TIE))[0])
+        owner = left.pop(best)
+        picked.append(owner)
+        columns = residual[:, unit_of == owner]
+        basis, singular, _ = linalg.svd(columns, full_matrices=False)
+        tolerance = singular[:1].max(initial=0.0) * max(columns.shape)
+        basis = basis[:, singular > tolerance * np.finfo(np.float64).eps]
+        residual -= basis @ (basis.T @ residual)
+        norms = np.bincount(
+            unit_of, weights=(residual**2).sum(axis=0), minlength=width
+        )
+    rest = [owner for owner in range(width) if owner not in picked]
+    return [*picked, *rest][:k]
 
 
 def _association(
@@ -2975,15 +3239,21 @@ def _association(
     grouped: set[int],
     y: _typing.FloatArray,
     width: int,
+    varies: npt.NDArray[np.bool_],
 ) -> _typing.FloatArray:
     """How strongly each column of a source goes with the targets' ranks.
 
-    The absolute Spearman correlation for a numeric column; for a column
-    of ``grouped``, the correlation ratio of the targets' ranks over the
-    rows' values of its columns read, the square root of the share of the
-    ranks' variance between those values, which is the absolute Spearman
-    correlation for a column of two values. A constant column, or a
-    constant target, scores 0.
+    An effect size on the targets' ranks, corrected for chance so that a
+    column independent of the targets scores 0 in expectation, whatever
+    its number of values. A numeric column of Spearman correlation
+    ``rho`` scores ``((n - 1) rho^2 - 1) / (n - 2)``; a category of ``g``
+    values (its columns read, a row's values together) scores
+    ``epsilon^2 = (H - (g - 1)) / (n - g)``, with ``H = (n - 1) eta^2``
+    the Kruskal-Wallis statistic and ``eta^2`` the share of the ranks'
+    variance between its values. Under independence and without ties,
+    ``E[rho^2] = 1 / (n - 1)`` and ``E[H] = g - 1``. A category of two
+    values scores as its 0/1 column does. Both are clipped at 0; a column
+    that does not vary, or a constant target, scores 0.
 
     Args:
         source: The standardized rows, shape (n_rows, n_read).
@@ -2991,35 +3261,41 @@ def _association(
         grouped: The columns that are categories.
         y: The targets of the rows, shape (n_rows,).
         width: The number of columns.
+        varies: Whether each column read varies, shape (n_read,).
 
     Returns:
         The score of each column, in [0, 1], shape (width,).
     """
+    n_rows = len(y)
     ranked = stats.rankdata(y)
     ranked -= ranked.mean()
     spread = float(ranked @ ranked)
     scores = np.zeros(width)
-    if spread == 0:
+    if spread == 0 or n_rows < 3:
         return scores
-    numeric = ~np.isin(owners, list(grouped))
+    numeric = ~np.isin(owners, list(grouped)) & varies
     ranks = stats.rankdata(source[:, numeric], axis=0)
     ranks -= ranks.mean(axis=0)
     norms = np.sqrt((ranks**2).sum(axis=0) * spread)
-    products = np.abs(ranks.T @ ranked)
-    scores[owners[numeric]] = np.divide(
+    products = ranks.T @ ranked
+    rho = np.divide(
         products, norms, out=np.zeros_like(products), where=norms > 0
     )
+    scores[owners[numeric]] = ((n_rows - 1) * rho**2 - 1) / (n_rows - 2)
     for owner in grouped:
-        if not (owners == owner).any():
+        mine = owners == owner
+        if not varies[mine].any():
             continue
-        _, groups = np.unique(
-            source[:, owners == owner], axis=0, return_inverse=True
-        )
+        _, groups = np.unique(source[:, mine], axis=0, return_inverse=True)
         groups = groups.ravel()
         counts = np.bincount(groups)
+        n_groups = len(counts)
+        if n_groups >= n_rows:
+            continue
         means = np.bincount(groups, weights=ranked) / counts
-        scores[owner] = math.sqrt(float(counts @ means**2) / spread)
-    return scores
+        statistic = (n_rows - 1) * float(counts @ means**2) / spread
+        scores[owner] = (statistic - (n_groups - 1)) / (n_rows - n_groups)
+    return np.clip(scores, 0.0, None)
 
 
 def _factors(
@@ -3568,9 +3844,11 @@ class _Components(_Standardizing):
             torch tensors that train; ``None`` for the components alone.
         prefix: What names the components without a network and without
             ``kinds``: ``"pc"``, ``"pls"`` or ``"rp"``, by the reducer.
+            Only a reduction pickled before ``kinds`` reads it.
         constant: Whether the one component is a column of zeros, 0 in
             every row, even one whose item is missing, as ``"pls"`` kept
-            before it fell back to PCA.
+            before it fell back to PCA. Only a reduction pickled before
+            then is one; a fit never sets it now.
         spans: The rows of ``components`` and the columns of the sources
             of each source that keeps a component, as slices.
         table_names: As :class:`_Standardizing` says: those of the
@@ -3674,7 +3952,8 @@ class _Components(_Standardizing):
             gone, zero, projected - _constant(self.offset, joined)
         )
         if self.constant:
-            # A zero rotation and offset: 0 in every row.
+            # A pickle from before the fallback to PCA: a zero rotation
+            # and offset, 0 in every row.
             return reduced
         if self.network is not None:
             weights = {
@@ -3748,7 +4027,8 @@ class _Components(_Standardizing):
 
         Args:
             columns: The columns of items, in order.
-            n_tabular: The number of the table's columns read as numbers.
+            n_tabular: Unused: ``starts`` holds the table's width. A
+                :class:`_Module`, which has no ``starts``, reads it.
 
         Returns:
             (method, number of output columns) per source.

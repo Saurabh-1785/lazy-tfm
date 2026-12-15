@@ -163,7 +163,7 @@ def test_the_default_reduces_the_table_as_table_reduce_does(table):
     assert "table__pc0" in default.columns
 
 
-@pytest.mark.filterwarnings("ignore:'pls' keeps no:lazy.LazyWarning")
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
 @pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
 def test_a_kept_table_passes_unchanged_after_the_items_reduced_alone(
     table, reducer
@@ -269,7 +269,7 @@ def _budgeted(**budgets):
     }
 
 
-@pytest.mark.filterwarnings("ignore:'pls' keeps no:lazy.LazyWarning")
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
 @pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
 def test_a_source_with_a_budget_is_reduced_alone_and_the_rest_share_the_rest(
     table, reducer
@@ -315,7 +315,7 @@ def test_a_source_of_no_budget_passes_outside_and_one_within_its_cap_inside(
     assert tab.methods_["items", "curve"] == ("pass", 13)
 
 
-@pytest.mark.filterwarnings("ignore:'pls' keeps no:lazy.LazyWarning")
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
 @pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
 def test_a_table_source_of_no_budget_is_a_kept_table(table, reducer):
     typed = _mixed(table)
@@ -330,7 +330,7 @@ def test_a_table_source_of_no_budget_is_a_kept_table(table, reducer):
     assert passed.methods_["table", None] == ("pass", 3)
 
 
-@pytest.mark.filterwarnings("ignore:'pls' keeps no:lazy.LazyWarning")
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
 @pytest.mark.filterwarnings("ignore:the sources reduced to:lazy.LazyWarning")
 @pytest.mark.parametrize("reducer", ["pca", "pls", "random", "mlp"])
 @pytest.mark.parametrize("n_columns", [4, None])
@@ -355,7 +355,7 @@ def test_a_source_of_every_default_gives_what_its_bare_encoder_gives(
     pd.testing.assert_frame_equal(spelled.fit_transform(typed, y), expected)
 
 
-@pytest.mark.filterwarnings("ignore:'pls' keeps no:lazy.LazyWarning")
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
 @pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
 def test_budgets_that_cover_every_source_pass_them_as_no_budget_does(
     table, reducer
@@ -1314,8 +1314,9 @@ def test_pls_with_no_source_that_predicts_falls_back_to_pca_and_says_so():
     tab = lazy.Tabularizer(columns, n_columns=4, reducer="pls")
     with pytest.warns(
         lazy.LazyWarning,
-        match=r"'pls' keeps no column of \['signal', 'noise'\].*as no source"
-        r" keeps one and no other column is left, they are reduced by 'pca'",
+        match=r"reducer='pls' keeps no column of \['signal', 'noise'\].*as no"
+        r" source keeps one and no other column is left, they are reduced by"
+        r" 'pca'",
     ):
         out = tab.fit_transform(frame, y)
     # Each source's principal components, as reducer="pca" gives them,

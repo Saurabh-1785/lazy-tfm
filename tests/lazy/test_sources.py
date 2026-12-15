@@ -3,6 +3,7 @@
 """The Tabularizer's sources: lazy.Source, its methods and its budgets."""
 
 import pickle
+import re
 import warnings
 
 import numpy as np
@@ -10,6 +11,7 @@ import pandas as pd
 import pytest
 from scipy import linalg
 from scipy import stats
+from sklearn import preprocessing
 
 import lazy
 from lazy.encoders import tabularizer
@@ -125,22 +127,97 @@ def test_corr_keeps_the_columns_that_go_with_the_target_raw(data):
     assert tab.sources_[-2:] == [("table", "x2"), ("table", "kind")]
 
 
-def test_corr_ranks_numbers_by_spearman_and_categories_by_the_ratio():
+def _corrected(rho_squared, n_rows):
+    """Spearman's rho squared, corrected for chance and clipped at 0."""
+    return max(((n_rows - 1) * rho_squared - 1) / (n_rows - 2), 0.0)
+
+
+def test_corr_scores_numbers_and_categories_by_effect_sizes_corrected():
     rng = np.random.default_rng(1)
-    y = rng.normal(size=50)
-    numbers = rng.normal(size=(50, 3))
+    n_rows = 50
+    y = rng.normal(size=n_rows)
+    numbers = rng.normal(size=(n_rows, 3))
     numbers[:, 1] += y
-    kinds = (y > 0).astype(float)
-    # The category, of two values, as two columns read as numbers.
-    source = np.column_stack([numbers, kinds, 1 - kinds])
-    owners = np.array([0, 1, 2, 3, 3])
-    scores = tabularizer._association(source, owners, {3}, y, 4)
-    expected = [abs(stats.spearmanr(column, y)[0]) for column in numbers.T]
-    np.testing.assert_allclose(scores[:3], expected, rtol=1e-12)
-    # The correlation ratio of two values is their absolute Spearman.
-    np.testing.assert_allclose(
-        scores[3], abs(stats.spearmanr(kinds, y)[0]), rtol=1e-12
+    kinds = np.digitize(y + rng.normal(size=n_rows), [-0.5, 0.5])
+    # The category, of three values, as three columns read as numbers.
+    onehot = (kinds[:, None] == np.arange(3)).astype(float)
+    source = np.column_stack([numbers, onehot])
+    owners = np.array([0, 1, 2, 3, 3, 3])
+    scores = tabularizer._association(
+        source, owners, {3}, y, 4, np.ones(6, dtype=bool)
     )
+    expected = [
+        _corrected(stats.spearmanr(column, y)[0] ** 2, n_rows)
+        for column in numbers.T
+    ]
+    np.testing.assert_allclose(scores[:3], expected, rtol=1e-12)
+    # The Kruskal-Wallis epsilon squared of the category's three values.
+    statistic = stats.kruskal(*(y[kinds == value] for value in range(3)))[0]
+    np.testing.assert_allclose(
+        scores[3], (statistic - 2) / (n_rows - 3), rtol=1e-12
+    )
+
+
+def test_a_category_of_two_values_scores_as_its_0_1_column_does():
+    rng = np.random.default_rng(2)
+    y = rng.normal(size=80)
+    kinds = (y + rng.normal(size=80) > 0).astype(float)
+    as_category = tabularizer._association(
+        np.column_stack([kinds, 1 - kinds]),
+        np.array([0, 0]),
+        {0},
+        y,
+        1,
+        np.ones(2, dtype=bool),
+    )
+    as_number = tabularizer._association(
+        kinds[:, None], np.array([0]), set(), y, 1, np.ones(1, dtype=bool)
+    )
+    assert as_number[0] > 0
+    np.testing.assert_allclose(as_category, as_number, rtol=1e-12)
+
+
+def test_corr_ranks_a_category_of_60_noisy_values_below_a_weak_number():
+    # Its correlation ratio by chance, about (60 - 1) / (n - 1), is above
+    # the rho squared of a number of rho about 0.15, which the ratio
+    # ranked below it in each of 20 draws; corrected for chance, the
+    # category scores about 0, and wins only when chance lifts it.
+    rng = np.random.default_rng(3)
+    n_rows = 1000
+    wins = 0
+    for _ in range(20):
+        x = rng.normal(size=n_rows)
+        X = pd.DataFrame(
+            {
+                "x": x,
+                "z": rng.normal(size=n_rows),
+                "noise": pd.Categorical(
+                    rng.integers(0, 60, n_rows).astype(str)
+                ),
+                "curve": [rng.normal(size=10).cumsum() for _ in range(n_rows)],
+            }
+        )
+        y = 0.15 * x + rng.normal(size=n_rows)
+        tab = lazy.Tabularizer(
+            {"curve": "time_statistics"},
+            n_columns=2,
+            table=lazy.Source(method="corr", columns=1),
+        ).fit(X, y)
+        wins += tab.selected_["table", None] == ["remainder__noise"]
+    assert wins <= 4
+
+
+def test_corr_scores_a_column_constant_but_for_rounding_0(data):
+    X, y = data
+    rng = np.random.default_rng(4)
+    # It follows the target, but in the rounding of 1e8 alone, which
+    # standardizing reads as constant.
+    above = (y > np.median(y)) & (rng.random(len(y)) > 0.1)
+    X = X.assign(rounding=1e8 + above * 1e-8)
+    tab = lazy.Tabularizer(
+        ITEMS, n_columns=8, table=lazy.Source(method="corr", columns=3)
+    ).fit(X, y)
+    assert "remainder__rounding" not in tab.selected_["table", None]
 
 
 @pytest.mark.parametrize("method", ["qr", "leverage"])
@@ -163,6 +240,124 @@ def test_qr_and_leverage_choose_as_a_direct_computation_does(data, method):
     ]
 
 
+def _with_category(n_levels, seed=0, n_rows=200):
+    """Five numbers and a category of ``n_levels`` values, and a series."""
+    rng = np.random.default_rng(seed)
+    X = pd.DataFrame(
+        {f"t{i}": rng.normal(size=n_rows) * (i + 1) for i in range(5)}
+    )
+    X["cat"] = pd.Categorical(
+        np.array(list("abcdefgh"))[rng.integers(0, n_levels, n_rows)]
+    )
+    X["t1"] += 0.8 * (X["cat"] == "a")
+    X["curve"] = [rng.normal(size=20).cumsum() for _ in range(n_rows)]
+    return X, rng.normal(size=n_rows)
+
+
+def _units_directly(X):
+    """The table of ``_with_category``, its category orthonormal.
+
+    Each number standardized; the category's indicators less their means,
+    an orthonormal basis of their span by a QR, times sqrt(n).
+    """
+    numbers = X[[f"t{i}" for i in range(5)]].to_numpy()
+    numbers = (numbers - numbers.mean(axis=0)) / numbers.std(axis=0)
+    levels = X["cat"].cat.categories
+    indicators = (X["cat"].to_numpy()[:, None] == levels.to_numpy()).astype(
+        float
+    )
+    centred = indicators - indicators.mean(axis=0)
+    basis, _ = np.linalg.qr(centred[:, :-1])
+    return np.column_stack([numbers, basis * np.sqrt(len(X))])
+
+
+@pytest.mark.parametrize("n_levels", [2, 3])
+def test_leverage_scores_a_category_per_dimension_of_its_span(n_levels):
+    X, y = _with_category(n_levels)
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics"},
+        n_columns=4,
+        table=lazy.Source(method="leverage", columns=3),
+    ).fit(X, y)
+    units = _units_directly(X)
+    _, _, vt = linalg.svd(units, full_matrices=False)
+    loadings = (vt[:3] ** 2).sum(axis=0)
+    scores = [*loadings[:5], loadings[5:].mean()]
+    names = [*(f"t{i}" for i in range(5)), "cat"]
+    expected = np.argsort(-np.array(scores), kind="stable")[:3]
+    assert tab.selected_["table", None] == [
+        f"remainder__{names[k]}" for k in expected
+    ]
+
+
+@pytest.mark.parametrize("n_levels", [2, 3])
+def test_qr_picks_a_category_by_its_residual_norm_per_dimension(n_levels):
+    X, y = _with_category(n_levels)
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics"},
+        n_columns=5,
+        table=lazy.Source(method="qr", columns=4),
+    ).fit(X, y)
+    units = _units_directly(X)
+    columns = [[0], [1], [2], [3], [4], list(range(5, units.shape[1]))]
+    picked: list[int] = []
+    residual = units.copy()
+    for _ in range(4):
+        per = [
+            -1.0 if k in picked else (residual[:, c] ** 2).sum() / len(c)
+            for k, c in enumerate(columns)
+        ]
+        # Norms that tie but for rounding go in the columns' order.
+        best = int(np.flatnonzero(np.array(per) >= max(per) * (1 - 1e-9))[0])
+        picked.append(best)
+        basis, _ = np.linalg.qr(residual[:, columns[best]])
+        residual -= basis @ (basis.T @ residual)
+    names = [*(f"t{i}" for i in range(5)), "cat"]
+    assert tab.selected_["table", None] == [
+        f"remainder__{names[k]}" for k in picked
+    ]
+
+
+@pytest.mark.parametrize("n_levels", [2, 3])
+def test_qr_and_leverage_keep_a_noisy_category_about_as_often_as_chance(
+    n_levels,
+):
+    # Six numbers and a category of noise, of which 4 of the 7 are kept:
+    # chance keeps the category in about 4 / 7 of the draws.
+    rng = np.random.default_rng(5)
+    kept = {"qr": 0, "leverage": 0}
+    for _ in range(20):
+        X = pd.DataFrame({f"t{i}": rng.normal(size=400) for i in range(6)})
+        X["cat"] = pd.Categorical(rng.integers(0, n_levels, 400).astype(str))
+        X["curve"] = [rng.normal(size=20).cumsum() for _ in range(400)]
+        y = rng.normal(size=400)
+        for method in kept:
+            tab = lazy.Tabularizer(
+                {"curve": "time_statistics"},
+                n_columns=6,
+                table=lazy.Source(method=method, columns=4),
+            ).fit(X, y)
+            kept[method] += "remainder__cat" in tab.selected_["table", None]
+    assert all(3 <= count <= 18 for count in kept.values()), kept
+
+
+def test_a_selected_table_reads_no_column_it_does_not_keep(data):
+    X, y = data
+    tab = lazy.Tabularizer(
+        ITEMS,
+        n_columns=6,
+        table=lazy.Source(method="corr", columns=1),
+        categorical_encoder=preprocessing.OneHotEncoder(sparse_output=False),
+    )
+    tab.fit(X, y)
+    assert tab.selected_["table", None] == ["remainder__x2"]
+    # A value its encoder never saw, in a column not kept, is no error.
+    unseen = X.assign(kind=pd.Categorical(["unseen"] * len(X)))
+    pd.testing.assert_frame_equal(
+        tab.transform(unseen), tab.transform(X), check_exact=True
+    )
+
+
 def test_corr_selects_the_columns_of_an_embedding_too(data):
     X, y = data
     curve = lazy.time.Statistics().fit_transform(X["curve"])
@@ -172,10 +367,11 @@ def test_corr_selects_the_columns_of_an_embedding_too(data):
         remainder="drop",
     )
     out = tab.fit_transform(X, y)
-    scores = np.nan_to_num(
-        [abs(stats.spearmanr(column, y)[0]) for column in curve.T]
-    )
-    chosen = np.argsort(-scores, kind="stable")[:3]
+    scores = [
+        _corrected(np.nan_to_num(stats.spearmanr(column, y)[0]) ** 2, len(y))
+        for column in curve.T
+    ]
+    chosen = np.argsort(-np.array(scores), kind="stable")[:3]
     names = tab.embedding_names_["curve"]
     assert tab.selected_["items", "curve"] == [names[k] for k in chosen]
     # Raw, in the embedding's order.
@@ -346,3 +542,105 @@ def test_a_fit_from_before_sources_has_its_methods_and_transforms_alike(data):
         pd.testing.assert_frame_equal(again.transform(X), expected)
         assert again.methods_ == methods
         assert again.selected_ == {}
+
+
+def test_projections_of_several_methods_take_shares_by_pca_variance():
+    rng = np.random.default_rng(0)
+    n_rows = 300
+    X = pd.DataFrame({f"t{i}": rng.normal(size=n_rows) for i in range(40)})
+    X["curve"] = [rng.normal(size=40).cumsum() for _ in range(n_rows)]
+    X["notes"] = [
+        " ".join(rng.choice(list("abcdefg"), size=6)) for _ in range(n_rows)
+    ]
+    y = X["t0"].to_numpy() + rng.normal(size=n_rows)
+    pca = lazy.Tabularizer(ITEMS, n_columns=30).fit(X, y)
+    share = pca.methods_["table", None][1]
+    for method in ("pls", "random"):
+        mixed = lazy.Tabularizer(
+            ITEMS, n_columns=30, table=method, random_state=0
+        ).fit(X, y)
+        # The items keep what PCA gives them, and the table its share at
+        # most, cut by its own method.
+        assert {
+            key: value
+            for key, value in mixed.methods_.items()
+            if key != ("table", None)
+        } == {
+            key: value
+            for key, value in pca.methods_.items()
+            if key != ("table", None)
+        }
+        table_method, k = mixed.methods_["table", None]
+        assert table_method == method
+        assert 1 <= k <= share
+        if method == "random":
+            assert k == share
+
+
+@pytest.mark.parametrize("where", ["items", "table"])
+def test_a_numpy_integer_budget_is_a_budget_as_an_int_is(data, where):
+    X, y = data
+    budget = {
+        "int": 3,
+        "numpy": np.int64(3),
+    }
+    out = {}
+    for kind, columns in budget.items():
+        if where == "items":
+            options = {
+                "columns": {
+                    **ITEMS,
+                    "curve": lazy.Source("time_statistics", columns=columns),
+                }
+            }
+        else:
+            options = {
+                "columns": ITEMS,
+                "table": lazy.Source(method="corr", columns=columns),
+            }
+        tab = lazy.Tabularizer(n_columns=10, **options)
+        out[kind] = (tab.fit_transform(X, y), tab.methods_)
+    pd.testing.assert_frame_equal(out["numpy"][0], out["int"][0])
+    assert out["numpy"][1] == out["int"][1]
+    assert type(lazy.Source(columns=np.int64(3)).columns) is int
+
+
+def test_an_adaptive_reducer_refuses_a_numpy_integer_budget(data):
+    X, y = data
+    tab = lazy.Tabularizer(
+        ITEMS,
+        n_columns=10,
+        reducer="mlp",
+        table=lazy.Source(columns=np.int64(3)),
+    )
+    with pytest.raises(ValueError, match=r"\['table'\] can set no method"):
+        tab.fit(X, y)
+
+
+@pytest.mark.parametrize("columns", [None, 4])
+def test_a_source_that_shares_no_budget_refuses_a_weight(columns):
+    with pytest.raises(
+        ValueError, match="weight only ranks its components within the shared"
+    ):
+        lazy.Source("text", columns=columns, weight=2.0)
+
+
+@pytest.mark.parametrize(
+    ("options", "origin"),
+    [
+        ({"reducer": "pls"}, "reducer='pls'"),
+        ({"table": "pls"}, "'pls', from table='pls',"),
+        (
+            {"table": lazy.Source(method="pls")},
+            "'pls', from table=Source(method='pls'),",
+        ),
+    ],
+)
+def test_the_pls_warning_and_error_name_what_set_pls(data, options, origin):
+    X, y = data
+    noise = np.random.default_rng(9).normal(size=len(y))
+    tab = lazy.Tabularizer(ITEMS, n_columns=6, **options)
+    with pytest.warns(lazy.LazyWarning, match=re.escape(f"{origin} keeps no")):
+        tab.fit(X, noise)
+    with pytest.raises(ValueError, match=re.escape(f"{origin} needs")):
+        tab.fit(X, np.r_[np.nan, y[1:]])
