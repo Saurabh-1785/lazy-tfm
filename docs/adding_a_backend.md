@@ -106,6 +106,17 @@ instead, as it implements `_predict_members`; Kumo Tabular's fits upstream's
 recipe for its draws and makes its features again in torch, since the recipe
 changes its tensors in place.
 
+A pass that runs the transforms and the clip of its own package returns
+True from `_differentiates_own_recipe` for the fits it covers, and
+`_check_differentiable` then accepts them; without it, a fit with a transform
+or a clip of the package is refused. TabPFN's covers v3.5's recipe and its
+soft clip: it adds the fingerprint and softly clips the raw columns as
+upstream's `predict` does, before upstream's differentiable input. TabICL's
+covers its `"none"` and `"power"` members and its clip: it writes them in
+torch, and fits a `"power"` member's Yeo-Johnson powers again for a context
+that moves, with the gradient of their fit
+(`_differentiable.yeo_johnson_lambda`).
+
 A network that ranks each query cell among the context's values of its
 column, as TabPFN v3.5 does, has a zero gradient in the query between those
 values. Its backend lists those versions in `ranking_versions`, and its

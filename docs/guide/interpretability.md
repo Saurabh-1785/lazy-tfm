@@ -435,7 +435,13 @@ columns (above 768): the pass adds the fingerprint, a hash of each row, and
 softly clips the columns as `predict` does, and runs each member's transform
 of the target. The fingerprint takes
 no gradient. Along a path of integrated gradients, each point keeps its own
-row's fingerprint, so the path moves the features alone. The columns must be
+row's fingerprint, so the path moves the features alone. On TabICL, its own
+recipe, its default, qualifies, and so does its own soft clip at any
+`outlier_threshold`: the pass runs its `"none"` and `"power"` members and
+its clip as `predict` does. A `"power"` member's Yeo-Johnson powers are the
+fit's; for a context that moves, as in `explain_context` and the adaptive
+reducer, they are fitted again, with the gradient of their fit from the
+implicit function theorem. The columns must be
 numeric. `explain` refuses any other fit, and names what stands in the way.
 
 In a {class}`~lazy.LazyPipeline`, lazy knows the forward of these fitted

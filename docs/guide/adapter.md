@@ -160,9 +160,10 @@ step kept.
   The model must also apply no transform or clip fitted on the context, such
   as `"quantile"`: its fitted parameters would not follow the columns that the
   network changes at each step. `transforms=("none",)` and
-  `outlier_threshold=None` qualify, and so does TabPFN v3.5's default recipe:
-  its pass computes the fingerprint and the soft clip's bounds from the mapped
-  context at each step, as `predict` would.
+  `outlier_threshold=None` qualify, and so do TabPFN v3.5's default recipe
+  and TabICL's: their passes compute the fingerprint, the soft clip's bounds
+  and TabICL's Yeo-Johnson powers from the mapped context at each step, as
+  `predict` would, with the gradient of the powers' fit.
 - The columns of the table must be numeric. A missing or infinite value is
   read as its column's mean, and an item may be missing.
 - Under the NLL, a query whose target falls outside the model's buckets has an

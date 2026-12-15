@@ -9,6 +9,7 @@ the base class's checks and the torch densities.
 import fakes
 import numpy as np
 import pytest
+from scipy import optimize
 from scipy import stats
 import standins
 
@@ -61,6 +62,91 @@ def test_the_mean_fill_is_scikit_learns_imputer_with_no_gradient_in_a_gap():
         np.where(np.isnan(context), 0.0, [[1 + 2 / 3, 1 + 2 / 3, 0.0]]),
         rtol=1e-15,
     )
+
+
+def test_the_yeo_johnson_transform_is_scipys():
+    x = np.linspace(-5.0, 5.0, 41)
+    # Each branch: a power of 0 for the positive values, of 2 for the
+    # negative, and others.
+    lmbda = np.array([0.0, 0.7, 2.0, -1.3])
+    got = _differentiable.yeo_johnson(
+        torch.tensor(np.tile(x[:, None], (1, 4))), torch.tensor(lmbda)
+    )
+    for column, power in enumerate(lmbda):
+        np.testing.assert_allclose(
+            got[:, column].numpy(),
+            stats.yeojohnson(x, power),
+            rtol=1e-14,
+            atol=1e-15,
+        )
+
+
+def test_the_yeo_johnson_power_has_the_gradient_of_its_refit():
+    rng = np.random.default_rng(4)
+    x = np.column_stack([rng.normal(size=50), np.exp(rng.normal(size=50))])
+    fitted = np.array([stats.yeojohnson_normmax(column) for column in x.T])
+    assert not _differentiable.yeo_johnson_lambda(
+        torch.tensor(x), fitted
+    ).requires_grad
+    context = torch.tensor(x, requires_grad=True)
+    lmbda = _differentiable.yeo_johnson_lambda(context, fitted)
+    np.testing.assert_array_equal(lmbda.detach().numpy(), fitted)
+
+    def maximum(values):
+        """Where the log-likelihood's slope is 0, to float64 precision.
+
+        The slope in closed form, -n/2 dvar/dlmbda / var + sum(sign(x)
+        log1p|x|), each value's dpsi/dlmbda that of (expm1(p a) / p) in
+        its power p, lmbda or 2 - lmbda, where a = log1p|x|: brent's
+        maximum, scipy's, stops at about 1e-8, too coarse for a finite
+        difference.
+        """
+        log1p = np.log1p(np.abs(values))
+        sign = np.where(values >= 0, 1.0, -1.0)
+
+        def slope(power):
+            p = np.where(values >= 0, power, 2 - power)
+            psi = sign * np.expm1(p * log1p) / p
+            dpsi = (p * log1p * np.exp(p * log1p) - np.expm1(p * log1p)) / p**2
+            centered = psi - psi.mean()
+            dvar = 2 * (centered * dpsi).mean()
+            return (
+                -len(values) / 2 * dvar / (centered**2).mean()
+                + (np.sign(values) * log1p).sum()
+            )
+
+        start = stats.yeojohnson_normmax(values)
+        return optimize.brentq(slope, start - 0.5, start + 0.5, xtol=1e-15)
+
+    step = 1e-4
+    for column in range(2):
+        (gradient,) = torch.autograd.grad(
+            lmbda[column], context, retain_graph=True
+        )
+        # Another column's values do not move this column's power.
+        assert (gradient[:, 1 - column] == 0).all()
+        for row in (0, 17, 33):
+            up, down = x[:, column].copy(), x[:, column].copy()
+            up[row] += step
+            down[row] -= step
+            difference = (maximum(up) - maximum(down)) / (2 * step)
+            # Measured within 1.6e-7 of the finite difference.
+            np.testing.assert_allclose(
+                gradient[row, column].item(), difference, rtol=1e-5
+            )
+
+
+def test_a_power_off_its_maximum_or_of_a_constant_column_takes_no_gradient():
+    rng = np.random.default_rng(4)
+    x = np.column_stack([np.exp(rng.normal(size=50)), np.full(50, 0.3)])
+    # The first power is not the first column's maximum, so the implicit
+    # function theorem does not hold there; the second column is constant.
+    fitted = np.array([stats.yeojohnson_normmax(x[:, 0]) + 0.5, 1.0])
+    context = torch.tensor(x, requires_grad=True)
+    lmbda = _differentiable.yeo_johnson_lambda(context, fitted)
+    np.testing.assert_array_equal(lmbda.detach().numpy(), fitted)
+    lmbda.sum().backward()
+    np.testing.assert_array_equal(context.grad.numpy(), 0.0)
 
 
 def test_standardizing_skips_a_gap_and_gives_it_no_gradient():

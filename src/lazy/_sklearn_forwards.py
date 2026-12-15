@@ -122,16 +122,9 @@ def _power(step: preprocessing.PowerTransformer, X: Any) -> Any:  # noqa: GS030 
         )
         out = torch.where(X > 0, out, torch.nan)
     else:
-        above = torch.log1p(X.clamp(min=0))
-        below = torch.log1p((-X).clamp(min=0))
-        zero, two = lambdas.abs() < tiny, (lambdas - 2).abs() < tiny
-        up = torch.where(zero, 1.0, lambdas)
-        down = torch.where(two, 1.0, 2 - lambdas)
-        out = torch.where(
-            X >= 0,
-            torch.where(zero, above, torch.expm1(up * above) / up),
-            -torch.where(two, below, torch.expm1(down * below) / down),
-        )
+        from lazy.models import _differentiable  # noqa: PLC0415 - a cycle.
+
+        out = _differentiable.yeo_johnson(X, lambdas)
         out = torch.where(X.isnan(), X, out)
     return _standard(step._scaler, out) if step.standardize else out  # noqa: SLF001 - the fitted scaler.
 
