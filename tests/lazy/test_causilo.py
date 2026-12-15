@@ -1130,6 +1130,27 @@ def test_15s_smoothed_ranks_give_missing_values_no_gradient_in_the_pass(
     )
 
 
+_SPLIT_ROUNDING = 2e-5
+"""How far the pass's means may round from predict's on the checkpoints, of
+the targets' spread, where the two run the network on tensors of different
+sizes: a context on the graph against upstream's cache, or one member at a
+time against upstream's batch of them.
+
+Torch's CPU SiLU splits a tensor among the threads in chunks of a size set
+by the tensor's size and the thread count, and runs each chunk's last few
+elements through its scalar kernel rather than its vector one; the two
+round apart by up to an ulp. Between tensors of different sizes these
+choices differ, and an ulp in a few activations reaches the means. With
+SiLU alone held at one thread, both sides equal their 1-thread values
+exactly, at 8 and 16 threads. On an AMD Ryzen 7 9800X3D (AVX512) at 1 to
+16 threads the gap is at most 2.8e-6, at 8 and 16 threads only. Moving one
+to eight SiLU outputs of a call by an ulp, over 30 draws, moved the means by
+up to 1.5e-5, which bounds this rounding on a machine of another vector width
+or core count. Where the two run tensors of the same sizes, the rounding
+cancels and 1e-6 holds.
+"""
+
+
 @pytest.mark.checkpoint
 @pytest.mark.parametrize("params", [{}, {"bag_size": 60, "n_estimators": 3}])
 def test_the_pass_matches_predict_on_the_checkpoint(params):
@@ -1181,8 +1202,13 @@ def test_15s_pass_matches_predict_on_the_checkpoint(kv_cache):
     query = torch.tensor(X_test, requires_grad=True)
     context = torch.tensor(X, requires_grad=True)
     density = model._differentiable_density(query, context, y)
+    # A context on the graph runs upstream's direct path, and predict its
+    # cache, which round apart (_SPLIT_ROUNDING).
     np.testing.assert_allclose(
-        density.mean().detach().numpy(), expected, rtol=0, atol=1e-6 * y.std()
+        density.mean().detach().numpy(),
+        expected,
+        rtol=0,
+        atol=(_SPLIT_ROUNDING if kv_cache else 1e-6) * y.std(),
     )
     density.log_prob(torch.tensor(y_test)).sum().backward()
     for grad in (query.grad, context.grad):
@@ -1218,11 +1244,12 @@ def test_the_pass_reads_missing_values_as_predict_does_on_the_checkpoint(
     query = torch.tensor(X_test, requires_grad=True)
     context = torch.tensor(X, requires_grad=True)
     density = model._differentiable_density(query, context, y)
+    # As in test_15s_pass_matches_predict_on_the_checkpoint.
     np.testing.assert_allclose(
         density.mean().detach().numpy(),
         model.predict_distribution(X_test).mean(),
         rtol=0,
-        atol=1e-6 * y.std(),
+        atol=(_SPLIT_ROUNDING if kv_cache else 1e-6) * y.std(),
     )
     density.log_prob(torch.tensor(y_test)).sum().backward()
     _assert_missing_values_have_no_gradient(query, context)
@@ -1250,12 +1277,13 @@ def test_the_own_recipe_pass_matches_predict_on_the_checkpoint(
     # A context on the graph runs upstream's direct path, whose float32
     # rounding differs from its cache's: upstream's own predict differs by
     # up to 8e-7 of the targets' spread with and without it. Through the
-    # same path, the pass matches predict to float64 rounding.
+    # same path, the pass runs the members one at a time and predict
+    # batches them, which round apart (_SPLIT_ROUNDING).
     np.testing.assert_allclose(
         density.mean().detach().numpy(),
         expected,
         rtol=0,
-        atol=(1e-5 if kv_cache else 1e-6) * y.std(),
+        atol=(1e-5 if kv_cache else _SPLIT_ROUNDING) * y.std(),
     )
     density.log_prob(torch.tensor(y_test)).sum().backward()
     _assert_missing_values_have_no_gradient(query, context)
