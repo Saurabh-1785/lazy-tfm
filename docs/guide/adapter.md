@@ -68,7 +68,7 @@ with one hidden layer of `hidden` units, added to $h$ as a residual. The
 columns keep the names of the components, with `z` in place of `pc`:
 `notes__z0` for a column of items, `table__z0` for the table.
 
-With `table="keep"`, or `n_columns={"table": None, "total": k}`, the table is
+With `table="keep"`, which is `table=lazy.Source(columns=None)`, the table is
 no source: the network reads $x = [z, m]$, and the model reads the table's
 columns as they are, beside the network's, in training as at prediction.
 

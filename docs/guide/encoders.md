@@ -472,33 +472,9 @@ names, and the table's columns as `remainder` gives them, named
 as a category, for its own handling of them. `n_columns=None` keeps every
 column of every source likewise.
 
-`n_columns` also takes a budget per source: a mapping whose keys are the
-columns of items, `"table"` for the table and `"total"` for every source
-together. An integer caps that source alone: it keeps at most that many of
-its own components, ranked within it, or passes unchanged if it has no more
-columns. `None` passes it unchanged. A source that passes counts its width
-against the total, and a source reduced its cap: its whole cap, even when its
-rows span fewer directions, so the columns it cannot fill go to no other
-source. The table's width is its number of columns as `remainder` gives them,
-before `categorical_encoder` encodes them. The sources not named share
-what `"total"` leaves, as above, and pass unchanged if they fit in it;
-`"total": None` sets them no cap. Without `"total"`, every source must be
-named, and the total is the sum of their budgets. So `{"total": 120}` is
-`n_columns=120`, and `{"poster": 30, "table": None, "total": 120}` reduces the
-column of items `poster` to 30 columns, passes the table, and leaves the other
-embeddings what remains of 120. The reduced columns come first, then the
-embeddings that pass unchanged, with their encoders' names, then the table's
-columns. With `reducer="pls"`, a source's cap bounds the components that
-cross-validation chooses among; with `"random"`, the source keeps its first
-directions. An adaptive reducer's network reads every source it reduces, so
-its mapping sets only `"total"`, and `"table": None`. `fit` refuses a key that
-is no column of items, `"table"` or `"total"`; a budget that is not a
-positive integer or `None`; budgets that exceed the total, or leave the
-sources not named no column; and, beside a mapping, a column of items named
-`"table"` or `"total"`. A refit of {func}`lazy.interp.explain` that leaves
-out some sources keeps the budget of each source it fits.
-
-`table="keep"` is a shortcut that takes the table out of the budget. The
+`table="keep"` is a shortcut that takes the table out of the budget: it is
+`table=lazy.Source(columns=None)`, described in
+[Sources](#sources-budgets-methods-and-weights) below. The
 embeddings alone are the sources, and share the `n_columns` columns as above;
 a list of `weights` still ends with an entry for the table, which is then
 ignored. The table's columns follow the reduced columns unchanged, as
@@ -506,12 +482,7 @@ ignored. The table's columns follow the reduced columns unchanged, as
 type: a category reaches the model as a category, and a missing value as
 `NaN`, as they would without a Tabularizer. The model's width is then at most
 `n_columns` and the table's columns, so a wide table makes a wide context.
-`n_columns={"table": None, "total": k}` passes the table the same way within
-`k` columns, and a fit of it equals one of `table="keep"` with
-`n_columns` of `k` less the table's width. The two differ in a refit of
-{func}`lazy.interp.explain` that leaves out a column of the table: the
-mapping gives that column's share of `k` to the embeddings, where
-`table="keep"` keeps their budget at `n_columns`. The default, `table="reduce"`, makes the table a source. On two of MulTaBench's tables with images, texts and a table
+The default, `table="reduce"`, makes the table a source. On two of MulTaBench's tables with images, texts and a table
 (fold 0, 5,000 training and 2,000 test rows, seeds 42 to 44, the default
 encoders, `n_columns=120`, an RTX 5080), `table="keep"` lowered the CRPS
 against the default on every seed: by 4.5% to 8.8% with TabPFN v3.5 and 3.1%
@@ -539,6 +510,183 @@ For another reduction, or a search over an encoder's own parameters, build a
 an encoder is a scikit-learn transformer on its own, and
 {func}`~lazy.encoders.get_encoder` builds the default encoder of a modality,
 as in `get_encoder("text")`.
+
+### Sources: budgets, methods and weights
+
+Each source, the embedding of a column of items or the table, can be given
+its own settings with {class}`lazy.Source`. A value of `columns` is a
+`Source` or, for every default, the bare encoder; `table` is a `Source` or a
+shortcut for one:
+
+```python
+lazy.Tabularizer(
+    {
+        "poster": lazy.Source("image", method="pca", columns=30),
+        "synopsis": "text",  # every default
+    },
+    table=lazy.Source(method="corr"),  # or the shortcut table="corr"
+    n_columns=120,
+)
+```
+
+A `Source` has four settings:
+
+| Setting | What it sets | Default |
+|---|---|---|
+| `method` | how the source is cut to its share | the Tabularizer's `reducer` |
+| `columns` | a budget of its own, or `None` to pass the source unchanged | `"share"`: a share of `n_columns` |
+| `weight` | its claim on the shared budget | its entry of `weights` |
+| `statistics` | for a column of images, a block of statistics as a source | off; not implemented yet (#675) |
+
+The methods come in three families:
+
+- **Project** makes new columns that mix the source's: `"pca"`, `"pls"` and
+  `"random"`, as `reducer` makes them (see
+  [Partial least squares and random directions](#partial-least-squares-and-random-directions)).
+- **Select** keeps some of the source's own columns, raw, as `table="keep"`
+  passes them. A category of the table counts as one column: it is selected
+  whole, and reaches the model as a category.
+  - `"corr"` keeps the columns whose association with the ranks of the
+    targets given to `fit` has the smallest p-value, so that columns of any
+    number of values compare on one scale. For a number of Spearman
+    correlation $\rho$ over $n$ rows, it is the two-sided p-value of
+    $t = \rho \sqrt{(n - 2) / (1 - \rho^2)}$ under Student's $t$ with
+    $n - 2$ degrees of freedom, as `scipy.stats.spearmanr` gives it. For a
+    category of $g$ values, it is the p-value of the Kruskal-Wallis test of
+    the targets' ranks over its values, $H$ under $\chi^2$ with $g - 1$
+    degrees of freedom, as `scipy.stats.kruskal` gives it. The log of each
+    is ranked, so that a p-value below the smallest float64 still ranks: a
+    continued fraction for the incomplete beta or gamma function gives it
+    where scipy's log rounds to $-\infty$. Ties go in the columns' order,
+    and a column that standardizing reads as constant comes last. A
+    category of two values has $H = (n - 1)\rho^2$ of its 0/1 column, under
+    $\chi^2$ with 1 degree of freedom rather than $t$; the two p-values
+    meet as $n$ grows. At $n = 80$ the category's is 1.01 times the
+    number's at $p = 0.05$, 1.33 times at $p = 10^{-3}$ and 4.6 times at
+    $p = 10^{-6}$. A squared correlation ratio would not compare: for a
+    category of 60 values that is noise it is about $59 / (n - 1)$, more
+    than a number of $\rho = 0.15$ has.
+  - `"qr"` keeps the columns that a column-pivoted QR of the standardized
+    source picks first, each new one the farthest from the span of those
+    before it. Residual norms within a relative $10^{-9}$ of each other
+    tie, and the first column wins, so the first pick of a source whose
+    standardized columns all have one norm is its first column.
+  - `"leverage"` keeps those of the largest rank-$k$ leverage, the sum of a
+    column's squared loadings on the source's first $k$ principal
+    directions.
+  - Beside a category, `"qr"` and `"leverage"` read each category as one
+    unit: an orthonormal basis of its columns, of $g - 1$ dimensions at unit
+    variance each, so that neither its number of values nor its scale sets
+    its weight. `"qr"` then picks, at each step, the column or category
+    whose residual has the largest squared norm per dimension, and
+    `"leverage"` scores a category by its leverage per dimension. A table of
+    numbers alone is read as it is. A category of many values that is
+    noise has a leverage per dimension close to the mean, and is kept less
+    often than a single column of noise.
+- **Pass**, `columns=None`, leaves the source unchanged and outside
+  `n_columns`. `table="keep"` is this.
+
+`table` takes `"reduce"` (the default, `Source()`), `"keep"`
+(`Source(columns=None)`), and each method by name, as `table="corr"` for
+`Source(method="corr")`. Selection serves the table best, whose columns
+mean something alone; it works for an embedding too, but is not the default
+of any source.
+
+The Tabularizer fits the sources step by step:
+
+1. **Encode** each column of items with its encoder.
+2. **Weight** each source: standardize it, and scale it to its total
+   variance. `weights` sets these, as above; a source's own `weight`
+   replaces its entry, so `weights=[1, 1, 1]` beside
+   `"poster": lazy.Source("image", weight=3)` weighs the poster's
+   embedding 3. A weight of 0 ranks every component of the source, its
+   first included, after every other source's. A weight only ranks
+   components within the shared budget, so a `Source` with a budget of
+   its own, or `columns=None`, refuses one.
+3. **Allocate** the budget. When every source fits in `n_columns`, every
+   source passes unchanged. Otherwise the sources with a budget of their
+   own take it first: an integer `columns` takes that many columns of
+   `n_columns`, or the source's width if it is narrower, and `None` takes
+   none, as it is outside the budget. The other sources share what is left
+   by the rule above: their weighted principal components are ranked
+   together, the top ones kept, and each source's share $k$ is how many of
+   its components are kept, at least one each if there is room. A
+   selection takes its share from its principal components' variance, so
+   it counts as `"pca"` here. When every source that shares is of one
+   method, its components are ranked by that method's score, as `reducer`
+   ranks them: `reducer="pls"` or `"random"` gives what it gave before
+   `Source`. When they are of several methods, as `reducer="pls"` beside
+   `table="pca"` or `table="corr"`, every source is ranked by its
+   principal components' variance, so that the scores share one unit;
+   each share is then cut by the source's own method. `"pls"` may keep
+   fewer columns than its share; the rest go to no other source, and a
+   warning says so.
+4. **Reduce** each source to $k$ columns by its method. A selected source
+   whose $k$ covers its columns, as `remainder` gives them before
+   `categorical_encoder` widens a category, passes whole, and the columns
+   it does not use return to the sources still sharing, which are ranked
+   again; this repeats until no selected source covers its columns.
+   A projection whose $k$ covers its width keeps every component, as
+   above.
+5. **Output** the reduced columns first, then the sources that pass whole,
+   then the table's columns that pass or are selected. Selected columns keep
+   the names they pass with, `remainder__<column>` for the table and the
+   encoder's for an embedding, in the source's order. `sources_` says which
+   source each output column comes from, `methods_` the method and $k$ of
+   each source, and `selected_` the columns that each selection keeps, from
+   the first chosen.
+
+A selection by `"corr"` reads the targets. A `fit` without them, outside a
+pipeline, reduces those sources by `"pca"` instead, with a warning.
+`"pls"` with no targets raises an error, as before.
+
+An adaptive reducer (`reducer="mlp"` or a module) reduces every source
+together, so it takes no source's method or budget but the table's
+`columns=None`; a reducer that reads every source at its full width is
+planned (#678).
+
+When to select or project the table: the measurements of
+[#608](https://github.com/biprateep/lazy-tfm/issues/608) compared, on
+MulTaBench's 8 tables, a prototype of `"corr"`, `"qr"` and `"leverage"`
+with `table="pca"` (the default) and `table="keep"`. Each of the 8 tables
+has tabular columns beside its columns of items: images in 4
+(amazon_bestseller, letterboxd_movies, mango_mass, painting_price), texts in
+6, both in 2 (letterboxd_movies, painting_price). The setup was fold 0, seeds
+42 to 44, at most 5,000 training and 2,000 test rows (364 to 5,000 training
+rows), TabPFN v3.5 and TabICL v2, the embeddings of DINOv2-small with
+registers and of E5-small-v2 reduced by PCA, `n_columns=120`, equal
+weights, and an RTX 5080. The prototype's `"corr"` scored each column read as
+numbers by its absolute Spearman correlation, a category by its columns'
+largest, and left unused the share of a table that passed whole, so that it
+gave 97 to 111 columns on three tables. The change in CRPS against
+`table="pca"`, the mean over the seeds, was:
+
+| Table | `"corr"`, TabPFN | `"corr"`, TabICL | `"keep"`, TabPFN | `"keep"`, TabICL |
+|---|---|---|---|---|
+| painting_price | -6.7% | -5.2% | | |
+| amazon_bestseller | -3.3% | -0.6% | -3.5% | -0.9% |
+| letterboxd_movies | -1.6% | -1.5% | | |
+| chocolate_bar_ratings | +0.1% | -1.5% | -0.2% | -1.5% |
+| book_price | -0.5% | -0.2% | -0.3% | -0.3% |
+| mango_mass | -0.5% | -0.4% | -1.1% | 0.0% |
+| rotten_tomatoes | +0.2% | 0.0% | +0.2% | -0.5% |
+| wine_vivino_spain | +0.3% | +0.9% | +0.2% | +1.6% |
+
+On the six tables where both were measured, `"corr"` came within 0.8
+percentage points of `"keep"`, within the budget. `"qr"` and `"leverage"`,
+measured on painting_price and letterboxd_movies alone, were much worse on
+painting_price: +10.8% and +17.7% with TabPFN, +9.8% and +16.1% with TabICL;
+on letterboxd_movies, -1.4% with TabPFN and -1.2% with TabICL, each. On
+each seed's training rows, this release's `"corr"`, which ranks by
+p-values, keeps the same columns of the table as the prototype on
+painting_price and letterboxd_movies, at the table's share of the budget
+there (68 to 71 columns, and 21), in the same order on painting_price; the
+other six tables were not checked again.
+
+So `"corr"` suits a wide table that predicts the target through some of
+its columns, when the targets are known at `fit`; `"keep"` passes every
+column when the budget can hold them; and a projection keeps the table's
+variance when no few columns carry it.
 
 ### Partial least squares and random directions
 
@@ -617,11 +765,10 @@ with the total variance $v_k$ that `weights` gives, and the first component
 of every source is kept, if there is room, as for PCA. A source with fewer
 than $4K = 20$ rows, too few to tell the folds' errors apart, is not
 cross-validated and keeps no column. A source that keeps no column is named
-in a warning, with the reason. If no source keeps one, the first source keeps
-one column of zeros, 0 in every row, even one whose item is missing, and the
-warning says so: the model behind needs a
-column, and a constant one predicts the context's mean. So `"pls"` often
-keeps fewer than `n_columns` columns.
+in a warning, with the reason. If no source keeps one, and no other column
+is left, as one that passes or is selected, those sources are reduced by
+`"pca"` instead, and the warning says so: the model behind needs a column.
+So `"pls"` often keeps fewer than `n_columns` columns.
 
 The PLS1 of a source, on all its rows and in each fold, stops when the
 columns left are rounding, $\lVert Z^{(i)} \rVert_F \le \lVert Z^{(1)}

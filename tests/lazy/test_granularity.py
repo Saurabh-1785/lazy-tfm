@@ -76,7 +76,8 @@ def _encoders(size=2):
 
 def _pipeline(model=None, size=2, **options):
     """A Tabularizer of the films' items, and a model."""
-    tab = lazy.Tabularizer(_encoders(size), **{"n_columns": 4} | options)
+    options = {"columns": _encoders(size), "n_columns": 4} | options
+    tab = lazy.Tabularizer(**options)
     model = model or standins.HistogramStandIn(n_estimators=2, progress=False)
     return lazy.make_pipeline(tab, model)
 
@@ -137,9 +138,12 @@ def test_a_budget_per_source_holds_in_every_refit_at_every_stage(
     films, method, monkeypatch
 ):
     # The views' 13 statistics keep 2 components in every refit; the
-    # tagline's 5 columns pass; the poster and the table share 2.
-    budget = {"views": 2, "tagline": None, "total": 9}
-    model = _pipeline(n_columns=budget)
+    # tagline's 5 columns pass, outside the budget; the poster and the table
+    # share the 2 left of 4.
+    columns = _encoders()
+    columns["views"] = lazy.Source(columns["views"], columns=2)
+    columns["tagline"] = lazy.Source(columns["tagline"], columns=None)
+    model = _pipeline(columns=columns)
     fit = tabularizer_lib.Tabularizer._fit_table
     widths = []
 
@@ -800,8 +804,8 @@ class TestGradients:
 
     @pytest.mark.parametrize(
         "budget",
-        [{"table": "keep"}, {"n_columns": {"table": None, "total": 6}}],
-        ids=["keep", "within-the-total"],
+        [{"table": "keep"}, {"table": lazy.Source(columns=None)}],
+        ids=["keep", "source-of-no-budget"],
     )
     @pytest.mark.parametrize("method", ["shapley", "gradient"])
     def test_an_adaptive_reducer_beside_a_kept_table_mixes_only_the_items(

@@ -611,8 +611,8 @@ and `"loco"` refit the later steps and the model on the stage's columns, and
 Tabularizer, which reduces the embedding's columns that are present, refitted
 for a removal method, or trained again through the model for a trained
 reducer. A Tabularizer that a coalition leaves without a column of items
-refits without it, each source it fits keeping its own budget in a mapping
-`n_columns`; with no column of items at all, it reduces the table as it would
+refits without it, each source it fits keeping its own
+{class}`~lazy.Source`, its budget too; with no column of items at all, it reduces the table as it would
 beside embeddings, or passes it unchanged where the table passes, and a
 column of noise stands in if there is no table.
 
@@ -715,8 +715,8 @@ features. A gradient method sums each element's attribution into its patch.
 
 The columns of an adaptive reducer (`reducer="mlp"`, or a module) mix every
 input column: the network reads all the embeddings and the tabular columns at
-once. When the table passes unchanged, with `table="keep"` or
-`n_columns={"table": None, ...}`, it reads the embeddings alone, and each tabular
+once. When the table passes unchanged, with `table="keep"`, it reads the
+embeddings alone, and each tabular
 column passes beside it as its own feature. At that Tabularizer's output each
 column of the network is a feature of its own by default, the tabular ones
 included where the network reads them,
