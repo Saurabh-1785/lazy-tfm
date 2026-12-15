@@ -36,7 +36,9 @@ them, and ``corr``, ``qr`` and ``leverage`` select some of them, raw, in its
 share of the budget; ``keep`` passes them unchanged beside the reduced
 columns of items; the names of an earlier prototype, ``select``,
 ``select_leverage`` and ``select_target``, are ``qr``, ``leverage`` and
-``corr``). Every model of
+``corr``) and each setting of ``--statistics`` (``on`` gives each image
+column a block of its statistics beside its embedding, the Tabularizer's
+``statistics=True``; ``off``, the default, gives none). Every model of
 ``--models``, ``backend`` or ``backend:version``, runs at its defaults but
 for ``random_state``, set to ``--seed``, and the parameters of ``--param``:
 ``backend.name=value``, the value read as JSON where it parses (``5000``,
@@ -159,6 +161,7 @@ COLUMNS = (
     "n_columns",
     "weights",
     "table",
+    "statistics",
     "best_step",
     "kept",
     "seed",
@@ -386,7 +389,7 @@ def _run(
 
 
 def _settings(arm: str, args: argparse.Namespace) -> list[dict[str, Any]]:
-    """The reducer, budget, weights and table of each setting of an arm."""
+    """The reducer, budget, weights, table and statistics of each setting."""
     if arm == "tabular":
         return [{}]
     return [
@@ -395,9 +398,16 @@ def _settings(arm: str, args: argparse.Namespace) -> list[dict[str, Any]]:
             "n_columns": n_columns,
             "weights": None if weights == "none" else weights,
             "table": table,
+            "statistics": statistics,
         }
-        for reducer, n_columns, weights, table in itertools.product(
-            args.reducers, args.n_columns, args.weights, args.table
+        for reducer, n_columns, weights, table, statistics in (
+            itertools.product(
+                args.reducers,
+                args.n_columns,
+                args.weights,
+                args.table,
+                args.statistics,
+            )
         )
     ]
 
@@ -443,6 +453,7 @@ def _row(
                 n_columns=setting["n_columns"],
                 weights=setting["weights"],
                 table=setting["table"],
+                statistics=setting["statistics"] == "on",
                 reducer=reducer,
                 random_state=args.seed,
             )
@@ -596,6 +607,14 @@ def _parser() -> argparse.ArgumentParser:
         " pls and random project them; corr, qr and leverage select some;"
         " keep passes them unchanged (select, select_leverage and"
         " select_target are qr, leverage and corr)",
+    )
+    parser.add_argument(
+        "--statistics",
+        nargs="+",
+        choices=("off", "on"),
+        default=["off"],
+        help="the Tabularizer's statistics: on gives each image column a"
+        " block of its statistics beside its embedding",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--n-train", type=int, default=None)

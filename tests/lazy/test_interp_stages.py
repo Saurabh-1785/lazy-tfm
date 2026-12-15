@@ -201,6 +201,33 @@ def test_gradients_reach_the_pixels_through_the_tabularizer(
 
 
 @pytest.mark.parametrize("n_columns", [3, None])
+@pytest.mark.parametrize("table", ["reduce", "corr"])
+def test_gradients_reach_the_pixels_through_a_block_of_statistics(
+    backend, images, n_columns, table
+):
+    model = _tabularized(
+        backend,
+        n_columns=n_columns,
+        table=table,
+        statistics=lazy.image.Statistics(n_channels=1),
+    )
+    model.fit(*images[:2])
+    assert ("statistics", "cutout") in model[0].methods_
+    reduced = n_columns is not None and table == "reduce"
+    for at in interp.stages(model):
+        explanation = _integrated(model, images, at=at)
+        assert explanation.feature_names == (
+            "cutout",
+            "table__pc0" if at == "tabularizer" and reduced else "number",
+        )
+    explanation = _integrated(model, images)
+    pixels = explanation.item_values["cutout"]
+    np.testing.assert_allclose(
+        pixels.sum(axis=(2, 3, 4)), explanation.values[..., 0]
+    )
+
+
+@pytest.mark.parametrize("n_columns", [3, None])
 def test_a_missing_item_or_number_gets_zero_through_the_tabularizer(
     backend, images, n_columns
 ):

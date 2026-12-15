@@ -562,11 +562,6 @@ def test_a_source_refuses_a_setting_that_is_not_valid_by_name(
         lazy.Source("image", **settings)
 
 
-def test_a_source_of_statistics_is_not_implemented_yet():
-    with pytest.raises(NotImplementedError, match="see #675"):
-        lazy.Source("image", statistics=True)
-
-
 def test_an_integer_budget_holds_when_the_table_encodes_narrower():
     # A category of one value, which drop="first" encodes as no column:
     # the table's two columns read as one number.
