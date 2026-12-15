@@ -9,6 +9,14 @@ change the API.
 
 ### Added
 
+- Causilo 1.0 has a differentiable forward pass under an explicit
+  `transforms`, so the gradient methods of `lazy.interp` and the adaptive
+  reducer run on `LazyModel("causilo", version="v1.0", transforms=("none",))`.
+  The pass computes Causilo's standardized view on the graph, equal to
+  upstream's in float32, and runs upstream's network as `predict` does; its
+  means match `predict` to float32 rounding. It does not yet read a missing
+  value, and Causilo 1.5 and Causilo's own recipe have no pass yet
+  ([#618](https://github.com/biprateep/lazy-tfm/issues/618)).
 - TabPFN v3.5's default recipe has a differentiable forward pass, so the
   gradient methods of `lazy.interp` and the adaptive reducer run on
   `LazyModel("tabpfn")` with no change of recipe, and so does TabPFN's soft
@@ -160,6 +168,11 @@ change the API.
 
 ### Fixed
 
+- The documentation of Causilo 1.0 now says what its `"none"` view does:
+  it standardizes each column on the context and compresses it with an
+  arcsinh beyond four standard deviations, as every 1.0 view does. It said
+  that 1.0's `"none"` applies no normalization and that 1.0 clips no
+  outlier.
 - Every backend runs on scikit-learn 1.10, in the environment of the other
   backends. `import lazy` restores the private `is_pandas_df` that TabPFN
   imports on `import tabpfn`
