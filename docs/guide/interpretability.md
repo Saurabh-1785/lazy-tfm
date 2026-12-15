@@ -455,7 +455,16 @@ qualifies: the pass computes its three views of the columns on the graph,
 flips the signs of each member's columns and target, and trims and averages
 the members' quantiles as `predict` does. Its Gaussian ranks of the context
 take no gradient, as they are steps; those of a query interpolate linearly
-between the context's values, which the gradient reaches. On Causilo 1.0,
+between the context's values, which the gradient reaches. On Kumo Tabular,
+its own recipe, its default, qualifies, and so does its soft clip at any
+`outlier_threshold`: the pass runs each member's transform (none, a power
+transform, a robust scaling and a Gaussian rank transform) and the clip as
+`predict` does, and trims and averages the members' quantiles. A `"power"`
+member's Yeo-Johnson powers take the gradient of their fit, from the implicit
+function theorem. A Gaussian rank is linear between its knots, as on
+Causilo 1.5; rows of the context tied on a knot share its gradient equally,
+and past 8,192 distinct values a context value that is not a knot is ranked
+as a query value is. On Causilo 1.0,
 its own recipe qualifies too: the pass computes its four views of the
 columns on the graph, gives each member its own order of the columns, and
 averages the members' quantiles as `predict` does. A Yeo-Johnson power of

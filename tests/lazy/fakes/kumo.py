@@ -116,13 +116,20 @@ def _network_class(sdm, torch):
                 context = cache["context"]
             if x_query is None:
                 return None  # A fit records its context and answers nothing.
-            queries = x_query.numerical
-            # Missing values reach the network, which ignores them here.
+            # Contiguous, so that a reduction rounds the same whatever the
+            # layout of the table it was handed (a bag's columns are a view).
+            context = context.contiguous()
+            queries = x_query.numerical.contiguous()
+            # Missing values reach the network, which ignores them here and
+            # gives them no gradient, nor NaN gradients to the rest.
             centre = context.nanmean(dim=(-2, -1), keepdim=True)
+            present = ~context.isnan()
+            deviation = torch.where(present, context - centre, 0.0)
             spread = (
-                (context - centre)
-                .square()
-                .nanmean(dim=(-2, -1), keepdim=True)
+                (
+                    deviation.square().sum(dim=(-2, -1), keepdim=True)
+                    / present.sum(dim=(-2, -1), keepdim=True)
+                )
                 .sqrt()
                 .clamp(min=1e-6)
             )

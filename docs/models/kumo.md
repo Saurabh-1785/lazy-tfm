@@ -129,3 +129,72 @@ column shuffles on a CPU, so a CPU and a GPU give the same ensemble for one
 seed (see {doc}`../guide/reproducibility`). NVIDIA pretrained Kumo Tabular on tables of up to
 60,000 rows, and LAZY warns above that size, since its accuracy on larger
 contexts has not been measured.
+
+## Differentiable forward pass
+
+Kumo Tabular has a differentiable forward pass, which the gradient methods of
+{func}`lazy.interp.explain`, `explain_context` and the adaptive reducer use,
+under its own recipe (`transforms="auto"`, the default) and its soft clip,
+and under `transforms=("none",)`. So `LazyModel("kumo")` needs no change of
+recipe for them. Upstream's recipe changes its tensors in place, which
+autograd cannot follow, so LAZY fits it on the context at hand without
+autograd, for its random draws and its fitted statistics, and makes each
+member's features again in torch from the context and the queries, step by
+step: the z-score and the clip at 100 standard deviations; the member's
+transform, which is none, a Yeo-Johnson power transform, a robust scaling
+soft-clipped at 3, or a Gaussian rank transform; the two-pass soft clip at 4
+standard deviations; the sign flips, the column shuffle and the cap of 500
+columns. Each fitted statistic (a power, a mean, a median, a bound, a rank
+knot) takes upstream's value, with the gradient of the same statistic
+computed on the graph, so each member's features equal upstream's bit for
+bit, on tables with ties, an outlier, missing values, a constant column, one
+or two rows, and more distinct values than the rank transform keeps knots
+(8,192). A power's gradient comes from the implicit function theorem at the
+maximum of its log-likelihood. A Gaussian rank is linear between two knots,
+which are context values: the gradient of a query value's rank reaches the
+query value and the two knots on either side of it. A context value that is
+a knot moves with its knot, so its own rank is constant, with no gradient.
+Rows of the context tied on a knot share its gradient equally: a tie is a
+step of the rank, and no tied row is favoured. With more than 8,192 distinct
+values in a column, the rank transform keeps 8,192 knots, and a context value
+that is not one of them is ranked as a query value is, with a gradient. The
+members' quantiles are trimmed and averaged as `predict` does, in the same
+order. A column whose sum overflows float64 (values near $10^{308}$) has an
+infinite mean, which would make every feature of it infinite or `NaN`: the
+pass refuses it with a `ValueError`.
+
+The features are made on the device the model was fitted on, in float64, as
+upstream fitted its recipe there: a sum rounds by the order of its terms,
+which differs between devices, so the fitted statistics take upstream's
+values, and the rank knots, which are the context's values, come from the
+same kernels. An Apple GPU has no float64, and upstream runs its recipe there
+in float32, which the pass, in float64, would not reproduce; on MPS the pass
+takes `transforms=("none",)` and `outlier_threshold=None` only, and makes the
+features on the CPU from its own float64 z-scores.
+
+On a CPU, with the small size, 8 members and 100 context rows of 3 columns,
+the pass's quantiles equal those of `predict` bit for bit, with and without
+the key/value cache, with a constant context, and with missing values in
+the context and the queries; their means differ by at most
+$9\times 10^{-16}$ (commit f765cd2 with this change, torch 2.14.0, an AMD
+Ryzen 7 9800X3D, 4 threads). A missing value has a gradient of 0, and the
+other values finite ones. The pass runs the members one at a time, and the
+backward pass runs each member again rather than keep its activations, so
+its memory hardly grows with `n_estimators`: on the same CPU, with 2,000
+context and 200 query rows of 8 columns, the backward pass of the
+log-likelihood peaked 1.8 GiB above the loaded model with 1 member and
+2.1 GiB with 8, against 13.2 GiB with 8 members kept on the graph. The
+gradients are the same bit for bit either way. Upstream chooses no path by
+the free memory inside the network: its chunks of the preprocessing hold one
+chunk while gradients are on, and its attention chunks a batch by the
+device's total memory, on CUDA only, which the second run of a member reads
+the same. A constant context goes into upstream's cache without autograd, as
+at fit, and each member reads its queries against its own part of the cache,
+on the device. On an NVIDIA RTX 5080 (CUDA, torch 2.14.0), with 8 members, 200 or 1,000
+context rows of 8 columns and 100 queries, and float16 autocast off, the
+pass's quantiles equal those of `predict` bit for bit, with and without the
+cache and with a constant context. Under float16 autocast, the default, the
+means differ by about $10^{-3}$ of the target's standard deviation, as much
+as under `transforms=("none",)` and without gradients, so the gap is the
+network's under autocast rather than the recipe's. The categorical columns have no pass: fit them as numbers, or
+leave them out.

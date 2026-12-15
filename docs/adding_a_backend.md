@@ -103,8 +103,8 @@ TabFM's fits each level's classifier on the detached context, for its
 preprocessing, column orders and class shifts, and runs the backbone on
 features it makes again in torch. A model that trims over its members implements `_forward_members`
 instead, as it implements `_predict_members`; Kumo Tabular's fits upstream's
-recipe for its draws and makes its features again in torch, since the recipe
-changes its tensors in place.
+recipe for its draws and fitted statistics and makes its features again in
+torch, since the recipe changes its tensors in place.
 
 A pass that runs the transforms and the clip of its own package returns
 True from `_differentiates_own_recipe` for the fits it covers, and
@@ -126,7 +126,12 @@ upstream's plan. The Gaussian ranks of the context are steps, so it takes
 them, and the constants fitted from them, from upstream's own fit on the
 context at hand. Its other statistics take their values from upstream's fit
 too, with the gradient of the same arithmetic in torch, so each view is
-upstream's to the bit.
+upstream's to the bit. Kumo
+Tabular's covers its recipe and its clip: each fitted statistic (a power, a
+median, a bound, a rank knot) takes upstream's value, read from the recipe
+fitted on the context at hand, with the gradient of the same statistic
+computed in torch (`_differentiable.pinned`), so each member's features are
+upstream's bit for bit.
 
 A backend whose pass covers some of its versions only lists them in
 `differentiable_versions`; the pass of another version raises

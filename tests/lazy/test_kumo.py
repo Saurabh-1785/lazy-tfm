@@ -8,7 +8,6 @@ with the one upstream ships, and, with the checkpoint, the backend's answer
 with upstream's own default path.
 """
 
-import dataclasses
 import pathlib
 import pickle
 import re
@@ -678,8 +677,21 @@ def _plain_data():
     return X, 3.0 + X[:, 0] + 0.1 * rng.normal(size=50), X[:6] + 0.05
 
 
+_NONE = {"transforms": ("none",), "outlier_threshold": None}
+"""The recipe of no transform of Kumo's own and no clip."""
+
+
 @pytest.mark.parametrize(
-    "params", [{}, {"bag_size": 30, "n_estimators": 4}, {"kv_cache": True}]
+    "params",
+    [
+        _NONE,
+        {**_NONE, "bag_size": 30, "n_estimators": 4},
+        {**_NONE, "kv_cache": True},
+        # Kumo's own recipe: two members of each of its four transforms.
+        {"n_estimators": 8},
+        {"n_estimators": 8, "kv_cache": True},
+        {"n_estimators": 4, "bag_size": 30},
+    ],
 )
 def test_the_differentiable_pass_matches_predict_and_has_gradients(
     monkeypatch, params
@@ -687,9 +699,7 @@ def test_the_differentiable_pass_matches_predict_and_has_gradients(
     torch = pytest.importorskip("torch")
     X, y, X_test = _plain_data()
     model = fakes.Backend("kumo", monkeypatch)(
-        **{"n_estimators": 3, "kv_cache": False, **params},
-        transforms=("none",),
-        outlier_threshold=None,
+        **{"n_estimators": 3, "kv_cache": False, **params}
     ).fit(X, y)
     query = torch.tensor(X_test, requires_grad=True)
     context = torch.tensor(X, requires_grad=True)
@@ -701,21 +711,366 @@ def test_the_differentiable_pass_matches_predict_and_has_gradients(
     assert query.grad.abs().sum() > 0 and context.grad.abs().sum() > 0
 
 
-def test_a_recipe_step_the_pass_does_not_know_is_refused(monkeypatch):
+@pytest.mark.parametrize("params", [_NONE, {}])
+def test_a_bagged_pass_matches_predict_whatever_the_bags_layout(
+    monkeypatch, params
+):
+    """A bag's columns are a view of the context, laid out otherwise."""
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(50, 4))  # No constant column to drop.
+    y = 3.0 + X[:, 0] + 0.1 * rng.normal(size=50)
+    model = fakes.Backend("kumo", monkeypatch)(
+        n_estimators=4, bag_size=30, kv_cache=False, **params
+    ).fit(X, y)
+    density = model._differentiable_density(
+        torch.tensor(X[:6] + 0.05), torch.tensor(X), y
+    )
+    np.testing.assert_array_equal(
+        density.locs.detach().numpy(),
+        model.predict_distribution(X[:6] + 0.05).locs,
+    )
+
+
+def test_the_pass_leaves_predict_unchanged(monkeypatch):
     torch = pytest.importorskip("torch")
     X, y, X_test = _plain_data()
-    model = fakes.Backend("kumo", monkeypatch)(
-        n_estimators=2, transforms=("none",), outlier_threshold=None
-    ).fit(X, y)
-    model.handles_[0].recipe = model._upstream_recipe(
-        dataclasses.replace(model.member_groups_[0], native_transforms=None)
+    model = fakes.Backend("kumo", monkeypatch)(n_estimators=8).fit(X, y)
+    before = model.predict_distribution(X_test).locs
+    density = model._differentiable_density(
+        torch.tensor(X_test, requires_grad=True), torch.tensor(X), y
     )
-    with pytest.raises(ValueError, match="the recipe runs PowerTransform"):
+    density.locs.sum().backward()
+    np.testing.assert_array_equal(
+        model.predict_distribution(X_test).locs, before
+    )
+
+
+def test_missing_values_take_no_gradient_in_kumos_own_recipe(monkeypatch):
+    torch = pytest.importorskip("torch")
+    X, y, X_test = _plain_data()
+    X[::5, 1] = np.nan
+    X_test[1, 3] = np.nan
+    model = fakes.Backend("kumo", monkeypatch)(
+        n_estimators=8, kv_cache=False
+    ).fit(X, y)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(query, context, y)
+    np.testing.assert_array_equal(
+        density.locs.detach().numpy(), model.predict_distribution(X_test).locs
+    )
+    density.locs.sum().backward()
+    fakes.assert_no_gradient_in_gaps(context.grad, X)
+    fakes.assert_no_gradient_in_gaps(query.grad, X_test)
+
+
+def test_the_pass_runs_each_member_again_in_the_backward_pass(monkeypatch):
+    torch = pytest.importorskip("torch")
+    X, y, X_test = _plain_data()
+    model = fakes.Backend("kumo", monkeypatch)(n_estimators=8).fit(X, y)
+    runs = []
+    run_member = kumo._run_member
+
+    def counted(*args):
+        runs.append(torch.is_grad_enabled())
+        return run_member(*args)
+
+    monkeypatch.setattr("lazy.models.kumo._run_member", counted)
+    density = model._differentiable_density(
+        torch.tensor(X_test, requires_grad=True), torch.tensor(X), y
+    )
+    # Checkpointed: one run per member, whose activations are dropped.
+    assert len(runs) == 8
+    density.locs.sum().backward()
+    assert len(runs) == 16
+
+
+def _edge_tables():
+    """Context and query tables for the edge cases of Kumo's recipe."""
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(60, 5))
+    X[:, 1] = np.exp(X[:, 1])
+    X[:, 2] = np.round(X[:, 2])  # Ties.
+    X[5, 3] = 40.0  # An outlier.
+    X[:, 4] = 7.0  # Two values, one of them once.
+    X[3, 4] = 7.5
+    Q = 2.0 * rng.normal(size=(9, 5))
+    Q[0, 0] = 100.0
+    gaps, query_gaps = X.copy(), Q.copy()
+    gaps[::6, 0] = np.nan
+    query_gaps[1, 0] = query_gaps[2, 3] = np.nan
+    wide = rng.normal(size=(9000, 2))
+    wide[:, 1] = np.round(wide[:, 1] * 2000)
+    return {
+        "plain": (X, Q, 8),
+        "missing": (gaps, query_gaps, 8),
+        "two rows": (X[:2], Q, 8),
+        "one row": (X[:1], Q, 8),
+        "constant": (np.column_stack([X, np.full(60, 3.0)]), Q[:, [0] * 6], 8),
+        # More distinct values than the rank transform keeps knots.
+        "8,192 knots": (wide, rng.normal(size=(5, 2)), 4),
+        "one member": (X, Q, 1),
+    }
+
+
+@pytest.mark.parametrize("case", list(_edge_tables()))
+def test_each_members_features_on_the_graph_are_upstreams_to_the_bit(case):
+    torch = pytest.importorskip("torch")
+    sp = fake_kumo.import_sdm().processing
+    X, Q, members = _edge_tables()[case]
+    recipe = sp.execution.RecipeExecution(_auto_recipe())
+    with torch.no_grad():
+        contexts = recipe.fit_transform(
+            x=torch.tensor(X),
+            y=torch.arange(len(X), dtype=torch.float32)[:, None],
+            related_tables=None,
+            num_members=members,
+            generator=torch.Generator().manual_seed(3),
+        )
+        queries = recipe.transform(x=torch.tensor(Q), related_tables=None)
+    assert sp.ClipSigma in {type(m) for m in recipe.recipe._features.modules()}
+    for k in range(members):
+        context = torch.tensor(X, requires_grad=True)
+        query = torch.tensor(Q, requires_grad=True)
+        ours = kumo._member_features(recipe, k, context, query)
+        for got, upstream in zip(
+            ours, (contexts[k].x.numerical, queries[k].x.numerical)
+        ):
+            np.testing.assert_array_equal(got.detach(), upstream)
+        total = ours[0].nansum() + ours[1].nansum()
+        if total.requires_grad:  # A rank member of one row is constant.
+            total.backward()
+            for values, tensor in ((X, context), (Q, query)):
+                assert tensor.grad.isfinite().all()
+                assert (tensor.grad[np.isnan(values)] == 0).all()
+
+
+def test_the_features_read_every_fitted_statistic_from_upstreams_fit():
+    """A fit on another device rounds its sums otherwise; the pass follows."""
+    torch = pytest.importorskip("torch")
+    sp = fake_kumo.import_sdm().processing
+    X, Q, members = _edge_tables()["missing"]
+    # No rank member: its knots are the context's values, which a moved
+    # statistic upstream of them would no longer give.
+    recipe = sp.execution.RecipeExecution(
+        kumo._recipe(
+            sp,
+            ("identity", "power", "robust"),
+            feature_shuffle=True,
+            outlier_threshold=kumo.AUTO_OUTLIER_THRESHOLD,
+        )
+    )
+    with torch.no_grad():
+        recipe.fit_transform(
+            x=torch.tensor(X),
+            y=torch.zeros(len(X), 1),
+            related_tables=None,
+            num_members=6,
+            generator=torch.Generator().manual_seed(3),
+        )
+        # Each fitted statistic one float64 step up, as another device's
+        # sums may round it.
+        for module in recipe.recipe._features.modules():
+            for name, buffer in module.named_buffers(recurse=False):
+                if buffer.dtype == torch.float64 and name != "max":
+                    buffer.copy_(buffer.nextafter(torch.tensor(np.inf)))
+        contexts = recipe.transform(x=torch.tensor(X), related_tables=None)
+        queries = recipe.transform(x=torch.tensor(Q), related_tables=None)
+    for k in range(6):
+        ours = kumo._member_features(
+            recipe, k, torch.tensor(X), torch.tensor(Q)
+        )
+        for got, upstream in zip(
+            ours, (contexts[k].x.numerical, queries[k].x.numerical)
+        ):
+            np.testing.assert_array_equal(got, upstream)
+
+
+def test_kumos_own_recipe_has_no_pass_on_mps(monkeypatch):
+    X, y, _ = _plain_data()
+    model = fakes.Backend("kumo", monkeypatch)(n_estimators=4).fit(X, y)
+    model.device_ = "mps"
+    with pytest.raises(ValueError, match="own"):
+        model._check_differentiable()
+
+
+def _fitted(step, context):
+    """Upstream's step fitted on a context laid out as the recipe lays it."""
+    sdm = fake_kumo.import_sdm()
+    names = [str(i) for i in range(context.shape[1])]
+    return step.fit(
+        sdm.TableTensor(
+            columns={sdm.Stype.numerical: names},
+            numerical=context.detach()[None],
+        )
+    )
+
+
+def _exact_power(context):
+    """Upstream's fitted power transform, its powers made exact maxima.
+
+    Upstream's golden-section search stops up to 6e-8 from each maximum
+    (measured on 50 random tables), too coarse for a finite difference of
+    step 1e-6; Newton steps on the same
+    log-likelihood take it to float64's precision, and the standardization
+    is fitted again with upstream's arithmetic.
+    """
+    torch = pytest.importorskip("torch")
+    power = fake_kumo.import_sdm().processing.numerical.power
+    fitted = _fitted(power.PowerTransform(), context)
+    x = context.detach()
+    lmbda = fitted.lambdas[0, 0]
+    for _ in range(4):
+        lmbda = lmbda.detach().requires_grad_()
+        psi = kumo._differentiable.yeo_johnson(x, lmbda)
+        log_likelihood = -len(x) / 2 * psi.var(dim=0, correction=0).log() + (
+            lmbda - 1
+        ) * (x.sign() * x.abs().log1p()).sum(dim=0)
+        (slope,) = torch.autograd.grad(
+            log_likelihood.sum(), lmbda, create_graph=True
+        )
+        (curvature,) = torch.autograd.grad(slope.sum(), lmbda)
+        lmbda = lmbda - slope.detach() / curvature
+    transformed = power._yeojohnson_transform(x, lmbda.detach())
+    mean = transformed.mean(dim=0)
+    fitted.lambdas = lmbda.detach()[None, None]
+    fitted.mean = mean[None, None]
+    fitted.scale = (transformed - mean).square().mean(dim=0).sqrt()[None, None]
+    return fitted
+
+
+def _steps():
+    """Each step of the recipe with fitted statistics, refitted per call."""
+    sp = fake_kumo.import_sdm().processing
+    return {
+        "power": lambda c, q: kumo._power(c, q, _exact_power(c), 0),
+        "robust": lambda c, q: kumo._robust(
+            c, q, _fitted(sp.RobustScale(), c), 0
+        ),
+        "saturate": lambda c, q: kumo._saturated(c, q, 3.0),
+        "rank": lambda c, q: kumo._rank_gaussian(
+            c, q, _fitted(sp.RankGaussian(max_knots=8192), c), 0
+        ),
+        "few knots": lambda c, q: kumo._rank_gaussian(
+            c, q, _fitted(sp.RankGaussian(max_knots=5), c), 0
+        ),
+        "sigma clip": lambda c, q: kumo._sigma_clipped(
+            c, q, _fitted(sp.ClipSigma(threshold=2.0, method="log"), c), 0
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "step", ["power", "robust", "saturate", "rank", "few knots", "sigma clip"]
+)
+def test_each_fitted_step_has_the_gradient_of_its_refit(step):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(2)
+    context = rng.normal(size=(12, 3))
+    context[:, 1] = np.exp(context[:, 1])
+    context[0, 2] = 6.0  # Beyond the clip's bounds.
+    query = np.array([[0.3, 0.0, -0.4], [-5.0, 9.0, 4.0], [0.0, 1.1, 0.2]])
+    assert torch.autograd.gradcheck(
+        _steps()[step],
+        (
+            torch.tensor(context, requires_grad=True),
+            torch.tensor(query, requires_grad=True),
+        ),
+    )
+
+
+def test_tied_context_rows_share_their_knots_gradient_equally():
+    """A tie is a step of the rank: no tied row is favoured."""
+    torch = pytest.importorskip("torch")
+    sp = fake_kumo.import_sdm().processing
+    # Column 0's knot 1.0 is held by rows 1 to 3; column 1 has no tie.
+    context = torch.tensor(
+        [[0.0, 0.1], [1.0, 0.7], [1.0, 0.2], [1.0, 0.9], [2.0, 0.4]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    query = torch.tensor([[1.5, 0.5]], dtype=torch.float64)
+    fitted = _fitted(sp.RankGaussian(max_knots=8192), context)
+    features, ranked = kumo._rank_gaussian(context, query, fitted, 0)
+    # Each context value is a knot, which moves with it: no gradient.
+    (own,) = torch.autograd.grad(features.sum(), context, retain_graph=True)
+    assert torch.equal(own, torch.zeros_like(own))
+    # The query's rank, between the knots 1.0 and 2.0 (upstream's
+    # probabilities (3 - 0.5) / 5 and (5 - 0.5) / 5), takes the derivative
+    # of the interpolation in the knot 1.0, split equally among the rows
+    # that hold it.
+    (shared,) = torch.autograd.grad(ranked[0, 0], context)
+    rank = torch.tensor(0.5 + 0.4 * 0.5, dtype=torch.float64)
+    density = torch.exp(-(torch.special.ndtri(rank) ** 2) / 2) / np.sqrt(
+        2 * np.pi
+    )
+    derivative = (0.4 * (1.5 - 2.0) / (2.0 - 1.0) ** 2 / density).item()
+    np.testing.assert_allclose(
+        shared[1:4, 0].numpy(), derivative / 3, rtol=1e-12
+    )
+    assert shared[1, 0] == shared[2, 0] == shared[3, 0]
+
+
+def test_past_its_knots_a_context_value_is_ranked_as_a_query_is():
+    """More distinct values than knots: the context's others interpolate."""
+    torch = pytest.importorskip("torch")
+    sp = fake_kumo.import_sdm().processing
+    rng = np.random.default_rng(0)
+    context = torch.tensor(rng.normal(size=(9000, 1)), requires_grad=True)
+    fitted = _fitted(sp.RankGaussian(max_knots=8192), context)
+    knot = torch.isin(context.detach()[:, 0], fitted._values[0, 0])
+    assert 0 < knot.sum() < len(context)
+    features, _ = kumo._rank_gaussian(context, context[:1], fitted, 0)
+    # A knot's own rank is constant; the others' are linear between knots.
+    (on_knots,) = torch.autograd.grad(
+        features[knot].sum(), context, retain_graph=True
+    )
+    assert torch.equal(on_knots, torch.zeros_like(on_knots))
+    (others,) = torch.autograd.grad(features[~knot].sum(), context)
+    query = context.detach()[~knot].clone().requires_grad_()
+    _, as_queries = kumo._rank_gaussian(context.detach(), query, fitted, 0)
+    (expected,) = torch.autograd.grad(as_queries.sum(), query)
+    np.testing.assert_array_equal(others[~knot], expected)
+
+
+def test_a_column_whose_sum_overflows_has_no_differentiable_pass(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test = _plain_data()
+    X[:, 0] = 1e300
+    X[:5, 0] = 1.7e308  # The column's sum, and mean, overflow.
+    model = fakes.Backend("kumo", monkeypatch)(n_estimators=4).fit(X, y)
+    with pytest.raises(ValueError, match="overflows"):
+        model._differentiable_density(
+            torch.tensor(X_test, requires_grad=True),
+            torch.tensor(X, requires_grad=True),
+            y,
+        )
+
+
+def test_a_recipe_step_the_pass_does_not_know_is_refused(monkeypatch):
+    torch = pytest.importorskip("torch")
+    sp = fake_kumo.import_sdm().processing
+    X, y, X_test = _plain_data()
+    model = fakes.Backend("kumo", monkeypatch)(n_estimators=2).fit(X, y)
+    for step in model.handles_[0].recipe._features.modules():
+        if type(step) is sp.ClipSigma:
+            step.method = "hard"
+    with pytest.raises(ValueError, match="the recipe runs ClipSigma"):
         model._differentiable_density(torch.tensor(X_test), torch.tensor(X), y)
 
 
 @pytest.mark.checkpoint
-@pytest.mark.parametrize("params", [{}, {"bag_size": 60, "n_estimators": 3}])
+@pytest.mark.parametrize(
+    "params",
+    [
+        {**_NONE, "n_estimators": 3},
+        {**_NONE, "bag_size": 60, "n_estimators": 3},
+        {"n_estimators": 8},
+    ],
+)
 def test_the_differentiable_pass_matches_predict_on_the_checkpoint(params):
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(0)
@@ -723,16 +1078,13 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(params):
     y = 2.0 + X[:, 0] + 0.1 * rng.normal(size=120)
     # Without the cache, predict runs the same arithmetic, exactly.
     model = lazy.KumoQuantile(
-        **{"n_estimators": 3, "device": "cpu", "progress": False, **params},
+        **{"device": "cpu", "progress": False, **params},
         version="v1-small",
         kv_cache=False,
-        transforms=("none",),
-        outlier_threshold=None,
     ).fit(X[:100], y[:100])
     query = torch.tensor(X[100:], requires_grad=True)
-    density = model._differentiable_density(
-        query, torch.tensor(X[:100]), y[:100]
-    )
+    context = torch.tensor(X[:100], requires_grad=True)
+    density = model._differentiable_density(query, context, y[:100])
     np.testing.assert_allclose(
         density.locs.detach().numpy(),
         model.predict_distribution(X[100:]).locs,
@@ -740,7 +1092,7 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(params):
         atol=1e-12 * y.std(),
     )
     density.log_prob(y[100:]).sum().backward()
-    assert query.grad.isfinite().all()
+    assert query.grad.isfinite().all() and context.grad.isfinite().all()
     # The shared network collects no gradient for its weights.
     assert all(p.grad is None for p in model._network().parameters())
 
@@ -778,7 +1130,7 @@ def test_kv_cache_false_keeps_the_whole_pass_in_a_constant_context(
         transforms=("none",),
         outlier_threshold=None,
     ).fit(X, y)
-    monkeypatch.setattr("lazy.models.kumo._graph_queries", _refuse)
+    monkeypatch.setattr(model, "_fit_context", _refuse)
     value, gradient = fakes.query_pass(
         model, X, y, X_test, lambda density: density.locs, constant=True
     )
@@ -790,7 +1142,10 @@ def _refuse(*args, **kwargs):
 
 
 @pytest.mark.checkpoint
-def test_kumo_with_a_constant_context_gives_the_quantiles_of_a_whole_pass():
+@pytest.mark.parametrize("params", [{**_NONE, "n_estimators": 3}, {}])
+def test_kumo_with_a_constant_context_gives_the_quantiles_of_a_whole_pass(
+    params,
+):
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(0)
     X = rng.normal(size=(120, 3))
@@ -798,13 +1153,11 @@ def test_kumo_with_a_constant_context_gives_the_quantiles_of_a_whole_pass():
     # Gaps, which the network fills itself, in the context and the queries.
     X[::7, 1] = np.nan
     model = lazy.KumoQuantile(
-        n_estimators=3,
+        **params,
         device="cpu",
         progress=False,
         version="v1-small",
         kv_cache=True,
-        transforms=("none",),
-        outlier_threshold=None,
     ).fit(X[:100], y[:100])
     args = (model, X[:100], y[:100], X[100:])
     whole = fakes.query_pass(

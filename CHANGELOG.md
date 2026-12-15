@@ -60,6 +60,18 @@ change the API.
   grow with `n_estimators`
   ([#397](https://github.com/biprateep/lazy-tfm/issues/397),
   [#618](https://github.com/biprateep/lazy-tfm/issues/618)).
+- Kumo Tabular's default recipe has a differentiable forward pass, so the
+  gradient methods of `lazy.interp`, `explain_context` and the adaptive
+  reducer run on `LazyModel("kumo")` with no change of recipe, and so does
+  its soft clip at any `outlier_threshold`. The pass makes each member's
+  features in torch, with the fitted statistics of upstream's recipe and
+  their gradients, equal to upstream's bit for bit on the tested tables, and
+  trims and averages the members' quantiles as `predict` does; on a CPU its
+  quantiles equal those of `predict` bit for bit. The pass runs each member
+  again in the backward pass rather than keep its activations, so its memory
+  hardly grows with `n_estimators`. The trimmed mean of a differentiable
+  pass now sums its members in numpy's order, so that it equals `predict`'s
+  bit for bit ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - Causilo 1.0's default recipe has a differentiable forward pass too. The
   pass computes its four views of the columns on the graph (standardized,
   Gaussian ranks, robust-scaled and power-transformed), equal to upstream's
