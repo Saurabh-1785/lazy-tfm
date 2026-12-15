@@ -57,6 +57,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from sklearn import preprocessing
 
 from lazy import _arrays
 from lazy import _typing
@@ -210,6 +211,7 @@ class CausiloQuantile(
     # relatively, and the quantiles by up to 3e-6 of their spread.
     kv_cache_rtol = 1e-4
     cpu_friendly_versions = ("v1.0",)
+    differentiable_versions = ("v1.0",)
     recipes = _RECIPES
 
     def __init__(  # noqa: D107 - arguments documented on the class.
@@ -346,20 +348,13 @@ class CausiloQuantile(
         """Causilo 1.0's member, on the graph; see the base class.
 
         The member's "none" view (:func:`_none_view`) is computed from the
-        context on the graph, so the gradients reach both tables. The
-        network runs as upstream's ``predict`` runs it, with upstream's own
+        context on the graph, so the gradients reach both tables, and the
+        targets are standardized in float64, as upstream's are. The network
+        runs as upstream's ``predict`` runs it, with upstream's own
         ``ModelRunner``, frozen; its quantiles are sorted and turned back
-        into the target's units in float64, as upstream's are.
-
-        Raises:
-            NotImplementedError: For Causilo 1.5.
+        into the target's units in float64.
         """
-        del y, group  # Unused: the regressor holds the encoded targets.
-        if self.version != "v1.0":
-            raise NotImplementedError(
-                f"{self.display_name} {self.version} has no differentiable "
-                "forward pass yet"
-            )
+        del group  # Unused: the regressor holds the member's columns.
         from causilo.v1_0.execution import runner  # noqa: PLC0415
         import torch  # noqa: PLC0415 - torch comes with the extra.
 
@@ -379,8 +374,12 @@ class CausiloQuantile(
                 X.cpu()[:, columns].double(), query.cpu()[:, columns].double()
             )
         )
+        # Upstream's own target scaling, of the targets the pass is given.
+        scaler = preprocessing.StandardScaler().fit(y[:, None])
         targets = torch.as_tensor(
-            dataset.targets[None], dtype=torch.float32, device=self.device_
+            scaler.transform(y[:, None]).T,
+            dtype=torch.float32,
+            device=self.device_,
         )
         network = self._network()
         _differentiable.frozen(network)
@@ -394,7 +393,6 @@ class CausiloQuantile(
                 out = model.predict(
                     torch.cat([context, queries])[None], targets
                 )
-        scaler = dataset.target_encoder
         quantiles = out[0].sort(dim=-1).values.cpu().double() * float(
             scaler.scale_[0]
         ) + float(scaler.mean_[0])

@@ -8,6 +8,7 @@ weights.
 """
 
 import pickle
+import unittest
 
 import fakes
 from fakes import causilo as fake_causilo
@@ -175,6 +176,34 @@ def test_causilo_15_has_no_pass_yet(monkeypatch):
     ).fit(X, y)
     with pytest.raises(NotImplementedError, match="v1.5 has no differentiable"):
         model._differentiable_density(torch.tensor(X_test), torch.tensor(X), y)
+
+
+def test_lazys_gradient_checks_skip_causilo_15(monkeypatch):
+    fakes.install("causilo", monkeypatch)
+    check = testing.backend_checks(
+        "causilo", version="v1.5", n_estimators=2, device="cpu"
+    )["the_gradient_pass_matches_predict"]
+    with pytest.raises(unittest.SkipTest, match="v1.5 has no differentiable"):
+        check()
+
+
+def test_the_pass_reads_the_targets_it_is_given(random_network):
+    torch = pytest.importorskip("torch")
+    X, y, X_test, _ = _data()
+    model = lazy.CausiloQuantile(
+        n_estimators=1,
+        transforms=("none",),
+        version="v1.0",
+        device="cpu",
+        progress=False,
+    ).fit(X, y)
+    context, query = torch.tensor(X), torch.tensor(X_test)
+    density = model._differentiable_density(query, context, y)
+    # Upstream standardizes the targets, so a shift moves every quantile.
+    shifted = model._differentiable_density(query, context, y + 10.0)
+    np.testing.assert_allclose(
+        shifted.mean().numpy(), density.mean().numpy() + 10.0, atol=1e-9
+    )
 
 
 def test_causilos_own_recipe_is_refused_before_the_pass_runs(monkeypatch):

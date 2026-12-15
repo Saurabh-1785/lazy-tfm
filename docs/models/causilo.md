@@ -93,10 +93,12 @@ the first prediction refits it from the context it keeps, to the same answer.
 Causilo 1.0 has a differentiable forward pass, which the gradient methods of
 {func}`lazy.interp.explain` and the reducers' training use, under an explicit
 `transforms`, such as `transforms=("none",)`. LAZY computes upstream's
-standardized view on the graph, in double precision: the mean fill of a
-missing value, the standardization, the two-pass bounds of four standard
-deviations and the arcsinh beyond them. It then runs upstream's network, as
-`predict` runs it. The view equals upstream's to the last bit of float32. On a
+standardized view on the graph, in double precision: the standardization,
+the two-pass bounds of four standard deviations and the arcsinh beyond them.
+It standardizes the targets as upstream does, and then runs upstream's
+network, as `predict` runs it. The columns are those that upstream kept at
+the fit: a column constant in the fit's context gets no gradient, even in a
+context that moves, as when a reducer trains. The view equals upstream's to the last bit of float32. On a
 CPU the pass's mean equals that of `predict` within $2\times 10^{-6}$ of the
 targets' standard deviation, the float32 rounding of upstream's key/value
 cache and of its chunks of queries. On an RTX 5080 GPU, under upstream's
