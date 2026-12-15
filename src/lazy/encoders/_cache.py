@@ -90,19 +90,24 @@ class Store:
         self._header = buffer.getvalue()[: -8 * width]
 
     def load(
-        self, keys: npt.NDArray[np.object_]
+        self,
+        keys: npt.NDArray[np.object_],
+        columns: npt.NDArray[np.intp] | None = None,
     ) -> tuple[_typing.FloatArray, _typing.BoolArray]:
         """Reads the embeddings filed under ``keys``.
 
         Args:
             keys: One key per item, from :func:`digest`, shape (n,).
+            columns: The positions in an embedding to read, shape (m,);
+                ``None`` for all of them.
 
         Returns:
-            A tuple (rows, found): the embeddings, shape
-            (n, width), with NaN in the rows that are not in the
-            cache, and which rows were found, shape (n,).
+            A tuple (rows, found): the embeddings, shape (n, width), or
+            their ``columns``, shape (n, m), with NaN in the rows that are
+            not in the cache; and which rows were found, shape (n,).
         """
-        rows = np.full((len(keys), self.width), np.nan)
+        n_columns = self.width if columns is None else len(columns)
+        rows = np.full((len(keys), n_columns), np.nan)
         found = np.zeros(len(keys), dtype=bool)
         size = len(self._header) + 8 * self.width
         for i, key in enumerate(keys):
@@ -112,7 +117,8 @@ class Store:
             except OSError:
                 continue
             if len(data) == size and data.startswith(self._header):
-                rows[i] = np.frombuffer(data, "<f8", offset=len(self._header))
+                row = np.frombuffer(data, "<f8", offset=len(self._header))
+                rows[i] = row if columns is None else row[columns]
                 found[i] = True
         return rows, found
 

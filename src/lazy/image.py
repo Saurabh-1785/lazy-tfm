@@ -817,7 +817,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
     modality = "image"
     package = "transformers"
     gradient_kind = "differentiable"
-    # The cache holds every statistic; append picks some (_after_cache).
+    # The cache holds every statistic; append picks some (_output_columns).
     _AFTER_CACHE: ClassVar[tuple[str, ...]] = ("append",)
     # Left out of the key at the values they had before they existed, so
     # that the caches filed then are still read.
@@ -1021,25 +1021,21 @@ class Pretrained(_pretrained.PretrainedEncoder):
         """The network's width, and three columns per statistic of all."""
         return super()._width() + 3 * len(_STATISTICS)
 
-    def _after_cache(
-        self, embeddings: _typing.FloatArray
-    ) -> _typing.FloatArray:
+    def _output_columns(self) -> list[int]:
         """The network's columns, then those of the appended statistics.
 
-        Args:
-            embeddings: Cached rows: the network's embedding, then each
-                statistic of ``_STATISTICS`` for each band, shape (n,
-                :meth:`_cached_width`).
+        A cached row is the network's embedding, then each statistic of
+        ``_STATISTICS`` for each band.
 
         Returns:
-            The rows, shape (n, :meth:`_width`).
+            :meth:`_width` positions in a cached row.
         """
         width = super()._width()
         columns = list(range(width))
         for name in self._appended():
             start = width + 3 * _STATISTICS.index(name)
             columns.extend(range(start, start + 3))
-        return embeddings[:, columns]
+        return columns
 
     def _names(self) -> list[str] | None:
         """``0`` onwards for the network, then the appended columns."""
@@ -1418,9 +1414,16 @@ def _band_statistics(
         if name == "mean":
             return pixels.mean(1)
         if name == "std":
-            # torch's std, unlike a root of the variance, gives a band of
-            # one value a gradient of 0, not NaN.
-            return pixels.std(1, correction=0)
+            # Of the values scaled by a power of 2 at least the band's
+            # largest magnitude, so that no square overflows; the scaling
+            # is exact, and the scale is a constant of the gradient. It is
+            # found on the CPU, a few numbers per image, so that it needs
+            # no frexp on the device. torch's std, unlike a root of the
+            # variance, gives a band of one value a gradient of 0, not NaN.
+            largest = pixels.detach().abs().amax(1, keepdim=True).cpu()
+            power = torch.ldexp(torch.ones_like(largest), largest.frexp()[1])
+            scale = power.to(pixels)
+            return (pixels / scale).std(1, correction=0) * scale[:, 0]
         return _clipped(pixels, bounds[:, None, 0], bounds[:, None, 1], axis=1)
 
     columns = [statistic(name).expand(len(images), 3) for name in statistics]

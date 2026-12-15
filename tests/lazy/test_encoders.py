@@ -241,48 +241,53 @@ def test_a_damaged_cache_file_counts_as_missing(cache, damage):
     assert not list(cache.rglob("*.part"))
 
 
-class _Scaled(_Counts):
-    """The counts, then each text's length times ``scale``, after the cache."""
+class _Picked(_Counts):
+    """Each text's length, and its count of ``pick`` of the cached letters."""
 
-    _AFTER_CACHE = ("scale",)
+    _AFTER_CACHE = ("pick",)
 
-    def __init__(self, *, batch_size=64, cache=False, scale=1.0):
+    def __init__(self, *, batch_size=64, cache=False, pick="a"):
         super().__init__(batch_size=batch_size, cache=cache)
-        self.scale = scale
+        self.pick = pick
 
     def _width(self):
-        return 3
-
-    def _cached_width(self):
         return 2
 
-    def _after_cache(self, embeddings):
-        self.after_ = [*getattr(self, "after_", []), len(embeddings)]
-        return np.column_stack([embeddings, self.scale * embeddings[:, 0]])
+    def _cached_width(self):
+        return 3
+
+    def _encode(self, items):
+        self._record(items)
+        return np.array(
+            [[len(item), item.count("a"), item.count("e")] for item in items],
+            dtype=float,
+        )
+
+    def _output_columns(self):
+        return [0, 1 + "ae".index(self.pick)]
 
 
 def test_a_parameter_after_the_cache_changes_the_output_but_not_the_key(cache):
     items = [*TEXTS[:3], None]
-    first = _Scaled(cache=cache).fit(items)
+    first = _Picked(cache=cache).fit(items)
     rows = first.transform(items)
-    other = _Scaled(cache=cache, scale=2.0).fit(items)
+    other = _Picked(cache=cache, pick="e").fit(items)
     again = other.transform(items)
     assert not hasattr(other, "batches_")
-    assert other.after_ == [3]
-    np.testing.assert_array_equal(again[:, :2], rows[:, :2])
-    np.testing.assert_array_equal(again[:3, 2], 2 * rows[:3, 2])
+    np.testing.assert_array_equal(rows[:3], [[15, 3], [0, 0], [4, 1]])
+    np.testing.assert_array_equal(again[:3], [[15, 1], [0, 0], [4, 0]])
     assert np.isnan(again[3]).all()
-    assert other.transform([None]).shape == (1, 3)
+    assert other.transform([None]).shape == (1, 2)
     assert other._cache_identity() == first._cache_identity()
     # What the encoder computes still differs, for labels and groups.
-    assert "scale" in _granularity.structure(other)[1]
-    assert "scale=2.0" in interp._label(other)
+    assert "pick" in _granularity.structure(other)[1]
+    assert "pick='e'" in interp._label(other)
     for file in cache.rglob("*.npy"):
-        assert np.load(file).shape == (2,)
+        assert np.load(file).shape == (3,)
 
 
 def test_a_class_with_parameters_after_the_cache_but_no_hook_is_refused():
-    with pytest.raises(TypeError, match="implement _after_cache"):
+    with pytest.raises(TypeError, match="implement _output_columns"):
 
         class _Stale(_Counts):
             """Leaves ``letter`` out of the key; nothing follows the cache."""

@@ -201,12 +201,16 @@ change the API.
   no longer part of the cache's key. A change of `append` then reads the
   cache: on an AMD Ryzen 7 9800X3D with 3 threads, a `transform` of 57 images
   of 64 by 64 pixels with DINOv2-small after a change of `append` took
-  0.0094 s where it took 3.1 s. A `transform` that the cache serves whole
-  costs what it did. On a CPU the outputs are the same to the bit. A row
-  filed before this change is narrower, so the cache reads it as missing:
-  each image's network runs once more, and its new row replaces the old
-  one. A subclass of `BaseEncoder` can do the same through `_cached_width`,
-  `_after_cache` and `_AFTER_CACHE`
+  0.0093 s where it took 3.0 s. A `transform` that the cache serves whole
+  costs the time and the memory it did. The statistics are computed on the
+  network's device by the same operations as before, except for a scaling by
+  a power of 2, which is exact, so the outputs are the same to the bit
+  (measured on a CPU). That scaling keeps the standard deviation of a band of values above
+  about 1e154 from overflowing, which made `transform` refuse such an image
+  when `append` held `"std"`. A row filed before this change is narrower, so
+  the cache reads it as missing: each image's network runs once more, and
+  its new row replaces the old one. A subclass of `BaseEncoder` can do the
+  same through `_cached_width`, `_output_columns` and `_AFTER_CACHE`
   ([#607](https://github.com/biprateep/lazy-tfm/issues/607)).
 - Causilo 1.0's predictions on a CPU, and LimiX-2's, moved by up to 3e-6 of
   the targets' standard deviation, since each backend's network is now frozen

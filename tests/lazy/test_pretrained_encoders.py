@@ -730,6 +730,15 @@ def test_an_8_bit_image_appends_its_statistics_and_nothing_clipped(fakes):
     )
 
 
+def test_the_std_of_a_band_of_huge_values_does_not_overflow(fakes):
+    base = np.random.default_rng(16).lognormal(size=(12, 9))
+    huge = base * 2.0**660  # About 1e199: its squares overflow float64.
+    key = "image:dinov2-with-registers-small"
+    assert np.isfinite(_encoder(key).fit_transform([huge])).all()
+    row = _encoder(key, append=("std",)).fit_transform([huge])[0, -3:]
+    np.testing.assert_allclose(row, base.std() * 2.0**660, rtol=1e-12)
+
+
 def test_a_band_of_one_value_gets_a_finite_gradient_through_its_std():
     torch = pytest.importorskip("torch")
     images = torch.ones((2, 6, 5, 3), dtype=torch.float64, requires_grad=True)
