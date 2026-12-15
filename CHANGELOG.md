@@ -138,6 +138,19 @@ change the API.
   `lazy.image.Pretrained`, `lazy.time.Spectrum` or `lazy.text.Hashing` must
   be fitted again, since those embeddings have new columns.
 
+### Removed
+
+- The Seldon backend is removed, with `lazy.SeldonQuantile`, the module
+  `lazy.models.seldon`, its checkpoints `seldon:seldon` and
+  `seldon:seldon-mini`, and the `seldon` extra
+  ([#628](https://github.com/biprateep/lazy-tfm/issues/628)). The `seldon`
+  extra conflicted with the `kumo` extra, so `all` left it out; `all` now
+  installs every backend in one environment. `LazyModel("seldon")` now raises
+  `lazy.UnknownNameError`, as for any name the registry does not know. A
+  user can still add Seldon outside this repository, as a backend in a
+  package of their own (the entry point group `lazy_tfm.backends`) or with
+  `lazy.models.register`.
+
 ### Fixed
 
 - The gradient methods of `lazy.interp.explain` refused TabFM and TabICL on

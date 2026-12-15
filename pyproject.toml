@@ -81,12 +81,6 @@ kumo = [
 causilo = [
     "causilo>=1.5.1,<1.6", # Nums AI's package holding Causilo
 ]
-seldon = [
-    # Neuralk-AI's package holding Seldon. It requires
-    # structured-data-models==0.2.1 and pandas<3, so it conflicts with the
-    # kumo extra, and all leaves it out ([tool.uv] conflicts below).
-    "neuralk-oss>=0.4.0,<0.5",
-]
 limix = [
     # LimiX's code is downloaded at a pinned commit, not installed (see
     # lazy.models._limix_source). These are the dependencies of the two
@@ -123,8 +117,7 @@ qp = [
 ]
 # Everything: every backend and every interoperability extra. A new extra
 # joins this list too (tests/lazy/test_packaging.py checks it), except tirex,
-# whose package's own licence restricts commercial use, and seldon, which
-# conflicts with kumo.
+# whose package's own licence restricts commercial use.
 all = [
     "lazy-tfm[causilo,encoders,kumo,limix,multabench,qp,tabfm,tabicl,tabpfn]",
 ]
@@ -152,14 +145,6 @@ docs = [
     "sphinx-design>=0.6",
     "myst-nb>=1.1", # MyST Markdown pages and the tutorial notebooks
     "pydata-sphinx-theme>=0.16",
-]
-
-# The seldon extra's neuralk-oss pins structured-data-models==0.2.1, which the
-# kumo extra's >=0.3 excludes, so uv resolves the two apart.
-[tool.uv]
-conflicts = [
-    [{ extra = "seldon" }, { extra = "kumo" }],
-    [{ extra = "seldon" }, { extra = "all" }],
 ]
 
 # Development-only source overrides: honoured by `uv sync` in a checkout, never
@@ -313,7 +298,7 @@ disable_error_code = ["import-untyped"]
 # The optional backends and encoders: CI type-checks without the extras installed, so these
 # may be absent. Where they are installed, mypy still reads their types.
 [[tool.mypy.overrides]]
-module = ["causilo", "causilo.*", "chronos", "chronos.*", "neuralk_oss", "neuralk_oss.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "transformers", "transformers.*"]
+module = ["causilo", "causilo.*", "chronos", "chronos.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "transformers", "transformers.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]

@@ -35,7 +35,6 @@ from lazy.models import _hub
 from lazy.models import causilo
 from lazy.models import kumo
 from lazy.models import limix
-from lazy.models import seldon
 from lazy.models import tabfm
 from lazy.models import tabicl
 from lazy.models import tabpfn
@@ -141,7 +140,6 @@ for _cls in (
     causilo.CausiloQuantile,
     kumo.KumoQuantile,
     limix.LimiXBarDistribution,
-    seldon.SeldonQuantile,
     tabfm.TabFMHistogram,
     tabicl.TabICLQuantile,
     tabpfn.TabPFNBarDistribution,
@@ -180,7 +178,7 @@ def list_estimators() -> list[str]:
 
     Examples:
         >>> list_estimators()
-        ['causilo', 'kumo', 'limix', 'seldon', 'tabfm', 'tabicl', 'tabpfn']
+        ['causilo', 'kumo', 'limix', 'tabfm', 'tabicl', 'tabpfn']
     """
     return sorted(ESTIMATORS)
 

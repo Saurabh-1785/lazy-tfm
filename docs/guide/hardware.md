@@ -32,9 +32,9 @@ Every model runs on an Apple GPU, in single precision, with the limits below.
 Each model was fitted afresh on the CPU and on the GPU of an Apple M3 Ultra
 (28 CPU cores, 60 GPU cores, 256 GB of memory, macOS 27.2.1, Python 3.12.16,
 torch 2.14.0 at its default 20 threads, tabpfn 10.3.0, tabicl 2.2.1, tabfm
-1.0.1, structured-data-models 0.3.0, causilo 1.5.1, neuralk-oss 0.4.0), at
-its defaults with `device="auto"` and `random_state=0`, on the first 300
-`california_housing` rows, and predicted the next 50:
+1.0.1, structured-data-models 0.3.0, causilo 1.5.1), at its defaults with
+`device="auto"` and `random_state=0`, on the first 300 `california_housing`
+rows, and predicted the next 50:
 
 | Model | Ran on | CPU against `"auto"` | Seed 0 against seed 1 |
 |---|---|---:|---:|
@@ -44,7 +44,6 @@ its defaults with `device="auto"` and `random_state=0`, on the first 300
 | LimiX-2 | GPU | $3.8 \times 10^{-4}$ | 0.13 |
 | Kumo Tabular | GPU | $5.7 \times 10^{-5}$ | 0.11 |
 | Causilo | GPU | $4.0 \times 10^{-6}$ | 0.11 |
-| Seldon | CPU (see below) | 0 | 0.20 |
 
 The figures are the largest change of the 5%, 50% and 95% quantiles, as a
 fraction of a row's 5% to 95% range, as in the
@@ -68,9 +67,6 @@ The limits are these:
   $4 \times 10^{-5}$ of the range. Before macOS 26.6.2, `"auto"` runs Kumo
   Tabular on the CPU with a warning, and `device="mps"` raises. macOS 15 and
   earlier, and the versions between 26.0.1 and 26.6.2, were not run.
-- **Seldon runs on the CPU.** Its package preprocesses the features in
-  float64 on the device, which Metal lacks, macOS 27.2.1 included, so
-  `"auto"` runs Seldon on the CPU with a warning, and `device="mps"` raises.
 - **TabPFN's `kv_cache="fp8"`.** PyTorch has no float8 on Metal. Under
   `"auto"` such a model runs on the CPU with a warning; `kv_cache="int8"` and
   the default `kv_cache=True` run on the GPU.

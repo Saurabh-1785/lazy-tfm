@@ -3,7 +3,7 @@
 """What every backend with a quantile regression head shares.
 
 A model whose regressor answers with quantiles of the predictive CDF
-(TabICL, Kumo Tabular, Causilo and Seldon) needs the same pieces around it:
+(TabICL, Kumo Tabular and Causilo) needs the same pieces around it:
 the levels the quantiles sit at (:func:`quantile_levels`), its targets
 standardized in float64 before the model sees them in float32
 (:func:`target_scaling`), and the native grid and density tabulation that

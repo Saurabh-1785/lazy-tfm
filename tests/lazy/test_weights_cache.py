@@ -28,7 +28,6 @@ from lazy.models import _weights
 from lazy.models import causilo
 from lazy.models import kumo
 from lazy.models import limix
-from lazy.models import seldon
 from lazy.models import tabfm
 from lazy.models import tabicl
 from lazy.models import tabpfn
@@ -436,17 +435,7 @@ _REAL = [
         kumo.KumoQuantile,
         {"version": "v1-small"},
         marks=pytest.mark.skipif(
-            importlib.util.find_spec("sdm") is None
-            or importlib.util.find_spec("neuralk_oss") is not None,
-            reason="needs sdm 0.3, which the seldon extra replaces",
-        ),
-    ),
-    pytest.param(
-        seldon.SeldonQuantile,
-        {"version": "seldon"},
-        marks=pytest.mark.skipif(
-            importlib.util.find_spec("neuralk_oss") is None,
-            reason="needs neuralk-oss",
+            importlib.util.find_spec("sdm") is None, reason="needs sdm"
         ),
     ),
     pytest.param(tabpfn.TabPFNBarDistribution, {"version": "v3.5-fast"}),

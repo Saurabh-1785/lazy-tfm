@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-lazy-tfm (imported as `lazy`) predicts the full conditional distribution of a continuous target from pretrained tabular foundation models (TabPFN, TabICL, TabFM, LimiX-2, Kumo Tabular, Causilo, Seldon), behind the scikit-learn API. The models are never trained: `fit` stores labelled rows as context, and each prediction is a forward pass over them. The PyPI package is `lazy-tfm`. The owner and lead is `biprateep`; `joshspeagle` is a co-maintainer.
+lazy-tfm (imported as `lazy`) predicts the full conditional distribution of a continuous target from pretrained tabular foundation models (TabPFN, TabICL, TabFM, LimiX-2, Kumo Tabular, Causilo), behind the scikit-learn API. The models are never trained: `fit` stores labelled rows as context, and each prediction is a forward pass over them. The PyPI package is `lazy-tfm`. The owner and lead is `biprateep`; `joshspeagle` is a co-maintainer.
 
 Part 1 applies to every session. Part 2 applies only to sessions working through the account of `joshspeagle`. Part 3 applies only to sessions working through the account of `biprateep` on Biprateep's machines.
 
@@ -21,7 +21,7 @@ lazy asks the user to do as little as possible. `docs/guide/philosophy.md` state
 
 - `src/lazy/`: the package.
   - `base.py` holds `BaseDensityRegressor`, the estimator protocol every model meets.
-  - `models/` holds the backends (`tabpfn.py`, `tabicl.py`, `tabfm.py`, `limix.py`, `kumo.py`, `causilo.py`, `seldon.py`), the layer they share (`_ensemble.py`, `ContextEnsembleEstimator`), `LazyModel` (`lazy_model.py`, a backend chosen by name), `LazyEnsembleModel` (`ensemble.py`), the registry, and the pinned checkpoints and default versions (`_hub.py`).
+  - `models/` holds the backends (`tabpfn.py`, `tabicl.py`, `tabfm.py`, `limix.py`, `kumo.py`, `causilo.py`), the layer they share (`_ensemble.py`, `ContextEnsembleEstimator`), `LazyModel` (`lazy_model.py`, a backend chosen by name), `LazyEnsembleModel` (`ensemble.py`), the registry, and the pinned checkpoints and default versions (`_hub.py`).
   - `pipeline.py` holds `LazyPipeline`, a scikit-learn pipeline with the density methods of the model at its end. Its `fit` also trains a step that must train through the model, such as the `Tabularizer`'s adaptive reducer (`encoders/_adaptive.py`), which is opt-in.
   - `_steps.py` holds the step contract of gradients: each step's gradient kind and its forward on torch tensors. `_sklearn_forwards.py` holds the forwards of fitted scikit-learn transformers, and `_paths.py` the path of a gradient through a model, a pipeline or an ensemble.
   - `encoders/` holds `BaseEncoder`, the contract of the transformers that turn items which are not table cells into table columns (`_base.py`), their registry, the cache of their embeddings (`_cache.py`) and `Tabularizer`, which encodes the columns of items of a table and reduces their embeddings together (`tabularizer.py`).
@@ -47,7 +47,7 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 - `predict` returns the mode of each row's density when `method=` is left out, with a `FutureWarning`: from 0.8.0 the default is the median. `predict(method=...)` picks a point estimate without the warning.
 - `predict_proba` returns densities on a grid, not class probabilities; `predict_pdf` is an alias.
 - `score` returns the negative CDE loss, not R².
-- The 17 checkpoints and their default versions are pinned in `models/_hub.py`, and each backend pins its recipe per checkpoint version.
+- The 15 checkpoints and their default versions are pinned in `models/_hub.py`, and each backend pins its recipe per checkpoint version.
 
 ### Code
 

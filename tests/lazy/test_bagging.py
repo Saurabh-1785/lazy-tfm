@@ -179,7 +179,7 @@ def test_tabfm_members_refit_their_preprocessing_on_their_rows(
         )  # its own rows, each once
 
 
-@pytest.mark.parametrize("name", ["tabicl", "limix", "kumo", "seldon"])
+@pytest.mark.parametrize("name", ["tabicl", "limix", "kumo"])
 def test_the_target_is_standardised_on_each_members_bag(
     name, monkeypatch, data
 ):
