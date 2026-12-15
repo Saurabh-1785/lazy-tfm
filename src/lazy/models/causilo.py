@@ -369,6 +369,8 @@ class CausiloQuantile(
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> _differentiable.TorchQuantiles:
         """The group's members, on the graph; see the base class.
 
@@ -381,7 +383,9 @@ class CausiloQuantile(
         combines them (:func:`_combined`), in float64, which then turns them
         back into the target's units.
         """
-        del group  # Unused: the regressor holds the members' plan.
+        # Unused: the regressor holds the members' plan, and each view is
+        # computed from X, moved or not.
+        del group, context_moves
         import torch  # noqa: PLC0415 - torch comes with the extra.
 
         # Upstream's own target scaling, of the targets the pass is given.

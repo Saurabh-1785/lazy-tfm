@@ -74,9 +74,10 @@ $k$ columns in their place. A {class}`~lazy.Source` with a method or a budget
 of its own sets the default's cut of its source, and so the $k_s$ of the
 `"separate"` design below. A column of items cannot pass unchanged beside the
 network (`columns=None`). The table can: where the default passes it whole,
-with `table="keep"`, `table=lazy.Source(columns=None)`, or a budget of its own
-that covers its columns, it passes whole beside the network too, and the
-network reads the embeddings alone.
+with `table="keep"`, `table=lazy.Source(columns=None)`, a budget of its own
+that covers its columns, or a selection (`"corr"`, `"qr"` or `"leverage"`)
+whose share covers them, it passes whole beside the network too, and the
+network reads the embeddings alone, in every design.
 
 The default that the Tabularizer keeps is fitted on every row of the context.
 The default that the network is compared with is fitted again, on the rows
@@ -87,7 +88,10 @@ its columns of those rows, and the model on its columns of the support rows;
 the model then predicts the validation queries as `predict` would, so a column
 that the default selects raw reaches it as it is, a category too. This refit
 costs one fit of the reduction, on fewer rows than the first, and one fit and
-prediction of the model.
+prediction of the model. If the default cannot be fitted again on those
+rows, as when they hold a single item of a column that the context has two
+of, `fit` warns and keeps the default untrained: `kept_` is `"default"`,
+`default_loss_` is `NaN` and `history_` has no row.
 
 ## The networks
 
@@ -104,7 +108,11 @@ $$
 x = c\,[w_1 z_1, \dots, w_S z_S]
 $$
 
-have a variance of 1 on average over the context. Let $m$ be the row's mask:
+have a variance of 1 on average over the context. A source whose factor is 0
+but to which the default still gives columns, as `weight=0` beside a shared
+budget gives it the columns that no other source claims, has $w_s = 1$ here:
+its weight sets its claim on the budget, and the network still reads it. Let
+$m$ be the row's mask:
 one entry per column of items, 1 if the row has that item and 0 if it is
 missing. `AdaptiveReducer(architecture=...)` sets the design, each with
 hidden layers of `hidden` units (32 by default):
@@ -209,7 +217,9 @@ the weight decay is not 0.
 
 So that the network learns to map a row that lacks an item, each step treats
 each item of each row as missing with the probability `block_dropout` (0.1 by
-default); a row that would lose every item it has loses none. A missing or
+default), its embedding and its block of statistics together, as an item that
+a row lacks has neither; a row that would lose every item it has loses none,
+so a table of one column of items drops nothing. A missing or
 dropped item's own columns are `NaN` during training, as at prediction, for a
 model whose differentiable pass reads a missing value as its `predict` does
 (TabPFN, TabICL, TabFM, LimiX and Kumo). For another model they are 0 during
@@ -233,8 +243,12 @@ the same support rows, both mapped by the default fitted again without the
 validation queries, is the floor. It is the loss of the model's predicted
 distributions, the NLL or the CRPS on the model's grid, as for the network;
 the model's differentiable pass gives the network's densities, and `predict`
-the default's, which agree to float rounding for a model whose pass
-qualifies. Let $d_v$ be the network's loss of validation query $v$, at its
+the default's. The pass fits again on the network's columns of the context
+every step of the model's package that a fit fits on its context, such as the
+powers of TabICL's `"power"` members, so the network's loss at each step is
+the loss of the model fitted on those columns, to float rounding: the tests
+check that the network's best loss is what `predict` scores on its columns,
+to a relative 1e-5 on TabICL's checkpoint. Let $d_v$ be the network's loss of validation query $v$, at its
 best step, less the default's. The Tabularizer keeps the network if
 
 $$

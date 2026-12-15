@@ -217,6 +217,94 @@ def test_a_table_within_its_own_budget_passes_beside_each_network(
     pd.testing.assert_frame_equal(moved.iloc[:, :2], out.iloc[:, :2])
 
 
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_a_selection_that_keeps_the_whole_table_passes_it_beside_each_network(
+    model, data, beaten, architecture
+):
+    X, y = _as_images(data[0]), data[1]
+    X = X.assign(other=np.random.default_rng(4).normal(size=len(X)))
+    tab = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+            n_columns=8,
+            table="corr",
+            reducer=encoders.AdaptiveReducer(
+                architecture=architecture, n_steps=2
+            ),
+        ),
+        sklearn_base.clone(model),
+    ).fit(X, y)[0]
+    out = tab.transform(X)
+    # "corr"'s share covers the table's 2 columns, which pass whole beside
+    # the network, and the network reads the curve alone.
+    assert list(out.columns[-2:]) == ["remainder__number", "remainder__other"]
+    assert tab.origins_[-2:] == [("table", None)] * 2
+    assert ("table", None) not in tab.origins_[:-2]
+    moved = tab.transform(X.assign(number=X["number"] * 4.0 + 3.0))
+    pd.testing.assert_frame_equal(moved.iloc[:, :-2], out.iloc[:, :-2])
+    np.testing.assert_array_equal(
+        moved["remainder__number"], X["number"] * 4 + 3
+    )
+
+
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_a_source_of_weight_0_that_the_default_reads_is_read_by_the_network(
+    model, data, beaten, architecture
+):
+    X, y = _as_images(data[0]), data[1]
+    pixels = lazy.image.Pixels(size=1, n_channels=6)
+    columns = {"curve": lazy.Source(pixels, weight=0.0)}
+    fixed = lazy.Tabularizer(columns, n_columns=3).fit(X, y)
+    # The weight ranks the curve's components last, but the budget still
+    # gives it columns.
+    assert fixed.methods_["items", "curve"][1] > 0
+    tab = lazy.make_pipeline(
+        lazy.Tabularizer(
+            columns,
+            n_columns=3,
+            reducer=encoders.AdaptiveReducer(
+                architecture=architecture, n_steps=2
+            ),
+        ),
+        sklearn_base.clone(model),
+    ).fit(X, y)[0]
+    assert tab.weights_[0] == 0.0
+    out = tab.transform(X)
+    curves = [curve * 3.0 + 1.0 for curve in X["curve"]]
+    moved = tab.transform(X.assign(curve=curves))
+    origins = tab.origins_
+    reads = [origin != ("table", None) for origin in origins]
+    assert not np.allclose(moved.loc[:, reads], out.loc[:, reads])
+
+
+def test_a_default_that_cannot_be_fitted_without_the_validation_rows_is_kept(
+    model, data
+):
+    X, y = _as_images(data[0]), data[1]
+    reducer = encoders.AdaptiveReducer(n_steps=2, random_state=0)
+    _, _, held = reducer.split(len(y), np.random.default_rng(0))
+    # Two rows have a second item: one is a validation query, so the rows
+    # that the default is fitted on again hold one.
+    other = [None] * len(y)
+    rows = [int(held[0]), int(np.setdiff1d(np.arange(len(y)), held)[0])]
+    for row in rows:
+        other[row] = np.full((1, 1, 2), float(row))
+    X = X.assign(other=other)
+    pixels = {
+        "curve": lazy.image.Pixels(size=1, n_channels=6),
+        "other": lazy.image.Pixels(size=1, n_channels=2),
+    }
+    fixed = lazy.Tabularizer(pixels, n_columns=3).fit(X, y)
+    with pytest.warns(lazy.LazyWarning, match="cannot be fitted again"):
+        tab = lazy.make_pipeline(
+            lazy.Tabularizer(pixels, n_columns=3, reducer=reducer),
+            sklearn_base.clone(model),
+        ).fit(X, y)[0]
+    assert tab.kept_ == "default" and np.isnan(tab.default_loss_)
+    assert tab.history_.empty and tab.best_step_ == 0
+    pd.testing.assert_frame_equal(tab.transform(X), fixed.transform(X))
+
+
 def test_a_refit_with_no_item_beside_a_table_passing_whole_trains_nothing(
     model, data, beaten
 ):
@@ -776,6 +864,58 @@ def test_tabpfn_behind_a_trained_reducer_scores_better_than_behind_pca():
     assert trained < pca - 0.5
 
 
+@pytest.mark.checkpoint
+@pytest.mark.filterwarnings("ignore:the reducer's validation:lazy.LazyWarning")
+@pytest.mark.parametrize("architecture", ["joint", "separate"])
+def test_tabicls_best_loss_behind_a_trained_reducer_is_what_predict_scores(
+    monkeypatch, architecture
+):
+    # TabICL's own recipe, whose "power" members' powers are fitted on the
+    # context: the network's best validation CRPS is that of the model
+    # fitted on the support rows of its columns, predicting the validation
+    # rows.
+    rng = np.random.default_rng(0)
+    left, right = rng.normal(size=(200, 4)), rng.normal(size=(200, 6))
+    X = pd.DataFrame(
+        {
+            "left": [row.reshape(1, 1, 4) for row in left],
+            "right": [row.reshape(1, 1, 6) for row in right],
+        }
+    )
+    y = np.sin(2 * left[:, 0]) + right[:, 1] ** 2 + 0.1 * rng.normal(size=200)
+    model = lazy.LazyModel("tabicl", device="cpu", progress=False)
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    reducer = encoders.AdaptiveReducer(
+        n_steps=30,
+        learning_rate=3e-2,
+        validate_first=30,
+        patience=None,
+        architecture=architecture,
+        block_dropout=0.0,
+        random_state=0,
+    )
+    tab = lazy.Tabularizer(
+        {
+            "left": lazy.image.Pixels(size=1, n_channels=4),
+            "right": lazy.image.Pixels(size=1, n_channels=6),
+        },
+        n_columns=5,
+        reducer=reducer,
+    )
+    fitted = lazy.make_pipeline(tab, model).fit(X, y)
+    tab = fitted[0]
+    assert tab.kept_ == "network" and tab.best_step_ > 0
+    support, _, held = reducer.split(
+        len(y), np.random.default_rng(reducer.random_state)
+    )
+    oracle = _predicted_loss(model, tab.transform(X), y, support, held, "crps")
+    # Upstream's cache and shared column embeddings round in float32
+    # (test_tabicl's checkpoint tests), and so do the powers.
+    np.testing.assert_allclose(
+        tab.history_["validation_crps"].iloc[tab.best_step_], oracle, rtol=1e-5
+    )
+
+
 class _Recorder(torch.nn.Module):
     """A linear module that records the mode of each forward pass."""
 
@@ -828,6 +968,47 @@ def test_block_dropout_leaves_a_row_an_item_that_it_has(
     )
     lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, data[1])
     assert seen and not any(bool(rows.any()) for rows in seen)
+
+
+@pytest.mark.parametrize("n_columns", [1, 2])
+def test_block_dropout_drops_an_items_embedding_and_its_statistics_together(
+    model, data, monkeypatch, n_columns
+):
+    seen = []
+    reduce = tabularizer._Network.__call__
+
+    def spy(self, joined, absent, fill=np.nan):
+        if not isinstance(absent, np.ndarray):
+            seen.append(absent.clone())
+        return reduce(self, joined, absent, fill)
+
+    monkeypatch.setattr(tabularizer._Network, "__call__", spy)
+    rng = np.random.default_rng(2)
+    X = pd.DataFrame(
+        {
+            name: [rng.uniform(size=(2, 2, 3)) for _ in range(len(data[1]))]
+            for name in ["poster", "cover"][:n_columns]
+        }
+    )
+    source = lazy.Source("image_pixels", statistics=True)
+    tab = lazy.Tabularizer(
+        dict.fromkeys(X.columns, source),
+        n_columns=4,
+        reducer=encoders.AdaptiveReducer(n_steps=5, block_dropout=0.5),
+    )
+    fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, data[1])
+    keys = fitted[0]._item_keys()
+    assert len(keys) == 2 * n_columns
+    absent = torch.cat(seen)
+    # No item is missing, so each dropped one is dropped whole: its
+    # embedding and its block of statistics together.
+    for column in X.columns:
+        np.testing.assert_array_equal(
+            absent[:, keys.index(("items", column))],
+            absent[:, keys.index(("statistics", column))],
+        )
+    # One column of items drops nothing, and two drop some.
+    assert bool(absent.any()) == (n_columns == 2)
 
 
 def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
@@ -1274,6 +1455,48 @@ def test_the_defaults_loss_is_of_a_default_fitted_without_the_validation_rows(
     assert whole.methods_ == apart.methods_
     assert apart.methods_["items", "curve"][0] == method
     assert not np.allclose(whole.transform(X), apart.transform(X))
+
+
+@pytest.mark.parametrize("architecture", ["joint", "separate"])
+def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
+    monkeypatch, data, architecture
+):
+    # TabICL's own recipe fits its "power" members' powers on the context,
+    # so a network that has moved is scored by a model whose powers are
+    # fitted on its columns, as a fit on them fits them; the fake's predict
+    # runs on the same member views as its pass.
+    model = fakes.install("tabicl", monkeypatch, from_views=True)(
+        n_estimators=4, device="cpu", progress=False
+    )
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    X, y = _as_images(data[0]), data[1]
+    reducer = encoders.AdaptiveReducer(
+        n_steps=20,
+        learning_rate=3e-2,
+        validate_first=20,
+        patience=None,
+        architecture=architecture,
+        random_state=3,
+    )
+    fitted = _pipeline(model, **reducer.get_params()).fit(X, y)
+    tab = fitted[0]
+    assert tab.kept_ == "network" and tab.best_step_ > 0
+    regressor = fitted[-1].handles_[0].regressors[0]
+    assert list(regressor.ensemble_generator_.ensemble_configs_) == [
+        "none",
+        "power",
+    ]
+    support, _, held = reducer.split(
+        len(y), np.random.default_rng(reducer.random_state)
+    )
+    oracle = _predicted_loss(model, tab.transform(X), y, support, held, "crps")
+    # The powers the pass fits on its standardization round apart from
+    # upstream's, by a unit or two of the float32 features (test_tabicl's
+    # moved context): 1e-9 of the loss here. Powers left as they were
+    # fitted at step 0 would be 0.2% to 0.3% too low.
+    np.testing.assert_allclose(
+        tab.history_["validation_crps"].iloc[tab.best_step_], oracle, rtol=1e-6
+    )
 
 
 def _predicted_loss(model, columns, y, support, held, objective):

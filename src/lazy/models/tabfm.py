@@ -800,8 +800,11 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> _differentiable.TorchDensity:
-        del handle  # Unused: the hierarchy is refitted on X and y.
+        # Unused: the hierarchy is fitted again on X and y, moved or not.
+        del handle, context_moves
         model = self._network()
         _differentiable.frozen(model)
         y = np.clip(y, *self.support_)

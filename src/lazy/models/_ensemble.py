@@ -594,6 +594,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> _differentiable.TorchDensity:
         """Predicts one group's densities on torch's autograd graph.
 
@@ -613,6 +615,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             query: Query features, prepared, a torch tensor of shape
                 (n_queries, n_features').
             group: The members to serve and how.
+            context_moves: Whether ``X`` may hold other values than the
+                context of ``fit``. A step that the backend fitted on that
+                context is then fitted again on ``X``, as a fit on ``X``
+                would fit it, so that the answer is still that of
+                :meth:`_predict_group` for a model fitted on ``X``.
 
         Returns:
             The densities of the queries.
@@ -621,7 +628,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             NotImplementedError: Unless the backend implements it.
             ValueError: If the group's recipe is not differentiable.
         """
-        del handle, X, y, query, group  # Unused: a backend implements this.
+        # Unused: a backend implements this.
+        del handle, X, y, query, group, context_moves
         raise NotImplementedError(
             f"{type(self).__name__} has no differentiable forward pass"
         )
@@ -664,6 +672,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> list[_differentiable.TorchQuantiles]:
         """Predicts each member of one group on torch's autograd graph.
 
@@ -678,7 +688,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         Raises:
             NotImplementedError: Unless the backend implements it.
         """
-        del handle, X, y, query, group  # Unused: a backend implements this.
+        # Unused: a backend implements this.
+        del handle, X, y, query, group, context_moves
         raise NotImplementedError(
             f"{type(self).__name__} has no differentiable forward pass"
         )
@@ -711,9 +722,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 (n_context_, n_features_in_), in the order of ``fit``'s.
             y: Their target values, shape (n_context_,).
             context_moves: Whether ``X`` holds other values than the
-                context of ``fit``. A transform or a clip that lazy fitted
-                on that context is a constant on the graph, so it would
-                not follow ``X``: such a fit is then refused.
+                context of ``fit``. Each group then fits again on ``X`` the
+                steps of the backend's package that were fitted on that
+                context (:meth:`_forward_group`). A transform or a clip that
+                lazy fitted on that context is a constant on the graph, so
+                it would not follow ``X``: such a fit is then refused.
 
         Returns:
             The pooled densities, whose :meth:`log_prob` keeps the
@@ -775,7 +788,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 group,
             )
             if trimmed:
-                members = self._forward_members(*args)
+                members = self._forward_members(
+                    *args, context_moves=context_moves
+                )
                 if len(members) != group.n_members:
                     raise RuntimeError(
                         f"{type(self).__name__}._forward_members returned "
@@ -784,7 +799,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     )
                 parts.extend(members)
             else:
-                parts.append(self._forward_group(*args))
+                parts.append(
+                    self._forward_group(*args, context_moves=context_moves)
+                )
         return self._pooled(
             parts,
             _differentiable.TorchQuantiles,

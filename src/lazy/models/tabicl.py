@@ -558,6 +558,8 @@ class TabICLQuantile(
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> _differentiable.TorchQuantiles:
         del group  # Unused: the handle holds the group's regressors.
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
@@ -578,7 +580,9 @@ class TabICLQuantile(
         answers = []
         for regressor in handle.regressors:
             self._attach_network(regressor)
-            members = _members_features(regressor, X, query).to(self.device_)
+            members = _members_features(
+                regressor, X, query, moves=context_moves
+            ).to(self.device_)
             with _lending(regressor):
                 # Both forwards keep the queries' graph. Mixed precision
                 # autocasts as upstream's predict does.
@@ -955,7 +959,7 @@ def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
             part.inference_mgr = manager
 
 
-def _members_features(regressor: Any, X: Any, query: Any) -> Any:
+def _members_features(regressor: Any, X: Any, query: Any, moves: bool) -> Any:
     """Upstream's ensemble view of the context and the queries, in torch.
 
     What ``EnsembleGenerator.transform(query, mode="both")`` gives, on the
@@ -969,6 +973,9 @@ def _members_features(regressor: Any, X: Any, query: Any) -> Any:
         X: Context features, a torch tensor of shape (n_rows, n_features).
         query: Query features, a torch tensor of shape (n_queries,
             n_features).
+        moves: Whether ``X`` may hold other values than the context of the
+            fit, so that the ``"power"`` members' powers are fitted again
+            on it, as a fit on ``X`` would fit them.
 
     Returns:
         The members' features, float32 on the CPU, shape (n_members, n_rows
@@ -981,7 +988,7 @@ def _members_features(regressor: Any, X: Any, query: Any) -> Any:
         X,
         query,
         generator.unique_filter_.features_to_keep_,
-        moves=X.requires_grad,
+        moves=moves,
     )
     return _differentiable.ensemble_members(views, generator)
 

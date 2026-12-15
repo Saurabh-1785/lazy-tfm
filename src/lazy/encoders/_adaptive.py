@@ -188,10 +188,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             ``query_fraction`` gives, which also caps it. The autograd
             graph of a step grows with it.
         block_dropout: The probability that a training step treats an
-            item of a row as missing, in [0, 1), so that the network
-            learns to map a row that lacks an item; a row that would lose
-            every item it has loses none, so a table with one column of
-            items drops none. The
+            item of a row as missing, its embedding and its block of
+            statistics together, in [0, 1), so that the network learns to
+            map a row that lacks an item; a row that would lose every item
+            it has loses none, so a table with one column of items drops
+            none. The
             network reads a mask of the items a row has.
         random_state: The seed of the split, of the dropout and of the
             ``"mlp"`` network's initial weights, a non-negative integer, or

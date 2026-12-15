@@ -852,6 +852,8 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> _differentiable.TorchHistogram:
         # Upstream's differentiable path z-normalizes the features where a
         # plain fit's "none" leaves them, which its network reads alike. It
@@ -859,6 +861,9 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         # with the fingerprint and the soft clip, which read the raw
         # values, computed here; see _differentiable_members.
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        # Unused: upstream's differentiable fit runs on X, moved or not.
+        del context_moves
 
         (config,) = handle.inference_config_.PREPROCESS_TRANSFORMS
         if X.shape[1] > config.max_features_per_estimator:

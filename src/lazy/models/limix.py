@@ -416,6 +416,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
     ) -> _differentiable.TorchHistogram:
         """The group's members, on the graph; see the base class.
 
@@ -427,7 +429,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         does, and the members' probabilities are averaged, as
         :meth:`_predict_group` averages them.
         """
-        del group  # Unused: each member's pipeline holds its recipe.
+        # Unused: each member's pipeline holds its recipe, and is fitted
+        # again on X, moved or not.
+        del group, context_moves
         mean, std = _standardisation(y)
         edges = _bucket_edges(self.borders_, mean, std)
         target = (y - mean) / std

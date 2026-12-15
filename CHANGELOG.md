@@ -326,8 +326,16 @@ change the API.
   items or a block cannot pass unchanged (`columns=None`) beside
   `reducer="mlp"`. A table that the
   default passes whole, by `columns=None` or by a budget or a selection
-  that covers its columns, passes whole beside the network, and its
-  columns must then be numeric.
+  that covers its columns, passes whole beside the network, which reads
+  none of its columns in any design, and its columns must then be numeric.
+  A source of weight 0 to which the default still gives columns is read by
+  the network as if its weight were 1: a weight sets a source's claim on
+  the budget. If the default cannot be fitted again without the validation
+  queries, as when they leave one item of a column, the Tabularizer warns
+  and keeps the default untrained, with a `default_loss_` of `NaN`. Block
+  dropout drops an item's embedding and its block of statistics together,
+  as an item that a row lacks has neither, so a table of one column of
+  items drops nothing.
   A module as `reducer` keeps its contract: it reads the standardized
   sources and the mask, starts as given, is compared with no default, and
   trains by Adam unless `weight_decay` is given. A Tabularizer pickled with
@@ -484,6 +492,16 @@ change the API.
 
 ### Fixed
 
+- TabICL's differentiable pass fits the powers of its `"power"` members
+  again whenever its caller says that the context moves, as the adaptive
+  reducer does. It inferred this from whether the context took a gradient,
+  and the adaptive reducer's context takes none, so a trained reducer in
+  front of TabICL's own recipe was scored with the powers of its columns at
+  step 0. On the checkpoint, with 200 rows of two image columns,
+  `n_columns=5` and 60 steps on a CPU, the best validation CRPS through the
+  pass was 0.07% (`"joint"`) and 0.53% (`"separate"`) below what `predict`
+  gives on the same columns; it is now within 3e-7 of it. A backend's
+  `_forward_group` and `_forward_members` take `context_moves`.
 - A `Tabularizer` with an integer `n_columns` keeps to it when its table
   encodes to fewer columns than it has, as a category of one value does
   under `OneHotEncoder(drop="first")`. The table's width is now its number of

@@ -94,9 +94,13 @@ in a single call.
 
 A backend may also implement `_forward_group`, its prediction on torch's
 autograd graph, for gradient attributions and adapters; its docstring states
-the contract. TabPFN's builds on upstream's `differentiable_input`; TabICL's
-writes upstream's preprocessing in torch and runs its network's training
-forward, which gives the inference forward's quantiles; LimiX-2's refits
+the contract. Its `context_moves` is true when the context may hold other
+values than the fit's, as while an adaptive reducer trains: a step that the
+backend's package fitted on the fit's context must then be fitted again on
+the context passed, as a fit on it would fit it. TabPFN's builds on upstream's `differentiable_input`; TabICL's
+writes upstream's preprocessing in torch, fitting the powers of its
+`"power"` members again on a context that moves, and runs its network's
+training forward, which gives the inference forward's quantiles; LimiX-2's refits
 each member's pipeline on the context passed and runs its network outside
 inference mode;
 TabFM's fits each level's classifier on the detached context, for its
