@@ -195,6 +195,19 @@ change the API.
 
 ### Changed
 
+- The default network of `image.Pretrained`, and so of the `"image"` encoder,
+  is CLIP ViT-B/16 (`model="clip-vit-base-patch16"`) where it was DINOv2-small
+  with registers; `framing="crop"` stays the default. This changes the outputs
+  of every pipeline that uses the default image encoder: the embedding has 512
+  columns where it had 384, and 518 with the default statistics where it had
+  390. Embeddings that DINOv2-small filed in the cache are not read for CLIP,
+  so the first call downloads CLIP's weights, about 599 MB against 88 MB, and
+  encodes the images again. On four tables of images of MulTaBench (split
+  `10k`, fold 0, at most 5,000 training and 2,000 test rows, TabPFN v3.5 and
+  TabICL v2, PCA to 120 columns, seeds 42 to 44, an RTX 5080), CLIP lowered
+  the CRPS by 3.4% to 19.0% against DINOv2-small; the encoders guide gives the
+  figures. `model="dinov2-with-registers-small"` gives the former default
+  ([#672](https://github.com/biprateep/lazy-tfm/issues/672)).
 - `image.Pretrained` files every statistic of each band (`low`, `high`, `mean`,
   `std` and `clipped`) in the embedding cache with the network's embedding, and
   `append` chooses among them after the cache, so `append` is no longer part of

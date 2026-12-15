@@ -1196,7 +1196,7 @@ ENCODER_CHECKPOINTS: dict[str, Checkpoint] = {
 """
 
 DEFAULT_ENCODER_MODELS: dict[str, str] = {
-    "image": "dinov2-with-registers-small",
+    "image": "clip-vit-base-patch16",
     "text": "e5-small-v2",
     "time": "chronos-t5-tiny",
 }
