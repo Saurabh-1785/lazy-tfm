@@ -102,9 +102,11 @@ as `predict` runs it. The columns are those that upstream kept at the fit: a
 column constant in the fit's context gets no gradient, even in a context that
 moves, as when a reducer trains. The view equals upstream's to float32
 rounding: bit for bit on the tested tables, and within about $10^{-17}$ at
-values next to a column's mean, where the sums run in another order. On a CPU the pass's mean equals that of `predict` within
-$5\times 10^{-6}$ of the targets' standard deviation in 1.0, the float32
-rounding of upstream's key/value cache and of its chunks of queries, and to
+values next to a column's mean, where the sums run in another order. On a CPU the pass's mean differed from
+that of `predict` by up to $5\times 10^{-6}$ of the targets' standard
+deviation in 1.0 on the tables measured, the float32 rounding of upstream's
+key/value cache and of its chunks of queries, which upstream sizes by the free
+memory, so the figure varies from run to run; and it equals it to
 float64 rounding in 1.5 ($2\times 10^{-16}$ of it with the checkpoint, on 100
 context rows of 3 columns). On an RTX 5080 GPU, under upstream's float16
 autocast, 1.0's agree within $2\times 10^{-3}$ of it when the pass puts the
@@ -173,10 +175,11 @@ the smoothed rank of a query value counts only the present context values of
 its column, as upstream's rank does, and a missing query value keeps
 upstream's rank, which is missing. On a CPU, with the checkpoints on 80
 context rows of 5 columns and missing values in the context and the queries,
-the pass's mean equals that of `predict` within $5\times 10^{-6}$ of the
-targets' standard deviation in 1.0 with upstream's key/value cache, as on the
-same table without missing values ($3\times 10^{-6}$), and to float64 rounding
-in 1.0 without the cache and in 1.5.
+the pass's mean differed from that of `predict` by $2\times 10^{-6}$ to
+$5\times 10^{-6}$ of the targets' standard deviation in 1.0 with upstream's
+key/value cache, as on the same table without missing values
+($3\times 10^{-6}$), and equals it to float64 rounding in 1.0 without the
+cache and in 1.5.
 
 On a CPU, and on an NVIDIA GB10 GPU, our prediction equals that of
 `CausiloRegressor` loading the same checkpoint itself, bit for bit, for both
