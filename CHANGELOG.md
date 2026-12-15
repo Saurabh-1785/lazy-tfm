@@ -311,6 +311,15 @@ change the API.
 
 ### Fixed
 
+- A `Tabularizer` reads a column whose values in the context are all equal
+  as constant, however its mean rounds. The rounding of a mean grows with
+  the rows summed, so such a column could count as varying: a column of 0.1
+  in 4,000 rows, beside an encoded category, had a `remainder_scale_` of
+  5.6e-15 and counted among the table's varying columns. In
+  `reducer="pls"`'s cross-validation, a 0/1 column constant in a fold's
+  rows standardized a held-out 1 to about 1e17, so that a table of rare
+  0/1 columns kept no column
+  ([#662](https://github.com/biprateep/lazy-tfm/issues/662)).
 - A `LazyWarning` from a `transform` or `fit_transform` of LAZY's own
   transformers, or from a `LazyPipeline`'s `fit`, points at the caller's
   line, not at the scikit-learn or joblib code that these methods run

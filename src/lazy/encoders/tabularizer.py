@@ -2253,18 +2253,22 @@ def _finite_moments(
     Returns:
         A tuple (mean, scale, varies), each of shape (n_columns,): 0 and
         1 for a column with no finite value, and a scale of 1 for a
-        constant one, a scale of at most ``10 * eps * |mean|`` included;
-        and whether each column varies.
+        constant one: one whose finite values are all equal, or whose
+        scale is at most ``10 * eps * |mean|``; and whether each column
+        varies.
     """
     finite = np.isfinite(values)
     count = np.maximum(finite.sum(axis=0), 1)
     mean = np.where(finite, values, 0.0).sum(axis=0) / count
     variance = np.where(finite, values - mean, 0.0) ** 2
     scale = np.sqrt(variance.sum(axis=0) / count)
-    # A column constant but for rounding has a scale of that rounding,
-    # relative to its value: a column in small units still varies.
-    tiny = 10 * eps * np.abs(mean)
-    varying = scale > tiny
+    # Equal values are constant whatever the rounding of their mean, whose
+    # error grows with the rows summed. A column constant but for rounding
+    # has a scale of that rounding, relative to its value: a column in
+    # small units still varies.
+    highest = values.max(axis=0, where=finite, initial=-np.inf)
+    lowest = values.min(axis=0, where=finite, initial=np.inf)
+    varying = (highest > lowest) & (scale > 10 * eps * np.abs(mean))
     return mean, np.where(varying, scale, 1.0), varying
 
 
