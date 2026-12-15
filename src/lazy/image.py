@@ -702,9 +702,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
     ``model`` picks one of the networks of ``recipes``, each pinned to a
     commit on the Hugging Face Hub with its preprocessing (resizing,
-    cropping, normalization): ``"dinov2-with-registers-small"`` (the
-    default), ``"dinov2-large"``, ``"siglip2-base-patch16-224"``,
-    ``"clip-vit-base-patch16"`` and ``"zoobot-encoder-convnext_nano"``.
+    cropping, normalization): ``"clip-vit-base-patch16"`` (the default),
+    ``"dinov2-with-registers-small"``, ``"dinov2-large"``,
+    ``"siglip2-base-patch16-224"`` and ``"zoobot-encoder-convnext_nano"``.
     The embedding is the class token for DINOv2, the attention-pooled
     tokens for SigLIP 2, the projected class token for CLIP and the pooled
     features of the last stage for Zoobot, a network trained on galaxy
@@ -782,7 +782,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
     appended; the padding of ``"pad"`` is not of the image, and gets none.
 
     Attributes:
-        model: The network; ``"dinov2-with-registers-small"`` by default.
+        model: The network; ``"clip-vit-base-patch16"`` by default.
         framing: How an image fills the network's input: ``"crop"`` (the
             default), ``"pad"`` or ``"native"``; it changes the
             embeddings, and is part of the cache's key.
@@ -879,7 +879,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
-        model: str = "dinov2-with-registers-small",
+        model: str = "clip-vit-base-patch16",
         framing: str = "crop",
         stretch: str = "item",
         append: tuple[str, ...] | None = None,

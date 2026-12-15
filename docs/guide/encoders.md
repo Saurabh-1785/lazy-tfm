@@ -77,8 +77,9 @@ its `model` parameter names, as a backend's `version` does:
 ```python
 lazy.text.Pretrained()  # e5-small-v2
 lazy.text.Pretrained(model="gte-modernbert-base")  # a larger network
+lazy.image.Pretrained()  # clip-vit-base-patch16, framing="crop"
 lazy.Tabularizer(
-    {"cutout": lazy.image.Pretrained(model="clip-vit-base-patch16")}
+    {"cutout": lazy.image.Pretrained(model="dinov2-with-registers-small")}
 )
 ```
 
@@ -131,9 +132,10 @@ returns the embeddings with a warning that it could not count the tokens.
 ### How the networks were chosen
 
 The networks were chosen from published evaluations of frozen embeddings as
-features, and of embeddings fed to tabular foundation models (TFMs). No study
-yet measures them in LAZY's own pipeline, which predicts a distribution; the
-defaults will be confirmed on the MulTaBench benchmark.
+features, and of embeddings fed to tabular foundation models (TFMs). The
+default network of images was then measured in LAZY's own pipeline, which
+predicts a distribution, on the MulTaBench benchmark; those of text and time
+series are not yet measured there.
 
 - **Text.** On tables, a text encoder's rank on the MTEB leaderboard predicts
   its value poorly: on MulTaBench text regression and on STRABLE, TF-IDF
@@ -147,13 +149,33 @@ defaults will be confirmed on the MulTaBench benchmark.
   its card compares. It reads 8,192 tokens, with no instruction, as its card
   embeds a document: an instruction names a task, which an encoder of a
   column does not know.
-- **Images.** DINOv2-small with registers matches DINOv3-small, the
-  MulTaBench encoder, on ImageNet (87.3 against 87.0 ImageNet-ReaL linear
-  accuracy); DINOv3 requires a sign-up to download. SigLIP 2 base is the
-  strongest frozen network of its size there. CLIP ViT-B/16 is the strongest
-  general network in a study of galaxy redshifts from images (R² 0.43 on HSC
-  and 0.47 on JWST, against 0.38 and 0.44 for DINOv3-base). A network trained
-  on galaxies does better still. Zoobot ConvNeXt-Nano is one: it learned to
+- **Images.** The default, CLIP ViT-B/16 at `framing="crop"`, gave a lower
+  CRPS than DINOv2-small with registers, also at `"crop"`, on each of the four
+  tables of images of MulTaBench it was compared on. The setup: MulTaBench's
+  split `10k`, fold 0, at most 5,000 training and 2,000 test rows; TabPFN v3.5
+  and TabICL v2 at their defaults; the embeddings reduced by PCA to 120
+  columns; seeds 42, 43 and 44; an RTX 5080 GPU. The mean change in CRPS,
+  paired by seed:
+
+  | Table | Encoder of its text | TabPFN | TabICL |
+  | ----- | ------------------- | -----: | -----: |
+  | amazon_bestseller | no text | -18.5% | -19.0% |
+  | mango_mass | no text | -15.2% | -12.6% |
+  | letterboxd_movies | E5-small-v2 | -5.1% | -5.5% |
+  | painting_price | E5-small-v2 | -3.7% | -3.4% |
+
+  CLIP's CRPS was the lower for each of the 24 pairs of table, model and seed,
+  by 2.5% to 19.1%. These tables hold photographs, posters and paintings; no
+  astronomical images were measured. CLIP has 86 million parameters in the
+  vision tower that lazy loads, against DINOv2-small's 22 million, and its
+  download, which holds the text tower too, is 0.60 GB against 0.09 GB.
+  DINOv2-small with registers matches DINOv3-small, the MulTaBench encoder, on
+  ImageNet (87.3 against 87.0 ImageNet-ReaL linear accuracy); DINOv3 requires
+  a sign-up to download. SigLIP 2 base is the strongest frozen network of its
+  size there. CLIP ViT-B/16 is also the strongest general network in a study
+  of galaxy redshifts from images (R² 0.43 on HSC and 0.47 on JWST, against
+  0.38 and 0.44 for DINOv3-base). A network trained on galaxies does better
+  still. Zoobot ConvNeXt-Nano is one: it learned to
   answer every Galaxy Zoo question at once, from 820,000 images of galaxies
   and over 100 million volunteer answers, and is the network that Zoobot's
   authors suggest starting with. It reads the central square of an image, of
@@ -192,7 +214,9 @@ defaults will be confirmed on the MulTaBench benchmark.
   read as evenly sampled.
 
 Issue [#344](https://github.com/biprateep/lazy-tfm/issues/344) gives the
-sources and the figures.
+sources and the figures of the published evaluations, and issue
+[#608](https://github.com/biprateep/lazy-tfm/issues/608) the measurements on
+MulTaBench.
 
 ### Images that are not 8-bit
 
@@ -267,7 +291,18 @@ pass 896 pixels, four squares) and each side to the nearest multiple of the
 network's patch (14 pixels for DINOv2, 16 for SigLIP 2 and CLIP, 32
 for Zoobot's total stride), and the network reads that size with its
 position embeddings interpolated. A network trained on squares may read
-other sizes less well, so compare the framings on your own data.
+other sizes less well, so compare the framings on your own data. With CLIP
+ViT-B/16 and TabPFN v3.5, in the setup of [How the networks were
+chosen](#how-the-networks-were-chosen), `"crop"` gave the lowest CRPS of the
+three framings on two of these three tables of MulTaBench, and `"native"` on
+the third; the change in CRPS against DINOv2-small with registers at
+`"crop"` was:
+
+| Table | `"crop"` | `"pad"` | `"native"` |
+| ----- | -------: | ------: | ---------: |
+| mango_mass | -15.2% | +0.4% | +14.6% |
+| amazon_bestseller | -18.5% | -15.6% | -14.9% |
+| painting_price | -3.7% | -2.0% | -4.4% |
 
 ```python
 lazy.image.Pretrained(framing="pad")

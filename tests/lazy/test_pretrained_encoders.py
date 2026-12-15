@@ -930,6 +930,12 @@ def test_only_a_framing_other_than_crop_enters_the_cache_key():
     ) != _granularity.structure(lazy.image.Pretrained(framing="pad"))
 
 
+def test_the_default_image_encoder_is_clip_with_crop():
+    encoder = encoders.get_encoder("image")
+    assert isinstance(encoder, lazy.image.Pretrained)
+    assert (encoder.model, encoder.framing) == ("clip-vit-base-patch16", "crop")
+
+
 def test_native_framing_keeps_a_long_image_within_four_squares():
     recipe = lazy.image.Pretrained()._recipe()
     short, long = 4, 2000
