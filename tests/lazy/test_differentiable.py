@@ -6,6 +6,8 @@ Each backend's own pass is tested beside it (``test_tabpfn.py``); here are
 the base class's checks and the torch densities.
 """
 
+import types
+
 import fakes
 import numpy as np
 import pytest
@@ -628,3 +630,19 @@ def test_soft_ranks_have_the_gradient_of_their_values(monkeypatch):
     np.testing.assert_array_equal(
         torch.autograd.grad(chunked.sum(), values)[0], gradient
     )
+
+
+def test_a_loaded_network_keeps_no_gradient_on_its_weights():
+    torch = pytest.importorskip("torch")
+    network = torch.nn.Linear(2, 1)
+    members = [torch.nn.Linear(2, 1), torch.nn.Linear(2, 1)]
+    pipeline = types.SimpleNamespace(model=torch.nn.Linear(2, 1))
+    for loaded in (
+        network,
+        ("a config", network),
+        (members, "a config"),
+        pipeline,
+    ):
+        assert _differentiable.frozen_on_load(loaded) is loaded
+    for module in (network, *members, pipeline.model):
+        assert not any(p.requires_grad for p in module.parameters())

@@ -24,7 +24,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -33,6 +33,8 @@ from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
+
+_T = TypeVar("_T")
 
 
 def backend(model: Any, label: str) -> Any:
@@ -151,6 +153,38 @@ def frozen(*networks: Any) -> None:
     """
     for network in networks:
         network.requires_grad_(False)
+
+
+def frozen_on_load(loaded: _T) -> _T:
+    """What a loader of shared networks returned, each network frozen.
+
+    The networks are frozen (:func:`frozen`) once, as they load, and not by
+    the first differentiable pass. torch can multiply by a weight that
+    collects no gradient with another kernel, which rounds differently in
+    float32, so a network frozen later would predict a little differently
+    after its first pass than before it.
+
+    A network is what was returned, an item of the tuple or list returned,
+    an item of a list in that tuple, or the ``model`` of any of these, as a
+    Chronos pipeline holds it.
+
+    Args:
+        loaded: What the loader returned.
+
+    Returns:
+        ``loaded`` itself.
+    """
+    parts = list(loaded) if isinstance(loaded, (tuple, list)) else [loaded]
+    for part in parts:
+        if isinstance(part, list):
+            frozen_on_load(part)
+            continue
+        # Not ``or``: a torch container of no modules is falsy.
+        if not hasattr(part, "requires_grad_"):
+            part = getattr(part, "model", None)
+        if hasattr(part, "requires_grad_"):
+            frozen(part)
+    return loaded
 
 
 @contextlib.contextmanager

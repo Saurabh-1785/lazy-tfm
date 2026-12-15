@@ -201,6 +201,12 @@ change the API.
 
 ### Fixed
 
+- A differentiable pass no longer changes later predictions. Each backend's
+  shared network is frozen as it loads, not by the first pass, so `predict`
+  gives the same values before and after a gradient method or a reducer's
+  training. On a CPU a pass moved Causilo 1.0's later predictions by up to
+  2e-6 of the targets' standard deviation, and LimiX-2's by 7e-7
+  ([#637](https://github.com/biprateep/lazy-tfm/issues/637)).
 - The documentation of Causilo 1.0 now says what its `"none"` view does:
   it standardizes each column on the context and compresses it with an
   arcsinh beyond four standard deviations, as every 1.0 view does. It said

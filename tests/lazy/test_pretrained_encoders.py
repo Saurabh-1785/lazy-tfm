@@ -12,7 +12,6 @@ import dataclasses
 from importlib import metadata
 import json
 import sys
-import types
 
 import fakes as backend_fakes
 from fakes import encoders as fake_encoders
@@ -1149,17 +1148,6 @@ def test_a_forward_runs_in_passes_of_at_most_batch_size_items(
     forward = encoder.fit(items).forward(torch.tensor(encoder._stacked(items)))
     assert passes == [3, 3, 1]
     np.testing.assert_allclose(forward.numpy(), encoder.transform(items))
-
-
-def test_a_loaded_network_keeps_no_gradient_on_its_weights():
-    torch = pytest.importorskip("torch")
-    network = torch.nn.Linear(2, 1)
-    pipeline = types.SimpleNamespace(model=torch.nn.Linear(2, 1))
-    loaded = ("a preprocessor", network)
-    assert _pretrained._frozen(loaded) is loaded
-    assert _pretrained._frozen(pipeline) is pipeline
-    for module in (network, pipeline.model):
-        assert not any(p.requires_grad for p in module.parameters())
 
 
 def test_chronos_t5_is_a_barrier_to_gradients(fakes):
