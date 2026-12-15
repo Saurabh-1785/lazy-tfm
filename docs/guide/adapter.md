@@ -11,14 +11,17 @@ It trains weights, the network's and never the model's, so it is opt-in (see
 given. Whether it beats PCA on the benchmarks is an open research question,
 [#331](https://github.com/biprateep/lazy-tfm/issues/331). On four tables of
 MulTaBench (amazon_bestseller, book_price, mango_mass and
-chocolate_bar_ratings), its CRPS was never more than 0.7% below PCA's, and
-with TabPFN it kept the PCA start in 3 of 4 runs, at 20 to 70 times PCA's
-time to fit ([#665](https://github.com/biprateep/lazy-tfm/issues/665)). That
-run used lazy at commit c867928, with the training settings of that commit
+chocolate_bar_ratings), with TabPFN v3.5 and TabICL v2, its CRPS was never
+more than 0.7% below PCA's. With TabPFN it kept the PCA start in 3 of the 4
+runs, and its fits took 38 to 161 s against PCA's 1.5 to 6.2 s, 12 to 71
+times as long (from 38/3.2 to 106/1.5)
+([#665](https://github.com/biprateep/lazy-tfm/issues/665)). That run used
+lazy at commit c867928, with the training settings of that commit
 (validation every 10 steps, `patience=10`), the pretrained encoders
-(DINOv2-small for images, E5-small-v2 for text), `n_columns=120` with equal
-weights, fold 0, at most 5,000 training and 2,000 test rows, and an NVIDIA
-RTX 5080; it is one seed, 42.
+(DINOv2-small with registers for images, E5-small-v2 for text),
+`n_columns=120` with equal weights, fold 0, at most 5,000 training and 2,000
+test rows, an NVIDIA RTX 5080, `OMP_NUM_THREADS=6`, torch 2.14.0, tabpfn
+10.3.0 and tabicl 2.2.1; it is one seed, 42.
 
 ```python
 import lazy

@@ -277,14 +277,19 @@ change the API.
   values, which gives the same densities to float rounding. A step's GPU
   memory is then about a prediction's on the same context, and the network
   no longer fits one fixed split. Validation runs at each step through
-  `validate_first` (20), then every `validate_every` steps (10); training
-  stops after `patience` validations (3) without a lower validation loss, but
-  not before step `validate_first`, so a training whose validation loss never
-  falls below step 0's stops at step 20 and keeps step 0
+  `validate_first` (20), then at each multiple of `validate_every` (10);
+  training stops after `patience` validations (3) without a lower validation
+  loss, but not before step `validate_first`, so a training whose validation
+  loss never falls below step 0's stops at step 20 and keeps step 0
   ([#665](https://github.com/biprateep/lazy-tfm/issues/665)). `fit` warns
   when the validation loss was still falling at the last step.
   `reducer="mlp"` gives other columns and predictions for the same seed
-  ([#553](https://github.com/biprateep/lazy-tfm/issues/553)).
+  ([#553](https://github.com/biprateep/lazy-tfm/issues/553)). An
+  `AdaptiveReducer` pickled by 0.7.0 loads with the new settings at the
+  values of its training: `validate_first=0`, `validate_every=1`,
+  `patience=None`, `objective="nll"`, `support_size=None` and
+  `query_size=None`. A refit still draws each step's episode anew, where
+  0.7.0 trained on one fixed split, so it does not reproduce 0.7.0's network.
 - An encoder that scales an item by the item's own statistics now ends its
   embedding with that scale, so that the model still reads what the scaling
   removes. The columns it had before are unchanged, but a `Tabularizer`

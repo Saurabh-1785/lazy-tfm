@@ -88,7 +88,8 @@ def test_step_zero_is_pca_then_the_model(model, data):
 
 def test_training_keeps_the_step_with_the_lowest_validation_nll(model, data):
     X, y = _as_images(data[0]), data[1]
-    # A schedule that runs every step, so that the minimum is over all 31.
+    # The former schedule: 31 steps run, and the minimum is over the
+    # validated steps 0, 10, 20 and 30.
     fitted = _pipeline(
         model, n_steps=30, learning_rate=1e-2, validate_first=0, patience=10
     ).fit(X, y)
@@ -682,8 +683,26 @@ def test_episode_sizes_are_capped_by_the_rows_of_the_split(
 def test_a_size_or_count_that_is_not_a_positive_integer_is_refused(
     setting, error
 ):
+    # Set after construction, so that check() alone refuses it.
+    reducer = encoders.AdaptiveReducer()
+    for name, value in setting.items():
+        setattr(reducer, name, value)
     with pytest.raises(error):
-        encoders.AdaptiveReducer(**setting).check()
+        reducer.check()
+
+
+def test_a_pickle_without_the_later_settings_gets_those_of_its_training():
+    # A reducer pickled by 0.7.0 holds only the settings it had then.
+    reducer = encoders.AdaptiveReducer()
+    for name in _adaptive.FORMER_SETTINGS:
+        delattr(reducer, name)
+    restored = pickle.loads(pickle.dumps(reducer))
+    params = restored.get_params()
+    assert {name: params[name] for name in _adaptive.FORMER_SETTINGS} == (
+        _adaptive.FORMER_SETTINGS
+    )
+    assert sklearn_base.clone(restored).get_params() == params
+    assert "validate_every=1" in repr(restored)
 
 
 def test_a_narrow_output_grid_does_not_narrow_the_training_queries(

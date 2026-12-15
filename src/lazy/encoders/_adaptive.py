@@ -45,6 +45,16 @@ LABEL = "an adaptive reducer"
 OBJECTIVES = ("auto", "nll", "crps")
 """The values of :attr:`AdaptiveReducer.objective`."""
 
+FORMER_SETTINGS: dict[str, Any] = {
+    "validate_first": 0,
+    "validate_every": 1,
+    "patience": None,
+    "objective": "nll",
+    "support_size": None,
+    "query_size": None,
+}
+"""The settings that lazy 0.7.0 lacked, at the values of its training."""
+
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
     """The settings of a reducer that trains through the model.
@@ -172,6 +182,23 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.query_size = query_size
         self.block_dropout = block_dropout
         self.random_state = random_state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores a pickle, one from before some settings were added.
+
+        A setting that the pickle lacks gets the value of its training
+        (:data:`FORMER_SETTINGS`): lazy 0.7.0 validated every step, never
+        stopped early, trained by the NLL, and made every row that is not
+        a validation query a support row or a training query. A pickle
+        that lacks ``validate_first`` alone validated step 0, then each
+        multiple of ``validate_every``, as ``validate_first=0`` does.
+
+        Args:
+            state: The pickled ``__dict__``.
+        """
+        for name, value in FORMER_SETTINGS.items():
+            state.setdefault(name, value)
+        super().__setstate__(state)
 
     def check(self) -> None:
         """Refuses a setting that is not as the class documents it.
@@ -413,10 +440,10 @@ def train(  # noqa: GS030 - scikit-learn's y.
     :func:`lazy.models._differentiable.constant_context`, so a backend
     that can encode them once without autograd does. A step whose training
     loss is not finite makes no update. Validation runs at every step
-    through ``validate_first``, then every ``validate_every`` steps, and at
-    the last. Training stops after ``patience`` validations in a row
-    without a lower validation loss, at step ``validate_first`` at the
-    earliest.
+    through ``validate_first``, then at each multiple of
+    ``validate_every``, and at the last. Training stops after
+    ``patience`` validations in a row without a lower validation loss, at
+    step ``validate_first`` at the earliest.
 
     Args:
         reducer: The settings.
