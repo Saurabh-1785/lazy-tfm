@@ -180,6 +180,18 @@ change the API.
   all the pixels of the images that `fit` gets. Brightness and colour then
   compare across images. The default, `stretch="item"`, stretches each image
   by its own percentiles, as before.
+- `lazy.time.Pretrained` and `lazy.text.Pretrained` warn, with a
+  `LazyWarning`, once per `transform` (and so once per `fit_transform`)
+  that reads only part of some items: a series longer than the network's
+  context, of which it reads the last values, or a text with more tokens
+  than the network reads, of which it reads the first. The warning counts
+  the items cut, those the cache serves included, gives the largest share
+  of one that is dropped, and says that the part dropped gets no
+  attribution. The embeddings do not change. To count the tokens of texts
+  that the cache serves, `lazy.text.Pretrained` loads a tokenizer, fetching
+  only its files if they are not cached, but not the network; if it cannot,
+  it returns the embeddings with a warning that it could not count them
+  ([#581](https://github.com/biprateep/lazy-tfm/issues/581)).
 
 ### Changed
 
@@ -261,6 +273,10 @@ change the API.
 - A model saved with 0.7.0 whose pipeline encodes a column with
   `lazy.image.Pretrained`, `lazy.time.Spectrum` or `lazy.text.Hashing` must
   be fitted again, since those embeddings have new columns.
+- The "Messy inputs" tutorial fits the model on the Ames table with its
+  categorical columns as they are, and explains `categorical_features` in
+  place of encoding the categories with `OrdinalEncoder`
+  ([#386](https://github.com/biprateep/lazy-tfm/issues/386)).
 
 ### Removed
 
@@ -277,6 +293,11 @@ change the API.
 
 ### Fixed
 
+- A `LazyWarning` from a `transform` or `fit_transform` of LAZY's own
+  transformers, or from a `LazyPipeline`'s `fit`, points at the caller's
+  line, not at the scikit-learn or joblib code that these methods run
+  through
+  ([#581](https://github.com/biprateep/lazy-tfm/issues/581)).
 - Causilo 1.5's differentiable pass gives a finite standardized view of a
   query value whose standardized value overflows float64, as upstream's
   does, where it gave infinity: upstream's logarithmic tail beyond the

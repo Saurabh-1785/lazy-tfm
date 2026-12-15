@@ -26,7 +26,10 @@ import fakes
 import lazy
 from lazy.encoders import _pretrained
 
-LAZY_SEAMS = ("lazy.models._hub.Checkpoint.download",)
+LAZY_SEAMS = (
+    "lazy.models._hub.Checkpoint.download",
+    "lazy.models._hub.Checkpoint.download_files",
+)
 """The private lazy names that :func:`install` patches."""
 
 PAD = 1e6
@@ -46,7 +49,8 @@ class Tokenizer:
 
     A word's id is its number of characters, and its offsets are where it
     is in the text; the first and the last tokens, 101 and 102, span no
-    character, and truncation keeps them, as upstream's does.
+    character, and truncation keeps them, as upstream's does. Without
+    truncation, it gives only the ids of a list of texts.
     """
 
     padding_side = "right"
@@ -61,10 +65,18 @@ class Tokenizer:
         return_tensors=None,
         return_offsets_mapping=False,
         return_special_tokens_mask=False,
+        verbose=True,
+        return_attention_mask=True,
+        return_token_type_ids=True,
     ):
         import torch  # noqa: PLC0415 - collected without torch installed.
 
-        assert truncation
+        # Truncated to a length, or counted whole, as the encoder asks.
+        assert truncation == (max_length is not None)
+        if not truncation:
+            assert not (padding or return_tensors or verbose)
+            assert not (return_attention_mask or return_token_type_ids)
+            return {"input_ids": [_tokens(t, None)[0] for t in text]}
         if isinstance(text, str):
             assert not padding and return_tensors is None
             codes, offsets = _tokens(text, max_length)
@@ -93,7 +105,7 @@ class Tokenizer:
 def _tokens(text, max_length):
     """The ids of a text's tokens, and their offsets, as a list each."""
     words = [match.span() for match in re.finditer(r"\S+", text)]
-    words = words[: max_length - 2]
+    words = words if max_length is None else words[: max_length - 2]
     codes = [101, *(end - start for start, end in words), 102]
     return codes, [(0, 0), *words, (0, 0)]
 
@@ -439,7 +451,12 @@ def install(monkeypatch, tmp_path):
     fakes.patch(
         monkeypatch,
         LAZY_SEAMS,
-        {"lazy.models._hub.Checkpoint.download": download},
+        {
+            "lazy.models._hub.Checkpoint.download": download,
+            "lazy.models._hub.Checkpoint.download_files": (
+                lambda checkpoint, names: download(checkpoint)
+            ),
+        },
     )
     for owner in (
         transformers.AutoModel,

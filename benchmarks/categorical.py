@@ -15,8 +15,11 @@ Run it from the repository root, with the backend's extra and pyarrow::
     uv run --extra tabpfn --extra multabench \
         python benchmarks/categorical.py --backend tabpfn --out tabpfn.csv
 
-It writes one row per dataset and arm, with the CRPS, the NLL, the RMSE of
-the mean and the seconds taken, and prints the setup first.
+It prints the setup first, then appends one row per dataset and arm to
+``--out``, in the columns ``dataset``, ``backend``, ``version``, ``arm``,
+``n_categorical`` (the unordered categorical columns), ``n_features``,
+``crps``, ``cde_loss``, ``nll``, ``rmse`` (of the mean) and ``seconds`` (to
+fit and score). It refuses to append to a file with other columns.
 """
 
 import argparse
@@ -120,10 +123,7 @@ def main() -> None:
                 **_common.score(model, test_X, y_test),
                 "seconds": time.perf_counter() - start,
             }
-            print(row, flush=True)
-            pd.DataFrame([row]).to_csv(
-                args.out, mode="a", header=not args.out.exists(), index=False
-            )
+            _common.append(row, args.out)
 
 
 if __name__ == "__main__":

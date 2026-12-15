@@ -12,6 +12,7 @@ import dataclasses
 from importlib import metadata
 import json
 import sys
+import warnings
 
 import fakes as backend_fakes
 from fakes import encoders as fake_encoders
@@ -263,6 +264,113 @@ def test_trailing_padding_of_a_series_is_dropped_before_its_window(fakes):
     padded = np.concatenate([[np.nan] * 5, series, [np.nan] * 2000])
     rows = encoder.fit_transform([series, padded])
     np.testing.assert_allclose(rows[1], rows[0])
+
+
+def _cut_warnings(method, items):
+    """The LazyWarnings that ``method(items)`` issues, as caught."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        method(items)
+    return [w for w in caught if w.category is lazy.LazyWarning]
+
+
+def test_a_series_longer_than_the_context_warns_once_per_call_cached_or_not(
+    fakes, tmp_path
+):
+    # Chronos-T5 reads the last 512 values: the long series loses 75% of
+    # its 2,048, and the padded one has 500 values between its NaNs.
+    long = np.sin(np.arange(2048.0))
+    padded = np.concatenate([[np.nan] * 100, np.arange(500.0), [np.nan] * 9])
+    encoder = lazy.time.Pretrained(device="cpu", cache=tmp_path)
+    for method in (encoder.fit_transform, encoder.transform):
+        (caught,) = _cut_warnings(method, [padded, long, None])
+        message = str(caught.message)
+        assert "series, so it cuts 1 of the 2 items that are not" in message
+        assert "drops up to 75% of one." in message
+        assert "resample or bin the series" in message
+        # The caller's line, past scikit-learn's wrapper of transform.
+        assert caught.filename == __file__
+    assert not _cut_warnings(encoder.transform, [padded, long[:512]])
+
+
+@pytest.mark.parametrize("reducer", ["pca", "mlp"])
+def test_a_pipelines_fit_points_its_cut_warning_at_the_callers_line(
+    monkeypatch, tmp_path, reducer
+):
+    pytest.importorskip("torch")
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    )
+    fake_encoders.install(monkeypatch, tmp_path)
+    generator = np.random.default_rng(4)
+    curves = [generator.normal(size=600).cumsum() for _ in range(24)]
+    X = pd.DataFrame({"curve": curves})
+    y = np.array([curve[-1] for curve in curves])
+    tab = lazy.Tabularizer(
+        {"curve": _encoder("time:chronos-t5-tiny")},
+        n_columns=3,
+        remainder="drop",
+        reducer=reducer,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # scikit-learn's Pipeline fits the steps through joblib's Memory.
+        lazy.make_pipeline(tab, backend).fit(X, y)
+    (cut,) = [w for w in caught if "so it cuts 24 of the 24" in str(w.message)]
+    assert cut.filename == __file__
+
+
+def test_a_share_just_below_all_is_floored_not_rounded_to_100_percent(
+    fakes,
+):
+    encoder = lazy.time.Pretrained(device="cpu")
+    with pytest.warns(lazy.LazyWarning, match=r"drops up to 99\.9% of one"):
+        _pretrained.warn_of_cuts(encoder, np.array([0.0, 0.99996]), "", "")
+
+
+def test_a_text_longer_than_its_model_reads_warns_once_per_call_cached_or_not(
+    fakes, tmp_path
+):
+    # The fake reads a word as a token; E5 reads 512 tokens, of which the
+    # prefix and the first and last take 3, so 509 of 1,018 words.
+    long = " ".join(["word"] * 1018)
+    short = " ".join(["word"] * 509)
+    encoder = lazy.text.Pretrained(device="cpu", cache=tmp_path, batch_size=2)
+    for method in (encoder.fit_transform, encoder.transform):
+        (caught,) = _cut_warnings(method, [short, long, long[:9]])
+        message = str(caught.message)
+        assert "text, so it cuts 1 of the 3 items that are not" in message
+        assert "drops up to 50% of one." in message
+    lazy.clear_model_cache()
+    # The cache serves the text; only the tokenizer loads to count it.
+    assert len(_cut_warnings(encoder.transform, [long])) == 1
+    assert fakes["text:e5-small-v2"] == 1
+    assert not _cut_warnings(encoder.transform, [short, ""])
+
+
+def test_texts_the_cache_serves_are_returned_when_the_tokenizer_cannot_load(
+    fakes, tmp_path, monkeypatch
+):
+    texts = ["a short text", " ".join(["word"] * 1018)]
+    encoder = lazy.text.Pretrained(device="cpu", cache=tmp_path)
+    rows = encoder.fit_transform(texts)
+    lazy.clear_model_cache()
+
+    def offline(checkpoint, names):
+        del checkpoint, names  # Unused: nothing can be fetched.
+        raise OSError("offline")
+
+    monkeypatch.setattr("lazy.models._hub.Checkpoint.download_files", offline)
+    (caught,) = _cut_warnings(encoder.transform, texts)
+    np.testing.assert_array_equal(encoder.transform(texts), rows)
+    assert "could not load its tokenizer to count the tokens" in str(
+        caught.message
+    )
+    assert "(offline)" in str(caught.message)
 
 
 def test_a_subclass_loads_its_own_network(fakes):
