@@ -456,7 +456,10 @@ its own recipe, its default, qualifies, and so does its soft clip at any
 transform, a robust scaling and a Gaussian rank transform) and the clip as
 `predict` does, and trims and averages the members' quantiles. A `"power"`
 member's Yeo-Johnson powers take the gradient of their fit, from the implicit
-function theorem, and a Gaussian rank behaves as on Causilo 1.5. Causilo
+function theorem. A Gaussian rank is linear between its knots, as on
+Causilo 1.5; rows of the context tied on a knot share its gradient equally,
+and past 8,192 distinct values a context value that is not a knot is ranked
+as a query value is. Causilo
 1.0's own recipe does not qualify yet. The columns must be
 numeric. `explain` refuses any other fit, and names what stands in the way.
 

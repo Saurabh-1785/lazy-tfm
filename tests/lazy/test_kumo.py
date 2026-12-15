@@ -711,6 +711,27 @@ def test_the_differentiable_pass_matches_predict_and_has_gradients(
     assert query.grad.abs().sum() > 0 and context.grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("params", [_NONE, {}])
+def test_a_bagged_pass_matches_predict_whatever_the_bags_layout(
+    monkeypatch, params
+):
+    """A bag's columns are a view of the context, laid out otherwise."""
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(50, 4))  # No constant column to drop.
+    y = 3.0 + X[:, 0] + 0.1 * rng.normal(size=50)
+    model = fakes.Backend("kumo", monkeypatch)(
+        n_estimators=4, bag_size=30, kv_cache=False, **params
+    ).fit(X, y)
+    density = model._differentiable_density(
+        torch.tensor(X[:6] + 0.05), torch.tensor(X), y
+    )
+    np.testing.assert_array_equal(
+        density.locs.detach().numpy(),
+        model.predict_distribution(X[:6] + 0.05).locs,
+    )
+
+
 def test_the_pass_leaves_predict_unchanged(monkeypatch):
     torch = pytest.importorskip("torch")
     X, y, X_test = _plain_data()
@@ -957,6 +978,76 @@ def test_each_fitted_step_has_the_gradient_of_its_refit(step):
             torch.tensor(query, requires_grad=True),
         ),
     )
+
+
+def test_tied_context_rows_share_their_knots_gradient_equally():
+    """A tie is a step of the rank: no tied row is favoured."""
+    torch = pytest.importorskip("torch")
+    sp = fake_kumo.import_sdm().processing
+    # Column 0's knot 1.0 is held by rows 1 to 3; column 1 has no tie.
+    context = torch.tensor(
+        [[0.0, 0.1], [1.0, 0.7], [1.0, 0.2], [1.0, 0.9], [2.0, 0.4]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    query = torch.tensor([[1.5, 0.5]], dtype=torch.float64)
+    fitted = _fitted(sp.RankGaussian(max_knots=8192), context)
+    features, ranked = kumo._rank_gaussian(context, query, fitted, 0)
+    # Each context value is a knot, which moves with it: no gradient.
+    (own,) = torch.autograd.grad(features.sum(), context, retain_graph=True)
+    assert torch.equal(own, torch.zeros_like(own))
+    # The query's rank, between the knots 1.0 and 2.0 (upstream's
+    # probabilities (3 - 0.5) / 5 and (5 - 0.5) / 5), takes the derivative
+    # of the interpolation in the knot 1.0, split equally among the rows
+    # that hold it.
+    (shared,) = torch.autograd.grad(ranked[0, 0], context)
+    rank = torch.tensor(0.5 + 0.4 * 0.5, dtype=torch.float64)
+    density = torch.exp(-(torch.special.ndtri(rank) ** 2) / 2) / np.sqrt(
+        2 * np.pi
+    )
+    derivative = (0.4 * (1.5 - 2.0) / (2.0 - 1.0) ** 2 / density).item()
+    np.testing.assert_allclose(
+        shared[1:4, 0].numpy(), derivative / 3, rtol=1e-12
+    )
+    assert shared[1, 0] == shared[2, 0] == shared[3, 0]
+
+
+def test_past_its_knots_a_context_value_is_ranked_as_a_query_is():
+    """More distinct values than knots: the context's others interpolate."""
+    torch = pytest.importorskip("torch")
+    sp = fake_kumo.import_sdm().processing
+    rng = np.random.default_rng(0)
+    context = torch.tensor(rng.normal(size=(9000, 1)), requires_grad=True)
+    fitted = _fitted(sp.RankGaussian(max_knots=8192), context)
+    knot = torch.isin(context.detach()[:, 0], fitted._values[0, 0])
+    assert 0 < knot.sum() < len(context)
+    features, _ = kumo._rank_gaussian(context, context[:1], fitted, 0)
+    # A knot's own rank is constant; the others' are linear between knots.
+    (on_knots,) = torch.autograd.grad(
+        features[knot].sum(), context, retain_graph=True
+    )
+    assert torch.equal(on_knots, torch.zeros_like(on_knots))
+    (others,) = torch.autograd.grad(features[~knot].sum(), context)
+    query = context.detach()[~knot].clone().requires_grad_()
+    _, as_queries = kumo._rank_gaussian(context.detach(), query, fitted, 0)
+    (expected,) = torch.autograd.grad(as_queries.sum(), query)
+    np.testing.assert_array_equal(others[~knot], expected)
+
+
+def test_a_column_whose_sum_overflows_has_no_differentiable_pass(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test = _plain_data()
+    X[:, 0] = 1e300
+    X[:5, 0] = 1.7e308  # The column's sum, and mean, overflow.
+    model = fakes.Backend("kumo", monkeypatch)(n_estimators=4).fit(X, y)
+    with pytest.raises(ValueError, match="overflows"):
+        model._differentiable_density(
+            torch.tensor(X_test, requires_grad=True),
+            torch.tensor(X, requires_grad=True),
+            y,
+        )
 
 
 def test_a_recipe_step_the_pass_does_not_know_is_refused(monkeypatch):

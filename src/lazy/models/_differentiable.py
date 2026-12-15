@@ -355,7 +355,7 @@ def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
     and its slope is 0 to the optimizer's tolerance. A power that the
     optimizer left on a bound of its search, and a constant column's,
     keep a gradient of 0. A missing value, ``NaN``, is left out of the
-    log-likelihood, as Kumo's ``PowerTransform`` leaves it out of its fit,
+    log-likelihood, as a fit that skips missing values leaves it out,
     and gets a gradient of 0.
 
     Args:

@@ -932,12 +932,14 @@ def _member_features(
             return context[:, kept], query[:, kept]
         if kind is sp.Standardize and processor.eps > 0:
             group, batch = step._fitted_locations[member]  # noqa: SLF001 - upstream's.
-            return _standardized(
-                context,
-                query,
-                step._processors[group],  # noqa: SLF001 - upstream's.
-                batch,
-            )
+            fitted = step._processors[group]  # noqa: SLF001 - upstream's.
+            if fitted.mean.dtype != context.dtype:
+                # On MPS upstream's statistics are float32, the pass's
+                # float64 (on the CPU): it fits its own, as without "auto".
+                return _differentiable.standardized(
+                    context, query, processor.eps
+                )
+            return _standardized(context, query, fitted, batch)
         if kind is sp.Clip and processor.method == "hard":
             low, high = processor.min_value, processor.max_value
             return context.clamp(low, high), query.clamp(low, high)
@@ -946,7 +948,8 @@ def _member_features(
         if kind is sp.Identity:
             return context, query
         if kind is _kumo_draws.FlipSign:
-            sign = step._signs[member][0].to(context)  # noqa: SLF001 - upstream's.
+            sign = step._signs[member][0].to(context.device)  # noqa: SLF001 - upstream's.
+            sign = sign.to(context.dtype)  # MPS has no float64.
             return context * sign, query * sign
         if kind is _kumo_draws.ShuffleColumns:
             order = step._permutations[member].to(context.device)  # noqa: SLF001 - upstream's.
@@ -1017,16 +1020,30 @@ def _standardized(
 
     Returns:
         A tuple (context, query), standardized.
+
+    Raises:
+        ValueError: If upstream's mean of a column is not finite, as when
+            the column's sum overflows float64: every feature of the
+            column would be infinite or ``NaN``. An infinite deviation,
+            whose square overflowed, makes the column's features 0, as
+            upstream's, and gives them no gradient.
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
+    centre, deviation = fitted.mean[batch, 0], fitted.scale[batch, 0]
+    if not centre.isfinite().all():
+        raise ValueError(
+            "a differentiable forward pass needs each column's mean over "
+            "the context to be finite in float64; a column's sum "
+            "overflows: rescale it"
+        )
     present, count, mean = _differentiable.observed_mean(context)
     variance = torch.where(present, context - mean, 0.0).square().sum(
         dim=0
     ) / count.clamp(min=1)
-    mean = _differentiable.pinned(fitted.mean[batch, 0], mean)
+    mean = _differentiable.pinned(centre, mean)
     scale = _differentiable.pinned(
-        fitted.scale[batch, 0], _arrays.deviation(variance, 0.0) + fitted.eps
+        deviation, _arrays.deviation(variance, 0.0) + fitted.eps
     )
     return _on_present(lambda x: (x - mean) / scale, context, query)
 
@@ -1176,10 +1193,13 @@ def _rank_gaussian(
     interpolated linearly between upstream's knots and held at the end ones
     beyond them, then the normal quantile of it, as upstream computes them.
     The knots' midranks are constants; their values are the context's, on
-    the graph, each read from the first row of the context that holds it.
-    So the gradient of a value between two knots reaches it and the two
-    knots; a context value that is itself a knot is its own knot, and its
-    gradient is 0, as its rank is constant.
+    the graph. So the gradient of a value between two knots, a query's or,
+    past ``max_knots`` distinct values, a context value's that is not a
+    knot, reaches it and the two knots. A knot held by several tied rows of
+    the context passes each of them an equal share of its gradient. A
+    context value that is itself a knot moves with its knot, so its own
+    rank is constant and its gradient 0, tied or not: a tie is a step of
+    the rank, which has no gradient that favours one of the tied rows.
 
     Args:
         context: The member's context, a float64 torch tensor of shape
@@ -1206,18 +1226,30 @@ def _rank_gaussian(
         .sort(dim=0, stable=True)
         .values.T.contiguous()
     )
-    knots = ordered.gather(
-        1, torch.searchsorted(ordered.detach(), values.contiguous())
+    plain = ordered.detach()
+    last = values.size(1) - 1
+    first = torch.searchsorted(plain, values.contiguous()).clamp(
+        max=plain.size(1) - 1
     )
-    if not torch.equal(knots.detach(), values):
+    if not torch.equal(plain.gather(1, first), values):
         raise RuntimeError("upstream's rank knots are not the context's")
-    last = knots.size(1) - 1
+    # Each knot is upstream's value plus the mean deviation of the context
+    # rows that hold it, which is 0: the tied rows share its gradient
+    # equally. Upstream's knots repeat a value its rows tie on, and each
+    # copy is the same mean. Shape (n_columns, n_knots).
+    group = torch.searchsorted(plain, plain)  # Each row's first tied row.
+    ties = torch.searchsorted(plain, plain, right=True) - group
+    deviation = torch.where(plain.isfinite(), ordered - plain, 0.0)
+    mean = torch.zeros_like(plain).scatter_add(1, group, deviation / ties)
+    knots = values + mean.gather(1, first)
 
-    def transform(x: Any) -> Any:
+    def transform(x: Any, own: bool) -> Any:
         """Upstream's ``_batched_interp`` and normal quantile, on the graph.
 
         A zero gap between two knots takes a weight of 0, as upstream's;
-        its division is never made, so its gradient is not ``NaN``.
+        its division is never made, so its gradient is not ``NaN``. With
+        ``own``, ``x`` is the context, whose values on a knot take a weight
+        of 0, and so a constant rank.
         """
         columns = x.T
         if last == 0:
@@ -1228,6 +1260,8 @@ def _rank_gaussian(
         x0, x1 = knots.gather(1, right - 1), knots.gather(1, right)
         gap = x1 - x0
         apart = gap != 0
+        if own:
+            apart = apart & (columns.detach() != x0.detach())
         weight = torch.where(
             apart, (columns - x0) / torch.where(apart, gap, 1.0), 0.0
         )
@@ -1238,7 +1272,10 @@ def _rank_gaussian(
         rank = torch.where(columns >= knots[:, -1:], ranks[:, -1:], rank)
         return torch.special.ndtri(rank).T
 
-    return _on_present(transform, context, query)
+    return (
+        _on_present(lambda x: transform(x, own=True), context)[0],
+        _on_present(lambda x: transform(x, own=False), query)[0],
+    )
 
 
 def _sigma_clipped(

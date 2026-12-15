@@ -150,11 +150,18 @@ computed on the graph, so each member's features equal upstream's bit for
 bit, on tables with ties, an outlier, missing values, a constant column, one
 or two rows, and more distinct values than the rank transform keeps knots
 (8,192). A power's gradient comes from the implicit function theorem at the
-maximum of its log-likelihood. A Gaussian rank behaves as Causilo 1.5's does:
-the rank of a context value is a step, with no gradient, and the rank of a
-query value is linear between two knots, so its gradient reaches the query
-value and the two context values on either side of it. The members' quantiles
-are trimmed and averaged as `predict` does, in the same order.
+maximum of its log-likelihood. A Gaussian rank is linear between two knots,
+which are context values: the gradient of a query value's rank reaches the
+query value and the two knots on either side of it. A context value that is
+a knot moves with its knot, so its own rank is constant, with no gradient.
+Rows of the context tied on a knot share its gradient equally: a tie is a
+step of the rank, and no tied row is favoured. With more than 8,192 distinct
+values in a column, the rank transform keeps 8,192 knots, and a context value
+that is not one of them is ranked as a query value is, with a gradient. The
+members' quantiles are trimmed and averaged as `predict` does, in the same
+order. A column whose sum overflows float64 (values near $10^{308}$) has an
+infinite mean, which would make every feature of it infinite or `NaN`: the
+pass refuses it with a `ValueError`.
 
 The features are made on the device the model was fitted on, in float64, as
 upstream fitted its recipe there: a sum rounds by the order of its terms,
@@ -162,7 +169,8 @@ which differs between devices, so the fitted statistics take upstream's
 values, and the rank knots, which are the context's values, come from the
 same kernels. An Apple GPU has no float64, and upstream runs its recipe there
 in float32, which the pass, in float64, would not reproduce; on MPS the pass
-takes `transforms=("none",)` and `outlier_threshold=None` only.
+takes `transforms=("none",)` and `outlier_threshold=None` only, and makes the
+features on the CPU from its own float64 z-scores.
 
 On a CPU, with the small size, 8 members and 100 context rows of 3 columns,
 the pass's quantiles equal those of `predict` bit for bit, with and without
