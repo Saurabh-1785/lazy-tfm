@@ -685,7 +685,6 @@ _CACHES = {
     "causilo": lambda model: [handle.regressor for handle in model.handles_],
     "kumo": lambda model: [handle.cache for handle in model.handles_],
     "limix": _limix_caches,
-    "seldon": lambda model: [handle.estimator for handle in model.handles_],
     "tabicl": _tabicl_caches,
 }
 """Each backend's key/value caches in a fitted model, by name. TabPFN's

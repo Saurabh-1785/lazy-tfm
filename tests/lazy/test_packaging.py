@@ -65,7 +65,6 @@ def test_public_api_is_importable():
 
 NOT_IN_ALL = {
     "tirex": "its package's own licence restricts commercial use",
-    "seldon": "its package pins structured-data-models below kumo's",
 }
 """The extras that ``all`` leaves out, with the reason for each."""
 
@@ -106,25 +105,21 @@ def test_the_published_requirements_hold_no_direct_url():
 def test_each_prediction_package_requires_its_locked_minor_release():
     """An install runs the release that CI and the golden files use."""
     lock = pathlib.Path(__file__).parents[2] / "uv.lock"
-    # A package that conflicting extras resolve apart is locked twice.
-    locked: dict[str, set[version.Version]] = {}
-    for package in tomllib.loads(lock.read_text())["package"]:
-        locked.setdefault(package["name"], set()).add(
-            version.Version(package["version"])
-        )
+    locked = {
+        package["name"]: version.Version(package["version"])
+        for package in tomllib.loads(lock.read_text())["package"]
+    }
     for lines in PYPROJECT["project"]["optional-dependencies"].values():
         for line in lines:
             requirement = requirements.Requirement(line)
             name = utils.canonicalize_name(requirement.name)
             if name in OTHER_PACKAGES:
                 continue
-            expected = {
-                specifiers.SpecifierSet(
-                    f">={lower},<{lower.major}.{lower.minor + 1}"
-                )
-                for lower in locked[name]
-            }
-            assert requirement.specifier in expected, line
+            lower = locked[name]
+            expected = specifiers.SpecifierSet(
+                f">={lower},<{lower.major}.{lower.minor + 1}"
+            )
+            assert requirement.specifier == expected, line
 
 
 def test_lazy_setup_kumo_installs_a_release_the_kumo_extra_allows():

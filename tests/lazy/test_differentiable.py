@@ -261,6 +261,15 @@ def _fake(name, monkeypatch, **params):
     return model, X[:40], y[:40], X[40:]
 
 
+def _scale(y):
+    """The targets' scale, as explain's context check measures it.
+
+    A mean near 0 differs from predict's by float32 rounding of values at
+    this scale, so a tolerance relative to the mean alone is too tight.
+    """
+    return np.std(y) + np.abs(np.mean(y))
+
+
 @pytest.mark.parametrize(
     "params",
     [
@@ -293,6 +302,7 @@ def test_tabpfns_fingerprint_and_soft_clip_run_as_predict_runs_them(
         density.mean().detach().numpy(),
         model.predict_distribution(queries).mean(),
         rtol=1e-5,
+        atol=1e-6 * _scale(y),
     )
     density.mean().sum().backward()
     assert query.grad.isfinite().all() and query.grad.abs().sum() > 0
@@ -319,6 +329,7 @@ def test_the_pass_runs_through_the_transforms_that_lazy_applies(
         density.mean().detach().numpy(),
         model.predict_distribution(queries).mean(),
         rtol=1e-4,
+        atol=1e-6 * _scale(y),
     )
     density.mean().sum().backward()
     assert query.grad.isfinite().all() and query.grad.abs().sum() > 0

@@ -12,12 +12,11 @@ pip install 'lazy-tfm[tabfm]'     # + the TabFM backend
 pip install 'lazy-tfm[limix]'     # + the LimiX-2 backend's dependencies
 pip install 'lazy-tfm[kumo]'      # + the Kumo Tabular backend's dependencies
 pip install 'lazy-tfm[causilo]'   # + the Causilo backend
-pip install 'lazy-tfm[seldon]'    # + the Seldon backend (experimental; not with kumo)
 pip install 'lazy-tfm[encoders]'  # + the pretrained encoders of images, text and time series
 pip install 'lazy-tfm[tirex]'     # + the encoders and TiRex, whose package's licence restricts commercial use
 pip install 'lazy-tfm[multabench]' # + MulTaBench's datasets of text and images
 pip install 'lazy-tfm[qp]'        # + qp interoperability (to_qp / from_qp, for RAIL)
-pip install 'lazy-tfm[all]'       # + everything above but seldon and tirex
+pip install 'lazy-tfm[all]'       # + everything above but tirex
 ```
 
 With [uv](https://docs.astral.sh/uv/), use `uv add 'lazy-tfm[tabpfn]'` in a
@@ -83,9 +82,6 @@ lazy setup
 - **Causilo.** The extra installs Nums AI's `causilo` package from PyPI.
   LAZY fetches the weights from the pinned revisions itself; see
   {doc}`models/causilo`.
-- **Seldon (experimental).** The extra installs Neuralk-AI's `neuralk-oss`
-  package from PyPI, in an environment without the `kumo` extra, and its
-  weights need a Hugging Face login; see {doc}`models/seldon`.
 
 ## Listing and downloading checkpoints
 

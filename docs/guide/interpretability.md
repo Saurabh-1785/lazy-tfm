@@ -230,7 +230,7 @@ Integrated gradients keep it missing along the whole path, so the values of
 the row still sum to what the path adds. A gradient cannot credit the fact
 that a value is missing; a removal method, such as permutation or leave one
 covariate out, can. The differentiable passes of TabPFN, TabICL, TabFM, LimiX
-and Kumo read a missing value; Causilo and Seldon have no differentiable pass.
+and Kumo read a missing value; Causilo has no differentiable pass.
 TabPFN v3.5 fills a missing value with its column's mean before it ranks the
 column, so many missing values tie many context rows at the mean. The default
 baseline is near that mean, and there the smoothed ranks depart most from the
