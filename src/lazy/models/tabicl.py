@@ -47,6 +47,7 @@ import math
 from typing import Any
 
 import numpy as np
+from sklearn import base as sklearn_base
 from sklearn import preprocessing
 
 from lazy import _typing
@@ -963,19 +964,21 @@ def _members_features(regressor: Any, X: Any, query: Any, moves: bool) -> Any:
     """Upstream's ensemble view of the context and the queries, in torch.
 
     What ``EnsembleGenerator.transform(query, mode="both")`` gives, on the
-    graph: each norm method's view of the columns kept at fit
+    graph: each norm method's view of the columns kept
     (:func:`lazy.models._differentiable.ensemble_views`), then each
     member's column order, the context rows before the queries.
 
     Args:
-        regressor: A ``TabICLRegressor`` fitted on ``X``, whose norm methods
-            are ``"none"`` and ``"power"``.
+        regressor: A fitted ``TabICLRegressor``, whose norm methods are
+            ``"none"`` and ``"power"``.
         X: Context features, a torch tensor of shape (n_rows, n_features).
         query: Query features, a torch tensor of shape (n_queries,
             n_features).
         moves: Whether ``X`` may hold other values than the context of the
-            fit, so that the ``"power"`` members' powers are fitted again
-            on it, as a fit on ``X`` would fit them.
+            fit. Upstream's encoder and ensemble generator are then fitted
+            again on ``X``, as a fit on ``X`` fits them (:func:`_refitted`):
+            the columns kept, the members' column orders and the powers of
+            the ``"power"`` members are theirs.
 
     Returns:
         The members' features, float32 on the CPU, shape (n_members, n_rows
@@ -983,14 +986,34 @@ def _members_features(regressor: Any, X: Any, query: Any, moves: bool) -> Any:
         orders them.
     """
     generator = regressor.ensemble_generator_
+    if moves:
+        generator = _refitted(regressor, X)
     views = _differentiable.ensemble_views(
-        generator,
-        X,
-        query,
-        generator.unique_filter_.features_to_keep_,
-        moves=moves,
+        generator, X, query, generator.unique_filter_.features_to_keep_
     )
     return _differentiable.ensemble_members(views, generator)
+
+
+def _refitted(regressor: Any, X: Any) -> Any:
+    """A regressor's ensemble generator, fitted again on another context.
+
+    As upstream's ``fit`` makes it: its encoder of the columns, then the
+    generator, each a clone of the regressor's, fitted on ``X`` without a
+    gradient and on the fit's targets, which the generator of a regressor
+    only holds. The regressor is left as it is.
+
+    Args:
+        regressor: A fitted ``TabICLRegressor``.
+        X: Context features, a torch tensor of shape (n_rows, n_features).
+
+    Returns:
+        The fitted ``EnsembleGenerator``.
+    """
+    generator = regressor.ensemble_generator_
+    encoded = sklearn_base.clone(regressor.X_encoder_).fit_transform(
+        X.detach().cpu().double().numpy()
+    )
+    return sklearn_base.clone(generator).fit(encoded, generator.y_)
 
 
 @contextlib.contextmanager

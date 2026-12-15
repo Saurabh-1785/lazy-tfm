@@ -704,6 +704,7 @@ def test_an_unpickled_model_refits_its_regressor_for_the_pass(random_network):
     [
         "the_gradient_pass_matches_predict",
         "the_gradient_pass_reads_missing_values",
+        "the_gradient_pass_follows_a_context_that_moves",
         "explain_gives_gradients",
     ],
 )
@@ -843,17 +844,22 @@ def test_the_own_recipe_follows_a_context_that_moves(random_network):
     ).fit(X, y)
     model._check_differentiable(context_moves=True)
     moved = X * 1.5 + 0.2
+    # The constant column varies, and the two equal columns part, so that
+    # upstream retains, orders and signs the columns otherwise.
+    moved[:, 3] = np.random.default_rng(5).normal(size=len(X))
+    moved[:, 4] = np.where(np.isnan(X[:, 4]), np.nan, -(X[:, 2] ** 2))
     context = torch.tensor(moved, requires_grad=True)
-    density = model._differentiable_density(torch.tensor(X_test), context, y)
+    density = model._differentiable_density(
+        torch.tensor(X_test), context, y, context_moves=True
+    )
     density.mean().sum().backward()
     assert context.grad.isfinite().all()
     assert context.grad[~context.isnan()].abs().sum() > 0
-    # Upstream's views and members fitted on the moved context, of the same
-    # plan as the fit's.
+    # Upstream's plan, views and members fitted on the moved context.
     refit = lazy.CausiloQuantile(
         version=random_network.version, device="cpu", progress=False
     ).fit(moved, y)
-    assert _plan(refit) == _plan(model)
+    assert _plan(refit) != _plan(model)
     np.testing.assert_allclose(
         density.mean().detach().numpy(),
         refit.predict_distribution(X_test).mean(),
@@ -1030,6 +1036,7 @@ def test_15s_pass_caches_on_the_device_and_streams_no_layer_outside_predict(
     [
         "the_gradient_pass_matches_predict",
         "the_gradient_pass_reads_missing_values",
+        "the_gradient_pass_follows_a_context_that_moves",
         "explain_gives_gradients",
     ],
 )

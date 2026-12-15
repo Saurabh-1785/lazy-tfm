@@ -6,6 +6,7 @@ import dataclasses
 import pickle
 
 import fakes
+from fakes import causilo as fake_causilo
 import numpy as np
 import pandas as pd
 import pytest
@@ -1457,17 +1458,27 @@ def test_the_defaults_loss_is_of_a_default_fitted_without_the_validation_rows(
     assert not np.allclose(whole.transform(X), apart.transform(X))
 
 
+@pytest.mark.parametrize("backend", ["tabicl", "causilo-v1.0", "causilo-v1.5"])
 @pytest.mark.parametrize("architecture", ["joint", "separate"])
 def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
-    monkeypatch, data, architecture
+    monkeypatch, tmp_path, data, backend, architecture
 ):
-    # TabICL's own recipe fits its "power" members' powers on the context,
-    # so a network that has moved is scored by a model whose powers are
-    # fitted on its columns, as a fit on them fits them; the fake's predict
-    # runs on the same member views as its pass.
-    model = fakes.install("tabicl", monkeypatch, from_views=True)(
-        n_estimators=4, device="cpu", progress=False
-    )
+    # Each backend's own recipe fits steps on the context: TabICL the
+    # powers of its "power" members, and Causilo its columns' order, ties
+    # and signs, and its views. A network that has moved is scored by a
+    # model whose steps are fitted on its columns, as a fit on them fits
+    # them. The fake TabICL's predict runs on the same member views as its
+    # pass, and Causilo runs upstream's own code on a random network.
+    if backend == "tabicl":
+        model = fakes.install("tabicl", monkeypatch, from_views=True)(
+            n_estimators=4, device="cpu", progress=False
+        )
+    else:
+        version = backend.removeprefix("causilo-")
+        fake_causilo.install_random_network(monkeypatch, tmp_path, version)
+        model = lazy.LazyModel(
+            "causilo", version=version, device="cpu", progress=False
+        )
     monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
     X, y = _as_images(data[0]), data[1]
     reducer = encoders.AdaptiveReducer(
@@ -1481,19 +1492,18 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
     fitted = _pipeline(model, **reducer.get_params()).fit(X, y)
     tab = fitted[0]
     assert tab.kept_ == "network" and tab.best_step_ > 0
-    regressor = fitted[-1].handles_[0].regressors[0]
-    assert list(regressor.ensemble_generator_.ensemble_configs_) == [
-        "none",
-        "power",
-    ]
+    if backend == "tabicl":
+        regressor = fitted[-1].handles_[0].regressors[0]
+        assert list(regressor.ensemble_generator_.ensemble_configs_) == [
+            "none",
+            "power",
+        ]
     support, _, held = reducer.split(
         len(y), np.random.default_rng(reducer.random_state)
     )
     oracle = _predicted_loss(model, tab.transform(X), y, support, held, "crps")
-    # The powers the pass fits on its standardization round apart from
-    # upstream's, by a unit or two of the float32 features (test_tabicl's
-    # moved context): 1e-9 of the loss here. Powers left as they were
-    # fitted at step 0 would be 0.2% to 0.3% too low.
+    # Float rounding: 1e-9 of the loss here. TabICL's powers left as they
+    # were fitted at step 0 are 0.2% to 0.3% too low.
     np.testing.assert_allclose(
         tab.history_["validation_crps"].iloc[tab.best_step_], oracle, rtol=1e-6
     )

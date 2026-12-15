@@ -243,12 +243,18 @@ the same support rows, both mapped by the default fitted again without the
 validation queries, is the floor. It is the loss of the model's predicted
 distributions, the NLL or the CRPS on the model's grid, as for the network;
 the model's differentiable pass gives the network's densities, and `predict`
-the default's. The pass fits again on the network's columns of the context
-every step of the model's package that a fit fits on its context, such as the
-powers of TabICL's `"power"` members, so the network's loss at each step is
-the loss of the model fitted on those columns, to float rounding: the tests
-check that the network's best loss is what `predict` scores on its columns,
-to a relative 1e-5 on TabICL's checkpoint. Let $d_v$ be the network's loss of validation query $v$, at its
+the default's. The pass is told that its context moves, and fits again on
+the network's columns of the context the steps of the model's package that a
+fit fits on its context, such as the powers of TabICL's `"power"` members or
+Causilo's order of the columns. What is checked is that, for each of lazy's
+backends, the pass on a context moved nonlinearly gives the means of
+`predict` of the model fitted on that context, to 1e-4 of the targets'
+standard deviation (`lazy.testing`'s
+`the_gradient_pass_follows_a_context_that_moves`), and that the network's best
+loss is what `predict` scores on its columns, to a relative 1e-6 for TabICL's
+fake and Causilo's two versions on a random network, and to 1e-5 on TabICL's
+checkpoint. A backend whose pass cannot be told that its context moves is
+refused. Let $d_v$ be the network's loss of validation query $v$, at its
 best step, less the default's. The Tabularizer keeps the network if
 
 $$

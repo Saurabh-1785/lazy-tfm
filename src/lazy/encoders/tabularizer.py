@@ -2511,6 +2511,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             # The model's buckets, which the output grid need not span.
             buckets = fitted.native_grid
             backend = differentiable.backend(fitted, label)
+            differentiable.check_moving_context(backend, label)
             objective = reducer.objective_for(backend)
             if default is not None:
                 floor = self._floor(

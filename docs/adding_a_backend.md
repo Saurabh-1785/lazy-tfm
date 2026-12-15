@@ -94,12 +94,17 @@ in a single call.
 
 A backend may also implement `_forward_group`, its prediction on torch's
 autograd graph, for gradient attributions and adapters; its docstring states
-the contract. Its `context_moves` is true when the context may hold other
-values than the fit's, as while an adaptive reducer trains: a step that the
-backend's package fitted on the fit's context must then be fitted again on
-the context passed, as a fit on it would fit it. TabPFN's builds on upstream's `differentiable_input`; TabICL's
-writes upstream's preprocessing in torch, fitting the powers of its
-`"power"` members again on a context that moves, and runs its network's
+the contract. It takes a keyword `context_moves`, true when the context may
+hold other values than the fit's, as while an adaptive reducer trains, and
+passed only then, so a pass written before it still serves the gradient
+methods; an adaptive reducer refuses a backend whose hook does not take it.
+When it is true, every step that the backend's package fitted on the fit's
+context is fitted again on the context passed, as a fit on it would fit it:
+`lazy.testing`'s `the_gradient_pass_follows_a_context_that_moves` checks that
+the pass on a context moved nonlinearly gives the means of `predict` of the
+model fitted on it. TabPFN's builds on upstream's `differentiable_input`;
+TabICL's writes upstream's preprocessing in torch, fitting upstream's encoder
+and ensemble generator again on a context that moves, and runs its network's
 training forward, which gives the inference forward's quantiles; LimiX-2's refits
 each member's pipeline on the context passed and runs its network outside
 inference mode;
@@ -126,7 +131,9 @@ context at hand, and takes the views' values from upstream's fit, with the
 gradient of the torch steps (`_differentiable.pinned`), so that the network
 reads what `predict` hands it, to the bit. Causilo's covers the recipes of
 both versions: it writes their views in torch and runs every member of
-upstream's plan. The Gaussian ranks of the context are steps, so it takes
+upstream's plan, which, on a context that moves, upstream's own preparation
+of a fit's context makes again on it (the columns retained, their order and
+ties, and each member's signs). The Gaussian ranks of the context are steps, so it takes
 them, and the constants fitted from them, from upstream's own fit on the
 context at hand. Its other statistics take their values from upstream's fit
 too, with the gradient of the same arithmetic in torch, so each view is

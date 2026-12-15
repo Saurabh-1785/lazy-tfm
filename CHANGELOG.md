@@ -289,6 +289,17 @@ change the API.
 
 ### Changed
 
+- For backend authors: `_forward_group` and `_forward_members` take a
+  keyword `context_moves`, true when the context may hold other values than
+  the fit's, as while an adaptive reducer trains; a step that the backend's
+  package fitted on the context is then to be fitted again on the context
+  passed. `_differentiable_density` passes it only when it is true, so a
+  backend written before it still serves the gradient methods of
+  `lazy.interp`, and an adaptive reducer refuses, with an error that says
+  so, a backend whose hook does not take it. `lazy.testing.backend_checks`
+  has a check of it, `the_gradient_pass_follows_a_context_that_moves`: the
+  pass on a context moved nonlinearly gives the means of `predict` of the
+  model fitted on that context, to 1e-4 of the targets' standard deviation.
 - `reducer="mlp"` (`AdaptiveReducer`) is a network that reads every source
   at its full width, the weighted standardized embeddings and table, where
   it started at the principal components and learned a correction to them.
@@ -492,16 +503,32 @@ change the API.
 
 ### Fixed
 
-- TabICL's differentiable pass fits the powers of its `"power"` members
-  again whenever its caller says that the context moves, as the adaptive
-  reducer does. It inferred this from whether the context took a gradient,
-  and the adaptive reducer's context takes none, so a trained reducer in
-  front of TabICL's own recipe was scored with the powers of its columns at
-  step 0. On the checkpoint, with 200 rows of two image columns,
-  `n_columns=5` and 60 steps on a CPU, the best validation CRPS through the
-  pass was 0.07% (`"joint"`) and 0.53% (`"separate"`) below what `predict`
-  gives on the same columns; it is now within 3e-7 of it. A backend's
-  `_forward_group` and `_forward_members` take `context_moves`.
+- TabICL's differentiable pass fits upstream's encoder and ensemble
+  generator again whenever its caller says that the context moves, as the
+  adaptive reducer does: the columns kept, the members' column orders and
+  the powers of the `"power"` members are then those of a fit on that
+  context. It inferred this from whether the context took a gradient, and
+  the adaptive reducer's context takes none, so a trained reducer in front
+  of TabICL's own recipe was scored with the powers of its columns at step
+  0. On the checkpoint, with 200 rows of two image columns, `n_columns=5`
+  and 60 steps on a CPU, the best validation CRPS through the pass was
+  0.07% (`"joint"`) and 0.53% (`"separate"`) below what `predict` gives on
+  the same columns; it is now within 3e-7 of it. For the gradient methods
+  of `lazy.interp`, whose context is the fit's, the pass now reads the
+  powers fitted at `fit` where it fitted them again on the same context,
+  which rounds apart: on the checkpoint, with 100 context rows of 3
+  columns, `explain_context`'s values change by a median of 3e-4 of
+  themselves, and by at most 0.04 in values of up to 16.
+- Causilo's differentiable pass fits upstream's plan of the columns again on
+  a context that moves (the columns it retains, their order and ties, and
+  each member's signs on them), through upstream's own preparation of a
+  fit's context. It kept the fit's: on a seeded random network of Causilo
+  1.5, after an affine move of an 80-row context, which changes upstream's
+  order of the columns, the pass's means were 4e-4 of the targets' standard
+  deviation from those of a fit on the moved context, and are now within
+  3e-9; behind an adaptive reducer of 20 steps, the best validation CRPS
+  through the pass was 0.01% below what `predict` gives on the same
+  columns, and is now within 1e-9 of it.
 - A `Tabularizer` with an integer `n_columns` keeps to it when its table
   encodes to fewer columns than it has, as a category of one value does
   under `OneHotEncoder(drop="first")`. The table's width is now its number of

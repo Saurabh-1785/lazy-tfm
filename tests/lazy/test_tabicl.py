@@ -430,16 +430,24 @@ def test_the_members_features_are_upstreams_ensemble_view(
     )
 
 
-def test_a_moved_contexts_features_are_those_of_a_fit_on_it(monkeypatch, data):
+@pytest.mark.parametrize("move", ["skews", "constant"])
+def test_a_moved_contexts_features_are_those_of_a_fit_on_it(
+    monkeypatch, data, move
+):
     torch = pytest.importorskip("torch")
     X, y, X_test = data
     X, X_test = _skewed_with_outlier(X), _skewed_with_outlier(X_test)
     backend = fakes.install("tabicl", monkeypatch)
     params = {"n_estimators": 4, "device": "cpu", "progress": False}
     model = backend(**params).fit(X, y)
-    # Columns of other skews, whose "power" members need other powers.
     moved = X.copy()
-    moved[:, 0], moved[:, 1] = np.exp(X[:, 0]), np.log(X[:, 1])
+    if move == "skews":
+        # Columns of other skews, whose "power" members need other powers.
+        moved[:, 0], moved[:, 1] = np.exp(X[:, 0]), np.log(X[:, 1])
+    else:
+        # A column constant in the context, which upstream drops, so that
+        # the members' column orders are drawn over two columns.
+        moved[:, 2] = 1.0
     refitted = backend(**params).fit(moved, y).handles_[0].regressors[0]
     views = refitted.ensemble_generator_.transform(
         refitted.X_encoder_.transform(X_test), mode="both"
@@ -449,12 +457,15 @@ def test_a_moved_contexts_features_are_those_of_a_fit_on_it(monkeypatch, data):
     regressor = model.handles_[0].regressors[0]
     context, query = torch.tensor(moved), torch.tensor(X_test)
     features = tabicl._members_features(regressor, context, query, moves=True)
-    # The powers are fitted again on the pass's standardization, which
-    # rounds apart from upstream's: sklearn's search for them stops within
-    # 6e-8 of upstream's here, a unit or two of the float32 features.
-    np.testing.assert_allclose(features.numpy(), expected, rtol=0, atol=1e-6)
+    # Upstream's encoder and generator, fitted again on the moved context:
+    # its columns, orders and powers.
+    np.testing.assert_allclose(
+        features.numpy(), expected.astype(np.float32), rtol=0, atol=0
+    )
     stale = tabicl._members_features(regressor, context, query, moves=False)
-    assert np.abs(stale.numpy() - expected).max() > 1.0
+    assert stale.shape != expected.shape or (
+        np.abs(stale.numpy() - expected).max() > 1.0
+    )
 
 
 @pytest.mark.parametrize("params", [{}, {"bag_size": 40, "n_estimators": 3}])

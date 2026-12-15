@@ -1488,9 +1488,7 @@ def _views(classifier: Any, X: Any, query: Any) -> dict[str, Any]:
     seen = ~X.detach().isnan().all(dim=0).cpu().numpy()
     keep = seen.copy()
     keep[seen] = generator.unique_filter_.features_to_keep_
-    graph = _differentiable.ensemble_views(
-        generator, X, query, keep, moves=False
-    )
+    graph = _differentiable.ensemble_views(generator, X, query, keep)
     encoded = generator.unique_filter_.transform(
         classifier.X_encoder_.transform(
             _frame(query.detach().cpu().double().numpy())
