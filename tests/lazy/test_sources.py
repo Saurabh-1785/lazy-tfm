@@ -8,6 +8,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
+from PIL import Image
 import pytest
 from scipy import linalg
 from scipy import stats
@@ -1013,6 +1014,113 @@ def test_a_block_takes_its_own_budget_and_weight(images):
     np.testing.assert_allclose(
         weighted.weights_,
         [alone.weights_[0], np.sqrt(5.0 / varying), alone.weights_[1]],
+    )
+
+
+def test_a_columns_source_weighs_its_block_as_its_entry_of_weights_does(
+    images,
+):
+    X, y = images
+    X = _pictured(X)
+    by_entry = lazy.Tabularizer(
+        {"poster": "image_pixels"},
+        statistics=True,
+        weights=[3.0, 1.0],
+        n_columns=10,
+    ).fit(X, y)
+    by_source = lazy.Tabularizer(
+        {"poster": lazy.Source("image_pixels", weight=3.0)},
+        statistics=True,
+        weights=[1.0, 1.0],
+        n_columns=10,
+    ).fit(X, y)
+    np.testing.assert_array_equal(by_source.weights_, by_entry.weights_)
+    pd.testing.assert_frame_equal(
+        by_source.transform(X), by_entry.transform(X), check_exact=True
+    )
+
+
+def test_a_blocks_own_weight_or_budget_wins_over_its_columns_weight(images):
+    X, y = images
+    X = _pictured(X)
+    by_entry = lazy.Tabularizer(
+        {"poster": "image_pixels"},
+        statistics=True,
+        weights=[3.0, 1.0],
+        n_columns=10,
+    ).fit(X, y)
+    own = lazy.Tabularizer(
+        {
+            "poster": lazy.Source(
+                "image_pixels",
+                weight=3.0,
+                statistics=lazy.Source(weight=0.5),
+            )
+        },
+        weights=[1.0, 1.0],
+        n_columns=10,
+    ).fit(X, y)
+    np.testing.assert_array_equal(own.weights_[0], by_entry.weights_[0])
+    assert own.weights_[1] < by_entry.weights_[1]
+    budgeted = lazy.Tabularizer(
+        {
+            "poster": lazy.Source(
+                "image_pixels",
+                weight=3.0,
+                statistics=lazy.Source(columns=2),
+            )
+        },
+        n_columns=10,
+    ).fit(X, y)
+    assert budgeted.methods_["statistics", "poster"] == ("pca", 2)
+
+
+@pytest.mark.parametrize(
+    ("encoder", "shape", "bands"),
+    [
+        (lazy.image.Pixels(size=2, n_channels=1), (5, 5), 1),
+        (lazy.image.Pixels(size=2, n_channels=1), (5, 5, 1), 1),
+        (lazy.image.Pixels(size=2), (5, 5, 3), 3),
+    ],
+)
+def test_a_blocks_statistics_read_the_columns_channels(
+    data, encoder, shape, bands
+):
+    X, y = data
+    rng = np.random.default_rng(7)
+    posters = [rng.uniform(size=shape) for _ in range(N_ROWS)]
+    posters[2] = None
+    X = X.drop(columns=list(ITEMS)).assign(poster=posters)
+    tab = lazy.Tabularizer(
+        {"poster": encoder}, statistics=True, n_columns=None
+    ).fit(X, y)
+    assert tab.statistics_["poster"].n_channels == bands
+    out = tab.transform(X)
+    expected = lazy.image.Statistics(n_channels=bands).fit_transform(posters)
+    block = [name for name in out if name.startswith("poster__statistics__")]
+    np.testing.assert_array_equal(out[block].to_numpy(dtype=float), expected)
+
+
+@pytest.mark.parametrize(
+    ("first", "bands"),
+    [
+        (np.zeros((4, 4)), 1),
+        (np.zeros((4, 4, 1)), 1),
+        (np.zeros((4, 4, 3)), 3),
+        (Image.new("L", (4, 4)), 1),
+        (Image.new("I;16", (4, 4)), 1),
+        (Image.new("RGBA", (4, 4)), 3),
+    ],
+)
+def test_a_block_beside_no_n_channels_takes_the_first_images(first, bands):
+    # An encoder without n_channels, as a network's, leaves it to the
+    # first image that is not missing.
+    beside = lazy.text.Hashing()
+    items = [None, np.nan, first, np.zeros((4, 4, 3))]
+    block = lazy.image.Statistics()._as_block_beside(beside, items)
+    assert block.n_channels == bands
+    assert (
+        lazy.image.Statistics()._as_block_beside(beside, [None]).n_channels == 3
     )
 
 

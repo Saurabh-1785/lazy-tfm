@@ -135,8 +135,9 @@ class Source:
             wider; ``None`` passes it unchanged, outside ``n_columns``.
         weight: The source's claim on the shared budget, its total
             variance, a finite number of at least 0; ``None`` takes its
-            entry of the Tabularizer's ``weights``. Only a source that
-            shares the budget takes one.
+            entry of the Tabularizer's ``weights``, or for a block of
+            statistics its column's Source's ``weight`` if that is set.
+            Only a source that shares the budget takes one.
         statistics: For a column of items, a block of statistics of its
             items beside its embedding, which is a source of its own:
             ``False`` for none; ``True`` for the statistics encoder of the
@@ -311,8 +312,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     ``poster__statistics__mean0``, and ``<column>__statistics__pc0``
     onwards when reduced. Beside a block, an encoder may leave some of its
     columns to it: :class:`lazy.image.Pretrained` with ``append=None``
-    appends no statistic, but the fraction clipped under
-    ``stretch="context"``, which joins the block.
+    keeps no statistic in its embedding, and the bounds of its stretch at
+    ``"item"`` or the fraction clipped at ``"context"`` join the block, as
+    ``stretch_low0`` or ``stretch_clipped0`` onwards.
 
     ``table="keep"`` is ``table=Source(columns=None)``: the table is no
     source, the embeddings alone share the ``n_columns`` columns, and the
@@ -412,7 +414,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ``columns``, then one for the table, which is ignored when
             there is no table or ``table="keep"``; a column's entry is
             also its block of statistics'. A :class:`Source`'s ``weight``
-            replaces its source's total variance.
+            replaces its source's total variance, and a column's
+            Source's is also its block's, unless the block's Source sets
+            its own or a budget of its own.
         reducer: What reduces the weighted sources whose :class:`Source`
             sets no method: ``"pca"``, the
             principal components; ``"pls"``, the partial least squares
@@ -1030,7 +1034,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """The :class:`Source` of a source of the columns of items.
 
         A block of statistics without a method of its own takes the
-        table's, if the table's Source sets one.
+        table's, if the table's Source sets one; one that shares the budget
+        without a weight of its own takes its column's Source's, as it
+        takes the column's entry of ``weights``.
 
         Args:
             key: The source's key, as :attr:`methods_` names it.
@@ -1043,10 +1049,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             return self._item_source(column)
         block = self._statistics_of(column, None)
         assert block is not None  # A block of statistics has a Source.
+        given: dict[str, Any] = {}
         method = self._table_source().method
         if block.method is None and block.columns is not None and method:
-            return dataclasses.replace(block, method=method)
-        return block
+            given["method"] = method
+        weight = self._item_source(column).weight
+        shares = block.columns == _SHARE
+        if block.weight is None and shares and weight is not None:
+            given["weight"] = weight
+        return dataclasses.replace(block, **given) if given else block
 
     def _plan(self, widths: Sequence[int], n_table: int) -> _Plan:
         """How many columns each source of a fit may keep, and how.
@@ -1204,20 +1215,21 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 if self._reads_items(column)
                 else None
             )
-            moved = 0
+            moved: tuple[str, ...] = ()
             if block is not None:
-                statistics[column] = _seeded(
-                    _statistics_encoder(column, block, encoder.modality),
-                    self.random_state,
-                    index,
-                    len(steps) + 1,
-                )
                 encoder, moved = encoder._beside_statistics()  # noqa: SLF001 - the encoders' contract.
             encoders[column] = encoder
             items = _read(encoder, steps, frame.iloc[:, position])
             for step in steps:
                 items = step.fit_transform(items)
             augmentations[column] = steps
+            if block is not None:
+                statistics[column] = _seeded(
+                    _statistics_encoder(column, block, encoder, items),
+                    self.random_state,
+                    index,
+                    len(steps) + 1,
+                )
             parts = [encoder.fit_transform(items, y)]
             if block is not None:
                 parts.append(statistics[column].fit_transform(items, y))
@@ -2791,7 +2803,7 @@ def _names(
     column: Hashable,
     encoder: _base.BaseEncoder,
     statistics: _base.BaseEncoder | None = None,
-    moved: int = 0,
+    moved: Sequence[str] = (),
 ) -> list[str]:
     """The columns of a column's encoding, as ``embedding_names_``.
 
@@ -2800,16 +2812,18 @@ def _names(
         encoder: Its fitted encoder.
         statistics: The fitted encoder of its block of statistics, or
             ``None`` for none.
-        moved: How many of the last columns of ``encoder`` join the block.
+        moved: The names in the block of the last columns of ``encoder``,
+            which join it.
 
     Returns:
         ``<column>__<name>`` with each name of the encoder, then
-        ``<column>__statistics__<name>`` for each column of the block, its
-        name without its encoder's modality and class, as ``mean0``.
+        ``<column>__statistics__<name>`` for each column of the block:
+        ``moved``, then each name of ``statistics`` without its encoder's
+        modality and class, as ``mean0``.
     """
     own = [str(name) for name in encoder.get_feature_names_out()]
-    kept = len(own) - moved
-    block = _bare(encoder, own[kept:])
+    kept = len(own) - len(moved)
+    block = list(moved)
     if statistics is not None:
         block += _bare(statistics, statistics.get_feature_names_out())
     return [
@@ -2851,18 +2865,20 @@ def _as_source(key: tuple[Any, Any]) -> tuple[Any, Any]:
 
 
 def _statistics_encoder(
-    column: Hashable, block: Source, modality: str
+    column: Hashable, block: Source, encoder: _base.BaseEncoder, items: Any
 ) -> _base.BaseEncoder:
     """A new encoder, unfitted, of a column's block of statistics.
 
     Args:
         column: The column, for the errors.
         block: The block's :class:`Source`.
-        modality: The modality of the column's encoder.
+        encoder: The column's encoder, unfitted.
+        items: The column's items that both encoders read.
 
     Returns:
-        The block's encoder: ``<modality>_statistics`` with its defaults if
-        ``block`` names none.
+        The block's encoder: if ``block`` names none, the statistics
+        encoder of ``encoder``'s modality, set to suit the column as its
+        ``_as_block_beside`` sets it.
 
     Raises:
         TypeError: As :func:`_encoder` raises.
@@ -2872,6 +2888,7 @@ def _statistics_encoder(
     """
     if block.encoder is not None:
         return _encoder(column, block.encoder)
+    modality = encoder.modality
     name = f"{modality}_{_STATISTICS}"
     if name not in registry.list_encoders():
         raise ValueError(
@@ -2879,7 +2896,8 @@ def _statistics_encoder(
             f" encoder's modality, {modality!r}, has no statistics encoder;"
             " give the block one, as statistics=lazy.Source(<encoder>)"
         )
-    return registry.get_encoder(name)
+    default = registry.get_encoder(name)
+    return default._as_block_beside(encoder, items)  # noqa: SLF001 - the encoders' contract.
 
 
 def _joined(parts: Sequence[Any]) -> Any:

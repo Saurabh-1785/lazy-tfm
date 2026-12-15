@@ -160,6 +160,33 @@ class _ImageEncoder(_base.BaseEncoder):
             return image
         return image.convert(_MODES[self.n_channels])
 
+    def _as_block_beside(
+        self, encoder: _base.BaseEncoder, items: Any
+    ) -> _base.BaseEncoder:
+        """The encoder of a column's block, with the column's channels.
+
+        Args:
+            encoder: The column's encoder. Its ``n_channels``, if it has
+                one, is the block's.
+            items: The column's images. Without ``n_channels`` beside it,
+                the first image not missing sets the block's: 1 for an
+                array of two dimensions or a file or Pillow image of one
+                band, the length of the last axis for an array of three,
+                and 3 for a file or Pillow image of more bands, which
+                reads as RGB.
+
+        Returns:
+            The encoder, its ``n_channels`` set; as it was if every image
+            is missing.
+        """
+        channels = getattr(encoder, "n_channels", None)
+        if isinstance(channels, int):
+            return self.set_params(n_channels=channels)
+        for item in items:
+            if not _base._is_missing(item):  # noqa: SLF001 - the encoders' reading of a missing item.
+                return self.set_params(n_channels=_channels(item))
+        return self
+
     def _item_bytes(self, item: Any) -> bytes:
         """The content of an image: of the file, for a path.
 
@@ -169,6 +196,17 @@ class _ImageEncoder(_base.BaseEncoder):
         if isinstance(item, Image.Image):
             item = self._converted(item)
         return _image_bytes(item) or super()._item_bytes(item)
+
+
+def _channels(item: Any) -> int:
+    """How many channels a block of statistics reads of an image."""
+    if isinstance(item, (str, os.PathLike)):
+        with Image.open(item) as image:
+            return _channels(image)
+    if isinstance(item, Image.Image):
+        return 1 if len(item.getbands()) == 1 else 3
+    shape = item.shape if hasattr(item, "shape") else np.shape(item)
+    return 1 if len(shape) == 2 else int(shape[-1])
 
 
 def _is_deep(image: Image.Image) -> bool:
@@ -692,6 +730,9 @@ _STRETCHES = ("item", "context")
 _STATISTICS = ("low", "high", "mean", "std", "clipped")
 _APPENDED = {"item": ("low", "high"), "context": ("mean", "std", "clipped")}
 
+# What a stretch removes that Statistics does not keep, by ``stretch``.
+_BESIDE_STATISTICS = {"item": ("low", "high"), "context": ("clipped",)}
+
 # The default stretch of an image that is not 8-bit: the percentiles of each
 # band that map to 0 and 1, and the softening of the asinh that follows.
 _PERCENTILES, _SOFTENING = (1.0, 99.0), 20.0
@@ -756,10 +797,13 @@ class Pretrained(_pretrained.PretrainedEncoder):
       memory, and every image that is not 8-bit must have their number of
       bands.
 
-    What the stretch removes reaches the model as columns after the
-    embedding: statistics of each band of the image as it is read, before
-    the stretch, one column per band of RGB (a grey image's band
-    repeated), named by the statistic and the band, such as ``mean0``.
+    What the stretch removes is appended as columns after the embedding:
+    statistics of each band of the image as it is read, before the
+    stretch, one column per band of RGB (a grey image's band repeated),
+    named by the statistic and the band, such as ``mean0``. A
+    :class:`~lazy.Tabularizer` that reduces them with the embedding may
+    keep little of them (#669); one that gives the column a block of
+    statistics takes them into the block, as ``append`` says.
     ``append`` names them, from ``"low"`` and ``"high"``, the bounds of the
     stretch; ``"mean"`` and ``"std"``, the mean and the standard deviation
     of the band's pixels; and ``"clipped"``, the fraction of the band's
@@ -794,9 +838,11 @@ class Pretrained(_pretrained.PretrainedEncoder):
             ``stretch``. The cache holds every statistic with the network's
             embedding, so a change of ``append`` reads the cache all the
             same. In a :class:`~lazy.Tabularizer` that gives the column a
-            block of statistics, ``None`` appends only ``"clipped"`` at
-            ``"context"``, whose columns join the block, and nothing at
-            ``"item"``.
+            block of statistics, ``None`` keeps in the embedding none of
+            them: what the block's statistics lack joins the block, the
+            bounds ``"low"`` and ``"high"`` at ``"item"`` and
+            ``"clipped"`` at ``"context"``, named ``stretch_low0``,
+            ``stretch_high0``, ``stretch_clipped0`` and so on.
         stretch_percentiles: The percentiles of a band that the stretch
             maps to 0 and 1; ``(1, 99)`` by default.
         stretch_softening: The softening :math:`s` of the asinh; 20 by
@@ -1050,22 +1096,24 @@ class Pretrained(_pretrained.PretrainedEncoder):
             names.extend(f"{name}{band}" for band in range(3))
         return names
 
-    def _beside_statistics(self) -> tuple[Pretrained, int]:
+    def _beside_statistics(self) -> tuple[Pretrained, tuple[str, ...]]:
         """The encoder beside a Tabularizer's block of statistics.
 
-        With ``append=None``, it appends only the fraction clipped under
-        ``stretch="context"``, which the block lacks, and leaves those
-        columns to the block; at ``"item"``, nothing. An ``append`` given
-        is kept, with its columns.
+        With ``append=None``, it appends what :class:`Statistics` lacks of
+        what the stretch removes, and leaves those columns to the block:
+        the bounds at ``stretch="item"``, the fraction clipped at
+        ``"context"``. An ``append`` given is kept in the embedding.
 
         Returns:
-            A tuple (encoder, moved): itself, and the number of columns
-            that join the block.
+            A tuple (encoder, moved): itself, and the names in the block of
+            the columns that join it, ``stretch_low0`` onwards.
         """
         if self.append is not None:
-            return self, 0
-        moved = ("clipped",) if self.stretch == "context" else ()
-        return self.set_params(append=moved), 3 * len(moved)
+            return self, ()
+        moved = _BESIDE_STATISTICS[self.stretch]
+        bands = itertools.product(moved, range(3))
+        names = tuple(f"stretch_{name}{band}" for name, band in bands)
+        return self.set_params(append=moved), names
 
     def _appended(self) -> tuple[str, ...]:
         """The statistics of each band that the embedding ends with."""
