@@ -51,13 +51,6 @@ RECORDED_PARAMS: dict[str, dict[str, Any]] = {
         "device": "cpu",
         "progress": False,
     },
-    "seldon": {
-        "version": "seldon",
-        "n_estimators": 4,
-        "random_state": 42,
-        "device": "cpu",
-        "progress": False,
-    },
     "tabpfn": {
         "version": "v3",
         "n_estimators": 2,
@@ -99,9 +92,7 @@ there and 1 on TabFM, whose bins span the DC1 grid). LimiX joined later, with
 its defaults but for two members (one of each of its recipe's pipelines), and
 Kumo Tabular later still, at its small size with five members, the fewest its
 trimmed mean drops one from each tail of, and Causilo at its CPU-friendly
-version 1.0 with four members, one per normalization its ensemble cycles,
-and Seldon with four members, one per transform its recipe cycles, at its
-larger version, which runs 300 rows on a CPU in seconds.
+version 1.0 with four members, one per normalization its ensemble cycles.
 """
 
 THREADS = 4

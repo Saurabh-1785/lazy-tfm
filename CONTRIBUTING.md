@@ -12,14 +12,11 @@ pins every dependency, so everyone works in the same environment:
 git clone https://github.com/biprateep/lazy-tfm
 cd lazy-tfm
 uv sync                     # the package, editable, plus the dev tools
-uv sync --extra all         # ...and every backend but Seldon
+uv sync --extra all         # ...and every backend
 uv run pre-commit install   # lint and format on every commit
 ```
 
 A plain `uv sync` installs no extra, so it stays light, without PyTorch.
-The `seldon` extra conflicts with the `kumo` extra, and so with `all`, so
-`uv sync --extra seldon --extra tabpfn` makes an environment with Seldon in
-place of Kumo; uv resolves the two apart in the one lockfile.
 
 The hooks run ruff, mypy and the style checker from this environment, at the
 versions in `uv.lock`, so run `uv sync` again after the lockfile changes.
@@ -103,17 +100,12 @@ re-recording TabPFN takes a run on each. With `record` naming `encoders`, the
 workflow records the embeddings of the networks that `encoders.npz` lacks or
 that are pinned to another revision, and keeps the others; to record them
 all again, delete `encoders.npz` on a branch and run the workflow there.
-Seldon's checkpoint tests run in a job of their own, the `seldon` job, with
-every extra but `kumo`, and with a Hugging Face token from the secret
-`HF_TOKEN` of the environment `HF_TOKEN`, since its weights are gated; it
-uploads Seldon's golden file as the artifact `golden-seldon`.
 
 On every pull request, CI runs the tests on Python 3.12 to 3.14 against the
 lockfile, on Linux with CPU-only PyTorch added, so that the code that needs
 torch runs through the fakes. Python 3.12 on macOS and Windows runs them
 without PyTorch, which checks that `lazy` works without it. It also runs
-them with every backend package on a CPU, once with every extra but
-`seldon` and once with every extra but `kumo`, and at the lowest dependency
+them with every backend package on a CPU, and at the lowest dependency
 versions `pyproject.toml` allows. It runs the pre-commit
 hooks, a docs build with warnings treated as errors, and a build of the package
 itself. Nothing runs on a schedule. The smoke-test workflow, run by hand from

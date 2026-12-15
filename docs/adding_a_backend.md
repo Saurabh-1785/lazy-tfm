@@ -434,8 +434,7 @@ in the default suite, on a CPU and in seconds; `tests/lazy/fakes/__init__.py`
 describes what a fake provides, and the existing ones are the models to
 follow. A fake that needs the upstream package skips without it, so these
 tests run in CI's `backends` job, which installs every backend's package on a
-CPU (Seldon's in the `backends-seldon` job, since it conflicts with Kumo's),
-and skip in the lighter jobs.
+CPU, and skip in the lighter jobs.
 
 The golden file is recorded once, on a CPU at four torch threads
 (`golden_data.THREADS`), and regenerated only for a change

@@ -67,7 +67,6 @@ EXPECTED = {
     "causilo": ("40/40", "row", "quantiles="),
     "kumo": ("40/40", "row", "quantiles="),
     "limix": ("40/40", "row", "buckets="),
-    "seldon": ("40/40", "row", "quantiles="),
     "tabpfn": ("40/40", "row", "buckets="),
     "tabicl": ("40/40", "row", "quantiles="),
     "tabfm": ("6/6", "stage", "level=fine 2/2"),
