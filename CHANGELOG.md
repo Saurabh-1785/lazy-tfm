@@ -14,8 +14,8 @@ change the API.
   reducer run on `LazyModel("causilo", version="v1.0", transforms=("none",))`.
   The pass computes Causilo's standardized view on the graph, equal to
   upstream's to float32 rounding, and runs upstream's network as `predict` does; its
-  means match `predict` to float32 rounding. Causilo's own recipe has no
-  pass yet ([#618](https://github.com/biprateep/lazy-tfm/issues/618)).
+  means match `predict` to float32 rounding
+  ([#618](https://github.com/biprateep/lazy-tfm/issues/618)).
 - Causilo 1.5 has a differentiable forward pass under an explicit
   `transforms` too. The pass orders the columns and computes the
   standardized view as upstream does, on the graph, equal to upstream's to
@@ -57,7 +57,18 @@ change the API.
   interpolate between the context's values, which the gradient reaches.
   The pass runs the members one at a time and runs each again in the
   backward pass rather than keep its activations, so its memory does not
-  grow with `n_estimators`. Causilo 1.0's own recipe has no pass yet
+  grow with `n_estimators`
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397),
+  [#618](https://github.com/biprateep/lazy-tfm/issues/618)).
+- Causilo 1.0's default recipe has a differentiable forward pass too. The
+  pass computes its four views of the columns on the graph (standardized,
+  Gaussian ranks, robust-scaled and power-transformed), equal to upstream's
+  bit for bit on the tested tables, gives each member its own order of the
+  columns, runs every member, and averages their quantiles as `predict`
+  does; on a CPU its means match `predict` to float64 rounding. The
+  Yeo-Johnson powers of the power view take the gradient of their fit. As
+  for 1.5, the members run one at a time, so the pass's memory does not grow
+  with `n_estimators`
   ([#397](https://github.com/biprateep/lazy-tfm/issues/397),
   [#618](https://github.com/biprateep/lazy-tfm/issues/618)).
 - The gradient checks of `lazy.testing.backend_checks` fit under the

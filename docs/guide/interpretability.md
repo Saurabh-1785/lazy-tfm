@@ -450,8 +450,12 @@ qualifies: the pass computes its three views of the columns on the graph,
 flips the signs of each member's columns and target, and trims and averages
 the members' quantiles as `predict` does. Its Gaussian ranks of the context
 take no gradient, as they are steps; those of a query interpolate linearly
-between the context's values, which the gradient reaches. Causilo 1.0's own
-recipe does not qualify yet. The columns must be
+between the context's values, which the gradient reaches. On Causilo 1.0,
+its own recipe qualifies too: the pass computes its four views of the
+columns on the graph, gives each member its own order of the columns, and
+averages the members' quantiles as `predict` does. A Yeo-Johnson power of
+its power view takes the gradient of its fit, from the implicit function
+theorem. The columns must be
 numeric. `explain` refuses any other fit, and names what stands in the way.
 
 In a {class}`~lazy.LazyPipeline`, lazy knows the forward of these fitted

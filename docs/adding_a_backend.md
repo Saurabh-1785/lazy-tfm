@@ -115,10 +115,13 @@ upstream's `predict` does, before upstream's differentiable input. TabICL's
 covers its `"none"` and `"power"` members and its clip: it writes them in
 torch, and fits a `"power"` member's Yeo-Johnson powers again for a context
 that moves, with the gradient of their fit
-(`_differentiable.yeo_johnson_lambda`). Causilo's covers 1.5's recipe: it
-writes the three views in torch and runs every member of upstream's plan. The
-Gaussian ranks of the context are steps, so it takes them, and the constants
-fitted from them, from upstream's own fit on the context at hand.
+(`_differentiable.yeo_johnson_lambda`). Causilo's covers the recipes of
+both versions: it writes their views in torch and runs every member of
+upstream's plan. The Gaussian ranks of the context are steps, so it takes
+them, and the constants fitted from them, from upstream's own fit on the
+context at hand. Its other statistics take their values from upstream's fit
+too, with the gradient of the same arithmetic in torch, so each view is
+upstream's to the bit.
 
 A backend whose pass covers some of its versions only lists them in
 `differentiable_versions`; the pass of another version raises
