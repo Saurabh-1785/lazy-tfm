@@ -351,10 +351,14 @@ def forward_graph_cached(
             functools.partial(_prefilled, network, targets, seed, rows)
         )
         # Tensors pass positionally, which the outer checkpoint discards.
-        tokens = checkpoint.checkpoint(encoded, rows, use_reentrant=False)
+        hidden, feature_mask, y_type = checkpoint.checkpoint(
+            encoded, rows, use_reentrant=False
+        )
         output = _decoded(
             network,
-            *tokens,
+            hidden,
+            feature_mask,
+            y_type,
             built if cache is None else cache,
             checkpointed=True,
         )[0]
