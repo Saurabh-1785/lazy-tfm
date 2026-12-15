@@ -643,8 +643,9 @@ def test_the_own_recipe_pass_matches_predict_on_upstreams_network(
     query = torch.tensor(X_test, requires_grad=True)
     context = torch.tensor(X, requires_grad=True)
     density = model._differentiable_density(query, context, y)
-    # Measured within 3e-9 of the targets' spread: upstream batches its
-    # members, or their caches, which rounds apart in float32.
+    # Measured within 5e-16 of the targets' spread in 1.0 on a CPU, with
+    # every member count here; the tolerance leaves room for float32 kernels
+    # that round apart on other platforms.
     np.testing.assert_allclose(
         density.mean().detach().numpy(), expected, rtol=0, atol=1e-6 * y.std()
     )

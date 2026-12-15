@@ -204,10 +204,8 @@ pass runs every member, in its order of the columns, one at a time, and
 averages their quantiles, as `predict` does. On a CPU the pass's mean equals
 that of `predict` to float64 rounding with the random test network (1 to 8
 and 16 members, with and without missing values and upstream's cache), and
-with the checkpoint (8 members, on 80 and 100 context rows of 3 columns).
-The one exception measured is 8 members read from the cache on a table
-without missing values, within $9\times 10^{-9}$ of the targets' standard
-deviation. On a CPU, with the checkpoint on 200 context and 200 query rows
+with the checkpoint (8 members, on 80 and 100 context rows of 3 columns),
+within $5\times 10^{-16}$ of the targets' standard deviation. On a CPU, with the checkpoint on 200 context and 200 query rows
 of 8 columns, the backward pass of the log-likelihood peaked 0.55 GiB above
 the process before the pass with 1 member, and the same with 8; it took
 1.2 s and 4.4 s.
