@@ -132,11 +132,18 @@ for the gradient methods, `explain_context` or the adaptive reducer. LAZY
 computes the three views on the graph from the context it is given: the
 standardized view as above; the robust view, the standardized column less its
 median, over its interquartile range, soft-clipped at 3 and bounded as the
-standardized view; and the Gaussian ranks. It flips the signs of each
-member's columns and target as upstream's plan says, runs every member
-through upstream's network, and combines their quantiles as `predict` does:
-it negates and reverses the quantiles of a member whose target was flipped,
-drops a quarter of the members at each end of every level, and averages the
+standardized view; and the Gaussian ranks. A column whose mean or standard
+deviation overflows float64, as with values of about $10^{154}$ and above,
+is standardized as upstream does it, in units of the power of two $u$ at or
+below its largest magnitude $m$. Its center $c$ is the mean of its values
+over $u$, clipped to $\pm m/u$, times $u$. Its scale $s$ is the standard
+deviation of those values about $r$, the mean of their deviations from
+$c/u$, at most $m/u$, times $u$, plus $10^{-6}$. A value $x$ becomes
+$(x/2 - c/2)/(s/2) - r u/s$. The unit and the bound take no gradient.
+LAZY flips the signs of each member's columns and target as upstream's plan
+says, runs every member through upstream's network, and combines their
+quantiles as `predict` does: it negates and reverses the quantiles of a
+member whose target was flipped, drops a quarter of the members at each end of every level, and averages the
 rest in double precision. Each view equals upstream's bit for bit on the
 tested tables, missing values among them. A Gaussian rank is a step function
 of a context value, so the ranks of the context take no gradient, and their
@@ -168,8 +175,40 @@ a pass LAZY reads that budget once, so the backward pass chunks each member
 as the forward pass did. For the same reason the pass builds a constant
 context's cache through upstream's direct path, on the device, and never
 streams it from the host, which upstream's `predict` may do on a GPU for a
-large context. Causilo 1.0's own recipe has no differentiable
-pass yet: fit it with `transforms=("none",)`.
+large context.
+
+Causilo 1.0's own recipe has a differentiable pass too. Its members cycle
+through four views of the columns: standardized (upstream's `"none"`),
+Gaussian ranks, robust and power. Each member but the first reads the
+columns in an order of its own, and `predict` averages the members'
+quantiles. LAZY fits upstream's normalizer of each view again on the context
+it is given, without a gradient, and computes the view on the graph, with
+the statistics of upstream's fit as their values:
+
+- the standardized view, as above;
+- the Gaussian ranks, as in 1.5;
+- the robust view: the standardized column less its median, over its
+  interquartile range, scaled to a standard normal's (divided by about
+  1.349), as scikit-learn's `RobustScaler(unit_variance=True)` fits them;
+- the power view: a Yeo-Johnson power of the standardized column, then a
+  standardization on the context. A query value whose power is too large
+  for float64 is missing, as in upstream's view.
+
+Each statistic takes the gradient of its arithmetic on the graph, and each
+Yeo-Johnson power the gradient of its fit, from the implicit function
+theorem. Then each view is bounded and compressed as the standardized view
+is. Each view equals upstream's bit for bit on the tested tables, missing
+values among them. LAZY fits on a table laid out in memory as upstream's,
+since numpy's sums, and so the fitted statistics, round by the layout. The
+pass runs every member, in its order of the columns, one at a time, and
+averages their quantiles, as `predict` does. On a CPU the pass's mean equals
+that of `predict` to float64 rounding with the random test network (1 to 8
+and 16 members, with and without missing values and upstream's cache), and
+with the checkpoint (8 members, on 80 and 100 context rows of 3 columns),
+within $5\times 10^{-16}$ of the targets' standard deviation. On a CPU, with the checkpoint on 200 context and 200 query rows
+of 8 columns, the backward pass of the log-likelihood peaked 0.55 GiB above
+the process before the pass with 1 member, and the same with 8; it took
+1.2 s and 4.4 s.
 
 The pass reads a missing value, `NaN`, in the context or in the queries, as
 `predict` does: the view keeps it missing, and the network embeds it. A

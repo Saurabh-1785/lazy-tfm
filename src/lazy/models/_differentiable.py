@@ -386,12 +386,20 @@ def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
     present = present | constant
     count = present.sum(dim=0)
     with torch.enable_grad():
+        # sign(x) log1p|x|, with the derivative 1 at 0 that x.sign() loses.
+        positive = x >= 0
+        magnitude = torch.where(positive, x, -x).log1p()
+        signed = torch.where(positive, magnitude, -magnitude)
         psi = yeo_johnson(x, lmbda)
+        # Over a constant scale, which moves the log of the variance by a
+        # constant: autograd of the variance's log divides by its square,
+        # which overflows beyond about 1e155.
+        psi = psi / torch.where(present, psi.detach().abs(), 0.0).amax(dim=0)
         mean = torch.where(present, psi, 0.0).sum(dim=0) / count
         variance = torch.where(present, psi - mean, 0.0).square().sum(dim=0)
         log_likelihood = -count / 2 * (variance / count).log() + (
             lmbda - 1
-        ) * torch.where(present, x.sign() * x.abs().log1p(), 0.0).sum(dim=0)
+        ) * torch.where(present, signed, 0.0).sum(dim=0)
         (slope,) = torch.autograd.grad(
             log_likelihood.sum(), lmbda, create_graph=True
         )
@@ -587,31 +595,85 @@ def outlier_removed(
     return clipped(context), clipped(query)
 
 
-def standardized_members(
-    context: Any, query: Any, keep: Any, shuffles: list[Any]
-) -> Any:
-    """Each ``"none"`` member's view of the features, on the graph.
+def ensemble_views(
+    generator: Any, context: Any, query: Any, keep: Any, moves: bool
+) -> dict[str, Any]:
+    """Each norm method's view of the features, as an ``EnsembleGenerator``.
 
-    :func:`standardized_view`, then each member's column order, the context
-    rows before the queries.
+    What the ``PreprocessingPipeline`` of each norm method of an upstream
+    ``EnsembleGenerator`` gives, on the graph, after
+    upstream's imputer, which fills a missing value with its context
+    column's mean: the kept columns, standardized on the context
+    (:func:`standardized_view`); for ``"power"``, then a Yeo-Johnson power,
+    standardized (:func:`power_standardized`); then upstream's soft clip
+    (:func:`outlier_removed`).
 
     Args:
+        generator: The fitted ``EnsembleGenerator``, whose norm methods are
+            ``"none"`` and ``"power"``.
         context: Context features, a torch tensor of shape (n_rows,
             n_features).
         query: Query features, a torch tensor of shape (n_queries,
             n_features).
-        keep: Which columns the model kept, bool, shape
-            (n_features,).
-        shuffles: Each member's column order over the kept columns.
+        keep: Which columns the views hold, bool, shape (n_features,).
+        moves: Whether the context may differ from the one ``generator``
+            was fitted on, so that the powers are fitted again.
 
     Returns:
-        The members' features, float32 on the CPU, shape (n_members, n_rows
-        + n_queries, n_kept).
+        Each norm method's view, by method in the generator's order: a
+        float64 tensor on the CPU, of shape (n_rows + n_queries, n_kept), the
+        context rows before the queries.
+
+    Raises:
+        ValueError: If the generator runs a norm method other than
+            ``"none"`` and ``"power"``.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    both = torch.cat(standardized_view(context, query, keep))
-    return torch.stack([both[:, shuffle] for shuffle in shuffles]).float()
+    standardized = standardized_view(context, query, keep)
+    views = {}
+    for method in generator.ensemble_configs_:
+        if method not in ("none", "power"):
+            raise ValueError(
+                f"the pass has no norm method {method!r}; it has 'none' "
+                "and 'power'"
+            )
+        view = standardized
+        if method == "power":
+            view = power_standardized(
+                *standardized,
+                generator.preprocessors_[method].normalizer_,
+                moves=moves,
+            )
+        views[method] = torch.cat(
+            outlier_removed(*view, generator.outlier_threshold)
+        )
+    return views
+
+
+def ensemble_members(
+    views: dict[str, Any], generator: Any, members: slice = slice(None)
+) -> Any:
+    """The members' features, each its method's view in its column order.
+
+    Args:
+        views: Each norm method's view (:func:`ensemble_views`).
+        generator: The fitted ``EnsembleGenerator``.
+        members: Which members, in upstream's order: each norm method's
+            members in turn.
+
+    Returns:
+        The members' features, float32, of shape (n_members, n_rows +
+        n_queries, n_columns), as upstream casts them for the network.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    flat = []
+    for method, configs in generator.ensemble_configs_.items():
+        flat += [(method, config[0]) for config in configs]
+    return torch.stack(
+        [views[method][:, shuffle] for method, shuffle in flat[members]]
+    ).float()
 
 
 # The n_points of the rank smoothing of the passes run in this context, or
