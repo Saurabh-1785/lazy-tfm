@@ -782,10 +782,17 @@ def test_checkpointed_member_batches_give_the_unbatched_gradients(
         # All 8 members in one batch, which rounds apart in float32.
         patch.setattr(causilo, "_MEMBER_BATCH", 8)
         whole = _own_recipe_gradients(model, cached)
+    # Of the largest gradient. GitHub's Linux runner measured 4.8e-5 for 1.0
+    # (2 of 100 query gradients), where this test's author measured 0 at 1
+    # to 8 threads; 1.5 measured 2.2e-6.
+    rounding = {"v1.0": 1e-4, "v1.5": 1e-5}[random_network.version]
     for part, kept_part, whole_part in zip(batched, kept, whole, strict=True):
         torch.testing.assert_close(part, kept_part, rtol=0, atol=0)
         torch.testing.assert_close(
-            part, whole_part, rtol=0, atol=1e-5 * float(whole_part.abs().max())
+            part,
+            whole_part,
+            rtol=0,
+            atol=rounding * float(whole_part.abs().max()),
         )
 
 
