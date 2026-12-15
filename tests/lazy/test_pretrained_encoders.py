@@ -424,10 +424,11 @@ def test_images_stacked_together_embed_as_one_at_a_time(fakes, monkeypatch):
     monkeypatch.setattr(lazy.image, "_stacks", spy)
     encoder = lazy.image.Pretrained(device="cpu", cache=False)
     together = encoder.fit_transform(images)
-    assert stacks == [[0, 1], [2], [3], [4]]
+    # Once for the network, once for the statistics after the cache.
+    assert stacks == [[0, 1], [2], [3], [4]] * 2
     monkeypatch.setattr(lazy.image, "_STACK_BYTES", 1)
     alone = encoder.fit_transform(images)
-    assert stacks[4:] == [[0], [1], [2], [3], [4]]
+    assert stacks[8:] == [[0], [1], [2], [3], [4]] * 2
     # The matrix products batch differently: float rounding at most.
     np.testing.assert_allclose(together, alone, rtol=1e-6)
 
@@ -789,6 +790,40 @@ def test_the_stretchs_defaults_keep_the_caches_filed_before_them(fakes):
     assert "append" not in default._cache_identity()
     other = sklearn_base.clone(default).set_params(stretch_percentiles=(2, 98))
     assert other.fit([image])._cache_identity() != default._cache_identity()
+
+
+def test_a_change_of_append_reads_the_networks_embeddings_from_the_cache(
+    fakes, tmp_path
+):
+    images = [*np.random.default_rng(14).lognormal(size=(3, 8, 8, 3)), None]
+    encoder = _encoder("image:dinov2-with-registers-small", cache=tmp_path)
+    first = encoder.fit(images).transform(images)
+    calls = encoder._network().calls
+    passes = len(calls)
+    other = sklearn_base.clone(encoder).set_params(append=("mean", "clipped"))
+    rows = other.fit(images).transform(images)
+    assert len(calls) == passes
+    width = encoder._recipe().width
+    np.testing.assert_array_equal(rows[:, :width], first[:, :width])
+    assert np.isnan(rows[3]).all()
+    uncached = sklearn_base.clone(other).set_params(cache=False)
+    np.testing.assert_array_equal(rows, uncached.fit(images).transform(images))
+
+
+@pytest.mark.parametrize(
+    "key", ["image:dinov2-with-registers-small", "time:chronos-bolt-small"]
+)
+def test_the_cache_files_the_networks_columns_alone(fakes, tmp_path, key):
+    items = _items(key)
+    encoder = _encoder(key, cache=tmp_path).fit(items)
+    rows = encoder.transform(items)
+    recipe = encoder._recipe()
+    width = recipe.states if key.startswith("time:") else recipe.width
+    files = sorted(tmp_path.rglob("*.npy"))
+    assert len(files) == len(set(map(encoder._item_bytes, items)))
+    assert {np.load(file).shape for file in files} == {(width,)}
+    assert rows.shape[1] > width
+    np.testing.assert_array_equal(encoder.transform(items), rows)
 
 
 def test_a_failed_context_fit_leaves_the_encoder_unfitted(fakes):
@@ -1256,6 +1291,23 @@ def test_a_forward_runs_in_passes_of_at_most_batch_size_items(
     forward = encoder.fit(items).forward(torch.tensor(encoder._stacked(items)))
     assert passes == [3, 3, 1]
     np.testing.assert_allclose(forward.numpy(), encoder.transform(items))
+
+
+def test_the_mean_and_the_scale_of_a_forward_keep_their_gradient(fakes):
+    torch = pytest.importorskip("torch")
+    series = _items("time:chronos-bolt-small")[:2]
+    encoder = _encoder("time:chronos-bolt-small").fit(series)
+    tensor = torch.tensor(encoder._stacked(series), requires_grad=True)
+    mean, scale = encoder.forward(tensor)[:, -2:].T
+    (gradient,) = torch.autograd.grad(mean.sum(), tensor, retain_graph=True)
+    np.testing.assert_allclose(gradient, 1 / 70, rtol=1e-12)
+    (gradient,) = torch.autograd.grad(scale.sum(), tensor)
+    # d std / d x_i = (x_i - mean) / (n std), for the population std.
+    values = np.asarray(series)
+    expected = (values - values.mean(1, keepdims=True)) / (
+        70 * values.std(1, keepdims=True)
+    )
+    np.testing.assert_allclose(gradient, expected, rtol=1e-10)
 
 
 def test_chronos_t5_is_a_barrier_to_gradients(fakes):

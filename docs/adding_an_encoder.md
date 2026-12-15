@@ -147,6 +147,18 @@ An embedding is filed under two keys.
   names it in `_UNKEYED` and keys what it sets in `_identity_head`. Each encoder's folder holds its identity
   as text, in `identity.json`.
 
+An encoder that ends an expensive embedding with cheap columns, such as
+statistics of each item, can compute them after the cache, so that the cache
+holds the expensive columns alone. It gives their number in `_cached_width`,
+which `_encode` then returns, and computes the rest in `_after_cache(items)`,
+called on every item that is not missing, those the cache serves included.
+A parameter that sets only these columns goes in `_AFTER_CACHE`: it is left
+out of the identity, so a change of it reads the cache. Unlike one in
+`_UNKEYED`, it still changes what the encoder computes, so it shows in the
+encoder's label and splits its groups. The encoder's `forward` gives these
+columns too. `lazy.image.Pretrained` appends the statistics of each band
+this way, and `lazy.time.Pretrained` the mean and the scale.
+
 A change to an encoder's code that changes its output, with no change of
 version or parameters, leaves stale embeddings in the cache; clear the cache
 after such a change.

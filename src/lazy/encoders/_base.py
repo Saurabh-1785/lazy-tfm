@@ -134,6 +134,14 @@ class BaseEncoder(
     encoded again. :func:`lazy.encoders.clear_embedding_cache` empties the
     default cache.
 
+    An encoder that ends an expensive embedding with cheap columns, such
+    as statistics of each item, may compute them after the cache, in
+    :meth:`_after_cache`: :meth:`_encode` and the cache then give the
+    first :meth:`_cached_width` columns alone, and a parameter that sets
+    only the cheap columns, named in :attr:`_AFTER_CACHE`, is left out of
+    the identity, so that a change of it reads the cache all the same.
+    Its ``forward`` gives these columns too.
+
     Attributes:
         modality: What the encoder reads, one of
             :data:`~lazy.encoders.MODALITIES`.
@@ -161,6 +169,11 @@ class BaseEncoder(
     # The parameters that do not change an embedding, left out of the
     # identity of the cache.
     _UNKEYED: ClassVar[tuple[str, ...]] = BASE_PARAMS
+
+    # The parameters that set only the columns that _after_cache adds.
+    # They change the output, unlike those of _UNKEYED, but not what the
+    # cache holds, so they are left out of its identity alone.
+    _AFTER_CACHE: ClassVar[tuple[str, ...]] = ()
 
     # The parameters that name the encoder in a grouping label, shown as
     # bare values ahead of the others (see lazy.interp.groups_by).
@@ -206,8 +219,38 @@ class BaseEncoder(
             items: At most ``batch_size`` items, none of them missing.
 
         Returns:
-            Finite embeddings, shape (len(items), :meth:`_width`).
+            Finite embeddings, shape (len(items), :meth:`_cached_width`).
         """
+
+    def _cached_width(self) -> int:
+        """The length of what :meth:`_encode` gives and the cache holds.
+
+        By default the whole embedding, :meth:`_width`; less for an
+        encoder whose :meth:`_after_cache` adds columns.
+        """
+        return self._width()
+
+    def _after_cache(self, items: list[Any]) -> _typing.FloatArray:
+        """The columns that end the embedding of each item, after the cache.
+
+        ``transform`` calls it once per call, with every item that is not
+        missing, those that the cache serves included, if
+        :meth:`_cached_width` is less than :meth:`_width`.
+
+        Args:
+            items: The items, none of them missing; at least one.
+
+        Returns:
+            Finite columns, shape (len(items), :meth:`_width` -
+            :meth:`_cached_width`).
+
+        Raises:
+            NotImplementedError: Always, unless a subclass implements it.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} caches {self._cached_width()} of its"
+            f" {self._width()} columns: implement _after_cache"
+        )
 
     def _length(self, item: Any) -> int:
         """How long an item is; items of similar length share a batch.
@@ -428,8 +471,8 @@ class BaseEncoder(
         """What sets the encoder's output, which names its cache folder.
 
         It holds :meth:`_identity_head`, the class and every parameter but
-        those in :attr:`_UNKEYED`, and those of :attr:`_KEYED_UNLESS` at
-        their listed values.
+        those in :attr:`_UNKEYED` and :attr:`_AFTER_CACHE`, and those of
+        :attr:`_KEYED_UNLESS` at their listed values.
 
         Returns:
             Text that two encoders share only if their outputs are equal.
@@ -450,6 +493,7 @@ class BaseEncoder(
             name: value
             for name, value in self.get_params(deep=False).items()
             if name not in self._UNKEYED
+            and name not in self._AFTER_CACHE
             and not (
                 name in self._KEYED_UNLESS and value == self._KEYED_UNLESS[name]
             )
@@ -545,12 +589,13 @@ class BaseEncoder(
             sklearn.exceptions.NotFittedError: If the encoder is not fitted.
             TypeError: If ``X`` is not a column of items.
             ValueError: If ``X`` has more than one column, or
-                :meth:`_encode` breaks its contract.
+                :meth:`_encode` or :meth:`_after_cache` breaks its
+                contract.
         """
         validation.check_is_fitted(self, "_n_features_out")
         items = _as_items(X)
-        width = self._n_features_out
-        embeddings = np.full((len(items), width), np.nan)
+        width = self._cached_width()
+        embeddings = np.full((len(items), self._n_features_out), np.nan)
         present = np.array(
             [i for i, item in enumerate(items) if not _is_missing(item)],
             dtype=np.intp,
@@ -560,7 +605,7 @@ class BaseEncoder(
         if self.cache is not False:
             store = _cache.Store(self.cache, self._cache_identity(), width)
             keys[:] = [_cache.digest(self._item_bytes(items[i])) for i in todo]
-            embeddings[todo], found = store.load(keys)
+            embeddings[todo, :width], found = store.load(keys)
             todo, keys = todo[~found], keys[~found]
         order = np.argsort(
             [self._length(items[i]) for i in todo], kind="stable"
@@ -569,12 +614,23 @@ class BaseEncoder(
         for start in range(0, len(todo), self.batch_size):
             batch = todo[start : start + self.batch_size]
             rows = self._checked(
-                self._encode([items[i] for i in batch]), len(batch)
+                self._encode([items[i] for i in batch]),
+                len(batch),
+                width,
+                "_encode",
             )
-            embeddings[batch] = rows
+            embeddings[batch, :width] = rows
             if self.cache is not False:
                 store.save(keys[start : start + self.batch_size], rows)
-        self._warn_of_cuts([items[i] for i in present])
+        kept = [items[i] for i in present]
+        if kept and width < self._n_features_out:
+            embeddings[present, width:] = self._checked(
+                self._after_cache(kept),
+                len(kept),
+                self._n_features_out - width,
+                "_after_cache",
+            )
+        self._warn_of_cuts(kept)
         return embeddings
 
     def get_feature_names_out(
@@ -609,29 +665,33 @@ class BaseEncoder(
         prefix = f"{self.modality}_{type(self).__name__.lower()}"
         return np.array([f"{prefix}_{name}" for name in names], dtype=object)
 
-    def _checked(self, rows: Any, n_items: int) -> _typing.FloatArray:
-        """An answer of :meth:`_encode`, checked against its contract.
+    def _checked(
+        self, rows: Any, n_items: int, width: int, method: str
+    ) -> _typing.FloatArray:
+        """An answer of :meth:`_encode` or :meth:`_after_cache`, checked.
 
         Args:
-            rows: What :meth:`_encode` returned.
+            rows: What the method returned.
             n_items: How many items it was given.
+            width: How many columns it must give.
+            method: The method's name, for the message.
 
         Returns:
-            The embeddings as float64, shape (n_items, n_features_out).
+            The rows as float64, shape (n_items, width).
 
         Raises:
             ValueError: If the shape is wrong or a value is not finite.
         """
         rows = np.asarray(rows, dtype=float)
-        expected = (n_items, self._n_features_out)
+        expected = (n_items, width)
         if rows.shape != expected:
             raise ValueError(
-                f"{type(self).__name__}._encode returned shape {rows.shape}"
+                f"{type(self).__name__}.{method} returned shape {rows.shape}"
                 f" for {n_items} items; expected {expected}"
             )
         if not np.isfinite(rows).all():
             raise ValueError(
-                f"{type(self).__name__}._encode returned values that are"
+                f"{type(self).__name__}.{method} returned values that are"
                 " not finite"
             )
         return rows

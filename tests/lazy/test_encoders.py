@@ -9,7 +9,9 @@ from sklearn import base as sklearn_base
 from sklearn import compose
 
 import lazy
+from lazy import _granularity
 from lazy import encoders
+from lazy import interp
 from lazy.encoders import _conformance
 
 TEXTS = ["a tabular model", "", "lazy", "frozen weights", "context"]
@@ -237,6 +239,45 @@ def test_a_damaged_cache_file_counts_as_missing(cache, damage):
     np.testing.assert_array_equal(again.transform(TEXTS[:1]), first)
     assert again.batches_ == [TEXTS[:1]]
     assert not list(cache.rglob("*.part"))
+
+
+class _Scaled(_Counts):
+    """The counts, then each text's length times ``scale``, after the cache."""
+
+    _AFTER_CACHE = ("scale",)
+
+    def __init__(self, *, batch_size=64, cache=False, scale=1.0):
+        super().__init__(batch_size=batch_size, cache=cache)
+        self.scale = scale
+
+    def _width(self):
+        return 3
+
+    def _cached_width(self):
+        return 2
+
+    def _after_cache(self, items):
+        self.after_ = [*getattr(self, "after_", []), list(items)]
+        return np.array([[self.scale * len(item)] for item in items])
+
+
+def test_a_parameter_after_the_cache_changes_the_output_but_not_the_key(cache):
+    items = [*TEXTS[:3], None]
+    first = _Scaled(cache=cache).fit(items)
+    rows = first.transform(items)
+    other = _Scaled(cache=cache, scale=2.0).fit(items)
+    again = other.transform(items)
+    assert not hasattr(other, "batches_")
+    assert other.after_ == [TEXTS[:3]]
+    np.testing.assert_array_equal(again[:, :2], rows[:, :2])
+    np.testing.assert_array_equal(again[:3, 2], 2 * rows[:3, 2])
+    assert np.isnan(again[3]).all()
+    assert other._cache_identity() == first._cache_identity()
+    # What the encoder computes still differs, for labels and groups.
+    assert "scale" in _granularity.structure(other)[1]
+    assert "scale=2.0" in interp._label(other)
+    for file in cache.rglob("*.npy"):
+        assert np.load(file).shape == (2,)
 
 
 def test_arrays_are_cached_by_content_shape_and_type(cache):

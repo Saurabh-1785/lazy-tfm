@@ -744,11 +744,12 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
     has one (TimesFM has none), or, for TiRex, each layer's such mean,
     normalized as its authors do; then ``mean`` and ``scale``, the mean and
     the standard deviation of the observed values in the window it read,
-    missing values left out. The network scales each
-    series by its own level, so these two columns keep what it removes. A
-    value that is not finite is a missing value: Chronos and TiRex mask
-    it, and TimesFM reads it filled in by linear interpolation, as
-    TimesFM's own forecasts fill it.
+    missing values left out. The network scales each series by its own
+    level, so these two columns keep what it removes. The cache holds the
+    states alone, and the two columns are computed on each call. A value
+    that is not finite is a missing value: Chronos and TiRex mask it, and
+    TimesFM reads it filled in by linear interpolation, as TimesFM's own
+    forecasts fill it.
 
     The encoder's ``forward`` gives the embeddings of series on torch's
     autograd graph, without the cache, so that an attribution reaches each
@@ -814,6 +815,25 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
         states = self._recipe().states
         return [*(str(i) for i in range(states)), "mean", "scale"]
 
+    def _cached_width(self) -> int:
+        """The width of the states: the mean and the scale follow the cache."""
+        return self._recipe().states
+
+    def _after_cache(self, items: list[Any]) -> _typing.FloatArray:
+        """The mean and the scale of each series, in float64.
+
+        Args:
+            items: The series, none of them missing.
+
+        Returns:
+            The columns, shape (len(items), 2), as :meth:`_spreads` gives
+            them.
+        """
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        series = [torch.from_numpy(_observed(item)) for item in items]
+        return self._spreads(series).numpy()
+
     def _length(self, item: Any) -> int:
         """The number of values, which the tokens grow with."""
         return int(np.size(item))
@@ -862,11 +882,12 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
             return None
 
     def _embed(self, network: Any, items: list[Any]) -> _typing.FloatArray:
-        """The mean state over each series' observed tokens, mean, scale."""
+        """The mean state over each series' observed tokens."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         series = [torch.from_numpy(_observed(item)) for item in items]
-        return self._embedded(network, series).cpu().numpy()
+        pooled = self._recipe().pooled(network, series)
+        return pooled.to("cpu", torch.float64).numpy()
 
     def forward(self, items: Any) -> Any:
         """The embeddings of stacked series, on torch's autograd graph.
@@ -910,15 +931,31 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        recipe = self._recipe()
-        spread = torch.stack(
+        spreads = self._spreads(series)
+        pooled = self._recipe().pooled(network, series)
+        return torch.cat([pooled.to(spreads), spreads], dim=1)
+
+    def _spreads(self, series: list[Any]) -> Any:
+        """The mean and the scale of each series, in the window read.
+
+        Args:
+            series: Float torch tensors of shape (length,), with ``NaN``
+                for a missing value; none starts or ends with one.
+
+        Returns:
+            The mean and the standard deviation of the observed values in
+            the last ``context`` of each series, a float64 tensor of shape
+            (len(series), 2) on the autograd graph of ``series``.
+        """
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        context = self._recipe().context
+        return torch.stack(
             [
-                torch.stack(_spread(values[-recipe.context :], constant=0.0))
+                torch.stack(_spread(values[-context:], constant=0.0))
                 for values in series
             ]
         ).double()
-        pooled = recipe.pooled(network, series)
-        return torch.cat([pooled.to(spread), spread], dim=1)
 
 
 def _spread(values: Any, constant: float) -> tuple[Any, Any]:
