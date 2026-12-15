@@ -907,6 +907,33 @@ def test_a_block_of_statistics_is_reduced_as_a_column_of_its_statistics(
     assert tab.table_block_ == 2
 
 
+def test_a_default_block_files_its_statistics_where_its_column_files(
+    images, tmp_path
+):
+    X, y = images
+    X = X[["x0", "poster"]]
+    cached = lazy.image.Pixels(cache=str(tmp_path))
+    tab = lazy.Tabularizer(
+        {"poster": lazy.Source(cached, statistics=True)}, n_columns=None
+    )
+    tab.fit(X, y)
+    assert tab.statistics_["poster"].cache == str(tmp_path)
+    # A column that files nothing gives a block that files nothing.
+    tab = lazy.Tabularizer(
+        {"poster": lazy.Source("image_pixels", statistics=True)},
+        n_columns=None,
+    )
+    tab.fit(X, y)
+    assert tab.statistics_["poster"].cache is False
+    # A block that names its encoder keeps that encoder's setting.
+    own = lazy.image.Statistics(cache=False)
+    tab = lazy.Tabularizer(
+        {"poster": lazy.Source(cached, statistics=own)}, n_columns=None
+    )
+    tab.fit(X, y)
+    assert tab.statistics_["poster"].cache is False
+
+
 def test_a_block_has_its_own_names_origins_and_encoder(images):
     X, y = images
     X = X.drop(columns="curve")

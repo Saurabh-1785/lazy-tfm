@@ -76,7 +76,11 @@ change the API.
   `False`: a `Source` pickled before this change still holds `False`, and
   so opts its column out of a Tabularizer's `statistics=True`. The block
   reads the column's items after its augmentations, once for both
-  encoders, and is reduced as any source: its method is its `Source`'s,
+  encoders; a block that names no encoder files its statistics on disk
+  when its column's encoder files its embeddings, as `image.Pretrained`
+  does by default, so a second fit reads no raw item again
+  ([#683](https://github.com/biprateep/lazy-tfm/issues/683)). It is
+  reduced as any source: its method is its `Source`'s,
   else the table's, else `reducer`; its weight its `Source`'s, else its
   column's `Source`'s, else the column's entry of `weights`; its random
   directions are drawn from `SeedSequence([random_state, k, 1])`.

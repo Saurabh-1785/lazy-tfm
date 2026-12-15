@@ -2878,7 +2878,7 @@ def _statistics_encoder(
     Returns:
         The block's encoder: if ``block`` names none, the statistics
         encoder of ``encoder``'s modality, set to suit the column as its
-        ``_as_block_beside`` sets it.
+        ``_as_block_beside`` sets it, with ``encoder``'s ``cache``.
 
     Raises:
         TypeError: As :func:`_encoder` raises.
@@ -2897,7 +2897,15 @@ def _statistics_encoder(
             " give the block one, as statistics=lazy.Source(<encoder>)"
         )
     default = registry.get_encoder(name)
-    return default._as_block_beside(encoder, items)  # noqa: SLF001 - the encoders' contract.
+    block_encoder = default._as_block_beside(encoder, items)  # noqa: SLF001 - the encoders' contract.
+    # The block files its statistics where the column files its embeddings,
+    # so a second fit reads no raw item again.
+    if (
+        "cache" in encoder.get_params()
+        and "cache" in block_encoder.get_params()
+    ):
+        block_encoder.set_params(cache=encoder.get_params()["cache"])
+    return block_encoder
 
 
 def _joined(parts: Sequence[Any]) -> Any:
