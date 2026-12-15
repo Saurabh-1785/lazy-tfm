@@ -1863,7 +1863,11 @@ def _nipals(
         score = residual @ weight
         norm = float(score @ score)
         loading = residual.T @ score / norm
-        residual -= np.outer(score, loading)
+        # BLAS's rank-one update, in place: the C-ordered residual's
+        # transpose is the Fortran-ordered matrix it updates.
+        residual = linalg.blas.dger(
+            -1.0, loading, score, a=residual.T, overwrite_a=True
+        ).T
         yield weight, loading, float(score @ target) / norm
 
 
