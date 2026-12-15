@@ -129,9 +129,10 @@ interpretability guide gives the smoothed rank and its bandwidth.
 
 A backend whose pass reads a missing value, `NaN`, as its `predict` reads
 it, with a gradient of 0 in that value, sets `differentiable_missing = True`.
-TabPFN's, TabICL's and TabFM's do: TabICL's and TabFM's fill it with its
-context column's mean (`_differentiable.mean_filled`), as upstream's imputer
-does. Without the flag, `_differentiable_density` refuses a `NaN`.
+TabPFN's, TabICL's, TabFM's, LimiX-2's and Kumo Tabular's do. TabICL's and
+TabFM's fill it with its context column's mean
+(`_differentiable.mean_filled`), as upstream's imputer does. The networks of
+LimiX-2 and Kumo Tabular read a `NaN` themselves. Without the flag, `_differentiable_density` refuses a `NaN`.
 
 A backend that computes in bfloat16 under `mixed_precision` sets
 `mixed_precision_dtype = "bfloat16"`, as TabFM does; the default is
@@ -197,7 +198,7 @@ def _rebuild_caches(self):
         self._record_missing(handle)
 ```
 
-TabICL, Kumo Tabular and LimiX-2 implement both hooks. A backend whose
+TabICL, Kumo Tabular, LimiX-2 and Causilo implement both hooks. A backend whose
 handles hold no cache keeps the defaults, which pickle a handle whole and
 rebuild nothing. TabPFN's regressors still pickle their caches.
 `copy.deepcopy` goes through the same hooks, so a deep copy also rebuilds

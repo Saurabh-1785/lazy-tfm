@@ -141,4 +141,37 @@ version
   The name of one pinned checkpoint of a backend, such as `"v3.5"`.
   {func}`lazy.list_versions <lazy.models.list_versions>` lists them. See
   {doc}`reproducibility`.
+
+adaptive reducer
+  A small network that takes the place of the Tabularizer's PCA. It trains
+  through the frozen model on the context, and it is opt-in
+  (`reducer="mlp"`). See {doc}`adapter`.
+
+attribution
+  The part of a score of a row's predicted distribution that
+  {func}`lazy.interp.explain` gives to one feature, or that
+  {func}`lazy.interp.explain_context` gives to one context row. See
+  {doc}`interpretability`.
+
+augmentation
+  A step that shows the model another view of the data, such as a rotated
+  image. It trains nothing. See {doc}`augmentation`.
+
+differentiable pass
+  A backend's forward pass on torch tensors, which carries a gradient from
+  the predicted density back to the features. The gradient methods of
+  {mod}`lazy.interp` and the adaptive reducer need it. See
+  {doc}`interpretability`.
+
+embedding
+  The numeric columns that an encoder gives one item. See {doc}`encoders`.
+
+encoder
+  A transformer that turns a column of items that are not numbers, such as
+  images, texts or time series, into numeric columns. See {doc}`encoders`.
+
+Tabularizer
+  The step that names the encoder of each column of items, and reduces the
+  embeddings and the other columns together, by PCA by default. See
+  {doc}`encoders`.
 ```

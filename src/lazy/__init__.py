@@ -54,15 +54,17 @@ The package is laid out as follows.
     :class:`~lazy.encoders.Tabularizer`, which encodes a table's columns of
     items.
 :mod:`lazy.image`, :mod:`lazy.text`, :mod:`lazy.time`
-    The encoders of each kind of item: summary statistics and simple
-    transforms that need no download.
+    The encoders of each kind of item: a frozen pretrained network, and
+    summary statistics and simple transforms that need no download.
 :mod:`lazy.augment`
     Augmentations: steps that transform a table, or the items of a column,
     such as a rotation of every image; an ensemble of seeded copies of one
     pipeline averages over them.
 :mod:`lazy.interp`
     :func:`~lazy.interp.explain`: which features a model's predicted
-    distributions rely on, by Shapley values, leave-one-out or permutation.
+    distributions rely on, by Shapley values, leave one covariate out,
+    permutation, gradients or integrated gradients; and
+    :func:`~lazy.interp.explain_context`: which context rows they rely on.
 :mod:`lazy.testing`
     The checks a backend meets with its real weights, for a backend in a
     package of its own. Not imported with :mod:`lazy`: ``from lazy import
@@ -70,7 +72,8 @@ The package is laid out as follows.
 :mod:`lazy.plotting`
     The publication style, and the standard diagnostic figures.
 :mod:`lazy.datasets`
-    The DC1 benchmark catalog, and :class:`~lazy.datasets.Catalog`, which
+    :func:`~lazy.datasets.load_dataset`, which loads every benchmark by
+    name. The DC1 benchmark catalog, and :class:`~lazy.datasets.Catalog`, which
     turns photometry -- DC1's or your own -- into the feature views a model
     sees. :func:`~lazy.datasets.fetch_dc1_biased` cuts the harder benchmark:
     a spectroscopically selected training set, and representative galaxies to

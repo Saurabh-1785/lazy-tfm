@@ -18,8 +18,9 @@ low, median, high = model.predict_quantiles(new_table, [0.16, 0.5, 0.84]).T
 
 An encoder is frozen: an item's row does not depend on the items that the
 encoder was fitted on, and `fit` only checks its input, unless a parameter
-asks otherwise, as `stretch="context"` of {class}`lazy.image.Pretrained` does.
-A missing item (`None` or `NaN`) gets a row of `NaN`, which the models read as
+asks otherwise, as `stretch="context"` of {class}`lazy.image.Pretrained` and
+`train` of {class}`lazy.encoders.Network` do ([Your own
+network](#your-own-network)). A missing item (`None` or `NaN`) gets a row of `NaN`, which the models read as
 missing features.
 
 An encoder that scales an item by the item's own statistics gives that scale
@@ -148,6 +149,7 @@ defaults will be confirmed on the MulTaBench benchmark.
   reads one value per token. Chronos-2 has the best zero-shot forecasts of
   the public pretrained networks on GIFT-Eval and fev-bench, as its card
   reports, and reads the last 8,192 values in patches of 16.
+
   TimesFM, from Google, is a network of another family, a decoder trained on
   other data: TimesFM-2.5-200M on GIFT-Eval's pretraining set, Wikipedia page
   views, Google Trends and synthetic series, as its card lists. It reads the
@@ -161,6 +163,7 @@ defaults will be confirmed on the MulTaBench benchmark.
   GIFT-Eval, as its repository reports, and its weights are non-commercial.
   It reads the last 15,360 values, and detrends a series that a line fits
   closely, as its forecast does.
+
   TiRex, from NXAI, is a recurrent network (an xLSTM) that led GIFT-Eval and
   Chronos-ZS at its release, ahead of TimesFM 2.0 and Chronos-Bolt, as its
   paper reports. It reads the last 2,048 values in patches of 32, and masks
@@ -170,7 +173,9 @@ defaults will be confirmed on the MulTaBench benchmark.
   (6,144 columns). On the univariate datasets of the UCR archive, it gave
   TiRex a mean accuracy of 0.80 with a random forest, the highest of the
   forecasting networks they compared (0.79 for TimesFM 2.0, 0.77 for
-  Chronos-Bolt), against 0.75 for the last layer alone. No general network
+  Chronos-Bolt), against 0.75 for the last layer alone.
+
+  No general network
   reads observation times or uncertainties, so an irregular light curve is
   read as evenly sampled.
 
@@ -390,9 +395,9 @@ columns, with a warning.
 
 The reduced columns of the table are named `table__pc0` onwards, so a column
 of items named `table` is refused at `fit` when the table is reduced. Each
-mixes
-the table's columns, so no output column is one tabular column's alone. A
-column of the table that is not numeric, such as a category, joins the table
+mixes the table's columns, so no output column is one tabular column's alone.
+
+A column of the table that is not numeric, such as a category, joins the table
 through `categorical_encoder`: by default
 {class}`~sklearn.preprocessing.OneHotEncoder`, fitted per column, which
 groups the categories of less than 1% of the rows, and unseen ones, as one.
@@ -401,8 +406,9 @@ is standardized, so each of its columns is then scaled by $1/\sqrt{k-1}$,
 and the category counts as one column. `categorical_encoder` takes any other
 encoder, such as {class}`~sklearn.preprocessing.OrdinalEncoder`, of which a
 copy is fitted per column; a transformer given as `remainder` encodes the
-columns before they reach the table. A column of the
-table is standardized with the mean and standard deviation of its finite
+columns before they reach the table.
+
+A column of the table is standardized with the mean and standard deviation of its finite
 values in the context, a constant column or one with no finite value with a
 standard deviation of 1. A missing or infinite value is read as its column's
 mean, 0 once standardized, in the fit and at prediction. `remainder="drop"` leaves no

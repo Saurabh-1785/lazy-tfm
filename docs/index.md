@@ -60,6 +60,20 @@ processor to another:
 - {doc}`tutorials/index`: worked examples.
 - {doc}`models/index`: each model's checkpoints, limits and parameters.
 
+Beyond one model on one table, LAZY also provides:
+
+- {doc}`guide/ensembles`: pools of several models on one context.
+- {doc}`guide/encoders`: columns of images, texts and time series, turned
+  into table columns by frozen encoders and reduced with the rest of the
+  table.
+- {doc}`guide/adapter`: an opt-in network that reduces those columns for the
+  model's own likelihood.
+- {doc}`guide/augmentation`: views of the data, averaged by an ensemble.
+- {doc}`guide/interpretability`: attributions of each predicted distribution
+  to the features and to the context rows.
+- {doc}`guide/datasets`: the benchmarks that {func}`~lazy.datasets.load_dataset`
+  loads.
+
 <!-- The sidebar. :titlesonly: keeps a page's own sections out of it, so
 Installation and Citing show no sub-list, and Contributing lists only the
 pages of its own toctree (Adding a backend and its worked example). -->

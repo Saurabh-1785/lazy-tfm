@@ -24,8 +24,10 @@ sequence, a pandas Series, a DataFrame, or an array whose first axis indexes
 the items. A DataFrame is one column that is not numeric, or numeric columns
 that hold one item per row, such as time series of equal length.
 
-An encoder is frozen: the same item gives the same embedding whatever the
-encoder was fitted on, so `fit` only validates.
+An encoder is frozen by default: the same item gives the same embedding
+whatever the encoder was fitted on, so `fit` only validates. A parameter may
+ask otherwise, as `stretch="context"` of `lazy.image.Pretrained` and `train`
+of `lazy.encoders.Network` do.
 
 A subclass does the following.
 
@@ -47,6 +49,12 @@ A subclass does the following.
 - An encoder that computes in a precision lower than float64 sets
   `precision` to it, such as `np.float32`. A `Tabularizer` then reads a
   variation below that precision's rounding as none.
+- An encoder that overrides `fit` takes `fit(self, X, y=None)`, as
+  scikit-learn asks. A `Tabularizer` fitted with targets passes them to
+  each encoder's `fit`, so `def fit(self, X)` fails there.
+- An encoder that scales an item by the item's own statistics ends its
+  embedding with that scale, as columns. The model then still reads what the
+  scaling removes.
 
 {func}`lazy.encoders.register` refuses a class that falls short of the first
 three points, and `transform` checks the shape and the values of every answer.

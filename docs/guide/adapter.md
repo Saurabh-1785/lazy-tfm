@@ -142,14 +142,14 @@ step kept.
 ## Cost and limits
 
 - Each step runs the model's forward pass on its training queries, with their
-  autograd graph, against the support rows, which TabPFN encodes once without
-  one; a validated step also runs it on the validation queries, without a
-  graph. With TabPFN v3.5-fast on 10,000 rows, 120 columns and 2 members in
-  float32, the training peaked at 9.3 GB on an NVIDIA RTX 5080, about the
-  9.1 GB of fitting and predicting on the same rows, at about 7 s a step.
-  Another backend holds the graph of the support rows too, which grows with
-  them, the columns and the members; lower `support_size` then, as one lowers
-  a batch size. `fit` also fits the model twice: on
+  autograd graph, against the support rows, which the model encodes once
+  without one; a validated step also runs it on the validation queries,
+  without a graph. With TabPFN v3.5-fast on 10,000 rows, 120 columns and 2
+  members in float32, the training peaked at 9.3 GB on an NVIDIA RTX 5080,
+  about the 9.1 GB of fitting and predicting on the same rows, at about 7 s a
+  step. Under `kv_cache=False`, the graph holds the support rows too, and it
+  grows with them, the columns and the members; lower `support_size` then, as
+  one lowers a batch size. `fit` also fits the model twice: on
   the support rows, for the forward pass, and on the whole context, mapped by
   the kept network. Given parameters, as metadata routing passes them, it
   also fits the model with them on the whole context before the training.

@@ -21,9 +21,9 @@ accuracy at this context size and not a ranking.
 | ----- | -----------------: | --------------: | -----------------: | -------: |
 | TabPFN-3.5 | 14 s | 3.2 GB | 36 s | −13.47 |
 | TabPFN-3.5-fast | 9 s | 2.3 GB | 11 s\* | −13.00 |
-| TabPFN-3 | 9 s | 2.5 GB | — | −13.00 |
+| TabPFN-3 | 9 s | 2.5 GB | not measured | −13.00 |
 | TabPFN-2.5 | 10 s | 5.0 GB | 18 s | −12.91 |
-| TabPFN-2 | 11 s | 3.5 GB | — | −12.88 |
+| TabPFN-2 | 11 s | 3.5 GB | not measured | −12.88 |
 | TabICLv2 | 6 s | 4.1 GB | 7 s | −12.33 |
 | LimiX-2 | 46 s | 17.5 GB | 102 s | −13.71 |
 | TabFM v1.0 | 132 s | 7.8 GB | 8 min 16 s | −13.30 |
