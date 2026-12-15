@@ -121,8 +121,12 @@ def indexed(device: str) -> str:
 def free_memory(device: object) -> int | None:
     """Free bytes on a GPU, or None on a CPU.
 
-    On MPS, the share of system memory Metal recommends for the GPU, less
-    what PyTorch already holds there.
+    On CUDA, at most the bytes this process may still allocate (memory
+    held in a segment with a live block cannot be released): the device's free
+    memory and the memory PyTorch holds unused, which its allocator reuses,
+    within the cap that ``torch.cuda.set_per_process_memory_fraction`` sets,
+    less what PyTorch has allocated. On MPS, the share of system memory
+    Metal recommends for the GPU, less what PyTorch already holds there.
 
     Args:
         device: A torch device, or its string form, such as ``"cuda:0"``.
@@ -134,8 +138,15 @@ def free_memory(device: object) -> int | None:
 
     gpu = torch.device(str(device))
     if gpu.type == "cuda":
-        free, _ = torch.cuda.mem_get_info(gpu)
-        return int(free)
+        # An index of None is the current device in each of these calls.
+        # The guard restores the current device, which torch 2.9's
+        # get_per_process_memory_fraction sets to the one it reads.
+        with torch.cuda.device(gpu.index):
+            free, total = torch.cuda.mem_get_info(gpu.index)
+            fraction = torch.cuda.get_per_process_memory_fraction(gpu.index)
+            reserved = torch.cuda.memory_reserved(gpu.index)
+            allocated = torch.cuda.memory_allocated(gpu.index)
+        return max(0, int(min(free + reserved, fraction * total)) - allocated)
     if gpu.type == "mps":
         return max(
             0,

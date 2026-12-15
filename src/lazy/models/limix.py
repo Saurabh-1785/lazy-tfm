@@ -141,11 +141,12 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             each chunk of queries attend to the result. Exact to the
             rounding of the precision in use; costs about 3 GB of GPU memory
             per member at 20,000 rows of DC1 (12 features). The caches may
-            take 0.6 of the GPU memory free at fit; members whose caches do
-            not fit run uncached, with a warning. Unless ``False``, the
-            gradient methods of :func:`lazy.interp.explain` and an adapter's
-            training also read a constant context from a cache, one member
-            at a time.
+            take 0.6 of the GPU memory the process may still allocate at
+            fit. Unless every member's cache fits, no member is cached and
+            the model warns, since a member run uncached needs memory beside
+            the caches. Unless ``False``, the gradient methods of
+            :func:`lazy.interp.explain` and an adapter's training also read
+            a constant context from a cache, one member at a time.
         y_grid: Default output grid; the native grid is the 5,000 buckets,
             in full.
         device: Where to run. A CUDA device needs triton, which PyTorch
@@ -223,10 +224,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     # outlier_remove_std and never reads it, and the checkpoint's encoder has
     # remove_outliers off.
 
-    # The key/value caches' memory budget and use of it, in bytes, and why
-    # some member runs without one.
-    _cache_budget: float | None
-    _cache_free: int | None
+    # Why the members run without their key/value caches.
     _uncached_reason: str | None
 
     def __init__(  # noqa: D107 - arguments documented on the class.
@@ -350,8 +348,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.n_buckets_ = int(self.borders_.size - 1)
 
     def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
-        del X, y  # Unused: only the cache budget is reset.
-        self._reset_cache_budget()
+        del X, y  # Unused: only the reason for no caches is reset.
+        self._uncached_reason = None
 
     def _after_fit(self) -> None:
         tokens: dict[int, str] = {}
@@ -366,6 +364,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             "limix_pipelines": [tokens[index] for index in sorted(tokens)]
         }
         self.provenance_ = {**self.provenance_, **pipelines}
+        if self.kv_cache_:
+            self._cache_members()
         self._warn_if_uncached()
 
     def _fit_group(
@@ -397,10 +397,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                     "use_cache": False,
                 }
             )
-        handle = {"members": members, "mean": mean, "std": std}
-        if self.kv_cache_:
-            self._prefill(handle)
-        return handle
+        return {"members": members, "mean": mean, "std": std}
 
     def _predict_group(
         self, handle: Any, X: _typing.FloatArray
@@ -570,8 +567,14 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self._log(f"loading LimiX network from {checkpoint}")
         return load(checkpoint, self.device_)
 
-    def _prefill(self, handle: dict[str, Any]) -> None:
-        """Caches each member's context that fits in the memory budget."""
+    def _cache_members(self) -> None:
+        """Caches every member's context if all the caches fit, else none.
+
+        The caches may take a share of the device memory measured before
+        the first of them. A member without a cache runs its context with
+        each chunk of queries and needs memory beside the caches held, so
+        the members are cached all together or not at all.
+        """
         network = self._network()
         if not _limix_stream.cache_supported(network):
             self.kv_cache_ = False
@@ -579,51 +582,33 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                 "this checkpoint's layer layout is not supported"
             )
             return
-        for entry in handle["members"]:
-            self._cache_member(network, entry)
-
-    def _reset_cache_budget(self) -> None:
-        """Forgets the memory budget, so that the next cache measures it."""
-        self._cache_budget = None
-        self._cache_bytes = 0
-        self._cache_wanted = 0
-        self._cache_free = None
-        self._uncached_reason = None
-
-    def _cache_member(self, network: Any, entry: dict[str, Any]) -> None:
-        """Caches one member's context if it fits, else marks it uncached.
-
-        Free device memory is measured once, before the first cache, and
-        every cache counts against a share of it: memory measured later
-        would already be net of the caches made since.
-        """
-        needed = _limix_stream.cache_bytes(
-            network,
-            len(entry["member"].y),
-            entry["member"].x.shape[1],
-            _cache_dtype(network, mixed_precision=self.mixed_precision_),
-        )
-        if self._cache_budget is None:
-            self._cache_free = _free_device_memory(network)
-            self._cache_budget = (
-                np.inf
-                if self._cache_free is None
-                else _CACHE_MEMORY_FRACTION * self._cache_free
+        entries = []
+        for handle in self.handles_:
+            entries.extend(handle["members"])
+        dtype = _cache_dtype(network, mixed_precision=self.mixed_precision_)
+        needed = sum(
+            _limix_stream.cache_bytes(
+                network,
+                len(entry["member"].y),
+                entry["member"].x.shape[1],
+                dtype,
             )
-        self._cache_wanted += needed
-        if self._cache_bytes + needed > self._cache_budget:
-            entry["cache"] = None
-            entry["use_cache"] = False
+            for entry in entries
+        )
+        free = _free_device_memory(network)
+        if free is not None and needed > _CACHE_MEMORY_FRACTION * free:
+            for entry in entries:
+                entry["use_cache"] = False
             self._uncached_reason = (
-                f"the caches need {self._cache_wanted / 1e9:.1f} GB and the "
-                f"device had {(self._cache_free or 0) / 1e9:.1f} GB free"
+                f"the caches need {needed / 1e9:.1f} GB and the process had "
+                f"{free / 1e9:.1f} GB available"
             )
             return
-        entry["cache"] = _limix_stream.prefill(
-            network, entry["member"], mixed_precision=self.mixed_precision_
-        )
-        entry["use_cache"] = True
-        self._cache_bytes += needed
+        for entry in entries:
+            entry["cache"] = _limix_stream.prefill(
+                network, entry["member"], mixed_precision=self.mixed_precision_
+            )
+            entry["use_cache"] = True
 
     def _pickled_handle(self, handle: dict[str, Any]) -> dict[str, Any]:
         """A group without its members' caches."""
@@ -643,14 +628,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             for entry in handle["members"]:
                 partial = partial or entry["cache"] is not None
                 entry["cache"] = None
-        network = self._network()
         if partial:
-            _release_device_memory(network)
-        self._reset_cache_budget()
-        for handle in self.handles_:
-            for entry in handle["members"]:
-                if entry["use_cache"]:
-                    self._cache_member(network, entry)
+            _release_device_memory(self._network())
+        self._uncached_reason = None
+        self._cache_members()
         self._warn_if_uncached()
 
     def _warn_if_uncached(self) -> None:
