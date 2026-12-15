@@ -341,9 +341,9 @@ def test_later_steps_are_trained_through_and_fitted_again(model, data):
 def test_a_failed_training_leaves_the_pipeline_unfitted(monkeypatch, data):
     X, y = _as_images(data[0]), data[1]
     fakes.install("tabpfn", monkeypatch)
-    # The default recipe has no differentiable pass.
+    # v3's recipe has no differentiable pass.
     model = lazy.LazyModel(
-        "tabpfn", n_estimators=2, device="cpu", progress=False
+        "tabpfn", version="v3", n_estimators=2, device="cpu", progress=False
     )
     pipe = _pipeline(model, n_steps=1)
     with pytest.raises(ValueError, match="an adaptive reducer"):

@@ -782,10 +782,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         Raises:
             ValueError: If the fit ran a feature transform of the model's
-                package other than its ``"none"``, a clip of the model's
-                package, a categorical column, native bagging, or a
-                constant target; or, for a context that moves, a
-                transform or a clip of lazy's.
+                package other than its ``"none"``, or a clip of the model's
+                package, which the pass does not run
+                (:meth:`_differentiates_own_recipe`); a categorical
+                column, native bagging, or a constant target; or, for a
+                context that moves, a transform or a clip of lazy's.
         """
         none = self.native_transforms.get("none")
         advice = (
@@ -794,12 +795,16 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         )
         if hasattr(self, "constant_target_"):
             problem = "a target that is not constant"
-        elif (
-            self.outlier_threshold_ is not None and self.native_outlier_clipping
-        ) or any(
-            g.native_transforms is None
-            or any(token != none for token in g.native_transforms)
-            for g in self.member_groups_
+        elif not self._differentiates_own_recipe() and (
+            (
+                self.outlier_threshold_ is not None
+                and self.native_outlier_clipping
+            )
+            or any(
+                g.native_transforms is None
+                or any(token != none for token in g.native_transforms)
+                for g in self.member_groups_
+            )
         ):
             problem = (
                 f"no feature transform or clip that {self.display_name}'s own"
@@ -822,6 +827,16 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         raise ValueError(
             f"a differentiable forward pass needs {problem}; {advice}"
         )
+
+    def _differentiates_own_recipe(self) -> bool:
+        """Whether the pass runs the steps the model's own package applied.
+
+        A backend whose :meth:`_forward_group` reproduces its package's
+        transforms and clip for this fit, on the graph, returns True, and
+        :meth:`_check_differentiable` then accepts them. None does by
+        default.
+        """
+        return False
 
     def _group_weights(self) -> _typing.FloatArray:
         """Each group's weight in the pool, its share of the members."""

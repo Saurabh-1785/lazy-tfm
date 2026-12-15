@@ -17,6 +17,7 @@ It replaces no private lazy name; ``tabpfn.base.initialize_tabpfn_model`` and
 ``tabpfn.TabPFNRegressor`` are upstream's.
 """
 
+import dataclasses
 import functools
 import inspect
 import os
@@ -89,6 +90,27 @@ class Executor:
         self.models = models
 
 
+@dataclasses.dataclass
+class Preprocessor:
+    """Just enough of upstream's ``PreprocessorConfig``."""
+
+    name: str
+    differentiable: bool = False
+    append_original: bool = False
+    global_transformer_name: str | None = None
+
+
+@dataclasses.dataclass
+class Member:
+    """Just enough of upstream's ``RegressorEnsembleConfig``."""
+
+    preprocess_config: Preprocessor
+    add_fingerprint_feature: bool
+    outlier_removal_std: float | None
+    polynomial_features: str = "no"
+    target_transform: object = None
+
+
 class Regressor:
     """Stands in for ``tabpfn.TabPFNRegressor``."""
 
@@ -139,6 +161,20 @@ class Regressor:
             y=np.array(y),
             config=self.kwargs["inference_config"],
         )
+        config = self.kwargs["inference_config"]
+        self.ensemble_configs_ = [
+            Member(
+                Preprocessor(
+                    config["PREPROCESS_TRANSFORMS"][0].name,
+                    append_original=config["PREPROCESS_TRANSFORMS"][
+                        0
+                    ].append_original,
+                ),
+                config["FINGERPRINT_FEATURE"],
+                config["OUTLIER_REMOVAL_STD"],
+            )
+            for _ in range(self.kwargs["n_estimators"])
+        ]
         self.context_ = np.array(X, dtype=np.float64)
         self.znorm_space_bardist_ = types.SimpleNamespace(
             borders=torch.linspace(
@@ -153,10 +189,18 @@ class Regressor:
         """The constructor's arguments, as scikit-learn's ``get_params``."""
         return dict(self.kwargs)
 
+    def _initialize_for_differentiable_input(self, X, rng):
+        """Upstream's set-up of the members, which lazy replaces."""
+        del rng  # Unused: the fake's members are the plain fit's.
+        return self.ensemble_configs_, X
+
     def fit_with_differentiable_input(self, X, y):
         """Fits on torch tensors, keeping them for :meth:`forward`."""
         assert self.kwargs["differentiable_input"]
         self.fit(X.detach().numpy(), y.detach().numpy())
+        self.ensemble_configs_, _ = self._initialize_for_differentiable_input(
+            X=X, rng=None
+        )
         self.context_ = X
         return self
 
@@ -188,7 +232,8 @@ class Regressor:
         centres = torch.linspace(-1.0, 1.0, N_BUCKETS, dtype=X.dtype)
         logits = -4.0 * (centres - signal[:, None]) ** 2
         members = [logits] * self.kwargs["n_estimators"]
-        return None, members, None
+        borders = self.znorm_space_bardist_.borders.numpy()
+        return None, members, [borders] * len(members)
 
     def to(self, device):
         """Records the device and, as upstream does, reads the precision.
@@ -204,17 +249,64 @@ class Regressor:
         del output_type  # Unused: always the full output.
         if None in (*self.models_, *self.executor_.models):
             raise RuntimeError("the regressor has no network")
-        signal = fakes.response(X, self.context_)
+        context, X = _raw_steps(
+            self.kwargs["inference_config"], self.context_, X
+        )
+        signal = fakes.response(X, context)
         signal = (
             signal
             + _ranks(
-                self.models_[0], torch.tensor(X), torch.tensor(self.context_)
+                self.models_[0], torch.tensor(X), torch.tensor(context)
             ).numpy()
         )
         return {
             "criterion": self.znorm_space_bardist_,
             "logits": torch.from_numpy(fakes.bucket_logits(signal, N_BUCKETS)),
         }
+
+
+def _raw_steps(config, context, X):
+    """Upstream's fingerprint and soft clip, as its predict applies them.
+
+    Args:
+        config: The fit's ``inference_config``.
+        context: The context features, shape (n_rows, n_features).
+        X: The query features, shape (n_queries, n_features).
+
+    Returns:
+        The context and the queries, float32, each with the fingerprint as
+        its last column if the config adds one, and softly clipped if it
+        clips.
+    """
+    from tabpfn.preprocessing.steps import (  # noqa: PLC0415 - optional extra.
+        add_fingerprint_features_step,
+    )
+    from tabpfn.preprocessing.torch import (  # noqa: PLC0415 - optional extra.
+        torch_soft_clip_outliers,
+    )
+    import torch  # noqa: PLC0415 - optional extra.
+
+    context = np.asarray(context, dtype=np.float64)
+    X = np.asarray(X, dtype=np.float64)
+    kept = ~np.all(context == context[:1], axis=0) & ~np.isnan(context).all(0)
+    context, X = context.astype(np.float32), X.astype(np.float32)
+    if config["FINGERPRINT_FEATURE"]:
+        step = add_fingerprint_features_step.AddFingerprintFeaturesStep()
+        step.n_cells_ = int(len(context) * kept.sum())
+        context = np.column_stack(
+            [context, step._transform(context[:, kept], is_test=False)[1]]
+        )
+        X = np.column_stack([X, step._transform(X[:, kept], is_test=True)[1]])
+    if config["OUTLIER_REMOVAL_STD"] is not None:
+        clip = torch_soft_clip_outliers.TorchSoftClipOutliers(
+            config["OUTLIER_REMOVAL_STD"]
+        )
+        bounds = clip.fit(torch.from_numpy(context))
+        context, X = (
+            clip.transform(torch.from_numpy(x), bounds).numpy()
+            for x in (context, X)
+        )
+    return context, X
 
 
 def _version(path):

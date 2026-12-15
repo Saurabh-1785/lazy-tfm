@@ -25,6 +25,7 @@ import threads
 
 import lazy
 from lazy.models import _device
+from lazy.models import _differentiable
 from lazy.models import _hub
 from lazy.models import _members
 from lazy.models import _transforms
@@ -840,11 +841,11 @@ def test_the_differentiable_pass_matches_predict_and_has_gradients(
     assert query.grad.abs().sum() > 0 and context.grad.abs().sum() > 0
 
 
-def test_the_recipe_has_no_differentiable_pass(monkeypatch):
+def test_an_older_recipe_has_no_differentiable_pass(monkeypatch):
     torch = pytest.importorskip("torch")
     X = np.random.default_rng(2).normal(size=(30, 2))
     model = fakes.install("tabpfn", monkeypatch)(
-        n_estimators=2, device="cpu", progress=False, outlier_threshold=None
+        version="v3", n_estimators=2, device="cpu", progress=False
     ).fit(X, X[:, 0])
     tensor = torch.tensor(X, dtype=torch.float32)
     with pytest.raises(ValueError, match=r"transforms=\('none',\)"):
@@ -985,6 +986,109 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
     )
     log_density.sum().backward()
     assert query.grad.isfinite().all()
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    ("version", "params"),
+    [
+        ("v3.5", {}),
+        ("v3.5-fast", {}),
+        ("v3", {"transforms": ("none",), "outlier_threshold": 3.0}),
+        ("v2.5", {"transforms": ("none",), "outlier_threshold": 3.0}),
+    ],
+)
+def test_the_default_recipe_runs_on_the_graph_as_predict_runs_it(
+    small, version, params
+):
+    """Its fingerprint, its soft clip and its members' target transforms."""
+    X, y, X_test = small
+    rng = np.random.default_rng(8)
+    X, X_test = fakes.with_gaps(rng, X), fakes.with_gaps(rng, X_test)
+    X[3, 0] = 1e3 * np.nanstd(X[:, 0])  # Bent by the soft clip.
+    model = _fit(X, y, version=version, **params)
+    y_test = np.nan_to_num(X_test[:, 0])
+    log_density, reference, query, _ = _density_and_reference(
+        model, X, y, X_test, y_test
+    )
+    # Upstream's two paths differ by float32 rounding of the network.
+    np.testing.assert_allclose(
+        log_density.exp().detach().numpy(), reference, rtol=1e-4
+    )
+    log_density.sum().backward()
+    fakes.assert_no_gradient_in_gaps(query.grad, X_test)
+
+
+def test_a_bucket_left_empty_by_the_translation_has_no_nan_gradient():
+    torch = pytest.importorskip("torch")
+    regressor = pytest.importorskip("tabpfn.regressor")
+    shared = torch.linspace(-3.0, 3.0, 61)
+    # A narrower grid leaves the shared buckets beyond it nearly empty, and
+    # float32 rounds some of them to exactly 0.
+    own = torch.linspace(-0.5, 0.5, 61).numpy()
+    logits = torch.randn(4, 60, generator=torch.Generator().manual_seed(0))
+    logits.requires_grad_()
+    masses = regressor.translate_probs_across_borders(
+        logits, frm=torch.as_tensor(own), to=shared
+    )
+    assert (masses == 0).any()
+    log_masses = tabpfn._shared_log_masses(
+        types.SimpleNamespace(regressor=regressor), logits, own, shared
+    )
+    # Equal but for float32's rounding of exp(log(m)), and the smallest
+    # normal float in place of 0.
+    np.testing.assert_allclose(
+        log_masses.exp().detach().numpy(),
+        masses.detach().numpy(),
+        rtol=1e-5,
+        atol=2e-38,
+    )
+    log_masses.logsumexp(-1).sum().backward()
+    assert logits.grad.isfinite().all()
+
+
+def test_the_soft_clip_bounds_are_upstreams_with_a_gradient():
+    torch = pytest.importorskip("torch")
+    clip = pytest.importorskip(
+        "tabpfn.preprocessing.torch.torch_soft_clip_outliers"
+    )
+    rng = np.random.default_rng(9)
+    X = rng.normal(size=(200, 4)) * [1.0, 10.0, 100.0, 0.1]
+    X[3, 2] = 4e3  # Out of the first pass's bounds, so out of the second's.
+    X[::9, 1] = np.nan
+    X[:, 3] = 2.5  # Constant: upstream's own fit gives it a NaN gradient.
+    context = torch.tensor(X, requires_grad=True)
+    bounds = dict(
+        zip(
+            ("lower", "upper"),
+            _differentiable.soft_clip_bounds(context, 3.0),
+            strict=True,
+        )
+    )
+    expected = clip.TorchSoftClipOutliers(3.0).fit(context.detach())
+    for key in ("lower", "upper"):
+        np.testing.assert_allclose(
+            bounds[key].detach().numpy(), expected[key].numpy(), rtol=1e-14
+        )
+    weights = torch.tensor(rng.normal(size=(2, 4)))
+
+    def total(x):
+        found = _differentiable.soft_clip_bounds(x, 3.0)
+        return (torch.stack(found) * weights).sum()
+
+    total(context).backward()
+    assert (context.grad[::9, 1] == 0).all()
+    assert context.grad.isfinite().all()
+    # Not the constant column: a step makes its cell an outlier of the
+    # first pass, which the second drops, so the bounds jump there.
+    for row, column in [(0, 0), (5, 1), (3, 2), (11, 2)]:
+        step = torch.zeros_like(context)
+        step[row, column] = 1e-6
+        with torch.no_grad():
+            difference = total(context + step) - total(context - step)
+        assert context.grad[row, column].item() == pytest.approx(
+            difference.item() / 2e-6, abs=1e-7
+        )
 
 
 def _upstream_ranks(values, context, n_points):

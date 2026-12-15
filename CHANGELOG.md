@@ -9,6 +9,14 @@ change the API.
 
 ### Added
 
+- TabPFN v3.5's default recipe has a differentiable forward pass, so the
+  gradient methods of `lazy.interp` and the adaptive reducer run on
+  `LazyModel("tabpfn")` with no change of recipe, and so does TabPFN's soft
+  clip at any `outlier_threshold`. The pass adds the fingerprint and softly
+  clips the columns as `predict` does, and runs each member's transform of
+  the target; its means match `predict` to float32
+  rounding. A fit whose members read subsets of the columns (above 768) still
+  has no pass ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - `lazy.encoders.AdaptiveReducer` takes `objective`: `"nll"`, `"crps"` or
   `"auto"`, the default, which trains a model that predicts quantiles, such as
   TabICL, on the CRPS and another on the NLL. `history_` names its columns
