@@ -648,6 +648,87 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
         assert tensor.grad.isfinite().all() and tensor.grad.abs().sum() > 0
 
 
+def _with_upstreams_pipelines(monkeypatch):
+    """The fake LimiX, but with upstream's own member pipelines.
+
+    Returns:
+        The backend's class, whose network is the fake's.
+    """
+    pipeline, load = limix._limix_preprocess.MemberPipeline, _limix_source.load
+    model = fakes.install("limix", monkeypatch)
+    monkeypatch.setattr(limix._limix_preprocess, "MemberPipeline", pipeline)
+    monkeypatch.setattr(_limix_source, "load", load)
+    return model
+
+
+@pytest.mark.skipif(
+    not limix_skip.source_present(), reason="needs LimiX's source"
+)
+@pytest.mark.parametrize("context_moves", [False, True])
+def test_the_pass_runs_upstreams_recipe_as_predict_does(
+    monkeypatch, data, context_moves
+):
+    torch = pytest.importorskip("torch")
+    X, z, X_test = data
+    model = _with_upstreams_pipelines(monkeypatch)(
+        n_estimators=8, device="cpu", progress=False
+    ).fit(X, z)
+    expected = model.predict_distribution(X_test)
+    tokens = [entry["pipeline"].token for entry in model.handles_[0]["members"]]
+    assert tokens == list(limix._limix_preprocess.RECIPE.block)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(
+        query, context, z, context_moves=context_moves
+    )
+    values = z[: len(X_test)]
+    log_density = density.log_prob(values)
+    # The fake's logits are float32 on both paths.
+    np.testing.assert_allclose(
+        log_density.detach().numpy(),
+        np.log(np.diag(expected.pdf(values))),
+        rtol=1e-5,
+    )
+    log_density.sum().backward()
+    fakes.assert_no_gradient_in_gaps(query.grad, X_test)
+    fakes.assert_no_gradient_in_gaps(context.grad, X)
+    # The pass changes nothing that predict reads.
+    again = model.predict_distribution(X_test)
+    np.testing.assert_array_equal(again.masses, expected.masses)
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("gaps", [True, False])
+def test_the_pass_of_upstreams_recipe_matches_predict_on_the_checkpoint(
+    data, gaps
+):
+    torch = pytest.importorskip("torch")
+    X, z, X_test = data
+    if not gaps:
+        X, X_test = np.nan_to_num(X), np.nan_to_num(X_test)
+    model = _model(n_estimators=8).fit(X, z)
+    values = z[: len(X_test)]
+    expected = model.predict_distribution(X_test)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    log_density = model._differentiable_density(query, context, z).log_prob(
+        values
+    )
+    # predict's cache and the pass's whole forward round apart in float32,
+    # as under "none".
+    np.testing.assert_allclose(
+        np.exp(log_density.detach().numpy()),
+        np.diag(expected.pdf(values)),
+        atol=1e-5 * np.diag(expected.pdf(values)).max(),
+    )
+    log_density.sum().backward()
+    for tensor, table in ((query, X_test), (context, X)):
+        assert tensor.grad.isfinite().all() and tensor.grad.abs().sum() > 0
+        np.testing.assert_array_equal(tensor.grad[np.isnan(table)], 0.0)
+    again = model.predict_distribution(X_test)
+    np.testing.assert_array_equal(again.masses, expected.masses)
+
+
 def test_a_constant_context_takes_the_cached_pass_with_the_queries_graph(
     monkeypatch, data
 ):

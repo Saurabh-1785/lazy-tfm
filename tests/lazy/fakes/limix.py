@@ -58,8 +58,8 @@ class Pipeline:
     def transform(self, features):
         return features
 
-    def columns(self):
-        return np.arange(self.n_features_out_)
+    def forward(self, context, query):
+        return context, query
 
 
 class Member(_limix_stream.Member):

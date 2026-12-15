@@ -60,6 +60,19 @@ change the API.
   grow with `n_estimators`. Causilo 1.0's own recipe has no pass yet
   ([#397](https://github.com/biprateep/lazy-tfm/issues/397),
   [#618](https://github.com/biprateep/lazy-tfm/issues/618)).
+- LimiX-2's default recipe has a differentiable forward pass, so the
+  gradient methods of `lazy.interp`, `explain_context` and the adaptive
+  reducer run on `LazyModel("limix")` with no change of recipe. The pass
+  fits each member's pipeline again on the context it is given and takes the
+  member's views from it, equal to those `predict` reads bit for bit, with
+  the gradient of the same steps written in torch: the uniform quantile
+  transform, the SVD components, and the Yeo-Johnson power transform and its
+  standardizations, every statistic fitted on the context on the graph. On a
+  CPU, with the checkpoint, its means match `predict` without the key/value
+  cache to float64 rounding. The pass runs each member's network again in
+  the backward pass rather than keep its activations, so its memory does not
+  grow with `n_estimators`
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - The gradient checks of `lazy.testing.backend_checks` fit under the
   caller's `transforms` and `outlier_threshold` when it gives them and the
   backend's pass runs that recipe, so that they check a backend's own

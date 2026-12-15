@@ -41,7 +41,11 @@ def test_the_gradient_checks_fit_none_where_the_own_recipe_has_no_pass(
     pytest.importorskip("torch")
     fakes.install("limix", monkeypatch)
     settings = {**fakes.settings("limix"), "transforms": "auto"}
-    # LimiX's pass runs no step of its own package's recipe.
+    # LimiX's pass runs its own recipe; here it stands for one that does not.
+    assert testing._differentiable_fit("limix", settings).transforms == "auto"
+    monkeypatch.setattr(
+        lazy.LimiXBarDistribution, "_differentiates_own_recipe", lambda _: False
+    )
     model = testing._differentiable_fit("limix", settings)
     assert not model._differentiates_own_recipe()
     assert model.transforms == ("none",)

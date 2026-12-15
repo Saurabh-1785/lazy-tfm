@@ -97,8 +97,8 @@ autograd graph, for gradient attributions and adapters; its docstring states
 the contract. TabPFN's builds on upstream's `differentiable_input`; TabICL's
 writes upstream's preprocessing in torch and runs its network's training
 forward, which gives the inference forward's quantiles; LimiX-2's refits
-each member's pipeline on the context passed, which under `"none"` only
-selects and shuffles columns, and runs its network outside inference mode;
+each member's pipeline on the context passed and runs its network outside
+inference mode;
 TabFM's fits each level's classifier on the detached context, for its column
 orders and class shifts, and runs the backbone on features it makes again in
 torch. A model that trims over its members implements `_forward_members`
@@ -118,7 +118,10 @@ that moves, with the gradient of their fit
 (`_differentiable.yeo_johnson_lambda`). Causilo's covers 1.5's recipe: it
 writes the three views in torch and runs every member of upstream's plan. The
 Gaussian ranks of the context are steps, so it takes them, and the constants
-fitted from them, from upstream's own fit on the context at hand.
+fitted from them, from upstream's own fit on the context at hand. LimiX-2's
+covers every pipeline of its recipe: it takes each view's values from
+upstream's pipeline refitted on the context, and their gradient from the same
+steps written in torch (`_differentiable.pinned`).
 
 A backend whose pass covers some of its versions only lists them in
 `differentiable_versions`; the pass of another version raises

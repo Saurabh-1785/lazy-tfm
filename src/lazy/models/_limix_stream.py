@@ -259,6 +259,11 @@ def forward_graph(
 ) -> Any:
     """:func:`forward`, on torch's autograd graph.
 
+    The network's activations are recomputed in the backward pass rather
+    than kept, so that a caller looping over members holds one member's
+    at a time. The recomputation draws the same feature positional
+    embedding, from a generator seeded afresh.
+
     Args:
         network: The loaded network.
         x_context: Preprocessed context features, a torch tensor of shape
@@ -274,11 +279,18 @@ def forward_graph(
         (n_queries, n_buckets) that keeps the features' gradients.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
+    from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
 
     device = _device_of(network)
     x = torch.cat([x_context, x_query]).to(device, torch.float32)
+    targets = _tensor(y, device)
+
+    def logits(rows: Any) -> Any:
+        """The queries' logits, from the context and queries stacked."""
+        return _reg_output(network, rows, targets, seed)[0]
+
     with _autocast(device, mixed_precision=mixed_precision):
-        return _reg_output(network, x, _tensor(y, device), seed)[0]
+        return checkpoint.checkpoint(logits, x, use_reentrant=False)
 
 
 def forward_graph_cached(

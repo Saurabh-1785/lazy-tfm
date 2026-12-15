@@ -275,8 +275,9 @@ cache, 2,000 context rows did not fit in 59 GiB. TabICL peaks at 6.9 GiB
 against 1,000 context rows and 13.4 GiB against 3,000; without the cache,
 1,000 did not fit in the GPU's memory. On a table of 10 numeric columns, with
 GPU memory capped at 13.5 GiB, one row's gradient against 3,000 context rows
-peaks at 8.3 GiB with TabFM in float32, 8.6 GiB with LimiX, 6.5 GiB of it the
-cache its fit keeps, and 1.7 GiB with Kumo; without the cache, 1,000 rows did
+peaks at 8.3 GiB with TabFM in float32, 8.6 GiB with LimiX under
+`transforms=("none",)`, 6.5 GiB of it the cache its fit keeps, and 1.7 GiB
+with Kumo; without the cache, 1,000 rows did
 not fit with TabFM or Kumo, nor 250 with LimiX. `explain_context`
 differentiates with respect to the context, so it holds the context on the
 graph.
@@ -450,7 +451,10 @@ qualifies: the pass computes its three views of the columns on the graph,
 flips the signs of each member's columns and target, and trims and averages
 the members' quantiles as `predict` does. Its Gaussian ranks of the context
 take no gradient, as they are steps; those of a query interpolate linearly
-between the context's values, which the gradient reaches. Causilo 1.0's own
+between the context's values, which the gradient reaches. On LimiX-2, its
+own recipe, its default, qualifies: the pass fits each member's pipeline
+again on the context it is given and computes its quantile, power and SVD
+steps on the graph, with upstream's values. Causilo 1.0's own
 recipe does not qualify yet. The columns must be
 numeric. `explain` refuses any other fit, and names what stands in the way.
 

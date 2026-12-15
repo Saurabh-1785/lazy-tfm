@@ -77,3 +77,42 @@ loss was −14.15 at 20,000 context rows, −13.98 at 30,000 and −13.60 at
 LAZY commit 0774d1d, LimiX-2 weights de07b67). LAZY therefore warns above that
 size; bagging (e.g., `bag_size=20_000`, so that each member sees at most
 20,000 rows) keeps every member within that size.
+
+LimiX-2's own recipe (`transforms="auto"`, the default) has a differentiable
+pass, so `LazyModel("limix")` needs no change of recipe for the gradient
+methods of {func}`lazy.interp.explain`, `explain_context` or the adaptive
+reducer. The pass fits each member's pipeline again on the context it is
+given, as at fit, and takes the member's views of the context and the
+queries from it, so that their values are those that `predict` reads, bit
+for bit. Their gradient is that of the same steps written in torch, with
+every statistic fitted on the context on the graph. A quantile member's
+uniform quantile transform interpolates linearly between the context's
+percentiles, so its gradient reaches the query value and the context values
+behind the two percentiles on either side of it; beyond the context's range
+it is constant. Its SVD components take the gradient of the singular value
+decomposition of the filled and scaled context. A power member's
+Yeo-Johnson powers take the gradient of their fit, from the implicit
+function theorem, and its standardizations and mean fills that of their
+moments. A missing value has a gradient of 0. A column whose power transform
+upstream cannot fit, as when its variance overflows, is constant, as upstream
+makes it, and takes no gradient; a query value that overflows the power
+transform is clipped to the context's range, as upstream clips it. The
+network runs each member with its own feature positional embedding, drawn
+from the member's seed as `predict` draws it, and the members' probabilities
+are averaged as `predict` averages them. On a CPU, with the checkpoint, 8
+members and 200 context rows of 3 columns, with and without missing values,
+every member's views equalled those that `predict` reads, and the pass's
+means equalled those of `predict` with `kv_cache=False` to within
+$1\times 10^{-14}$ of the targets' standard deviation, float64 rounding; against `predict` with its key/value
+cache, they agreed within $2.2\times 10^{-7}$ of the targets' standard
+deviation, the float32 rounding of the cache. The backward pass runs each
+member again rather than keep its activations, so its memory does not grow
+with `n_estimators`: on that CPU, with 30 query rows, the backward pass of
+the log-likelihood peaked 1.43 GiB above the fitted model with 1 member and
+1.34 GiB with 8, when the memory each member freed was returned to the
+system; glibc's allocator otherwise keeps it, and the peaks were 1.51 and
+2.24 GiB. Inside the network, upstream's one choice that depends on memory
+is to retry a call in smaller chunks of rows after it runs out of memory;
+the chunks compute the same function, and a recomputation that chunked
+differently would save tensors of other shapes, which PyTorch's checkpoint
+refuses with an error.

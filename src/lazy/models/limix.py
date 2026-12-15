@@ -419,11 +419,16 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         query: Any,
         group: _members.MemberGroup,
     ) -> _differentiable.TorchHistogram:
-        # Under "none", a member's view is a selection of the columns, so it
-        # is taken on the graph. Each member's pipeline is refitted on these
-        # features, since the columns it keeps depend on the context.
-        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+        """The group's members, on the graph; see the base class.
 
+        Each member's pipeline is fitted again on the context passed, so
+        that its views follow a context that moves, and its views of both
+        tables are upstream's, with the gradient of the same steps in torch
+        (:meth:`lazy.models._limix_preprocess.MemberPipeline.forward`). The
+        network runs each member with the member's seed, as ``predict``
+        does, and the members' probabilities are averaged, as
+        :meth:`_predict_group` averages them.
+        """
         del group  # Unused: each member's pipeline holds its recipe.
         mean, std = _standardisation(y)
         edges = _bucket_edges(self.borders_, mean, std)
@@ -431,7 +436,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         temperature = self._temperature()
         network = self._network()
         _differentiable.frozen(network)
-        context = X.detach().cpu().double().numpy()
+        # On the CPU in float64, as upstream's pipelines run in numpy.
+        context, query = X.cpu().double(), query.cpu().double()
+        values = context.detach().numpy()
         # A context that needs no gradient is prefilled once per member,
         # without autograd, and the graph holds the queries alone.
         forward = (
@@ -443,18 +450,15 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         log_probabilities = []
         for entry in handle["members"]:
             fitted = entry["pipeline"]
-            columns = torch.as_tensor(
-                _limix_preprocess.MemberPipeline(
-                    fitted.token, fitted.seeds, shuffle=fitted.shuffle
-                )
-                .fit(context)
-                .columns()
-            )
+            pipeline = _limix_preprocess.MemberPipeline(
+                fitted.token, fitted.seeds, shuffle=fitted.shuffle
+            ).fit(values)
+            member_context, member_query = pipeline.forward(context, query)
             logits = forward(
                 network,
-                X[:, columns],
+                member_context,
                 target,
-                query[:, columns],
+                member_query,
                 seed=entry["member"].seed,
                 mixed_precision=self.mixed_precision_,
             )
@@ -462,10 +466,14 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                 # On the CPU, in float64, which an Apple GPU lacks.
                 (logits.cpu().double() / temperature).log_softmax(-1)
             )
-        # The members' probabilities are averaged, as _predict_group does.
         return _differentiable.TorchHistogram(
             edges, _differentiable.mean_of_softmaxes(log_probabilities)
         )
+
+    def _differentiates_own_recipe(self) -> bool:
+        # The pass runs every pipeline of LimiX's (_limix_preprocess.PIPELINES),
+        # and LimiX-2 has no clip of its own.
+        return True
 
     def _native_grid(self) -> grid_lib.Grid:
         # Fit has checked that no group's buckets merge.
