@@ -1260,3 +1260,27 @@ def test_the_own_recipe_pass_matches_predict_on_the_checkpoint(
         np.testing.assert_allclose(
             cached.mean().numpy(), expected, rtol=0, atol=1e-6 * y.std()
         )
+
+
+def test_predict_is_the_same_before_and_after_a_differentiable_pass(
+    random_network,
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test, _ = _gaps()
+    model = lazy.CausiloQuantile(
+        n_estimators=2,
+        version=random_network.version,
+        transforms=("none",),
+        outlier_threshold=None,
+        device="cpu",
+        progress=False,
+    ).fit(X, y)
+    # Upstream's own kernels, chosen by whether a weight collects a gradient,
+    # round differently in float32, so the network is frozen as it loads.
+    before = model.predict_distribution(X_test).locs
+    model._differentiable_density(
+        torch.tensor(X_test, requires_grad=True), torch.tensor(X), y
+    ).mean().sum().backward()
+    np.testing.assert_array_equal(
+        model.predict_distribution(X_test).locs, before
+    )

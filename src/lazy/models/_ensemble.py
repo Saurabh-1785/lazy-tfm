@@ -34,7 +34,6 @@ from __future__ import annotations
 import abc
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 import contextlib
-import functools
 import itertools
 import numbers
 import pathlib
@@ -1775,7 +1774,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         if network is None or cached_key != cache_key:
             network = _weights.network(
                 cache_key,
-                functools.partial(self._read_network, load, checkpoint),
+                lambda: _differentiable.frozen_on_load(
+                    self._read_network(load, checkpoint)
+                ),
             )
             self._network_cache = (cache_key, network)
         return network

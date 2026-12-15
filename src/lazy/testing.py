@@ -429,7 +429,8 @@ def _check_the_gradient_pass_matches_predict(
     targets' standard deviation: float rounding, which a quantile model's
     density, an inverse of its quantiles' spacing, would magnify. Its
     log-likelihood is finite and has finite gradients, not all zero, for the
-    queries and for the context.
+    queries and for the context. The pass and its backward leave
+    ``predict_distribution`` as it was, bit for bit.
     """
     model = _differentiable_fit(name, params)
     import torch  # noqa: PLC0415 - optional; the fit checked it is installed.
@@ -438,12 +439,10 @@ def _check_the_gradient_pass_matches_predict(
     query = torch.tensor(X_test, requires_grad=True)
     context = torch.tensor(X, requires_grad=True)
     # The pass that lazy.interp's gradient methods run.
+    before = model.predict_distribution(X_test).mean()
     density = model._differentiable_density(query, context, y)  # noqa: SLF001
     np.testing.assert_allclose(
-        density.mean().detach().numpy(),
-        model.predict_distribution(X_test).mean(),
-        rtol=0,
-        atol=1e-4 * y.std(),
+        density.mean().detach().numpy(), before, rtol=0, atol=1e-4 * y.std()
     )
     log_likelihood = density.log_prob(torch.tensor(y_test))
     _require(
@@ -458,6 +457,11 @@ def _check_the_gradient_pass_matches_predict(
             and bool(grad.abs().sum() > 0),
             f"the {label} gradients are missing, not finite, or all zero",
         )
+    np.testing.assert_array_equal(
+        model.predict_distribution(X_test).mean(),
+        before,
+        err_msg="a prediction changed after the differentiable pass",
+    )
 
 
 def _check_the_gradient_pass_reads_missing_values(
