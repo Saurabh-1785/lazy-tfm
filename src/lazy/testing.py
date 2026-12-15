@@ -410,6 +410,11 @@ def _differentiable_fit(
     )
     if not isinstance(model, _ensemble.ContextEnsembleEstimator):
         raise AssertionError(f"{name} is not a ContextEnsembleEstimator")
+    versions = model.differentiable_versions
+    if versions is not None and model.version not in versions:
+        raise unittest.SkipTest(
+            f"{name} {model.version} has no differentiable forward pass"
+        )
     return model
 
 

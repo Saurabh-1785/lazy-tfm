@@ -117,6 +117,10 @@ torch, and fits a `"power"` member's Yeo-Johnson powers again for a context
 that moves, with the gradient of their fit
 (`_differentiable.yeo_johnson_lambda`).
 
+A backend whose pass covers some of its versions only lists them in
+`differentiable_versions`; the pass of another version raises
+`NotImplementedError`, and the gradient checks of `lazy.testing` skip it.
+
 A network that ranks each query cell among the context's values of its
 column, as TabPFN v3.5 does, has a zero gradient in the query between those
 values. Its backend lists those versions in `ranking_versions`, and its
