@@ -149,12 +149,12 @@ trains through the model. By default (`exact=None`, which resolves to
 `"loco"` keep the pipeline's fitted steps and refit only the model at its
 end, on the steps' output, so nothing trains per feature set. A column of the
 steps' output is dropped when every source column it reads is absent: one
-source column for a scaler's column or a principal component of one
-embedding, and every column of the table for a principal component of the
-table. A source column opened into elements is absent when all its elements
-are. A column that an adaptive reducer reads goes in as missing instead, in
-the context and the queries, since each of its columns mixes every input
-column: a column of items as missing items, a tabular column as `NaN`. A
+source column for a scaler's column or a reduced column of one embedding,
+and every column of the table for a reduced column of the table. A source
+column opened into elements is absent when all its elements are. A column
+that an adaptive reducer reads goes in as missing instead, in the context
+and the queries, since each of its columns mixes every input column: a
+column of items as missing items, a tabular column as `NaN`. A
 reduced column stays while a source column it reads is present, even where
 the absent ones leave it the same in every row. The pipeline must then be
 fitted on `X_context`. This default holds where each step keeps every output

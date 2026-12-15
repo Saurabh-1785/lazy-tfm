@@ -458,6 +458,133 @@ an encoder is a scikit-learn transformer on its own, and
 {func}`~lazy.encoders.get_encoder` builds the default encoder of a modality,
 as in `get_encoder("text")`.
 
+### Partial least squares and random directions
+
+`reducer="pls"` and `reducer="random"` keep other directions of each
+standardized source $z_k$ in place of its principal components. The rest
+holds as above: the output column of a kept direction $c_{ki}$ is its score
+$h_{ki} = c_{ki}^\top z_k$, `components_` holds the directions, a missing item
+is `NaN` in its own columns alone, the forward pass of the gradient methods
+gives the columns that `transform` gives, and sources with no more than
+`n_columns` columns between them pass unchanged. Neither trains a network.
+Their columns are named `notes__pls0` and `notes__rp0` onwards.
+
+PCA keeps the directions of largest variance in a source, which need not be
+those that predict the target: a frozen encoder's leading components can
+describe what a picture or a text is about rather than the quantity to
+predict. Partial least squares (`"pls"`) keeps the directions whose scores
+covary most with the targets $y$ given to `fit`, as PLS1 by NIPALS. On the
+source's $n_k$ rows of $z_k$, centred, $Z^{(1)}$, and their targets, centred,
+$\tilde y$,
+
+$$
+w_{ki} = \frac{Z^{(i)\top} \tilde y}{\lVert Z^{(i)\top} \tilde y \rVert},
+\quad t_{ki} = Z^{(i)} w_{ki},
+\quad p_{ki} = \frac{Z^{(i)\top} t_{ki}}{t_{ki}^\top t_{ki}},
+\quad Z^{(i+1)} = Z^{(i)} - t_{ki} p_{ki}^\top,
+$$
+
+each weight $w_{ki}$ with its largest element positive. The output columns
+are the scores $t_{ki}$, the products of the rows with the rotations, the
+columns of $C_k = W_k (P_k^\top W_k)^{-1}$: scikit-learn's
+`PLSRegression(scale=False).x_rotations_` on $z_k$. The targets are first
+divided by their largest absolute value, and again once centred, which
+changes neither the directions nor what follows, and keeps every product
+within float64's range.
+
+A share of the targets' variance that a score explains in the context would
+reward fitting the context: $w_k$ columns of noise explain a share of about
+$w_k / (n_k + w_k)$ of any target on $n_k$ rows. So the components are
+judged out of fold instead. The source's rows are shuffled into $K = 5$
+folds, from `SeedSequence([random_state, k])` with $k$ the source's place in
+`columns` (`random_state=None` as 0). Each fold is predicted by PLS1 fitted
+on the other folds, with $a$ components; those rows are standardized on their
+own means and standard deviations, and the held-out rows with them, as the
+fit on all the rows is standardized on all of them. Then
+
+$$
+Q^2_{ka} = 1 - \frac{\mathrm{PRESS}_{ka}}{\mathrm{PRESS}_{k0}},
+\qquad
+\sigma_{ka} = \frac{n_k}{\mathrm{PRESS}_{k0}}
+\frac{\operatorname{sd}_f\!\left(\mathrm{PRESS}_{kaf} / n_f\right)}{\sqrt{K}},
+$$
+
+where $\mathrm{PRESS}_{kaf}$ sums the squared errors of fold $f$'s $n_f$
+predictions, $\mathrm{PRESS}_{ka}$ those of all the folds, and
+$\mathrm{PRESS}_{k0}$ those of the other folds' mean target; $\sigma_{ka}$
+is the standard error of $Q^2_{ka}$, from the spread of the folds' mean
+squared errors. A source keeps its components $1$ to $a^*_k$, fitted on all
+its rows, by the one-standard-error rule: with $\hat a_k$ the $a$ of the
+largest $Q^2_{ka}$, $a^*_k$ is the fewest components with
+$Q^2_{ka} \ge Q^2_{k\hat a} - \sigma_{k\hat a}$, and the source keeps none
+unless $Q^2_{ka^*} > \sigma_{ka^*}$. Two
+components whose $Q^2$ differ by less than the folds can tell apart count as
+one, so the choice rarely follows the shuffle or a single row, and a source
+whose components predict by less than one standard error keeps nothing. Each
+component's gain $g_{ki}$ is the slope of the least concave majorant of the
+points $(0, 0)$ and $(a, Q^2_{ka})$ for $a \le a^*_k$, over the component's
+step: the gains are positive, do not increase, add up to $Q^2_{ka^*}$, and a
+component that predicts nothing alone but sets up the next one that does
+shares its slope. All the components are ranked together by
+
+$$
+s_{ki} = v_k \, g_{ki},
+$$
+
+with the total variance $v_k$ that `weights` gives, and the first component
+of every source is kept, if there is room, as for PCA. A source with fewer
+than $4K = 20$ rows, too few to tell the folds' errors apart, is not
+cross-validated and keeps no column. A source that keeps no column is named
+in a warning, with the reason. If no source keeps one, the first source keeps
+one column of zeros, 0 in every row, even one whose item is missing, and the
+warning says so: the model behind needs a
+column, and a constant one predicts the context's mean. So `"pls"` often
+keeps fewer than `n_columns` columns.
+
+The PLS1 of a source, on all its rows and in each fold, stops when the
+columns left are rounding, $\lVert Z^{(i)} \rVert_F \le \lVert Z^{(1)}
+\rVert_F \, w_k \, \epsilon_k$, the threshold of the principal components
+with the Frobenius norm in place of the largest singular value; or at a
+weight whose covariance is within the rounding of the values,
+
+$$
+\lVert Z^{(i)\top} \tilde y \rVert \le
+\lVert Z^{(1)} \rVert_F \, \lVert \tilde y \rVert \, \epsilon_k,
+$$
+
+the most that a relative error of $\epsilon_k$ in each value can move it; and
+at $\min(w_k, n_k - 1, n)$ components. The cross-validation costs $K$ more
+fits of PLS1, each up to that stop. An embedding is fitted on its rows that
+have an item and their targets, the table on every row. `fit` without `y`,
+or with a target that is not finite, raises an error when PLS reduces. The
+context's columns still come from directions fitted to the context's
+targets, as for an encoder trained on the context.
+
+With few columns, PLS1 can need more than one component for a direction that
+predicts: its first weight is the columns' covariance with the targets, which
+a direction of large variance pulls on whenever it covaries with them at all
+in the sample.
+
+A random projection (`"random"`) keeps orthonormal directions of each source
+drawn uniformly at random: the Q of the QR decomposition of
+$\min(w_k, n)$ rows of standard normal draws, from
+`SeedSequence([random_state, k])` with $k$ the source's place in `columns`
+(the table's after them; `random_state=None` draws as 0). Direction $i$
+depends on the first $i$ rows drawn alone, so a smaller budget keeps the first
+directions of a larger one, and a source's directions do not depend on the
+other sources. Each direction has unit length, so its column has a variance
+of $m_k / w_k$ on average over the draws. With no variance to rank them by,
+the sources share the budget in proportion to their $v_k$, by Sainte-Laguë's
+highest averages, which rank direction $i$ of source $k$ by
+
+$$
+s_{ki} = \frac{v_k}{2i - 1}
+$$
+
+after the first of every source. A source narrower than its share keeps all
+its columns, and the rest go to the others; a source with no column that
+varies has $v_k = 0$.
+
 ## Classical encoders
 
 The classical encoders are baselines that need no download, and work offline.

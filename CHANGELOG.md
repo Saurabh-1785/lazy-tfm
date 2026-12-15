@@ -9,6 +9,21 @@ change the API.
 
 ### Added
 
+- `Tabularizer` takes `reducer="pls"` and `reducer="random"`, two reducers
+  that train nothing. `"pls"` keeps the partial least squares directions of
+  each source, whose scores covary most with the targets given to `fit`, the
+  fewest whose cross-validated Q² is within one standard error of the best,
+  and ranks them by their share of that Q² times the source's weight; a source
+  that does not predict out of fold, or has fewer than 20 rows, keeps no
+  column, and `explain` says so if `expand` opens it. It needs `y` when it
+  reduces. `"random"` keeps orthonormal directions drawn from `random_state`
+  and shares the columns among the sources in proportion to their weights.
+  Both keep each column within its source, so a missing item is still `NaN` in
+  its own columns alone, and the gradient methods run through them; their
+  columns are named `__pls0` and `__rp0` onwards. `plot_importance` labels the
+  reduced columns of an opened column by the reducer that made them, `pc`,
+  `pls`, `rp` or `z` for an adaptive reducer, where it labelled them all `pc`
+  ([#651](https://github.com/biprateep/lazy-tfm/issues/651)).
 - Causilo 1.0 has a differentiable forward pass under an explicit
   `transforms`, so the gradient methods of `lazy.interp` and the adaptive
   reducer run on `LazyModel("causilo", version="v1.0", transforms=("none",))`.

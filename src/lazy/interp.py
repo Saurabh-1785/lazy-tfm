@@ -1260,9 +1260,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     The reduced columns of an adaptive reducer (``reducer="mlp"`` or a
     module) mix every input column, so at that Tabularizer's output each
     is a feature of its own by default, and ``"column"`` raises an error.
-    The fixed reduction (``"pca"``) keeps each reduced column within one
-    column's embedding, or within the table, whose reduced columns each
-    mix every tabular column and are likewise features of their own.
+    A fixed reduction (``"pca"``, ``"pls"`` or ``"random"``) keeps each
+    reduced column within one column's embedding, or within the table,
+    whose reduced columns each mix every tabular column and are likewise
+    features of their own.
     ``Explanation.levels`` records each feature's granularity, and
     ``Explanation.sources`` its source column. When
     ``expand`` opens a column, ``Explanation.columns`` holds the column
@@ -1609,6 +1610,7 @@ def _prepare(
     labels = _Labels(_index(X_context), _index(X))
     expansions = _granularity.check_expand(expand)
     at = _paths.check_stage(model, at)
+    _check_kept(model, at, expansions)
     exact = _check_exact(exact, method, model, at)
     described: list[_granularity.Described] = []
     if method not in _GRADIENT_METHODS:
@@ -1624,6 +1626,49 @@ def _prepare(
     return _Prepared(
         model, X, named, X_context, described, expansions, at, exact, labels
     )
+
+
+def _check_kept(
+    model: Any, at: str | None, expansions: Mapping[str, Any]
+) -> None:
+    """Refuses to open a column of which a reduction up to ``at`` kept none.
+
+    Args:
+        model: The model as given.
+        at: The checked stage, ``None`` for the input.
+        expansions: The checked ``expand``.
+
+    Raises:
+        ValueError: If ``expand`` names a column of items of which a
+            fitted ``Tabularizer`` before the stage, or whose output the
+            stage is, keeps no column, as ``reducer="pls"`` keeps none of
+            a column that predicts nothing.
+    """
+    if at is None or not expansions:
+        return
+    if not isinstance(model, pipeline.LazyPipeline):
+        return
+    steps, _ = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
+    index, inside = _paths.locate(steps, at)
+    for name, step in steps[: index + (inside is None)]:
+        if (
+            not isinstance(step, tabularizer_lib.Tabularizer)
+            or not hasattr(step, "sources_")
+            or step.mixes_columns
+        ):
+            continue
+        kept = {str(column) for of, column in step.sources_ if of == "items"}
+        empty = [
+            str(column)
+            for column in step.encoders_
+            if str(column) in expansions and str(column) not in kept
+        ]
+        if empty:
+            raise ValueError(
+                f"expand names {empty}, of which the step {name!r}, with"
+                f" reducer={step.reducer!r}, keeps no column, so nothing"
+                f" at={at!r} comes from them"
+            )
 
 
 @dataclasses.dataclass(frozen=True)
