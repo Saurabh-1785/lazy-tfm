@@ -1235,34 +1235,39 @@ def _standardized(context: Any, query: Any) -> tuple[Any, Any, Any, Any, Any]:
         A tuple (present, scaled, query_present, query_scaled, query_tail):
         which context values are present, the standardized context, the
         same two of the queries, and the tail of each query value, of the
-        queries' shape, 0 where the standardized value is finite.
+        queries' shape, 0 where the standardized value is finite, or None
+        if no query's standardized value overflows.
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
-    present, extreme, center, scale, offset = _fitted_moments(context)
+    present, extreme, center, deviation, scale, offset = _fitted_moments(
+        context
+    )
     query_present = ~query.isnan()
 
-    def standardized(values: Any, kept: Any) -> Any:
-        """The standardized values, 0 where not kept."""
-        direct = torch.where(kept & ~extreme, values - center, 0.0) / scale
-        if not extreme.any():
-            return direct
+    def halved(values: Any, kept: Any) -> Any:
+        """Upstream's standardization of a column of scaled moments."""
         # A value not kept is the center here, whose half difference is 0,
         # so that no infinity reaches the division.
         half = torch.where(kept, values, center) * 0.5 - center * 0.5
-        return torch.where(
-            extreme,
-            torch.where(kept, half / (scale * 0.5) - offset, 0.0),
-            direct,
-        )
+        return torch.where(kept, half / (scale * 0.5) - offset, 0.0)
 
-    scaled = standardized(context, present)
-    query_scaled = standardized(query, query_present)
+    def standardized(kept: Any) -> Any:
+        """The standardized queries, 0 where not kept."""
+        direct = torch.where(kept & ~extreme, query - center, 0.0) / scale
+        if not extreme.any():
+            return direct
+        return torch.where(extreme, halved(query, kept), direct)
+
+    scaled = deviation / scale
+    if extreme.any():
+        scaled = torch.where(extreme, halved(context, present), scaled)
+    query_scaled = standardized(query_present)
     overflow = query_scaled.detach().isinf()
-    tail = torch.zeros_like(query_scaled)
+    tail = None
     if overflow.any():
         # No infinity reaches the arithmetic, so no gradient is NaN.
-        finite = standardized(query, query_present & ~overflow)
+        finite = standardized(query_present & ~overflow)
         query_scaled = torch.where(overflow, query_scaled.detach(), finite)
         half = torch.where(overflow, query, center) * 0.5 - center * 0.5
         log_half = torch.where(overflow, half, 1.0).abs().log()
@@ -1270,7 +1275,7 @@ def _standardized(context: Any, query: Any) -> tuple[Any, Any, Any, Any, Any]:
     return present, scaled, query_present, query_scaled, tail
 
 
-def _fitted_moments(context: Any) -> tuple[Any, Any, Any, Any, Any]:
+def _fitted_moments(context: Any) -> tuple[Any, Any, Any, Any, Any, Any]:
     """Causilo 1.5's center, scale and offset of each column, on the graph.
 
     As upstream's ``_fit_standardization``: each column's mean and
@@ -1283,20 +1288,25 @@ def _fitted_moments(context: Any) -> tuple[Any, Any, Any, Any, Any]:
             (n_rows, n_features), ``NaN`` where a value is missing.
 
     Returns:
-        A tuple (present, extreme, center, scale, offset): which context
-        values are present, of its shape; which columns take the scaled
-        moments; and each column's center, scale and offset, each of shape
-        (n_features,).
+        A tuple (present, extreme, center, deviation, scale, offset): which
+        context values are present, of its shape; which columns take the
+        scaled moments, shape (n_features,); each column's center; each
+        context value less it, of its shape, 0 where missing or in a column
+        of scaled moments; and each column's scale and offset, each of
+        shape (n_features,).
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
-    present, center, scale = _direct_moments(context)
+    present, center, deviation, scale = _direct_moments(context)
     extreme = ~(center.isfinite() & scale.isfinite())
     if not extreme.any():
-        return present, extreme, center, scale, torch.zeros_like(center)
+        offset = torch.zeros_like(center)
+        return present, extreme, center, deviation, scale, offset
     # An overflowed moment has no finite gradient, so such a column enters
     # the direct moments as zeros.
-    _, center, scale = _direct_moments(torch.where(extreme, 0.0, context))
+    _, center, deviation, scale = _direct_moments(
+        torch.where(extreme, 0.0, context)
+    )
     scaled_center, scaled_scale, offset = _scaled_moments(
         context, present & extreme
     )
@@ -1304,12 +1314,13 @@ def _fitted_moments(context: Any) -> tuple[Any, Any, Any, Any, Any]:
         present,
         extreme,
         torch.where(extreme, scaled_center, center),
+        deviation,
         torch.where(extreme, scaled_scale, scale),
         torch.where(extreme, offset, 0.0),
     )
 
 
-def _direct_moments(values: Any) -> tuple[Any, Any, Any]:
+def _direct_moments(values: Any) -> tuple[Any, Any, Any, Any]:
     """Each column's mean and deviation plus 1e-6, of its present values.
 
     Args:
@@ -1317,8 +1328,9 @@ def _direct_moments(values: Any) -> tuple[Any, Any, Any]:
             ``NaN`` where a value is missing.
 
     Returns:
-        A tuple (present, center, scale): which values are present, each
-        column's mean, and its population standard deviation plus 1e-6.
+        A tuple (present, center, deviation, scale): which values are
+        present; each column's mean; each value less it, 0 where missing;
+        and each column's population standard deviation plus 1e-6.
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
@@ -1326,7 +1338,7 @@ def _direct_moments(values: Any) -> tuple[Any, Any, Any]:
     deviation = torch.where(present, values - center, 0.0)
     variance = deviation.square().sum(dim=0) / count.clamp(min=1)
     scale = _arrays.deviation(variance, 0.0) + 1e-6
-    return present, center, scale
+    return present, center, deviation, scale
 
 
 def _scaled_moments(values: Any, kept: Any) -> tuple[Any, Any, Any]:
@@ -1402,20 +1414,22 @@ def _bounded(
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     lower, upper = _outlier_bounds_v1_5(context, present)
+    # The context first: the order in which autograd sums the gradients of
+    # the bounds follows it.
+    bounded = torch.where(
+        present, _compressed(context, lower, upper), torch.nan
+    )
     if query_tail is None:
-        bounded = _compressed(query, lower, upper)
+        query_bounded = _compressed(query, lower, upper)
     else:
         infinite = query.isinf()
         # No infinity reaches the arithmetic, so no gradient is NaN.
-        bounded = torch.where(
+        query_bounded = torch.where(
             infinite,
             torch.where(query < 0, lower - query_tail, upper + query_tail),
             _compressed(torch.where(infinite, 0.0, query), lower, upper),
         )
-    return (
-        torch.where(present, _compressed(context, lower, upper), torch.nan),
-        torch.where(query_present, bounded, torch.nan),
-    )
+    return bounded, torch.where(query_present, query_bounded, torch.nan)
 
 
 def _identity_view(context: Any, query: Any) -> tuple[Any, Any]:

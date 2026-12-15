@@ -265,10 +265,14 @@ change the API.
 - Causilo 1.5's differentiable pass gives a finite standardized view of a
   query value whose standardized value overflows float64, as upstream's
   does, where it gave infinity: upstream's logarithmic tail beyond the
-  bound, equal to upstream's in float32, which was 716.3 for a value of
-  1e306 in a tested column of a standard deviation of 1e-3. The gradients
-  of the standardized and robust views in the context are finite there
-  too, where they were `NaN` ([#640](https://github.com/biprateep/lazy-tfm/issues/640)).
+  bound, equal to upstream's in float32. In the tests, 1e306 and -1e306 in
+  a column of a standard deviation of 2.1e-3 give 713.99 and -714.13. The
+  context gradients of the standardized and robust views at such a query
+  are finite, where they were `NaN`, except in a constant column with a
+  gap whose sum overflows float64: there the standardized view's context
+  gradient is `NaN` with or without a far query
+  ([#648](https://github.com/biprateep/lazy-tfm/issues/648))
+  ([#640](https://github.com/biprateep/lazy-tfm/issues/640)).
 - The gradient of a fitted Yeo-Johnson power in the differentiable passes
   of TabICL's and TabFM's `"power"` members is now right where a context
   value equals its column's mean, which it missed by 59% on one tested column
