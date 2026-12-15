@@ -36,8 +36,22 @@ N_WEIGHTS = 500_000
 """Float64 weights in the fake network, so that a pickled one shows (4 MB)."""
 
 
+class _Pool:
+    """Upstream's pool of page-locked staging buffers: it counts clears."""
+
+    def __init__(self):
+        self.clears = 0
+
+    def clear(self):
+        """Drops the buffers, of which the fake has none."""
+        self.clears += 1
+
+
 class _Manager:
     """Upstream's ``InferenceManager``, in small: it turns autograd off."""
+
+    def __init__(self):
+        self._buffer_pool = _Pool()
 
     def configure(self, **_):
         """Takes upstream's settings."""
@@ -151,6 +165,14 @@ class Network:
         """Upstream's modules that run through a manager."""
         return [self.col_embedder, self.row_interactor, self.icl_predictor]
 
+    def parameters(self):
+        """Upstream's weights on the device: the fake's are not torch's."""
+        return []
+
+    def buffers(self):
+        """Upstream's other tensors on the device: none."""
+        return []
+
     def cached_context(self):
         """The context a cached call answers from: the network's own."""
         return self._cache
@@ -172,6 +194,16 @@ class Regressor:
         self.device = kwargs["device"]
         self.use_amp = kwargs["use_amp"]
         self.kv_cache = kwargs["kv_cache"]
+        self.batch_size = kwargs["batch_size"]
+        self.offload_mode = kwargs["offload_mode"]
+        self.inference_config = kwargs["inference_config"]
+
+    def set_params(self, **params):
+        """As scikit-learn's: sets the arguments, and records them."""
+        self.kwargs.update(params)
+        for name, value in params.items():
+            setattr(self, name, value)
+        return self
 
     def _resolve_device(self):
         self.device_ = str(self.device)
@@ -195,7 +227,14 @@ class Regressor:
             raise ValueError(f"Checkpoint not found at '{self.model_path}'")
         self.recorder.loads.append(self.device)
         self.model_ = Network()
-        self.model_config_ = {"embed_dim": 8}
+        # Upstream's configuration, as far as lazy reads it.
+        self.model_config_ = {
+            "embed_dim": 8,
+            "row_num_cls": 4,
+            "col_num_blocks": 3,
+            "col_num_inds": 16,
+            "icl_num_blocks": 2,
+        }
         self.model_path_ = found
 
     def fit(self, X, y):
@@ -212,6 +251,7 @@ class Regressor:
         self.X_encoder_ = preprocessing.TransformToNumerical()
         X = self.X_encoder_.fit_transform(X)
         self.context_ = np.array(X, dtype=np.float64)
+        self.n_samples_in_, self.n_features_in_ = self.context_.shape
         self.ensemble_generator_ = preprocessing.EnsembleGenerator(
             classification=False,
             n_estimators=self.kwargs["n_estimators"],

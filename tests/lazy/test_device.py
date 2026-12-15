@@ -4,6 +4,7 @@
 
 import contextlib
 import pathlib
+import types
 
 import pytest
 
@@ -218,3 +219,123 @@ def test_only_the_device_modules_call_torch_cuda():
         if path.name not in allowed and "torch.cuda." in path.read_text()
     )
     assert callers == []
+
+
+def test_memory_allowance_on_cuda_is_the_process_cap_whatever_is_free(
+    monkeypatch,
+):
+    for free, allocated in ((80, 10), (5, 90)):
+        _cuda_memory(
+            monkeypatch,
+            free=free,
+            total=100,
+            fraction=0.25,
+            reserved=allocated,
+            allocated=allocated,
+        )
+        assert _device.memory_allowance("cuda:0") == 25
+
+
+def test_memory_allowance_is_metals_share_on_mps_and_none_on_a_cpu(
+    monkeypatch,
+):
+    monkeypatch.setattr(torch.mps, "recommended_max_memory", lambda: 10)
+    assert _device.memory_allowance("mps") == 10
+    assert _device.memory_allowance("cpu") is None
+
+
+def _host_cache(monkeypatch, *, available, fails=False):
+    """Records calls to torch's ``empty_host_cache``.
+
+    Returns:
+        A list that gains an item per call.
+    """
+    emptied = []
+
+    def empty_host_cache():
+        emptied.append(1)
+        if fails:
+            raise RuntimeError(
+                "Cannot access accelerator device when none is available."
+            )
+
+    monkeypatch.setattr(
+        torch.accelerator, "empty_host_cache", empty_host_cache, raising=False
+    )
+    monkeypatch.setattr(
+        torch.accelerator, "is_available", lambda: available, raising=False
+    )
+    return emptied
+
+
+def test_release_host_memory_empties_pinned_memory_only_beside_a_gpu(
+    monkeypatch,
+):
+    emptied = _host_cache(monkeypatch, available=True)
+    _device.release_host_memory("cpu")
+    assert not emptied
+    _device.release_host_memory("cuda:1")
+    _device.release_host_memory(torch.device("mps"))
+    assert emptied == [1, 1]
+
+
+def test_release_host_memory_skips_a_gpu_device_with_no_accelerator_here(
+    monkeypatch,
+):
+    # As a test that fakes a CUDA device on a machine without one.
+    emptied = _host_cache(monkeypatch, available=False)
+    _device.release_host_memory("cuda:0")
+    assert not emptied
+
+
+def test_release_host_memory_survives_a_release_that_fails(monkeypatch):
+    emptied = _host_cache(monkeypatch, available=True, fails=True)
+    _device.release_host_memory("cuda:0")
+    assert emptied == [1]
+
+
+def test_release_host_memory_does_nothing_on_a_torch_without_the_call(
+    monkeypatch,
+):
+    monkeypatch.delattr(torch.accelerator, "empty_host_cache", raising=False)
+    _device.release_host_memory("cuda:0")
+
+
+def _props(monkeypatch, **flags):
+    """Makes torch.cuda report device properties with the given flags."""
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: types.SimpleNamespace(**flags),
+    )
+
+
+def test_only_a_discrete_cuda_gpu_has_memory_of_its_own(monkeypatch):
+    _props(monkeypatch, is_integrated=False)
+    assert _device.has_dedicated_memory("cuda:0")
+    assert _device.has_dedicated_memory("cuda")
+    assert not _device.has_dedicated_memory("cpu")
+    assert not _device.has_dedicated_memory("mps")
+    _props(monkeypatch, is_integrated=True)
+    assert not _device.has_dedicated_memory("cuda:0")
+    # A device whose properties do not say shares the system's memory.
+    _props(monkeypatch)
+    assert not _device.has_dedicated_memory("cuda:0")
+
+
+def test_dedicated_memory_left_ignores_what_other_processes_hold(monkeypatch):
+    _props(monkeypatch, is_integrated=False)
+    for free in (80, 5):
+        _cuda_memory(
+            monkeypatch,
+            free=free,
+            total=100,
+            fraction=0.5,
+            reserved=20,
+            allocated=10,
+        )
+        assert _device.dedicated_memory_left("cuda:0") == 40
+    assert _device.dedicated_memory_left("cpu") is None
+    _props(monkeypatch, is_integrated=True)
+    assert _device.dedicated_memory_left("cuda:0") is None

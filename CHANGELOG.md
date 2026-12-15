@@ -77,7 +77,11 @@ change the API.
   `False`: a `Source` pickled before this change still holds `False`, and
   so opts its column out of a Tabularizer's `statistics=True`. The block
   reads the column's items after its augmentations, once for both
-  encoders, and is reduced as any source: its method is its `Source`'s,
+  encoders; a block that names no encoder files its statistics on disk
+  when its column's encoder files its embeddings, as `image.Pretrained`
+  does by default, so a second fit reads no raw item again
+  ([#683](https://github.com/biprateep/lazy-tfm/issues/683)). It is
+  reduced as any source: its method is its `Source`'s,
   else the table's, else `reducer`; its weight its `Source`'s, else its
   column's `Source`'s, else the column's entry of `weights`; its random
   directions are drawn from `SeedSequence([random_state, k, 1])`.
@@ -369,6 +373,39 @@ change the API.
   `reducer='pls'` as before, or the `Source` or `table` shortcut. This
   changes the output of such fits
   ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
+- On a CUDA GPU with memory of its own, TabICL sets upstream's `batch_size`,
+  the most members per pass, to the largest of 8, 4, 2 or 1 whose column
+  embeddings, beside the key/value caches recorded before them, take at most
+  0.6 of the memory the process may still allocate: its allowance less what it
+  has allocated, not less what other processes hold. The fit plans for its
+  context and each prediction for its own rows. Before, a pass of 4 members
+  whose embeddings took more than half the free memory left them in
+  page-locked host memory, which PyTorch rounds up to a power of two and keeps
+  cached. On a 16 GB GPU, a fit of 773 columns by 5,000 context rows was
+  stopped when the system's memory in use passed 20 GiB; with 2 members per
+  pass it peaked at 2.2 GiB of host memory and took 10.0 s (see the TabICL
+  page for the setup). Where not even one member's embeddings fit, they wait
+  in ordinary host memory, one member at a time, with a `PerformanceWarning`;
+  caches that alone exceed the share warn too, and keep the embeddings on the
+  GPU. On a CPU, an Apple GPU and an integrated GPU, upstream's own choice
+  stands. Under a plan, upstream's chunks of rows and columns are sized for a
+  quarter of the allowance, raised to 2 GiB, but for no more than the room the
+  plan leaves: the allowance less the network's weights, the embeddings and
+  key/value caches the plan counts from their shapes, and 512 MiB for the CUDA
+  context. They are never sized for the memory free at the time. With both,
+  another process's use of the GPU no longer changes the answer unless it holds
+  memory the plan counts on. A chunk that then runs out of memory, which
+  upstream runs again in smaller chunks, raises a `PerformanceWarning` once
+  upstream has recovered, and so does a plan that leaves less room than the
+  smallest chunk needs. On a 16 GB GPU, models of 120, 520 and 773 columns gave
+  the same bits with the free memory reported 5 GiB lower and with 3 GiB held
+  outside PyTorch's allocator; a fit of 1,400 columns capped at 0.3, whose
+  caches crowd the allowance, held up to 99.6% of it. By the rounding of
+  mixed precision, the chunks change TabICL's answers on a GPU at every width,
+  and fewer members per pass change them for wide inputs.
+  `provenance_["tabicl"]` records, for each regressor of each group, the plan
+  of its context pass, `"batch_size"` and `"planned_offload"`, in place of one
+  `"batch_size"` ([#666](https://github.com/biprateep/lazy-tfm/issues/666)).
 - The default network of `image.Pretrained`, and so of the `"image"` encoder,
   is CLIP ViT-B/16 (`model="clip-vit-base-patch16"`) where it was DINOv2-small
   with registers; `framing="crop"` stays the default. This changes the outputs
@@ -507,6 +544,11 @@ change the API.
 
 ### Fixed
 
+- TabICL returns the page-locked host memory of its copies between the GPU
+  and the host after each fit and prediction, and clears the staging buffers
+  upstream keeps on the shared network, so a second model no longer starts
+  from the first one's offload
+  ([#666](https://github.com/biprateep/lazy-tfm/issues/666)).
 - TabICL's differentiable pass fits upstream's encoder and ensemble
   generator again whenever its caller says that the context moves, as the
   adaptive reducer does: the columns kept, the members' column orders and
