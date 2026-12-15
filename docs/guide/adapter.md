@@ -154,8 +154,8 @@ but to which the default still gives columns, as `weight=0` beside a shared
 budget gives it the columns that no other source claims, has $w_s = 1$ here:
 its weight sets its claim on the budget, and the network still reads it. Let
 $m$ be the row's mask:
-one entry per column of items, 1 if the row has that item and 0 if it is
-missing. `AdaptiveReducer(architecture=...)` sets the design, each with
+one entry per source of items, an embedding or a block of statistics, 1 if the
+row has that source's item and 0 if it is missing. `AdaptiveReducer(architecture=...)` sets the design, each with
 hidden layers of `hidden` units (32 by default):
 
 - `"separate"` (the default): one network per source, of the source alone,
@@ -199,8 +199,9 @@ itself. These settings are a first choice, which the pilot will revisit.
 `AdaptiveReducer(network=module)`, or a `torch.nn.Module` given as `reducer`,
 trains that module instead, with no default to beat. It maps the standardized
 sources without the factors, then the mask, $[z_1, \dots, z_S, m]$, of shape
-(rows, $d + r + K$) for $d$ embedding columns, $r$ columns of the table and
-$K$ columns of items, to every column it reduces to, at most `n_columns`,
+(rows, $d + r + K$) for $d$ columns of the embeddings and blocks of
+statistics, $r$ columns of the table and $K$ sources of items (an embedding or
+a block of statistics, each), to every column it reduces to, at most `n_columns`,
 named `embedding__z0` onwards, and it starts as it is given: step 0 is the
 module itself. A copy of the module is trained, by Adam without weight decay
 unless `weight_decay` is given, and the one given is left as it is. A

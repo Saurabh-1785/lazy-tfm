@@ -435,19 +435,30 @@ def test_a_default_that_cannot_be_fitted_without_the_validation_rows_is_kept(
     pd.testing.assert_frame_equal(tab.transform(X), fixed.transform(X))
 
 
-def test_a_refit_with_no_item_beside_a_table_passing_whole_trains_nothing(
-    model, data, beaten
-):
+def _refits_without_the_curve(model, data, monkeypatch, table):
+    """The networks that loco's refits build, by the columns they encode.
+
+    Returns:
+        A tuple (built, explanation): the columns of items of each fit
+        that built a network, the full fit's first; and loco's
+        explanation at the encodings.
+    """
     X, y = _as_images(data[0]), data[1]
+    built = []
+    network = tabularizer.Tabularizer._network
+
+    def counted(self, *args):
+        built.append(list(self.encoders_))
+        return network(self, *args)
+
+    monkeypatch.setattr(tabularizer.Tabularizer, "_network", counted)
     tab = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=3,
-        table="corr",
+        table=table,
         reducer=encoders.AdaptiveReducer(n_steps=2),
     )
     fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
-    # Without the curve, "corr" keeps the table's one column, which
-    # passes whole, beside a network of no column.
     explanation = interp.explain(
         fitted,
         X[:4],
@@ -460,6 +471,28 @@ def test_a_refit_with_no_item_beside_a_table_passing_whole_trains_nothing(
     )
     assert explanation.feature_names == ("curve", "number")
     assert np.isfinite(explanation.values).all()
+    return built, explanation
+
+
+def test_a_refit_with_no_item_beside_a_kept_table_trains_nothing(
+    model, data, monkeypatch, beaten
+):
+    built, _ = _refits_without_the_curve(model, data, monkeypatch, "keep")
+    # Without the curve, the kept table passes beside no network, so the
+    # refit builds none; the refits with the curve each build one.
+    assert built[0] == ["curve"]
+    assert [] not in built
+
+
+def test_a_refit_with_no_item_beside_a_selected_table_trains_on_the_table(
+    model, data, monkeypatch, beaten
+):
+    built, _ = _refits_without_the_curve(model, data, monkeypatch, "corr")
+    # Without the curve, "corr" keeps the table's one column, which the
+    # network reads, as it reads a table that a selection covers: the
+    # refit trains on the table alone.
+    assert built[0] == ["curve"]
+    assert [] in built
 
 
 @pytest.mark.parametrize("kept", ["network", "default"])
@@ -850,8 +883,8 @@ def test_a_module_of_the_wrong_width_leaves_the_tabularizer_unfitted(data):
     with pytest.raises(
         ValueError,
         match=r"cannot read its input, of 8 columns per row: the standardized"
-        r" sources \('curve' 6, 'table' 1\) and the mask of the 1 columns of"
-        r" items; its first layer reads 5\..*statistics=False",
+        r" sources \('curve' 6, 'table' 1\) and the mask, one column per"
+        r" source of items, 1; its first layer reads 5\..*statistics=False",
     ):
         tab.fit(X)
     with pytest.raises(exceptions.NotFittedError):
@@ -868,19 +901,92 @@ def test_a_module_sized_without_the_default_block_says_so(data):
         reducer=torch.nn.Linear(8, 3).double(),
         table="reduce",
     )
-    with pytest.raises(
-        ValueError, match=r"'curve__statistics' 48.*statistics=False"
-    ):
-        tab.fit(X)
-    tab.set_params(statistics=False).fit(X)
+    # 6 columns of the curve, 48 of its block, 1 of the table, and the
+    # mask's 2, one per source of items.
     with pytest.raises(
         ValueError,
-        match=re.escape(
-            "['table'] (table='corr', the default) can set no method and no"
-            " budget of its own: give it table='reduce'"
-        ),
+        match=r"of 57 columns per row: the standardized sources \('curve' 6,"
+        r" 'curve__statistics' 48, 'table' 1\) and the mask, one column per"
+        r" source of items, 2; its first layer reads 8\..*statistics=False",
     ):
-        tab.set_params(table="corr").fit(X)
+        tab.fit(X)
+    tab.set_params(reducer=torch.nn.Linear(57, 3).double()).fit(X)
+    assert tab.transform(X).shape == (len(X), 3)
+    tab.set_params(
+        reducer=torch.nn.Linear(8, 3).double(), statistics=False
+    ).fit(X)
+
+
+@pytest.mark.parametrize(
+    ("options", "offenders", "advice"),
+    [
+        (
+            {"table": "corr"},
+            "['table'] (table='corr', the default)",
+            "give the table table='reduce', for the module to read it, or"
+            " table='keep', for it to pass beside the module",
+        ),
+        (
+            {
+                "columns": {
+                    "curve": lazy.Source(
+                        lazy.image.Pixels(size=1, n_channels=6),
+                        method="pca",
+                    )
+                }
+            },
+            "[\"columns['curve']\"]",
+            "give the other sources' Source no method and columns='share'",
+        ),
+        (
+            {"statistics": lazy.Source(columns=2)},
+            "['statistics']",
+            "give the other sources' Source no method and columns='share'",
+        ),
+    ],
+    ids=["table", "column", "block"],
+)
+def test_a_module_refuses_each_source_with_a_method_of_its_own_and_says_how(
+    data, options, offenders, advice
+):
+    X = _as_images(data[0])
+    options = {
+        "columns": {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        "table": "reduce",
+        "statistics": False,
+    } | options
+    tab = lazy.Tabularizer(
+        n_columns=None, reducer=torch.nn.Linear(8, 3).double(), **options
+    )
+    with pytest.raises(ValueError) as raised:
+        tab.fit(X)
+    message = str(raised.value)
+    assert f"so {offenders} can set no method and no budget" in message
+    assert message.endswith(f"of its own: {advice}")
+
+
+def test_a_modules_own_error_of_a_right_width_is_raised_as_it_is(data):
+    X = _as_images(data[0])
+
+    class Refuses(torch.nn.Module):
+        """A module of the right width that refuses to run."""
+
+        def __init__(self):
+            super().__init__()
+            self.layer = torch.nn.Linear(8, 3).double()
+
+        def forward(self, inputs):
+            raise RuntimeError("this module is not ready")
+
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=None,
+        reducer=Refuses(),
+        table="reduce",
+        statistics=False,
+    )
+    with pytest.raises(RuntimeError, match="^this module is not ready$"):
+        tab.fit(X)
 
 
 def test_a_refit_at_a_stage_trains_the_reducer_through_the_model(model, data):

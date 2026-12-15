@@ -130,9 +130,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             but for ``"separate"``, the mask of the items a row has. It
             gives as many columns as the default reduction does within
             ``n_columns``. A module reads the standardized sources without
-            the factors, then the mask, shape (n_rows, n_embedding_columns
-            + n_tabular_columns + n_item_columns), and gives every column
-            the model reads, at most ``n_columns`` of the Tabularizer.
+            the factors, then the mask, one column per source of items (an
+            embedding or a block of statistics), shape (n_rows,
+            n_embedding_columns + n_tabular_columns + n_item_sources), and
+            gives every column the model reads, at most ``n_columns`` of
+            the Tabularizer.
         architecture: The design of the ``"mlp"`` network: ``"separate"``,
             one network per source, each giving the columns that the
             default reduction gives of that source, so that each column
