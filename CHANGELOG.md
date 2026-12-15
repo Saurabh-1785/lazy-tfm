@@ -140,6 +140,16 @@ change the API.
 
 ### Fixed
 
+- The gradient methods of `lazy.interp.explain` refused TabFM and TabICL on
+  a GPU by default: in mixed precision a forward pass and `predict` round
+  differently, by more than the check that the context is the fitted one
+  allowed (1e-3 of the targets' scale; about 1.5e-3 measured for TabICL in
+  float16 and 3.8e-3 for TabFM in bfloat16). In mixed precision the check now
+  allows 8 unit roundoffs of the model's type, 2^-8 of that scale in float16
+  and 2^-5 in bfloat16, and an ensemble its coarsest member's; the
+  leave-one-out and exact checks allow the same. A backend names its
+  mixed-precision type in `mixed_precision_dtype`
+  ([#619](https://github.com/biprateep/lazy-tfm/issues/619)).
 - The gradient methods of `lazy.interp.explain` encode a constant context
   once on TabPFN, without autograd, so their memory no longer grows with the
   context's graph: one row's gradient against 3,000 context rows peaks at
@@ -173,6 +183,15 @@ change the API.
   still refuse a missing value. A backend states that its pass reads one
   with `differentiable_missing`, and `lazy.testing` checks the claim
   ([#612](https://github.com/biprateep/lazy-tfm/issues/612)).
+- The differentiable passes of LimiX and Kumo now read a missing value, `NaN`,
+  as their `predict` does, so the gradient methods of `lazy.interp` and an
+  adaptive reducer's training take a table with gaps on every backend that has
+  a pass; a missing value's gradient is 0. Both networks fill a gap
+  themselves. Kumo's pass now standardizes each column over its present values
+  and keeps the gap, as upstream's `Standardize` does. With LimiX or Kumo, a
+  missing item's columns are now `NaN` during an adaptive reducer's training,
+  as at prediction, not 0
+  ([#617](https://github.com/biprateep/lazy-tfm/issues/617)).
 - A cached dataset file rewritten in place, at its size, within one tick of
   the file system's clock after its checksum was confirmed is checked again.
   Such a file could be read without its checksum
