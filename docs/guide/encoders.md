@@ -111,6 +111,23 @@ not exhaust a GPU's memory. The
 pretrained encoders cache their embeddings by default (see
 [The cache](#the-cache)).
 
+A network of time series or of text reads a bounded part of each item: a
+series' last values, from 512 for Chronos-T5 to 16,384 for TimesFM-2.5, or
+a text's first tokens, from 256 for all-MiniLM-L6-v2 to 8,192 for
+GTE-ModernBERT-base and Qwen3-Embedding-0.6B. An item longer than that is
+cut, and its embedding, the mean and the scale of a series included, is of
+the part read. Each `transform` that cuts an item, served by the cache or
+not, issues one {class}`~lazy.LazyWarning`, which counts the items cut and
+gives the largest share of one that is dropped. The part dropped gets no
+attribution in {mod}`lazy.interp`: its gradient is 0 because the network
+does not read it, not because it does not matter. To read each item whole,
+resample or bin the series, or shorten the texts, to fit, or choose a
+network with a longer context. To count a text's tokens, the encoder loads a
+tokenizer of its own, even when the cache serves every embedding, but never
+the network: it fetches only the tokenizer's files if they are not cached.
+If it cannot load the tokenizer, such as offline without those files, it
+returns the embeddings with a warning that it could not count the tokens.
+
 ### How the networks were chosen
 
 The networks were chosen from published evaluations of frozen embeddings as

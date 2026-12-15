@@ -226,6 +226,19 @@ class BaseEncoder(
         del item  # Unused: by default, the order of the column.
         return 0
 
+    def _warn_of_cuts(self, items: list[Any]) -> None:
+        """Warns once if the encoder reads only part of some items.
+
+        ``transform`` calls it once per call, after encoding, with every
+        item that is not missing, those that the cache serves included:
+        their embeddings depend on the part read too. By default every
+        item is read whole.
+
+        Args:
+            items: The items, none of them missing.
+        """
+        del items  # Unused: by default, nothing is cut.
+
     def _in_passes(self, items: Any, embed: Callable[[Any], Any]) -> Any:
         """``embed`` of items in passes of at most ``batch_size`` items.
 
@@ -518,7 +531,8 @@ class BaseEncoder(
         written to, its own file. The encoder runs outside any autocast
         that the caller opened (:func:`lazy.models._ensemble.own_precision`),
         so an embedding, and the cache, are the same inside one and
-        outside it.
+        outside it. An encoder that reads only part of some items warns
+        once per call (:meth:`_warn_of_cuts`).
 
         Args:
             X: One column of items, n of them; see the class docstring.
@@ -537,10 +551,11 @@ class BaseEncoder(
         items = _as_items(X)
         width = self._n_features_out
         embeddings = np.full((len(items), width), np.nan)
-        todo = np.array(
+        present = np.array(
             [i for i, item in enumerate(items) if not _is_missing(item)],
             dtype=np.intp,
         )
+        todo = present
         keys = np.empty(len(todo), dtype=object)
         if self.cache is not False:
             store = _cache.Store(self.cache, self._cache_identity(), width)
@@ -559,6 +574,7 @@ class BaseEncoder(
             embeddings[batch] = rows
             if self.cache is not False:
                 store.save(keys[start : start + self.batch_size], rows)
+        self._warn_of_cuts([items[i] for i in present])
         return embeddings
 
     def get_feature_names_out(
