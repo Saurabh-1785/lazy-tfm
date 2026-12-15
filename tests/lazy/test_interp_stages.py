@@ -184,8 +184,12 @@ def _tabularized(backend, **options):
     return lazy.make_pipeline(lazy.Tabularizer(columns, **options), backend())
 
 
-def test_gradients_reach_the_pixels_through_the_tabularizer(backend, images):
-    model = _tabularized(backend, n_columns=3).fit(*images[:2])
+@pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
+def test_gradients_reach_the_pixels_through_the_tabularizer(
+    backend, images, reducer
+):
+    model = _tabularized(backend, n_columns=3, reducer=reducer)
+    model.fit(*images[:2])
     explanation = _integrated(model, images)
     assert explanation.feature_names == ("cutout", "number")
     pixels = explanation.item_values["cutout"]
@@ -226,6 +230,19 @@ def test_a_missing_item_or_number_gets_zero_through_the_tabularizer(
     assert gone.any(axis=0).all() and (explanation.values[:, gone] == 0).all()
     context = interp.explain_context(model, X, parts[3], *parts[:2])
     assert np.isfinite(context.values).all()
+
+
+def test_an_exact_refit_gives_a_pls_reducer_its_targets(backend, items):
+    model = _tabularized(
+        backend,
+        n_columns=2,
+        reducer="pls",
+        more={"notes": lazy.text.Hashing(n_features=4)},
+    )
+    model.fit(*items[:2])
+    explanation = _explain(model, items, method="loco", exact=True)
+    assert explanation.exact is True
+    assert np.isfinite(explanation.values).all()
 
 
 def test_gradients_reach_the_pixels_through_a_users_network(backend, images):
@@ -938,6 +955,40 @@ def test_a_buildup_at_an_embedding_adds_its_dimensions(backend, images):
     drawn = built.plot()
     plt.close(drawn.figure)
     assert "by column and embedding dimension of cutout" in drawn.caption
+
+
+@pytest.mark.parametrize(
+    ("reducer", "label"),
+    [("pca", "pc 0"), ("pls", "pls 0"), ("random", "rp 0")],
+)
+def test_an_opened_reduced_column_is_labelled_by_its_reducer(
+    items, reducer, label
+):
+    X_context, y_context, X, y = items
+    tab = lazy.Tabularizer(
+        {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
+        n_columns=2,
+        reducer=reducer,
+        remainder="drop",
+    )
+    model = lazy.make_pipeline(
+        tab, standins.HistogramStandIn(n_estimators=2, progress=False)
+    ).fit(X_context, y_context)
+    explanation = interp.explain(
+        model,
+        X,
+        y,
+        method="permutation",
+        at="tabularizer",
+        y_grid=lazy.base.default_grid(
+            float(y_context.min()), float(y_context.max())
+        ),
+        expand={"cutout": "components"},
+    )
+    drawn = lazy.plotting.plot_importance(explanation)
+    plt.close(drawn.figure)
+    labels = [t.get_text() for t in drawn.figure.axes[-1].get_yticklabels()]
+    assert label in labels
 
 
 def test_a_buildup_after_a_trained_reducer_adds_its_mixed_columns(

@@ -441,6 +441,92 @@ an encoder is a scikit-learn transformer on its own, and
 {func}`~lazy.encoders.get_encoder` builds the default encoder of a modality,
 as in `get_encoder("text")`.
 
+### Partial least squares and random directions
+
+`reducer="pls"` and `reducer="random"` keep other directions of each
+standardized source $z_k$ in place of its principal components. The rest
+holds as above: the output column of a kept direction $c_{ki}$ is its score
+$h_{ki} = c_{ki}^\top z_k$, `components_` holds the directions, a missing item
+is `NaN` in its own columns alone, the forward pass of the gradient methods
+gives the columns that `transform` gives, and sources with no more than
+`n_columns` columns between them pass unchanged. Neither trains a network.
+Their columns are named `notes__pls0` and `notes__rp0` onwards.
+
+PCA keeps the directions of largest variance in a source, which need not be
+those that predict the target: a frozen encoder's leading components can
+describe what a picture or a text is about rather than the quantity to
+predict. Partial least squares (`"pls"`) keeps the directions whose scores
+covary most with the targets $y$ given to `fit`, as PLS1 by NIPALS. On the
+source's $n_k$ rows of $z_k$, centred, $Z^{(1)}$, and their targets, centred,
+$\tilde y$,
+
+$$
+w_{ki} = \frac{Z^{(i)\top} \tilde y}{\lVert Z^{(i)\top} \tilde y \rVert},
+\quad t_{ki} = Z^{(i)} w_{ki},
+\quad p_{ki} = \frac{Z^{(i)\top} t_{ki}}{t_{ki}^\top t_{ki}},
+\quad Z^{(i+1)} = Z^{(i)} - t_{ki} p_{ki}^\top,
+$$
+
+each weight $w_{ki}$ with its largest element positive. The output columns
+are the scores $t_{ki}$, the products of the rows with the rotations, the
+columns of $C_k = W_k (P_k^\top W_k)^{-1}$: scikit-learn's
+`PLSRegression(scale=False).x_rotations_` on $z_k$. All the components are
+ranked together by
+
+$$
+s_{ki} = v_k \min_{j \le i} r_{kj}, \qquad
+r_{ki} = \frac{(t_{ki}^\top \tilde y)^2}
+{(t_{ki}^\top t_{ki})\,(\tilde y^\top \tilde y)},
+$$
+
+where $r_{ki}$ is the share of the variance of the targets that score $i$
+explains. The scores are orthogonal, so the shares of a source add up to the
+$R^2$ of the targets' regression on its scores. A share does not change with
+the scale of a source, so the total variance $v_k$ that `weights` gives
+multiplies it as it is; and it does not change sign with the direction. The
+running minimum keeps the components of each source in their order, since
+each reads what the earlier ones leave. The first component of every source
+is kept, if there is room, as for PCA. A source keeps at most
+$\min(w_k, n_k - 1)$ components. It stops when the columns left are
+rounding, $\lVert Z^{(i)} \rVert_F \le \lVert Z^{(1)} \rVert_F \, w_k \,
+\epsilon_k$, the threshold of the principal components with the Frobenius
+norm in place of the largest singular value; or at a weight whose covariance
+is within the rounding of the values,
+
+$$
+\lVert Z^{(i)\top} \tilde y \rVert \le
+\lVert Z^{(1)} \rVert_F \, \lVert \tilde y \rVert \, \epsilon_k,
+$$
+
+the most that a relative error of $\epsilon_k$ in each value can move it (the
+running minimum would rank the components after it last anyway). A source
+whose first weight is within rounding, as when the targets of its rows are
+constant, keeps one column of zeros. An embedding is fitted on its rows that
+have an item and their targets, the table on every row. `fit` without `y`,
+or with a target that is not finite, raises an error when PLS reduces. The
+context's columns are fitted to the context's targets and a query's are not,
+as for an encoder trained on the context.
+
+A random projection (`"random"`) keeps orthonormal directions of each source
+drawn uniformly at random: the Q of the QR decomposition of
+$\min(w_k, n)$ rows of standard normal draws, from
+`SeedSequence([random_state, k])` with $k$ the source's place in `columns`
+(the table's after them; `random_state=None` draws as 0). Direction $i$
+depends on the first $i$ rows drawn alone, so a smaller budget keeps the first
+directions of a larger one, and a source's directions do not depend on the
+other sources. Each direction has unit length, so its column has a variance
+of $m_k / w_k$ on average over the draws. With no variance to rank them by,
+the sources share the budget in proportion to their $v_k$, by Sainte-Laguë's
+highest averages, which rank direction $i$ of source $k$ by
+
+$$
+s_{ki} = \frac{v_k}{2i - 1}
+$$
+
+after the first of every source. A source narrower than its share keeps all
+its columns, and the rest go to the others; a source with no column that
+varies has $v_k = 0$.
+
 ## Classical encoders
 
 The classical encoders are baselines that need no download, and work offline.

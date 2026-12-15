@@ -8,6 +8,8 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy import linalg
+from sklearn import base as sklearn_base
+from sklearn import cross_decomposition
 from sklearn import decomposition
 from sklearn import exceptions
 from sklearn import model_selection
@@ -16,6 +18,7 @@ import standins
 
 import lazy
 from lazy import encoders
+from lazy.encoders import _reading
 from lazy.encoders import tabularizer
 
 N_ROWS = 40
@@ -240,11 +243,20 @@ def test_a_missing_item_is_nan_in_its_own_columns_alone(table):
     )
 
 
-def test_the_products_by_source_are_the_dense_projection(table):
+@pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
+def test_the_products_by_source_are_the_dense_projection_and_the_forward(
+    table, reducer
+):
+    torch = pytest.importorskip("torch")
     gappy = table.drop(columns="cutout").assign(kind=np.arange(N_ROWS) % 3 == 0)
     gappy.loc[[2, 7], "notes"] = None
     columns = {"notes": "text_hashing", "curve": "time_statistics"}
-    tab = lazy.Tabularizer(columns, n_columns=6).fit(gappy)
+    y = np.random.default_rng(4).normal(size=N_ROWS)
+    tab = lazy.Tabularizer(columns, n_columns=6, reducer=reducer)
+    tab.fit(gappy, y)
+    prefix = {"pca": "pc", "pls": "pls", "random": "rp"}[reducer]
+    assert tab.get_feature_names_out()[0] == f"notes__{prefix}0"
+    assert tab.components_.shape == (6, tab.mean_.size + 2)
     blocks, rest = tab._encoded(gappy)
     sources = np.hstack(blocks)
     absent = np.isnan(sources)
@@ -255,6 +267,14 @@ def test_the_products_by_source_are_the_dense_projection(table):
     gone = np.isin(tab.blocks_, [0]) & absent[:, :1]
     np.testing.assert_allclose(
         tab.transform(gappy), np.where(gone, np.nan, dense), rtol=1e-12
+    )
+    # The differentiable path gives the same columns.
+    leaves, through, _ = tab._leaves(gappy, gappy, False, "t")
+    forward = tab._forward_leaves(
+        [torch.as_tensor(leaf.queries) for leaf in leaves], through
+    )
+    np.testing.assert_allclose(
+        forward.detach().numpy(), tab.transform(gappy), rtol=1e-12
     )
 
 
@@ -442,6 +462,240 @@ def test_a_constant_source_keeps_its_first_component():
     )
     assert components.shape == (1, 4)
     np.testing.assert_array_equal(variances, [0.0])
+
+
+@pytest.mark.parametrize(("n_rows", "width"), [(50, 8), (30, 60)])
+def test_partial_least_squares_is_scikit_learns_on_the_standardized_rows(
+    n_rows, width
+):
+    rng = np.random.default_rng(5)
+    X = rng.normal(size=(n_rows, width)) @ rng.normal(size=(width, width))
+    y = X @ rng.normal(size=width) + rng.normal(size=n_rows)
+    rows = preprocessing.StandardScaler().fit_transform(X)
+    mean, rotations, shares = tabularizer._partial_least_squares(
+        rows, y, 8, np.finfo(float).eps
+    )
+    pls = cross_decomposition.PLSRegression(8, scale=False).fit(rows, y)
+    np.testing.assert_allclose(
+        rotations, pls.x_rotations_.T, rtol=0, atol=1e-10
+    )
+    scores = pls.transform(rows)
+    np.testing.assert_allclose(
+        (rows - mean) @ rotations.T, scores, rtol=0, atol=1e-10
+    )
+    # The share of the target's variance that each score explains.
+    centred = y - y.mean()
+    want = (scores.T @ centred) ** 2 / (
+        (scores**2).sum(axis=0) * (centred @ centred)
+    )
+    np.testing.assert_allclose(shares, want, rtol=1e-10)
+
+
+def test_partial_least_squares_stops_at_rounding_and_not_before():
+    rng = np.random.default_rng(0)
+    # Sixteen factors and a little noise: every direction is above float32
+    # rounding, though some covary little with the target.
+    rows = rng.normal(size=(400, 16)) @ rng.normal(size=(16, 128))
+    rows = rows + 0.1 * rng.normal(size=rows.shape)
+    rows = preprocessing.StandardScaler().fit_transform(rows)
+    y = rows[:, :5].sum(axis=1) + rng.normal(size=400)
+    eps = np.finfo(np.float32).eps
+    _, rotations, _ = tabularizer._partial_least_squares(rows, y, 30, eps)
+    assert len(rotations) == 30
+    # Columns of rank 3 have three directions; the rest are rounding.
+    rows = rng.normal(size=(60, 3)) @ rng.normal(size=(3, 10))
+    rows = preprocessing.StandardScaler().fit_transform(rows)
+    y = rows[:, 0] + rng.normal(size=60)
+    eps = np.finfo(float).eps
+    _, rotations, _ = tabularizer._partial_least_squares(rows, y, 9, eps)
+    assert len(rotations) == 3
+
+
+def test_partial_least_squares_of_a_constant_target_keeps_one_zero_weight():
+    rows = np.random.default_rng(0).normal(size=(20, 4))
+    _, rotations, shares = tabularizer._partial_least_squares(
+        rows, np.full(20, 0.1), 3, np.finfo(float).eps
+    )
+    np.testing.assert_array_equal(rotations, np.zeros((1, 4)))
+    np.testing.assert_array_equal(shares, [0.0])
+
+
+def _factor_model(n_rows=200):
+    """Six columns of one strong factor and weak orthonormal noises.
+
+    The target is the difference of the first two noises: a direction of
+    the standardized columns with 1e-4 of the factor's variance, which
+    the factor and the other noises do not covary with in the sample.
+
+    Returns:
+        A tuple (frame, y, truth): the columns as an image of one pixel,
+        the target, and the target's direction in each standardized row.
+    """
+    rng = np.random.default_rng(6)
+    draws = rng.normal(size=(n_rows, 7))
+    q, _ = np.linalg.qr(draws - draws.mean(axis=0))
+    factor, noise = 10 * q[:, 6:], q[:, :6]
+    embedding = (factor + 0.1 * noise) * np.sqrt(n_rows)
+    y = noise[:, 0] - noise[:, 1]
+    standardized = preprocessing.StandardScaler().fit_transform(embedding)
+    truth = standardized @ np.array([1.0, -1.0, 0, 0, 0, 0])
+    frame = pd.DataFrame({"x": [row.reshape(1, 1, 6) for row in embedding]})
+    return frame, y, truth
+
+
+def test_pls_keeps_a_low_variance_direction_that_predicts_and_pca_does_not():
+    frame, y, truth = _factor_model()
+    correlations = {}
+    for reducer in ("pca", "pls"):
+        tab = lazy.Tabularizer(
+            {"x": lazy.image.Pixels(size=1, n_channels=6)},
+            n_columns=1,
+            reducer=reducer,
+        )
+        (column,) = tab.fit_transform(frame, y).to_numpy().T
+        correlations[reducer] = abs(np.corrcoef(column, truth)[0, 1])
+    assert correlations["pls"] > 1 - 1e-10
+    assert correlations["pca"] < 1e-6
+
+
+@pytest.mark.parametrize(
+    ("weights", "totals"),
+    [("equal", (1.0, 1.0)), (None, None), ([4.0, 0.25, 1.0], (4.0, 0.25))],
+)
+def test_pls_keeps_the_weighted_shares_of_the_target_it_explains_best(
+    table, weights, totals
+):
+    y = np.random.default_rng(7).normal(size=N_ROWS)
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics", "cutout": "image_pixels"},
+        n_columns=6,
+        weights=weights,
+        reducer="pls",
+        remainder="drop",
+    ).fit(table, y)
+    out = tab.transform(table)
+    ranked, scores = [], {}
+    for index, (column, encoder) in enumerate(
+        (("curve", lazy.time.Statistics()), ("cutout", lazy.image.Pixels()))
+    ):
+        embedding = encoder.fit_transform(table[column])
+        scaler = preprocessing.StandardScaler().fit(embedding)
+        rows = scaler.transform(embedding)
+        n_varying = int((scaler.var_ > 0).sum())
+        pls = cross_decomposition.PLSRegression(6, scale=False).fit(rows, y)
+        scores[column] = pls.transform(rows)
+        centred = y - y.mean()
+        shares = (scores[column].T @ centred) ** 2 / (
+            (scores[column] ** 2).sum(axis=0) * (centred @ centred)
+        )
+        total = n_varying if totals is None else totals[index]
+        ranked += [
+            (np.inf if j == 0 else total * value, column, j)
+            for j, value in enumerate(np.minimum.accumulate(shares))
+        ]
+    kept = sorted(ranked, key=lambda entry: -entry[0])[:6]
+    expected = sorted((column, j) for _, column, j in kept)
+    assert list(out.columns) == [f"{column}__pls{j}" for column, j in expected]
+    for name, (column, j) in zip(out.columns, expected, strict=True):
+        np.testing.assert_allclose(
+            out[name], scores[column][:, j], rtol=0, atol=1e-10
+        )
+
+
+def test_pls_fits_each_embedding_on_the_targets_of_its_rows(table):
+    gappy = table[["curve"]].copy()
+    gappy.loc[[3, 8, 20], "curve"] = None
+    y = np.random.default_rng(8).normal(size=N_ROWS)
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics"},
+        n_columns=4,
+        reducer="pls",
+        remainder="drop",
+    ).fit(gappy, y)
+    present = gappy["curve"].notna().to_numpy()
+    embedding = lazy.time.Statistics().fit_transform(table["curve"][present])
+    rows = preprocessing.StandardScaler().fit_transform(embedding)
+    pls = cross_decomposition.PLSRegression(4, scale=False)
+    pls.fit(rows, y[present])
+    out = tab.transform(gappy)
+    assert out[~present].isna().all(axis=None)
+    np.testing.assert_allclose(
+        out[present], pls.transform(rows), rtol=0, atol=1e-10
+    )
+
+
+@pytest.mark.parametrize("y", [None, np.r_[np.nan, np.zeros(N_ROWS - 1)]])
+def test_pls_refuses_missing_targets_where_it_reduces(table, y):
+    columns = {"curve": "time_statistics"}
+    numbers = table[["number", "curve"]]
+    with pytest.raises(ValueError, match="reducer='pls' needs the targets"):
+        lazy.Tabularizer(columns, n_columns=4, reducer="pls").fit(numbers, y)
+    # Sources that pass unchanged need no target.
+    lazy.Tabularizer(columns, n_columns=None, reducer="pls").fit(numbers, y)
+
+
+@pytest.mark.parametrize(
+    ("weights", "n_columns", "remainder", "counts"),
+    [
+        ("equal", 7, "drop", {"curve": 4, "cutout": 3}),
+        ([3.0, 1.0, 1.0], 8, "drop", {"curve": 6, "cutout": 2}),
+        # The table is narrower than its share, and keeps both columns.
+        (
+            [1.0, 1.0, 10.0],
+            6,
+            "passthrough",
+            {"curve": 2, "cutout": 2, "table": 2},
+        ),
+    ],
+)
+def test_random_directions_share_the_columns_in_proportion_to_the_weights(
+    table, weights, n_columns, remainder, counts
+):
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics", "cutout": "image_pixels"},
+        n_columns=n_columns,
+        weights=weights,
+        reducer="random",
+        remainder=remainder,
+    ).fit(
+        table[["curve", "cutout"]].assign(
+            a=np.arange(N_ROWS) % 5, b=table["number"]
+        )
+    )
+    names = [name.split("__")[0] for name in tab.get_feature_names_out()]
+    assert {name: names.count(name) for name in set(names)} == counts
+
+
+def test_random_directions_are_orthonormal_and_seeded_by_random_state(table):
+    def fitted(**params):
+        tab = lazy.Tabularizer(
+            {"notes": "text_hashing", "curve": "time_statistics"},
+            n_columns=8,
+            reducer="random",
+            remainder="drop",
+            **params,
+        )
+        return tab.fit(table)
+
+    tab = fitted(random_state=3)
+    for source in (0, 1):
+        rows = tab.components_[tab.blocks_ == source]
+        np.testing.assert_allclose(
+            rows @ rows.T, np.eye(len(rows)), rtol=0, atol=1e-12
+        )
+    again = sklearn_base.clone(tab).fit(table)
+    assert again.get_params()["random_state"] == 3
+    np.testing.assert_array_equal(again.transform(table), tab.transform(table))
+    np.testing.assert_array_equal(
+        fitted().components_, fitted(random_state=0).components_
+    )
+    assert not np.allclose(fitted(random_state=4).components_, tab.components_)
+    # A column's directions are drawn by its place in columns, so a refit
+    # without the notes, as attributions make, keeps those of the curve.
+    reading = _reading.reading(tab, {}).fit(table.drop(columns="notes"))
+    curve = tab.components_[tab.blocks_ == 1][:, tab.mean_.size - 13 :]
+    alone = reading.components_[:, :13]
+    np.testing.assert_array_equal(alone[: len(curve)], curve)
 
 
 def test_a_failed_svd_driver_falls_back_to_gesvd_and_reduces_the_same(

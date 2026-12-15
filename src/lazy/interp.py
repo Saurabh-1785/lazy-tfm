@@ -1260,9 +1260,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     The reduced columns of an adaptive reducer (``reducer="mlp"`` or a
     module) mix every input column, so at that Tabularizer's output each
     is a feature of its own by default, and ``"column"`` raises an error.
-    The fixed reduction (``"pca"``) keeps each reduced column within one
-    column's embedding, or within the table, whose reduced columns each
-    mix every tabular column and are likewise features of their own.
+    A fixed reduction (``"pca"``, ``"pls"`` or ``"random"``) keeps each
+    reduced column within one column's embedding, or within the table,
+    whose reduced columns each mix every tabular column and are likewise
+    features of their own.
     ``Explanation.levels`` records each feature's granularity, and
     ``Explanation.sources`` its source column. When
     ``expand`` opens a column, ``Explanation.columns`` holds the column

@@ -455,7 +455,9 @@ def test_the_network_reads_a_mask_and_a_missing_item_stays_nan(model, data):
 def test_a_bad_reducer_is_refused(data):
     X = _as_images(data[0])
     columns = {"curve": lazy.image.Pixels(size=1, n_channels=6)}
-    with pytest.raises(ValueError, match="reducer must be 'pca', 'mlp'"):
+    with pytest.raises(
+        ValueError, match="reducer must be 'pca', 'pls', 'random', 'mlp'"
+    ):
         lazy.Tabularizer(columns, reducer="svd").fit(X)
 
 
