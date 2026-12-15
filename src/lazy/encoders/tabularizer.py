@@ -4490,7 +4490,7 @@ class _Network(_Standardizing):
             :func:`lazy.encoders._adaptive.forward` reads them, numpy
             arrays, or torch tensors that train.
         architecture: Its design, one of
-            :data:`lazy.encoders._adaptive.ARCHITECTURES`.
+            ``"separate"``, ``"shared"``, ``"joint"`` or ``"linear"``.
         starts: The first column of each source in the sources, then
             their width, shape (n_sources + 1,): each embedding, then the
             table if it is one.

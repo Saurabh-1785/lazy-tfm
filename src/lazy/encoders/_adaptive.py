@@ -259,8 +259,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         Raises:
             ValueError: If a setting is out of its range, ``network`` is
                 neither ``"mlp"`` nor a module, ``architecture`` is not one
-                of :data:`ARCHITECTURES`, or ``objective`` is not
-                ``"auto"``, ``"nll"`` or ``"crps"``.
+                of ``"separate"``, ``"shared"``, ``"joint"`` or
+                ``"linear"``, or ``objective`` is not ``"auto"``,
+                ``"nll"`` or ``"crps"``.
             TypeError: If a count is not an integer or a rate not a number.
         """
         if self.objective not in OBJECTIVES:
@@ -442,7 +443,7 @@ def initial(
     standardized.
 
     Args:
-        architecture: One of :data:`ARCHITECTURES`.
+        architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or ``"linear"``.
         inputs: What the network reads of the context's rows, the scaled
             sources side by side, shape (n_rows, n_inputs).
         absent: Which items each row lacks, shape (n_rows, n_items); a
@@ -526,7 +527,7 @@ def forward(
 
     Args:
         network: The network's arrays by name, of the kind of ``inputs``.
-        architecture: One of :data:`ARCHITECTURES`.
+        architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or ``"linear"``.
         inputs: The scaled sources side by side, a numpy array or a torch
             tensor, which keeps its gradient, shape (n_rows, n_inputs).
         absent: Which items each row lacks, bool of that kind, shape
