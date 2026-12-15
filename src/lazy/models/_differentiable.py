@@ -383,6 +383,7 @@ def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
     ) <= torch.where(present, values, torch.inf).amin(dim=0)
     stand_in = torch.linspace(-1, 1, len(x), dtype=x.dtype, device=x.device)
     x = torch.where(constant, stand_in[:, None], torch.where(present, x, 0.0))
+    # Not in place: the fill above holds the mask for its gradient.
     present = present | constant
     count = present.sum(dim=0)
     with torch.enable_grad():

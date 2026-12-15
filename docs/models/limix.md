@@ -77,3 +77,63 @@ loss was −14.15 at 20,000 context rows, −13.98 at 30,000 and −13.60 at
 LAZY commit 0774d1d, LimiX-2 weights de07b67). LAZY therefore warns above that
 size; bagging (e.g., `bag_size=20_000`, so that each member sees at most
 20,000 rows) keeps every member within that size.
+
+LimiX-2's own recipe (`transforms="auto"`, the default) has a differentiable
+pass, so `LazyModel("limix")` needs no change of recipe for the gradient
+methods of {func}`lazy.interp.explain`, `explain_context` or the adaptive
+reducer. The pass fits each member's pipeline again on the context it is
+given, as at fit, and takes the member's views of the context and the
+queries from it, so that their values are those that `predict` reads, bit
+for bit. Their gradient is that of the same steps written in torch, with
+every statistic fitted on the context on the graph. A quantile member's
+uniform quantile transform interpolates linearly between the context's
+percentiles, so its gradient reaches the query value and the context values
+behind the two percentiles on either side of it; beyond the context's range
+it is constant. Its SVD components take the gradient of the singular value
+decomposition of the filled and scaled context. A power member's
+Yeo-Johnson powers take the gradient of their fit, from the implicit
+function theorem, and its standardizations and mean fills that of their
+moments. A missing value has a gradient of 0. Where context values tie, the
+quantile transform's gradient is split among the tied rows in the order the
+sort leaves them: only its sum over the tied rows is defined, and that sum
+matches a finite difference that moves them together. A column whose powered
+variance overflows, as at a scale of $10^{200}$, is constant, as upstream makes
+it, and takes no gradient. A column whose power scipy cannot fit while its
+standardization holds, as for normal values times $10^{148}$ to $10^{152}$ in
+the tests, has the power `NaN`, and what upstream does with it depends on
+scikit-learn: from 1.9, each value of 0 or more is missing and each negative
+one becomes $-\log(1 - x)$; up to 1.8, the column keeps its values. The pass
+follows the scikit-learn installed. When any value of a batch overflows a
+power member's transform, upstream clips every value of that batch to the
+context's range and transforms it again, so a query's view then depends on
+the other queries of its batch; the pass clips its queries in the same way.
+The network runs each member with its own feature positional embedding,
+drawn from the member's seed as `predict` draws it, and the members'
+probabilities are averaged as `predict` averages them. On a CPU, with the checkpoint, 8
+members and 200 context rows of 3 columns, with and without missing values,
+every member's views equalled those that `predict` reads, and the pass's
+means equalled those of `predict` with `kv_cache=False` to within
+$1\times 10^{-14}$ of the targets' standard deviation, float64 rounding; against `predict` with its key/value
+cache, they agreed within $2.2\times 10^{-7}$ of the targets' standard
+deviation, the float32 rounding of the cache. The backward pass runs each
+member again rather than keep its activations, so its memory does not grow
+with `n_estimators`: on that CPU, with 30 query rows, the backward pass of
+the log-likelihood peaked 1.43 GiB above the fitted model with 1 member and
+1.34 GiB with 8, when the memory each member freed was returned to the
+system; glibc's allocator otherwise keeps it, and the peaks were 1.51 and
+2.24 GiB. Inside the network, upstream's one choice that depends on memory
+is to retry a call in smaller chunks of rows after it runs out of memory;
+the chunks compute the same function, and a recomputation that chunked
+differently would save tensors of other shapes, which PyTorch's checkpoint
+refuses with an error. In a constant context (see
+[Interpretability](../guide/interpretability.md)), a member whose context is
+the one it was fitted on reads the key/value cache its fit kept, if it kept
+one, and the backward pass recomputes each layer of the queries' pass rather
+than keep its activations, whose keys and values of the context take about
+twice the cache. On an RTX 5080 capped at 13.5 GiB, with 8 members, 8 normal columns
+and 100 queries, the backward pass of the log-likelihood peaked 0.51 GiB
+above the fitted model against 3,000 context rows and 1.33 GiB against
+8,000, where it ran out of memory before; the means matched `predict` to
+within $8.5\times 10^{-5}$ of the targets' standard deviation, and every
+gradient was finite. With the context on the graph, it peaked 2.12 GiB
+above the fitted model against 200 rows and 5.93 GiB against 1,000.

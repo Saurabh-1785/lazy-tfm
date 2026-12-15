@@ -275,8 +275,9 @@ cache, 2,000 context rows did not fit in 59 GiB. TabICL peaks at 6.9 GiB
 against 1,000 context rows and 13.4 GiB against 3,000; without the cache,
 1,000 did not fit in the GPU's memory. On a table of 10 numeric columns, with
 GPU memory capped at 13.5 GiB, one row's gradient against 3,000 context rows
-peaks at 8.3 GiB with TabFM in float32, 8.6 GiB with LimiX, 6.5 GiB of it the
-cache its fit keeps, and 1.7 GiB with Kumo; without the cache, 1,000 rows did
+peaks at 8.3 GiB with TabFM in float32, 1.7 GiB with Kumo, and 5.8 GiB with
+LimiX-2, 5.1 GiB of it the model and the caches its fit keeps (4.3 and 4.0
+GiB under `transforms=("none",)`); without the cache, 1,000 rows did
 not fit with TabFM or Kumo, nor 250 with LimiX. `explain_context`
 differentiates with respect to the context, so it holds the context on the
 graph.
@@ -464,7 +465,10 @@ member's Yeo-Johnson powers take the gradient of their fit, from the implicit
 function theorem. A Gaussian rank is linear between its knots, as on
 Causilo 1.5; rows of the context tied on a knot share its gradient equally,
 and past 8,192 distinct values a context value that is not a knot is ranked
-as a query value is. On Causilo 1.0,
+as a query value is. On LimiX-2, its
+own recipe, its default, qualifies: the pass fits each member's pipeline
+again on the context it is given and computes its quantile, power and SVD
+steps on the graph, with upstream's values. On Causilo 1.0,
 its own recipe qualifies too: the pass computes its four views of the
 columns on the graph, gives each member its own order of the columns, and
 averages the members' quantiles as `predict` does. A Yeo-Johnson power of

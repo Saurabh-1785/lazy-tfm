@@ -96,6 +96,26 @@ change the API.
   float64 rounding ($6\times 10^{-16}$ of the targets' standard deviation
   with the v1.0 checkpoint)
   ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
+- LimiX-2's default recipe has a differentiable forward pass, so the
+  gradient methods of `lazy.interp`, `explain_context` and the adaptive
+  reducer run on `LazyModel("limix")` with no change of recipe. The pass
+  fits each member's pipeline again on the context it is given and takes the
+  member's views from it, equal to those `predict` reads bit for bit, with
+  the gradient of the same steps written in torch: the uniform quantile
+  transform, the SVD components, and the Yeo-Johnson power transform and its
+  standardizations, every statistic fitted on the context on the graph. On a
+  CPU, with the checkpoint, its means match `predict` without the key/value
+  cache to float64 rounding. The pass runs each member's network again in
+  the backward pass rather than keep its activations, so its memory does not
+  grow with `n_estimators`. In a constant context, a member whose context is
+  the one it was fitted on reads the key/value cache its fit kept, and the
+  backward pass recomputes the queries' pass layer by layer: on a 16 GB GPU
+  capped at 13.5 GiB, one row's gradient against 3,000 context rows of 10
+  columns peaks at 5.8 GiB under the default recipe and 4.3 GiB under
+  `transforms=("none",)`, where it peaked at 7.7 and 5.7 GiB, and the pass
+  of 100 queries against 8,000 rows, which ran out of memory, peaks 1.3 GiB
+  above the fitted model
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - The gradient checks of `lazy.testing.backend_checks` fit under the
   caller's `transforms` and `outlier_threshold` when it gives them and the
   backend's pass runs that recipe, so that they check a backend's own
