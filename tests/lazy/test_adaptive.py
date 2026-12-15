@@ -88,7 +88,10 @@ def test_step_zero_is_pca_then_the_model(model, data):
 
 def test_training_keeps_the_step_with_the_lowest_validation_nll(model, data):
     X, y = _as_images(data[0]), data[1]
-    fitted = _pipeline(model, n_steps=30, learning_rate=1e-2).fit(X, y)
+    # A schedule that runs every step, so that the minimum is over all 31.
+    fitted = _pipeline(
+        model, n_steps=30, learning_rate=1e-2, validate_first=0, patience=10
+    ).fit(X, y)
     nll = fitted[0].history_["validation_nll"]
     assert len(nll) == 31
     assert fitted[0].best_step_ == nll.idxmin()
@@ -670,6 +673,8 @@ def test_episode_sizes_are_capped_by_the_rows_of_the_split(
     [
         ({"support_size": 0}, ValueError),
         ({"query_size": 2.5}, TypeError),
+        ({"validate_first": -1}, ValueError),
+        ({"validate_first": 2.5}, TypeError),
         ({"validate_every": 0}, ValueError),
         ({"patience": 0}, ValueError),
     ],
@@ -727,13 +732,15 @@ def test_an_episode_has_its_queries_when_too_few_rows_are_preferred():
     assert set(np.setdiff1d([3, 7], support)) <= set(queries)
 
 
-def test_validation_runs_every_few_steps_and_at_the_last(model, data):
+def test_validation_runs_at_each_first_step_then_every_few_and_at_the_last(
+    model, data
+):
     X, y = _as_images(data[0]), data[1]
-    fitted = _pipeline(model, n_steps=7, validate_every=3, patience=None).fit(
-        X, y
-    )
+    fitted = _pipeline(
+        model, n_steps=10, validate_first=2, validate_every=3, patience=None
+    ).fit(X, y)
     validated = fitted[0].history_["validation_nll"].notna()
-    assert list(validated[validated].index) == [0, 3, 6, 7]
+    assert list(validated[validated].index) == [0, 1, 2, 3, 6, 9, 10]
     assert validated[fitted[0].best_step_]
 
 
@@ -743,10 +750,93 @@ def test_training_stops_after_patience_validations_without_a_lower_nll(
     X, y = _as_images(data[0]), data[1]
     # A step this large only worsens the validation NLL.
     worse = _pipeline(
-        model, n_steps=30, learning_rate=10.0, validate_every=1, patience=2
+        model,
+        n_steps=30,
+        learning_rate=10.0,
+        validate_first=0,
+        validate_every=1,
+        patience=2,
     ).fit(X, y)
     assert worse[0].best_step_ == 0
     assert len(worse[0].history_) == 3
+
+
+def _scripted_training(monkeypatch, losses, **settings):
+    """Trains a reducer whose validation loss is ``losses``, in order.
+
+    The model's pass is replaced: a training pass's loss is the weight's
+    square, and the k-th validation pass's loss is ``losses[k]``.
+
+    Returns:
+        A tuple (history, kept step) of :func:`_adaptive.train`.
+    """
+    scripted = iter(losses)
+
+    class Density:
+        """A density whose log-probability is a given loss's negative."""
+
+        def __init__(self, nll):
+            self.nll = nll
+
+        def log_prob(self, y):
+            return -self.nll * torch.ones(len(y), dtype=torch.float64)
+
+    def density(backend, label, query, context, y_context, **kwargs):
+        if torch.is_grad_enabled():
+            return Density((query**2).mean())
+        return Density(next(scripted))
+
+    monkeypatch.setattr(encoders._adaptive.differentiable, "density", density)
+    reducer = encoders.AdaptiveReducer(**settings)
+    weight = torch.ones(1, dtype=torch.float64, requires_grad=True)
+    y = np.zeros(50)
+    rng = np.random.default_rng(0)
+    _, history, step = encoders._adaptive.train(
+        reducer,
+        [weight],
+        lambda drop, rows: weight * torch.ones(len(rows), 1),
+        y,
+        reducer.split(len(y), rng),
+        None,
+        lambda: None,
+        rng,
+        None,
+        "nll",
+        None,
+        False,
+    )
+    return history, step
+
+
+def test_a_validation_minimum_in_the_first_steps_is_kept(monkeypatch):
+    # The loss falls to step 3, then only rises, and never falls below it.
+    losses = [1.0, 0.9, 0.8, 0.5] + [0.6 + 0.01 * k for k in range(200)]
+    history, step = _scripted_training(monkeypatch, losses)
+    assert step == 3
+    assert len(history) == 21
+    assert np.isfinite([held for _, held in history]).all()
+
+
+def test_a_training_that_never_improves_stops_at_the_first_steps_end(
+    monkeypatch,
+):
+    losses = [1.0] + [1.0 + 0.01 * k for k in range(1, 200)]
+    history, step = _scripted_training(monkeypatch, losses)
+    assert step == 0
+    # Steps 0 to 20, each validated.
+    assert len(history) == 21
+    assert np.isfinite([held for _, held in history]).all()
+
+
+def test_patience_counts_the_validations_after_the_first_steps(monkeypatch):
+    # The minimum at step 20; then 30, 40 and 50 are three validations
+    # without a lower loss.
+    losses = [1.0 - 0.01 * k for k in range(21)] + [0.9, 0.9, 0.9, 0.9]
+    history, step = _scripted_training(monkeypatch, losses)
+    assert step == 20
+    assert len(history) == 51
+    held = np.array([held for _, held in history])
+    assert list(np.flatnonzero(np.isfinite(held))) == [*range(21), 30, 40, 50]
 
 
 def test_a_reducer_still_improving_at_its_last_step_warns(

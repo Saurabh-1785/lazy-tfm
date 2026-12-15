@@ -276,11 +276,15 @@ change the API.
   once without autograd, through upstream's cache of attention keys and
   values, which gives the same densities to float rounding. A step's GPU
   memory is then about a prediction's on the same context, and the network
-  no longer fits one fixed split. Validation runs every `validate_every`
-  steps (10), training stops after `patience` validations (10) without a
-  lower validation NLL, and `fit` warns when the validation NLL was still
-  falling at the last step. `reducer="mlp"` gives other columns for the same
-  seed ([#553](https://github.com/biprateep/lazy-tfm/issues/553)).
+  no longer fits one fixed split. Validation runs at each step through
+  `validate_first` (20), then every `validate_every` steps (10); training
+  stops after `patience` validations (3) without a lower validation loss, but
+  not before step `validate_first`, so a training whose validation loss never
+  falls below step 0's stops at step 20 and keeps step 0
+  ([#665](https://github.com/biprateep/lazy-tfm/issues/665)). `fit` warns
+  when the validation loss was still falling at the last step.
+  `reducer="mlp"` gives other columns and predictions for the same seed
+  ([#553](https://github.com/biprateep/lazy-tfm/issues/553)).
 - An encoder that scales an item by the item's own statistics now ends its
   embedding with that scale, so that the model still reads what the scaling
   removes. The columns it had before are unchanged, but a `Tabularizer`
