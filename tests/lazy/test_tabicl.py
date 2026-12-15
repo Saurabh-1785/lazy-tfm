@@ -820,6 +820,8 @@ def test_a_chunk_that_runs_out_of_gpu_memory_warns_before_upstream_retries():
 
 
 def test_a_chunk_that_fits_runs_as_upstreams_without_a_warning():
+    # The wrapper runs only under upstream, which needs torch.
+    pytest.importorskip("torch")
     manager = _OutOfMemoryManager(fits=True)
     tabicl._chunked_for_allowance((_ManagedNetwork(manager), {}, None))
     with warnings.catch_warnings():
