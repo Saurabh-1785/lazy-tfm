@@ -195,20 +195,19 @@ change the API.
 
 ### Changed
 
-- The embedding cache of `image.Pretrained` and `time.Pretrained` holds the
-  network's columns alone. The statistics of each band that
-  `image.Pretrained` appends, and the mean and the scale that
-  `time.Pretrained` appends, are computed on each call, after the cache, so
-  a change of `append` reads the network's embeddings from the cache. On an
-  AMD Ryzen 7 9800X3D with 3 threads, a second `transform` of 57 images of
-  64 by 64 pixels with DINOv2-small, after a change of `append`, took 0.019 s
-  where it took 3.3 s; a `transform` that the cache serves whole took 0.013 s
-  where it took 0.005 s, for computing the statistics. The outputs are the
-  same to the bit. A row filed before this change has the width of the
-  whole output, so the cache reads it as missing: each item's network runs
-  once more, and its new row replaces the old one. A subclass of
-  `BaseEncoder` can do the same through `_cached_width`, `_after_cache` and
-  `_AFTER_CACHE` ([#607](https://github.com/biprateep/lazy-tfm/issues/607)).
+- `image.Pretrained` files every statistic of each band (`low`, `high`,
+  `mean`, `std` and `clipped`) in the embedding cache with the network's
+  embedding, and `append` chooses among them after the cache, so `append` is
+  no longer part of the cache's key. A change of `append` then reads the
+  cache: on an AMD Ryzen 7 9800X3D with 3 threads, a `transform` of 57 images
+  of 64 by 64 pixels with DINOv2-small after a change of `append` took
+  0.0094 s where it took 3.1 s. A `transform` that the cache serves whole
+  costs what it did. On a CPU the outputs are the same to the bit. A row
+  filed before this change is narrower, so the cache reads it as missing:
+  each image's network runs once more, and its new row replaces the old
+  one. A subclass of `BaseEncoder` can do the same through `_cached_width`,
+  `_after_cache` and `_AFTER_CACHE`
+  ([#607](https://github.com/biprateep/lazy-tfm/issues/607)).
 - Causilo 1.0's predictions on a CPU, and LimiX-2's, moved by up to 3e-6 of
   the targets' standard deviation, since each backend's network is now frozen
   as it loads (see Fixed). Causilo 1.0 on a CPU no longer equals upstream's

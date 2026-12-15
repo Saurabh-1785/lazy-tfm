@@ -65,8 +65,7 @@ class PretrainedEncoder(_base.BaseEncoder):
     The cache keys an embedding by the versions of lazy, of the package
     that loads the network and of torch, the repository and the revision
     of the weights, the class and its parameters but ``device`` and those
-    of the columns after the cache (``_AFTER_CACHE``). The cache is on by
-    default.
+    in ``_AFTER_CACHE``. The cache is on by default.
 
     Attributes:
         model: The network, one of ``recipes``; see

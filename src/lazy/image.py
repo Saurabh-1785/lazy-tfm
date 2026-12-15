@@ -791,9 +791,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
         append: The statistics of each band appended to the embedding, a
             tuple of ``"low"``, ``"high"``, ``"mean"``, ``"std"`` and
             ``"clipped"``, in order; ``None`` (the default) for those of
-            ``stretch``. The cache holds the network's embedding alone, and
-            the statistics are computed on each call, so a change of
-            ``append`` reads the cache all the same.
+            ``stretch``. The cache holds every statistic with the network's
+            embedding, so a change of ``append`` reads the cache all the
+            same.
         stretch_percentiles: The percentiles of a band that the stretch
             maps to 0 and 1; ``(1, 99)`` by default.
         stretch_softening: The softening :math:`s` of the asinh; 20 by
@@ -817,7 +817,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
     modality = "image"
     package = "transformers"
     gradient_kind = "differentiable"
-    # The appended statistics follow the cache (_after_cache).
+    # The cache holds every statistic; append picks some (_after_cache).
     _AFTER_CACHE: ClassVar[tuple[str, ...]] = ("append",)
     # Left out of the key at the values they had before they existed, so
     # that the caches filed then are still read.
@@ -1015,29 +1015,31 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
     def _width(self) -> int:
         """The network's width, and three columns per appended statistic."""
-        return self._cached_width() + 3 * len(self._appended())
+        return super()._width() + 3 * len(self._appended())
 
     def _cached_width(self) -> int:
-        """The network's width: the statistics follow the cache."""
-        return super()._width()
+        """The network's width, and three columns per statistic of all."""
+        return super()._width() + 3 * len(_STATISTICS)
 
-    def _after_cache(self, items: list[Any]) -> _typing.FloatArray:
-        """The appended statistics of each image, on the CPU in float64.
+    def _after_cache(
+        self, embeddings: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        """The network's columns, then those of the appended statistics.
 
         Args:
-            items: The images, none of them missing.
+            embeddings: Cached rows: the network's embedding, then each
+                statistic of ``_STATISTICS`` for each band, shape (n,
+                :meth:`_cached_width`).
 
         Returns:
-            The columns, shape (len(items), 3 * len(appended)), as
-            :func:`_band_statistics` gives them.
+            The rows, shape (n, :meth:`_width`).
         """
-        appended = self._appended()
-        columns = np.empty((len(items), 3 * len(appended)))
-        for rows, images, deep in _stacks(items):
-            pixels = images.double()
-            bounds = self._bounds(pixels, deep)
-            columns[rows] = _band_statistics(pixels, bounds, appended).numpy()
-        return columns
+        width = super()._width()
+        columns = list(range(width))
+        for name in self._appended():
+            start = width + 3 * _STATISTICS.index(name)
+            columns.extend(range(start, start + 3))
+        return embeddings[:, columns]
 
     def _names(self) -> list[str] | None:
         """``0`` onwards for the network, then the appended columns."""
@@ -1107,7 +1109,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
         return spans[0], spans[1]
 
     def _embed(self, network: Any, items: list[Any]) -> _typing.FloatArray:
-        """The network's embedding of each image, as the recipe names it.
+        """The embedding of each image, then every statistic of each band.
 
         Consecutive images of one shape and kind are stretched and
         resampled together, on the network's device (on the CPU for Apple's
@@ -1126,9 +1128,15 @@ class Pretrained(_pretrained.PretrainedEncoder):
         device = network.device
         if device.type == "mps":
             device = torch.device("cpu")
+        columns = np.empty((len(items), 3 * len(_STATISTICS)))
         groups: dict[tuple[int, ...], list[tuple[list[int], Any]]] = {}
         for rows, images, deep in _stacks(items):
-            stretched, _ = self._stretched(images.to(device).double(), deep)
+            on_device = images.to(device).double()
+            stretched, bounds = self._stretched(on_device, deep)
+            columns[rows] = (
+                _band_statistics(on_device, bounds, _STATISTICS).cpu().numpy()
+            )
+            del on_device  # Not held while the stack is resampled.
             # As the network reads them (_embedded): float32.
             read = recipe.pixels(stretched, self.framing).float()
             groups.setdefault(tuple(read.shape[1:]), []).append((rows, read))
@@ -1140,7 +1148,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
             group = torch.cat([read for _, read in stacks])
             embedded = self._embedded(network, group)
             embeddings[rows] = embedded.float().cpu().numpy()
-        return embeddings
+        return np.hstack([embeddings, columns])
 
     def forward(self, items: Any) -> Any:
         """The embeddings of stacked images, on torch's autograd graph.
@@ -1200,14 +1208,31 @@ class Pretrained(_pretrained.PretrainedEncoder):
             8-bit images.
 
         Raises:
-            ValueError: As :meth:`_bounds`.
+            ValueError: If, at ``stretch="context"``, the images are not
+                8-bit and ``fit`` got none such, or they have another
+                number of bands.
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        bounds = self._bounds(images, deep)
-        if not deep:
-            return images, bounds
         bands = images if images.ndim == 4 else images[..., None]
+        n, n_bands = len(images), bands.shape[-1]
+        if not deep:
+            eight_bit = _arrays.constant(np.array([[0.0], [255.0]]), images)
+            return images, eight_bit.expand(n, 2, n_bands)
+        if self.stretch == "item":
+            bounds = _percentiles(
+                bands.flatten(1, 2), tuple(self.stretch_percentiles)
+            )
+        else:
+            fitted = self.bounds_
+            if fitted is None or fitted.shape[1] != n_bands:
+                fitted_bands = 0 if fitted is None else fitted.shape[1]
+                raise ValueError(
+                    f"stretch='context' has bounds for {fitted_bands} bands,"
+                    " from the images that fit got that are not 8-bit; an"
+                    f" image that is not 8-bit has {n_bands}"
+                )
+            bounds = _arrays.constant(fitted, images).expand(n, 2, n_bands)
         low, high = bounds[:, None, None, 0], bounds[:, None, None, 1]
         # A band of one value has no contrast to stretch: it maps to 0.
         span = torch.where(high > low, high - low, 1.0)
@@ -1215,42 +1240,6 @@ class Pretrained(_pretrained.PretrainedEncoder):
         scaled = torch.asinh(softening * (bands - low) / span)
         unit = (scaled / np.arcsinh(softening)).clamp(0.0, 1.0)
         return (unit * 255).reshape(images.shape), bounds
-
-    def _bounds(self, images: Any, deep: bool) -> Any:
-        """The bounds of the stretch of images, 0 and 255 if 8-bit.
-
-        Args:
-            images: Images of one size, as :meth:`_stretched` takes them.
-            deep: Whether they are not 8-bit, and so stretched.
-
-        Returns:
-            The low and the high of each band, shape (n, 2, n_bands), of
-            the type and on the device of ``images``, on their autograd
-            graph at ``stretch="item"``.
-
-        Raises:
-            ValueError: If, at ``stretch="context"``, the images are not
-                8-bit and ``fit`` got none such, or they have another
-                number of bands.
-        """
-        bands = images if images.ndim == 4 else images[..., None]
-        n, n_bands = len(images), bands.shape[-1]
-        if not deep:
-            eight_bit = _arrays.constant(np.array([[0.0], [255.0]]), images)
-            return eight_bit.expand(n, 2, n_bands)
-        if self.stretch == "item":
-            return _percentiles(
-                bands.flatten(1, 2), tuple(self.stretch_percentiles)
-            )
-        fitted = self.bounds_
-        if fitted is None or fitted.shape[1] != n_bands:
-            fitted_bands = 0 if fitted is None else fitted.shape[1]
-            raise ValueError(
-                f"stretch='context' has bounds for {fitted_bands} bands,"
-                " from the images that fit got that are not 8-bit; an"
-                f" image that is not 8-bit has {n_bands}"
-            )
-        return _arrays.constant(fitted, images).expand(n, 2, n_bands)
 
     def _embedded(self, network: Any, pixels: Any) -> Any:
         """The embeddings of what the network reads, on the autograd graph.

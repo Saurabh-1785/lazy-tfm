@@ -256,9 +256,9 @@ class _Scaled(_Counts):
     def _cached_width(self):
         return 2
 
-    def _after_cache(self, items):
-        self.after_ = [*getattr(self, "after_", []), list(items)]
-        return np.array([[self.scale * len(item)] for item in items])
+    def _after_cache(self, embeddings):
+        self.after_ = [*getattr(self, "after_", []), len(embeddings)]
+        return np.column_stack([embeddings, self.scale * embeddings[:, 0]])
 
 
 def test_a_parameter_after_the_cache_changes_the_output_but_not_the_key(cache):
@@ -268,16 +268,51 @@ def test_a_parameter_after_the_cache_changes_the_output_but_not_the_key(cache):
     other = _Scaled(cache=cache, scale=2.0).fit(items)
     again = other.transform(items)
     assert not hasattr(other, "batches_")
-    assert other.after_ == [TEXTS[:3]]
+    assert other.after_ == [3]
     np.testing.assert_array_equal(again[:, :2], rows[:, :2])
     np.testing.assert_array_equal(again[:3, 2], 2 * rows[:3, 2])
     assert np.isnan(again[3]).all()
+    assert other.transform([None]).shape == (1, 3)
     assert other._cache_identity() == first._cache_identity()
     # What the encoder computes still differs, for labels and groups.
     assert "scale" in _granularity.structure(other)[1]
     assert "scale=2.0" in interp._label(other)
     for file in cache.rglob("*.npy"):
         assert np.load(file).shape == (2,)
+
+
+def test_a_class_with_parameters_after_the_cache_but_no_hook_is_refused():
+    with pytest.raises(TypeError, match="implement _after_cache"):
+
+        class _Stale(_Counts):
+            """Leaves ``letter`` out of the key; nothing follows the cache."""
+
+            _AFTER_CACHE = ("letter",)
+
+
+class _Wide(_Counts):
+    """The counts, repeated to ``width`` columns; counts calls of _width."""
+
+    def __init__(self, *, batch_size=64, cache=False, width=2):
+        super().__init__(batch_size=batch_size, cache=cache)
+        self.width = width
+
+    def _width(self):
+        self.widths_ = getattr(self, "widths_", 0) + 1
+        return self.width
+
+    def _encode(self, items):
+        rows = super()._encode(items)
+        return np.tile(rows, self.width)[:, : self.width]
+
+
+def test_a_width_changed_after_fit_is_refused_as_an_answer_of_another_shape():
+    encoder = _Wide().fit(TEXTS)
+    encoder.transform(TEXTS)
+    assert encoder.widths_ == 1
+    encoder.set_params(width=3)
+    with pytest.raises(ValueError, match=r"shape \(5, 3\).*expected \(5, 2\)"):
+        encoder.transform(TEXTS)
 
 
 def test_arrays_are_cached_by_content_shape_and_type(cache):

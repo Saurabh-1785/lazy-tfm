@@ -141,23 +141,25 @@ An embedding is filed under two keys.
   the file.
 - The identity of the encoder: `_identity_head` (by default the version of
   `lazy`), the class and every parameter but those in `_UNKEYED` (by default
-  `batch_size` and `cache`). An encoder whose output depends on more, such as
+  `batch_size` and `cache`) and those in `_AFTER_CACHE` (described below). An
+  encoder whose output depends on more, such as
   the revision of its weights, adds it to `_identity_head`. One with a
   parameter that is not a number, text, `None`, or a list or dict of those
   names it in `_UNKEYED` and keys what it sets in `_identity_head`. Each encoder's folder holds its identity
   as text, in `identity.json`.
 
-An encoder that ends an expensive embedding with cheap columns, such as
-statistics of each item, can compute them after the cache, so that the cache
-holds the expensive columns alone. It gives their number in `_cached_width`,
-which `_encode` then returns, and computes the rest in `_after_cache(items)`,
-called on every item that is not missing, those the cache serves included.
-A parameter that sets only these columns goes in `_AFTER_CACHE`: it is left
-out of the identity, so a change of it reads the cache. Unlike one in
-`_UNKEYED`, it still changes what the encoder computes, so it shows in the
-encoder's label and splits its groups. The encoder's `forward` gives these
-columns too. `lazy.image.Pretrained` appends the statistics of each band
-this way, and `lazy.time.Pretrained` the mean and the scale.
+An encoder whose output is a cheap function of the rows it caches, such as a
+choice of their columns, can apply that function after the cache.
+`_encode` then returns `_cached_width` columns, which the cache holds, and
+`_after_cache(embeddings)` turns the rows of the items that are not missing,
+those the cache serves included, into the output. A parameter that sets only
+this function goes in `_AFTER_CACHE`: it is left out of the identity, so a
+change of it reads the cache. Unlike one in `_UNKEYED`, it still changes what
+the encoder computes, so it shows in the encoder's label and splits its
+groups. A class that names one must implement `_after_cache`, or it cannot be
+defined. The encoder's `forward` gives the output itself.
+`lazy.image.Pretrained` caches every statistic of each band, and `append`
+chooses among them this way.
 
 A change to an encoder's code that changes its output, with no change of
 version or parameters, leaves stale embeddings in the cache; clear the cache
