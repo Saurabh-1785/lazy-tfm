@@ -21,10 +21,10 @@ hence lazy::
     model.score(X_test, y_test)                        # negative CDE loss
 
 The API is scikit-learn's, with ``predict_proba`` returning a density on a
-grid of the target rather than class probabilities. Seven backends ship --
+grid of the target rather than class probabilities. Six backends ship --
 ``tabpfn`` and ``limix`` predict bucket masses natively, ``tabicl``,
-``kumo``, ``causilo`` and ``seldon`` quantiles, ``tabfm`` a hierarchy of
-in-context classifiers -- behind one set of parameters, and all of them write
+``kumo`` and ``causilo`` quantiles, ``tabfm`` a hierarchy of in-context
+classifiers -- behind one set of parameters, and all of them write
 onto whatever :class:`~lazy.grid.Grid` you pass, at prediction time, without
 refitting. The package grew out of photometric redshifts, and its benchmark
 tools (the DC1 catalog, the HSC selection function, the Data Challenge
@@ -130,7 +130,6 @@ from lazy.models import list_estimators
 from lazy.models import list_versions
 from lazy.models import model_cache_enabled
 from lazy.models import PerformanceWarning
-from lazy.models import SeldonQuantile
 from lazy.models import set_model_cache
 from lazy.models import TabFMHistogram
 from lazy.models import TabFMPerformanceWarning
@@ -171,7 +170,6 @@ __all__ = [
     "LimiXSourceWarning",
     "POINT_ESTIMATORS",
     "PerformanceWarning",
-    "SeldonQuantile",
     "TabFMHistogram",
     "TabFMPerformanceWarning",
     "TabICLQuantile",

@@ -529,72 +529,6 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="recommended",
             cpu="≤1,000 rows",
         ),
-        # Each repository's head. Its weights and config.json are those of
-        # its commit for neuralk-oss 0.3 (290b8e3 for seldon); the later
-        # commits change only the model card.
-        Checkpoint(
-            backend="seldon",
-            version="seldon",
-            repo_id="Neuralk-AI/seldon",
-            package="neuralk-oss",
-            commercial_use=False,
-            allow_patterns=(
-                "LICENSE.md",
-                "config.json",
-                "seldon-regressor.safetensors",
-            ),
-            revision="54c8cf78e235df90f179d6d58c83297a0545f51b",
-            license_note=(
-                "Seldon weights are released by Neuralk-AI under the Seldon "
-                "Research and Evaluation License, which allows only "
-                "non-commercial research and internal evaluation: commercial "
-                "use of the model or its outputs needs a separate license, "
-                "the outputs may not be used to train or improve another "
-                "model, and a research publication about it must reach "
-                "Neuralk-AI 15 days before it appears. The weights are gated: "
-                "accept the license at https://huggingface.co/Neuralk-AI/"
-                "seldon, and log in to Hugging Face, before use."
-            ),
-            size_note="~860 MB.",
-            display_name="Seldon",
-            parameters=215_479_063,
-            size_bytes=861_978_750,
-            license_name="Seldon Research and Evaluation, non-commercial",
-            gpu="recommended",
-            cpu="≤1,000 rows",
-        ),
-        Checkpoint(
-            backend="seldon",
-            version="seldon-mini",
-            repo_id="Neuralk-AI/seldon-mini",
-            package="neuralk-oss",
-            commercial_use=True,
-            allow_patterns=(
-                "LICENSE.md",
-                "config.json",
-                "seldon-mini-regressor.safetensors",
-            ),
-            revision="9d917b8184d61b70f7f7352a6cc57c25d33e9936",
-            license_note=(
-                "Seldon-Mini weights are released by Neuralk-AI under the "
-                "Seldon Model License Agreement, which allows use for the "
-                "licensee's own internal purposes, commercial ones included, "
-                "and nothing else: the model and its outputs may not be "
-                "offered to anyone else, the outputs may not be used to train "
-                "or improve another model, and anything published about it, "
-                "benchmark results included, needs Neuralk-AI's written "
-                "consent first. The weights are gated: accept the license at "
-                "https://huggingface.co/Neuralk-AI/seldon-mini, and log in to "
-                "Hugging Face, before use."
-            ),
-            size_note="~110 MB.",
-            display_name="Seldon-Mini",
-            parameters=28_412_519,
-            size_bytes=113_697_159,
-            license_name="Seldon Model License, internal use only",
-            gpu="optional",
-            cpu="yes",
-        ),
         # Kumo Tabular's three sizes live in one repository, tagged v1.0.1 at
         # this commit; each has a classifier and a regressor.
         Checkpoint(
@@ -892,7 +826,6 @@ DEFAULT_VERSIONS: dict[str, str] = {
     "causilo": "v1.5",
     "kumo": "v1-large",
     "limix": "v2",
-    "seldon": "seldon",
     "tabfm": "v1.0",
     "tabicl": "v2",
     "tabpfn": "v3.5",
@@ -1339,9 +1272,9 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
     Examples:
         >>> sorted(CHECKPOINTS)  # doctest: +NORMALIZE_WHITESPACE
         ['causilo:v1.0', 'causilo:v1.5', 'kumo:v1-large', 'kumo:v1-medium',
-         'kumo:v1-small', 'limix:v2', 'seldon:seldon', 'seldon:seldon-mini',
-         'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2', 'tabpfn:v2', 'tabpfn:v2.5',
-         'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
+         'kumo:v1-small', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2',
+         'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5',
+         'tabpfn:v3.5-fast']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)

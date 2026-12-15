@@ -358,9 +358,8 @@ class KumoQuantile(
         if installed and installed < _minor(oldest):
             raise ImportError(
                 f"{type(self).__name__} needs structured-data-models {oldest} "
-                f"or later, but {sdm.__version__} is installed; the seldon "
-                "extra installs that release, and conflicts with the kumo "
-                "extra, so pip install 'lazy-tfm[kumo]' in another environment"
+                f"or later, but {sdm.__version__} is installed, whose recipe "
+                "steps differ; pip install 'lazy-tfm[kumo]' to upgrade it"
             )
         return sdm
 

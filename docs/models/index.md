@@ -30,5 +30,4 @@ tabfm
 limix
 kumo
 causilo
-seldon
 ```

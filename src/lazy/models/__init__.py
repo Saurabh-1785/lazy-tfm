@@ -51,7 +51,6 @@ from lazy.models.registry import ESTIMATORS
 from lazy.models.registry import get_estimator
 from lazy.models.registry import list_estimators
 from lazy.models.registry import register
-from lazy.models.seldon import SeldonQuantile
 from lazy.models.tabfm import TabFMHistogram
 from lazy.models.tabfm import TabFMPerformanceWarning
 from lazy.models.tabicl import TabICLQuantile
@@ -75,7 +74,6 @@ __all__ = [
     "LimiXSourceWarning",
     "PerformanceWarning",
     "QuantileHead",
-    "SeldonQuantile",
     "TabFMHistogram",
     "TabFMPerformanceWarning",
     "TabICLQuantile",

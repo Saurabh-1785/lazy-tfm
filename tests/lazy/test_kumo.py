@@ -477,13 +477,13 @@ def test_another_package_called_sdm_is_refused(monkeypatch):
     ("release", "refused"), [("0.2.1", True), ("0+unknown", False)]
 )
 def test_an_sdm_older_than_kumos_api_is_refused(monkeypatch, release, refused):
-    """The seldon extra installs 0.2.1, whose recipe steps differ."""
+    """Release 0.2.1's recipe steps differ from those Kumo's recipe uses."""
     sdm = types.ModuleType("sdm")
     sdm.models = types.SimpleNamespace(KumoTabular=object)
     sdm.__version__ = release
     monkeypatch.setitem(sys.modules, "sdm", sdm)
     if refused:
-        with pytest.raises(ImportError, match="0.3.0 or later.*seldon"):
+        with pytest.raises(ImportError, match="0.3.0 or later"):
             kumo.KumoQuantile()._import_backend()
     else:
         assert kumo.KumoQuantile()._import_backend() is sdm
