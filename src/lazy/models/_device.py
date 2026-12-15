@@ -10,6 +10,8 @@ __all__ = [
     "free_memory",
     "indexed",
     "is_auto",
+    "memory_allowance",
+    "release_host_memory",
     "release_memory",
     "resolve_device",
 ]
@@ -96,6 +98,26 @@ def release_memory(device: object) -> None:
         torch.mps.empty_cache()
 
 
+def release_host_memory(device: object) -> None:
+    """Returns the pinned host memory PyTorch caches unused to the system.
+
+    Page-locked host memory, which copies between the host and a GPU use,
+    stays in PyTorch's cache after its tensors are freed, where the system
+    can neither reuse nor page it out. Does nothing on a CPU, or with a
+    torch that lacks ``torch.accelerator.empty_host_cache``.
+
+    Args:
+        device: The torch device the memory served, or its string form.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    if torch.device(str(device)).type == "cpu":
+        return
+    empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None)
+    if empty_host_cache is not None:
+        empty_host_cache()
+
+
 def indexed(device: str) -> str:
     """The device with its index, when it is the current CUDA device.
 
@@ -153,6 +175,34 @@ def free_memory(device: object) -> int | None:
             torch.mps.recommended_max_memory()
             - torch.mps.driver_allocated_memory(),
         )
+    return None
+
+
+def memory_allowance(device: object) -> int | None:
+    """Bytes this process may hold on a GPU in all, or None on a CPU.
+
+    Unlike :func:`free_memory`, it does not depend on what is allocated
+    now, by this process or another. On CUDA, the device's memory times the
+    fraction ``torch.cuda.set_per_process_memory_fraction`` sets (1 unless
+    set); on MPS, the share of system memory Metal recommends for the GPU.
+
+    Args:
+        device: A torch device, or its string form, such as ``"cuda:0"``.
+
+    Returns:
+        The bytes, or None when ``device`` is a CPU.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    gpu = torch.device(str(device))
+    if gpu.type == "cuda":
+        # As free_memory: the guard restores the current device.
+        with torch.cuda.device(gpu.index):
+            _, total = torch.cuda.mem_get_info(gpu.index)
+            fraction = torch.cuda.get_per_process_memory_fraction(gpu.index)
+        return int(fraction * total)
+    if gpu.type == "mps":
+        return int(torch.mps.recommended_max_memory())
     return None
 
 

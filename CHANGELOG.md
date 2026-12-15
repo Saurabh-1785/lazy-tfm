@@ -229,6 +229,25 @@ change the API.
 
 ### Changed
 
+- On a GPU, TabICL sets upstream's `batch_size`, the most members per pass, to
+  the largest of 8, 4, 2 or 1 that keeps one pass's column embeddings and
+  every member's key/value cache within 0.6 of the GPU memory the process may
+  still allocate, and keeps the embeddings on the GPU. Before, a pass of 4
+  members whose embeddings took more than half the free memory left them in
+  page-locked host memory, which PyTorch rounds up to a power of two and keeps
+  cached. On a 16 GB GPU, a fit of 773 columns by 5,000 context rows was
+  stopped when the system's memory in use passed 20 GiB; with 2 members per
+  pass it peaked at 2.2 GiB of host memory and took 10.1 s (see the TabICL
+  page for the setup). Where not even one member fits, the embeddings wait in
+  ordinary host memory, one member at a time, with a `PerformanceWarning`.
+  Upstream's chunks of rows are now sized for at most a quarter of the memory
+  the process may hold, not for the memory free at the time, so another
+  process's use of the GPU no longer changes the answer. By the rounding of
+  mixed precision, the chunks change TabICL's answers on a GPU at every width,
+  and fewer members per pass change them for wide inputs.
+  `provenance_["tabicl"]` records the `"batch_size"` and where the embeddings
+  waited (`"offload"`) for each regressor of each group, in place of one
+  `"batch_size"` ([#666](https://github.com/biprateep/lazy-tfm/issues/666)).
 - The default network of `image.Pretrained`, and so of the `"image"` encoder,
   is CLIP ViT-B/16 (`model="clip-vit-base-patch16"`) where it was DINOv2-small
   with registers; `framing="crop"` stays the default. This changes the outputs
@@ -367,6 +386,11 @@ change the API.
 
 ### Fixed
 
+- TabICL returns the page-locked host memory of its copies between the GPU
+  and the host after each fit and prediction, and clears the staging buffers
+  upstream keeps on the shared network, so a second model no longer starts
+  from the first one's offload
+  ([#666](https://github.com/biprateep/lazy-tfm/issues/666)).
 - A `Tabularizer` with an integer `n_columns` keeps to it when its table
   encodes to fewer columns than it has, as a category of one value does
   under `OneHotEncoder(drop="first")`. The table's width is now its number of

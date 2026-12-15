@@ -42,6 +42,7 @@ import collections
 from collections.abc import Callable, Iterator
 import contextlib
 import dataclasses
+import functools
 import itertools
 import math
 from typing import Any
@@ -50,6 +51,7 @@ import numpy as np
 from sklearn import preprocessing
 
 from lazy import _typing
+from lazy import _warnings
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _device
@@ -101,13 +103,16 @@ it then returns every value unchanged.
 """
 
 _PINNED_REGRESSOR_ARGS: dict[str, Any] = {
-    # Members per forward pass.
+    # The most members per forward pass; on a GPU, fewer when one pass's
+    # column embeddings would not fit (see _memory_plan).
     "batch_size": 8,
     # FlashAttention-3 needs its own package on a Hopper GPU, and swaps the
     # attention kernel where it runs; off, so that the kernel never depends
     # on what happens to be installed.
     "use_fa3": False,
-    # Where the column embeddings are kept between layers: memory only.
+    # Where the column embeddings wait for the row-wise stage. On a CPU
+    # upstream keeps them where they are computed; on a GPU, _memory_plan
+    # replaces these with an explicit place and an inference config.
     "offload_mode": "auto",
     "disk_offload_dir": None,
     # The checkpoint is handed over by path; a missing file is an error,
@@ -122,6 +127,26 @@ _PINNED_REGRESSOR_ARGS: dict[str, Any] = {
 """Every other TabICLRegressor argument, pinned. None of them changes an answer
 beyond float rounding, but none is left to upstream either.
 """
+
+_MEMORY_SHARE = 0.6
+"""The largest share of the GPU memory the process may still allocate that
+one pass's column embeddings and every member's key/value cache may take."""
+
+_CHUNK_MEMORY_SHARE = 0.25
+"""The share of the GPU memory the process may hold in all that upstream
+sizes its chunks for, rather than for the memory free at the time, so that
+how the rows and columns are chunked does not depend on other processes."""
+
+_HOST_COLUMN_CONFIG: dict[str, Any] = {
+    # Upstream's offload would otherwise use page-locked memory, which
+    # PyTorch rounds up to a power of two and caches after use, and staging
+    # buffers that the shared network's managers keep; ordinary memory of
+    # the exact size goes back to the system when freed.
+    "max_pinned_memory_mb": 0,
+    "use_async": False,
+}
+"""Upstream's column-stage settings on a GPU: embeddings that leave it go to
+ordinary host memory."""
 
 _RECIPES: dict[str, dict[str, Any]] = {
     "v2": {
@@ -378,8 +403,14 @@ class TabICLQuantile(
 
         def fit(n: int, norm_methods: list[str], seed: int) -> Any:
             regressor = self._regressor(n, norm_methods, shuffle, seed)
-            with self._shared_network(regressor):
-                regressor.fit(X, y)
+            with self._shared_network(regressor) as config:
+                if config is not None:
+                    largest_pass = math.ceil(n / len(norm_methods))
+                    self._plan(regressor, config, X.shape, n, largest_pass)
+                try:
+                    regressor.fit(X, y)
+                finally:
+                    _release_network_cache(regressor)
             return _order_members(regressor, norm_methods)
 
         # Each regressor, with the members it stands for by norm method.
@@ -445,8 +476,106 @@ class TabICLQuantile(
             **_PINNED_REGRESSOR_ARGS,
         )
 
+    def _memory_plan(
+        self,
+        config: dict[str, Any],
+        shape: tuple[int, ...],
+        n_members: int,
+        largest_pass: int,
+    ) -> _MemoryPlan:
+        """Members per pass, and where a GPU keeps their column embeddings.
+
+        Upstream embeds every column of a pass's members over every context
+        row, and holds the embeddings until the row-wise stage has read
+        them, beside the key/value caches of the members before. The pass
+        takes the most members, of the pinned ``batch_size`` halved until
+        they fit, whose embeddings and every member's cache take at most
+        :data:`_MEMORY_SHARE` of the memory the process may still allocate
+        (:func:`lazy.models._device.free_memory`). Where not even one member
+        fits, the embeddings of one member at a time wait in host memory,
+        and the model warns.
+
+        Args:
+            config: The network's configuration.
+            shape: The context the regressor is fitted on, (n_rows,
+                n_columns).
+            n_members: The regressor's members.
+            largest_pass: The most members upstream runs in one pass, those
+                of its largest norm method.
+
+        Returns:
+            The plan; on a CPU, the pinned members per pass.
+        """
+        batch = int(_PINNED_REGRESSOR_ARGS["batch_size"])
+        free = _device.free_memory(self.device_)
+        if free is None:
+            return _MemoryPlan(batch, None)
+        n_rows, n_columns = shape
+        embeddings, cache = _member_bytes(
+            config,
+            n_rows,
+            n_columns,
+            mixed_precision=self.mixed_precision_,
+        )
+        budget = _MEMORY_SHARE * free - n_members * cache
+        while batch >= 1:
+            if min(batch, largest_pass) * embeddings <= budget:
+                return _MemoryPlan(batch, "device")
+            batch //= 2
+        _warnings.warn(
+            f"{self.display_name}'s column embeddings of one member need "
+            f"{embeddings / 1e9:.1f} GB beside {n_members * cache / 1e9:.1f} "
+            f"GB of key/value caches, more than {_MEMORY_SHARE:.0%} of the "
+            f"{free / 1e9:.1f} GB the process may still allocate on the "
+            f"GPU, so they wait in host memory ({n_rows:,} context rows by "
+            f"{n_columns:,} columns), which is slower. Fewer columns keep "
+            "them on the GPU: max_features, or a reducer before the model.",
+            _ensemble.PerformanceWarning,
+        )
+        return _MemoryPlan(1, "host")
+
+    def _on_gpu(self) -> bool:
+        """Whether the model runs on a GPU."""
+        return _device.free_memory(self.device_) is not None
+
+    def _plan(
+        self,
+        regressor: Any,
+        config: dict[str, Any],
+        shape: tuple[int, ...],
+        n_members: int,
+        largest_pass: int,
+    ) -> None:
+        """Sets a regressor's members per pass for this device.
+
+        Args:
+            regressor: A ``TabICLRegressor``.
+            config: The network's configuration.
+            shape: As :meth:`_memory_plan`'s.
+            n_members: As :meth:`_memory_plan`'s.
+            largest_pass: As :meth:`_memory_plan`'s.
+        """
+        plan = self._memory_plan(config, shape, n_members, largest_pass)
+        regressor.set_params(**plan.regressor_args())
+
+    def _plan_again(self, regressor: Any, config: dict[str, Any]) -> None:
+        """Plans a fitted regressor's members per pass for this device.
+
+        Args:
+            regressor: A fitted ``TabICLRegressor`` with its network.
+            config: The network's configuration.
+        """
+        counts = _members_run(regressor)
+        shape = (int(regressor.n_samples_in_), int(regressor.n_features_in_))
+        self._plan(
+            regressor, config, shape, counts.total(), max(counts.values())
+        )
+        regressor._build_inference_config()  # noqa: SLF001 - upstream's.
+
     @contextlib.contextmanager
-    def _shared_network(self, regressor: Any) -> Iterator[None]:
+    def _shared_network(
+        self, regressor: Any
+    ) -> Iterator[dict[str, Any] | None]:
         """Has a regressor's fit load its network through the shared cache.
 
         Upstream's ``fit`` builds a fresh ``TabICL`` from the checkpoint
@@ -466,11 +595,13 @@ class TabICLQuantile(
             regressor: An unfitted ``TabICLRegressor``.
 
         Yields:
-            Nothing; the regressor's own loader is back on exit.
+            The network's configuration, as upstream's checkpoint records it,
+            or None for a regressor that is not upstream's; the regressor's
+            own loader is back on exit.
         """
         load = getattr(type(regressor), "_load_model", None)
         if load is None:  # Not upstream's regressor: nothing to share.
-            yield
+            yield None
             return
         cache_key = _weights.key(
             self.backend,
@@ -482,8 +613,8 @@ class TabICLQuantile(
         )
         network, config, path = _weights.network(
             cache_key,
-            lambda: _differentiable.frozen_on_load(
-                _load_network(regressor, load)
+            lambda: _chunked_for_allowance(
+                _differentiable.frozen_on_load(_load_network(regressor, load))
             ),
         )
 
@@ -495,7 +626,7 @@ class TabICLQuantile(
         regressor._load_model = shared  # noqa: SLF001 - upstream's loader.
         try:
             with _locks.network_lock(network):
-                yield
+                yield config
         finally:
             del regressor._load_model  # noqa: SLF001 - upstream's loader.
 
@@ -505,7 +636,9 @@ class TabICLQuantile(
         A pickle leaves the network out (:meth:`_pickled_handle`), and the
         checkpoint is found again through the hub, where it is on this
         machine, rather than at the pickled path. A fitted regressor that
-        holds its network already is left as it is.
+        holds its network already is left as it is. One fitted on a GPU and
+        restored on a CPU, or the reverse, plans its members per pass again
+        for this device (:meth:`_memory_plan`).
 
         Safe from several threads: the attach runs under the regressor's
         lock, and a thread that waited for it finds the network attached.
@@ -523,10 +656,13 @@ class TabICLQuantile(
             if hasattr(regressor, "model_"):
                 return
             regressor.model_path = str(self._checkpoint())
-            with self._shared_network(regressor):
+            with self._shared_network(regressor) as config:
                 regressor._load_model()  # noqa: SLF001 - the shared loader.
                 # As upstream's fit does: a network just loaded is on the CPU.
                 regressor.model_.to(regressor.device_)
+                planned_for_gpu = regressor.offload_mode in _OFFLOADS
+                if config is not None and planned_for_gpu != self._on_gpu():
+                    self._plan_again(regressor, config)
 
     def _predict_group(
         self, handle: _RegressorGroup, X: _typing.FloatArray
@@ -626,10 +762,7 @@ class TabICLQuantile(
             "tabicl": {
                 "outlier_threshold": threshold,
                 "use_amp": self.mixed_precision_,
-                **{
-                    name: _PINNED_REGRESSOR_ARGS[name]
-                    for name in ("batch_size", "use_fa3")
-                },
+                "use_fa3": _PINNED_REGRESSOR_ARGS["use_fa3"],
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }
@@ -796,12 +929,156 @@ class _RegressorGroup:
         return {
             "feat_shuffle_method": self.feat_shuffle_method,
             "regressors": [
-                {"random_state": int(regressor.random_state), "members": counts}
+                {
+                    "random_state": int(regressor.random_state),
+                    "members": counts,
+                    "batch_size": int(regressor.batch_size),
+                    "offload": _OFFLOADS.get(regressor.offload_mode),
+                }
                 for regressor, counts in zip(
                     self.regressors, self.members, strict=True
                 )
             ],
         }
+
+
+_OFFLOADS = {"gpu": "device", "cpu": "host"}
+"""Upstream's ``offload_mode`` under a plan, by the plan's ``offload``."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _MemoryPlan:
+    """Members per pass, and where a GPU keeps their column embeddings.
+
+    Attributes:
+        batch_size: Members per forward pass (upstream's ``batch_size``).
+        offload: ``"device"`` or ``"host"`` on a GPU; None on a CPU, where
+            upstream keeps the embeddings where it computes them.
+    """
+
+    batch_size: int
+    offload: str | None
+
+    def regressor_args(self) -> dict[str, Any]:
+        """The ``TabICLRegressor`` arguments that carry out the plan."""
+        if self.offload is None:
+            return {
+                name: _PINNED_REGRESSOR_ARGS[name]
+                for name in ("offload_mode", "inference_config")
+            } | {"batch_size": self.batch_size}
+        mode = next(k for k, v in _OFFLOADS.items() if v == self.offload)
+        return {
+            "batch_size": self.batch_size,
+            "offload_mode": mode,
+            "inference_config": {"COL_CONFIG": dict(_HOST_COLUMN_CONFIG)},
+        }
+
+
+def _member_bytes(
+    config: dict[str, Any],
+    n_rows: int,
+    n_columns: int,
+    *,
+    mixed_precision: bool,
+) -> tuple[int, int]:
+    """One member's column embeddings and key/value cache, in bytes.
+
+    Upstream embeds each column, and each class token of the row-wise
+    stage, of every row in float32. Its cache holds, per column, the keys
+    and values of each column block's inducing points, and, per context
+    row, those of each in-context layer, in float16 under mixed precision.
+
+    Args:
+        config: The network's configuration.
+        n_rows: Context rows.
+        n_columns: Context columns, before upstream drops constant ones.
+        mixed_precision: Whether upstream autocasts to float16.
+
+    Returns:
+        The embeddings' bytes and the cache's, as a tuple.
+    """
+    embed_dim = int(config["embed_dim"])
+    columns = n_columns + int(config["row_num_cls"])
+    embeddings = columns * n_rows * embed_dim * 4
+    per_layer = 2 * (2 if mixed_precision else 4) * embed_dim
+    cache = per_layer * (
+        columns * int(config["col_num_blocks"]) * int(config["col_num_inds"])
+        + n_rows * int(config["icl_num_blocks"]) * int(config["row_num_cls"])
+    )
+    return embeddings, cache
+
+
+def _chunked_for_allowance(
+    loaded: tuple[Any, dict[str, Any], Any],
+) -> tuple[Any, dict[str, Any], Any]:
+    """A loaded network whose managers size chunks for a fixed budget.
+
+    Upstream sizes each stage's chunks of rows or columns for the memory
+    free on the device when the stage starts, so the chunks, and with them
+    the kernels' rounding, change with what other processes hold. The
+    network's managers size them instead for the smaller of that and
+    :data:`_CHUNK_MEMORY_SHARE` of the memory the process may hold in all
+    (:func:`_capped_batch_size`): the same chunks whenever that much is
+    free.
+
+    Args:
+        loaded: What :func:`_load_network` returned: the network, its
+            configuration and its checkpoint's path.
+
+    Returns:
+        ``loaded`` itself.
+    """
+    for module in loaded[0].modules():
+        manager = getattr(module, "inference_mgr", None)
+        if manager is not None:
+            manager.estimate_safe_batch_size = functools.partial(
+                _capped_batch_size, manager
+            )
+    return loaded
+
+
+def _capped_batch_size(
+    manager: Any,
+    seq_len: int,
+    include_inputs: bool = True,
+    in_dim: int | None = None,
+    max_bs: int = 50_000,
+) -> tuple[float, int]:
+    """Upstream's ``estimate_safe_batch_size``, for a fixed budget.
+
+    As upstream's, but for at most :data:`_CHUNK_MEMORY_SHARE` of the
+    memory the process may hold on the device
+    (:func:`lazy.models._device.memory_allowance`). The free memory it
+    returns, which upstream's choice of where to keep a stage's output
+    reads, is the device's own.
+
+    Args:
+        manager: Upstream's ``InferenceManager``, configured.
+        seq_len: As upstream's.
+        include_inputs: As upstream's.
+        in_dim: As upstream's.
+        max_bs: As upstream's.
+
+    Returns:
+        The free memory in MB and the chunk size, as a tuple.
+    """
+    from tabicl._model import inference  # noqa: PLC0415 - optional backend.
+
+    available = manager.get_available_gpu_memory()
+    allowance = _device.memory_allowance(manager.exe_device)
+    budget = (
+        available
+        if allowance is None
+        else min(available, _CHUNK_MEMORY_SHARE * allowance / 2**20)
+    )
+    size = inference.MemoryEstimator.estimate_batch_size(
+        seq_len,
+        budget * manager.safety_factor,
+        manager.enc_name,
+        include_inputs,
+        in_dim,
+    )
+    return available, min(max(manager.min_batch_size, size), max_bs)
 
 
 def _load_network(
@@ -1013,15 +1290,27 @@ def _lending(regressor: Any) -> Iterator[None]:
 
 
 def _release_network_cache(regressor: Any) -> None:
-    """Drops the key/value cache upstream leaves on a shared network.
+    """Drops what upstream leaves on a shared network, and pinned memory.
 
     A cached predict hands the network the regressor's cache and leaves it
     there; on a network other models share, it would keep a cache alive
-    after its model is gone.
+    after its model is gone. Upstream's managers keep the page-locked
+    staging buffers of their last offload to host memory on the network
+    too, and PyTorch keeps freed page-locked memory cached
+    (:func:`lazy.models._device.release_host_memory`).
     """
-    clear = getattr(getattr(regressor, "model_", None), "clear_cache", None)
+    network = getattr(regressor, "model_", None)
+    if network is None:
+        return
+    clear = getattr(network, "clear_cache", None)
     if clear is not None:
         clear()
+    for module in network.modules():
+        manager = getattr(module, "inference_mgr", None)
+        pool = getattr(manager, "_buffer_pool", None)
+        if pool is not None:
+            pool.clear()
+    _device.release_host_memory(getattr(regressor, "device_", "cpu"))
 
 
 def _members_run(regressor: Any) -> collections.Counter[str]:

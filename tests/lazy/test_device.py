@@ -218,3 +218,50 @@ def test_only_the_device_modules_call_torch_cuda():
         if path.name not in allowed and "torch.cuda." in path.read_text()
     )
     assert callers == []
+
+
+def test_memory_allowance_on_cuda_is_the_process_cap_whatever_is_free(
+    monkeypatch,
+):
+    for free, allocated in ((80, 10), (5, 90)):
+        _cuda_memory(
+            monkeypatch,
+            free=free,
+            total=100,
+            fraction=0.25,
+            reserved=allocated,
+            allocated=allocated,
+        )
+        assert _device.memory_allowance("cuda:0") == 25
+
+
+def test_memory_allowance_is_metals_share_on_mps_and_none_on_a_cpu(
+    monkeypatch,
+):
+    monkeypatch.setattr(torch.mps, "recommended_max_memory", lambda: 10)
+    assert _device.memory_allowance("mps") == 10
+    assert _device.memory_allowance("cpu") is None
+
+
+def test_release_host_memory_empties_pinned_memory_only_beside_a_gpu(
+    monkeypatch,
+):
+    emptied = []
+    monkeypatch.setattr(
+        torch.accelerator,
+        "empty_host_cache",
+        lambda: emptied.append(1),
+        raising=False,
+    )
+    _device.release_host_memory("cpu")
+    assert not emptied
+    _device.release_host_memory("cuda:1")
+    _device.release_host_memory(torch.device("mps"))
+    assert emptied == [1, 1]
+
+
+def test_release_host_memory_does_nothing_on_a_torch_without_the_call(
+    monkeypatch,
+):
+    monkeypatch.delattr(torch.accelerator, "empty_host_cache", raising=False)
+    _device.release_host_memory("cuda:0")
