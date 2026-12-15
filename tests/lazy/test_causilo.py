@@ -7,6 +7,7 @@ release's architecture, which needs no download; the checkpoint tests run
 the pinned weights.
 """
 
+import contextlib
 import pickle
 import types
 import unittest
@@ -109,6 +110,8 @@ def _cases():
         "gaps": gaps,
         "two rows": X[:2],
         "one row": X[:1],
+        # A column with no present value, which one row keeps.
+        "one row with gaps": gaps[:1],
     }
 
 
@@ -150,8 +153,13 @@ def test_the_none_view_gives_missing_values_no_gradient_and_others_finite():
         assert table.grad.abs().sum() > 0
 
 
-def _view_15(context, query):
-    """Causilo 1.5's view of both tables, lazy's and upstream's."""
+def _views_15(context, query):
+    """Causilo 1.5's three views of both tables, lazy's and upstream's.
+
+    Returns:
+        A tuple (ours, upstream's), each a list of a tuple (context, query)
+        per view.
+    """
     torch = pytest.importorskip("torch")
     pytest.importorskip("causilo")
     from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
@@ -160,28 +168,40 @@ def _view_15(context, query):
     columns = columns_lib.CanonicalColumns.fit(
         context, effective_rows=len(context)
     )
-    fitted, (view,) = feature_views.FeatureViews.fit_transform(
-        columns.transform(context), view_count=1
+    fitted, views = feature_views.FeatureViews.fit_transform(
+        columns.transform(context), view_count=3
     )
-    (query_view,) = fitted.transform(columns.transform(query))
-    ours = causilo._identity_view(
+    query_views = fitted.transform(columns.transform(query))
+    ours = causilo._views_v1_5(
         causilo._canonical(torch.tensor(context), columns),
         causilo._canonical(torch.tensor(query), columns),
+        3,
     )
-    return ours, (view, query_view)
+    return ours, list(zip(views, query_views, strict=True))
 
 
-@pytest.mark.parametrize(
-    "name", ["ties and outliers", "gaps", "two rows", "one row"]
-)
-def test_the_15_view_is_upstreams_to_the_float32_bit(name):
-    ours, upstream = _view_15(_cases()[name], _queries())
+@pytest.mark.parametrize("name", list(_cases()))
+def test_each_15_view_is_upstreams_to_the_float32_bit(name):
+    context = _cases()[name]
+    # Queries at the context's own values too, where the ranks interpolate
+    # to a context value's midrank.
+    query = np.vstack([_queries(), context[:5]])
+    ours, upstream = _views_15(context, query)
     for view, expected in zip(ours, upstream, strict=True):
-        np.testing.assert_array_equal(view.float().numpy(), expected)
+        for table, table_expected in zip(view, expected, strict=True):
+            np.testing.assert_array_equal(table.float().numpy(), table_expected)
 
 
-@pytest.mark.parametrize("name", ["gaps", "one row"])
-def test_the_15_view_gives_missing_values_no_gradient_and_others_finite(name):
+# A context of one row has one value per column to rank against, so its
+# Gaussian ranks are constant: they have no gradient at all.
+@pytest.mark.parametrize(
+    ("name", "index"),
+    [("gaps", 0), ("gaps", 1), ("gaps", 2)]
+    + [("one row with gaps", 0), ("one row with gaps", 1)],
+)
+def test_the_15_views_give_missing_values_no_gradient_and_others_finite(
+    name, index
+):
     torch = pytest.importorskip("torch")
     pytest.importorskip("causilo")
     from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
@@ -190,14 +210,54 @@ def test_the_15_view_gives_missing_values_no_gradient_and_others_finite(name):
     columns = columns_lib.CanonicalColumns.fit(table, effective_rows=len(table))
     context = torch.tensor(table, requires_grad=True)
     query = torch.tensor(_queries(), requires_grad=True)
-    views = causilo._identity_view(
-        causilo._canonical(context, columns), causilo._canonical(query, columns)
-    )
-    sum(view.nan_to_num().sum() for view in views).backward()
+    view = causilo._views_v1_5(
+        causilo._canonical(context, columns),
+        causilo._canonical(query, columns),
+        3,
+    )[index]
+    sum(part.nan_to_num().sum() for part in view).backward()
+    # The context's Gaussian ranks have no gradient, but the queries'
+    # interpolation moves with the context's values.
     for tensor in (context, query):
         assert tensor.grad.isfinite().all()
         assert (tensor.grad[tensor.isnan()] == 0).all()
         assert tensor.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_each_15_views_gradient_is_its_finite_difference(index):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
+
+    rng = np.random.default_rng(3)
+    # Distinct values, a far outlier that the bounds compress, and gaps,
+    # which stay missing as the values around them move.
+    table = rng.lognormal(size=(40, 3))
+    table[0, 1] = 60.0
+    missing = torch.from_numpy(rng.random((40, 3)) < 0.1)
+    query = rng.lognormal(size=(12, 3)) * 1.5
+    columns = columns_lib.CanonicalColumns.fit(table, effective_rows=40)
+
+    def view(context, query):
+        """The view of both tables, with a missing value as 0."""
+        context = torch.where(missing, torch.nan, context)
+        return tuple(
+            part.nan_to_num()
+            for part in causilo._views_v1_5(
+                causilo._canonical(context, columns),
+                causilo._canonical(query, columns),
+                3,
+            )[index]
+        )
+
+    assert torch.autograd.gradcheck(
+        view,
+        (
+            torch.tensor(table, requires_grad=True),
+            torch.tensor(query, requires_grad=True),
+        ),
+    )
 
 
 @pytest.mark.parametrize(
@@ -385,12 +445,280 @@ def test_the_pass_reads_the_targets_it_is_given(random_network):
     )
 
 
-def test_causilos_own_recipe_is_refused_before_the_pass_runs(monkeypatch):
+def test_causilo_10s_own_recipe_is_refused_before_the_pass_runs(monkeypatch):
     torch = pytest.importorskip("torch")
     X, y, X_test, _ = _data()
-    model = fakes.Backend("causilo", monkeypatch)().fit(X, y)
+    model = fakes.Backend("causilo", monkeypatch)(version="v1.0").fit(X, y)
     with pytest.raises(ValueError, match="transforms"):
         model._differentiable_density(torch.tensor(X_test), torch.tensor(X), y)
+
+
+_OWN_RECIPE = [
+    {},
+    {"n_estimators": 4},
+    {"n_estimators": 6},
+    {"n_estimators": 16},
+    {"kv_cache": False},
+    {"n_estimators": 3, "bag_size": 50},
+]
+"""Fits of Causilo 1.5's own recipe: the default ensemble of 8 members (two
+trimmed at each end), 4 (one view less), 6 (one member of Gaussian ranks),
+16, no cache, and bags, each of which runs as upstream's first member."""
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
+@pytest.mark.parametrize("gaps", [False, True])
+@pytest.mark.parametrize("params", _OWN_RECIPE)
+def test_15s_own_recipe_pass_matches_predict_on_upstreams_network(
+    random_network, params, gaps
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test, y_test = _gaps() if gaps else _data()
+    model = lazy.CausiloQuantile(
+        **params, version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    expected = model.predict_distribution(X_test).mean()
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(query, context, y)
+    # Measured within 3e-9 of the targets' spread: upstream batches its
+    # members' cache in eights, which rounds apart in float32.
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(), expected, rtol=0, atol=1e-6 * y.std()
+    )
+    density.log_prob(torch.tensor(y_test)).sum().backward()
+    _assert_missing_values_have_no_gradient(query, context)
+    # The constant column, which upstream drops, has no gradient.
+    assert (query.grad[:, 3] == 0).all() and (context.grad[:, 3] == 0).all()
+    assert all(p.grad is None for p in random_network.networks[0].parameters())
+    with _differentiable.constant_context():
+        cached = model._differentiable_density(
+            torch.tensor(X_test), torch.tensor(X), y
+        )
+    np.testing.assert_allclose(
+        cached.mean().numpy(), expected, rtol=0, atol=1e-6 * y.std()
+    )
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
+@pytest.mark.parametrize("n_estimators", [2, 3])
+def test_15s_untrimmed_own_recipe_pass_gives_predicts_every_quantile(
+    random_network, n_estimators
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test, _ = _gaps()
+    model = lazy.CausiloQuantile(
+        n_estimators=n_estimators, version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    plan = causilo._dataset(model.handles_[0].regressor).ensemble
+    # A member with its target flipped, and no trim, which would hide a
+    # quantile function that is not reversed.
+    assert plan.trim_count == 0 and (plan.target_signs < 0).any()
+    density = model._differentiable_density(
+        torch.tensor(X_test), torch.tensor(X), y
+    )
+    np.testing.assert_allclose(
+        density.locs.numpy(),
+        model.predict_distribution(X_test).locs,
+        rtol=0,
+        atol=1e-6 * y.std(),
+    )
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
+def test_15s_own_recipe_follows_a_context_that_moves(random_network):
+    torch = pytest.importorskip("torch")
+    X, y, X_test, _ = _gaps()
+    model = lazy.CausiloQuantile(
+        version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    model._check_differentiable(context_moves=True)
+    moved = X * 1.5 + 0.2
+    context = torch.tensor(moved, requires_grad=True)
+    density = model._differentiable_density(torch.tensor(X_test), context, y)
+    density.mean().sum().backward()
+    assert context.grad.isfinite().all()
+    assert context.grad[~context.isnan()].abs().sum() > 0
+    # Upstream's views and members fitted on the moved context, whose
+    # columns it orders as the fit's.
+    refit = lazy.CausiloQuantile(
+        version="v1.5", device="cpu", progress=False
+    ).fit(moved, y)
+    np.testing.assert_array_equal(
+        causilo._dataset(refit.handles_[0].regressor).columns.order,
+        causilo._dataset(model.handles_[0].regressor).columns.order,
+    )
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        refit.predict_distribution(X_test).mean(),
+        rtol=0,
+        atol=1e-6 * y.std(),
+    )
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
+def test_smoothing_15s_own_recipe_keeps_its_means_close(random_network):
+    torch = pytest.importorskip("torch")
+    X, y, X_test, y_test = _gaps()
+    model = lazy.CausiloQuantile(
+        version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    query = torch.tensor(X_test, requires_grad=True)
+    with _differentiable.smoothed_ranks(1):
+        density = model._differentiable_density(query, torch.tensor(X), y)
+    density.log_prob(torch.tensor(y_test)).sum().backward()
+    _assert_missing_values_have_no_gradient(query)
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        model.predict_distribution(X_test).mean(),
+        rtol=0,
+        atol=0.1 * y.std(),
+    )
+
+
+def _own_recipe_gradients(model, cached=False):
+    """The own-recipe pass's means and gradients on :func:`_gaps`.
+
+    Smoothed ranks, so the backward pass must run each batch again with the
+    smoothing of the forward pass. Under ``cached``, the context is a
+    constant, which each batch encodes into upstream's cache.
+    """
+    torch = pytest.importorskip("torch")
+    X, y, X_test, y_test = _gaps()
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=not cached)
+    with (
+        _differentiable.smoothed_ranks(4),
+        _differentiable.constant_context()
+        if cached
+        else contextlib.nullcontext(),
+    ):
+        density = model._differentiable_density(query, context, y)
+    density.log_prob(torch.tensor(y_test)).sum().backward()
+    grads = [query.grad] if cached else [query.grad, context.grad]
+    return [density.mean().detach(), *grads]
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_15s_checkpointed_member_batches_give_the_unbatched_gradients(
+    random_network, monkeypatch, cached
+):
+    torch = pytest.importorskip("torch")
+    from torch.utils import checkpoint  # noqa: PLC0415
+
+    X, y, _, _ = _gaps()
+    model = lazy.CausiloQuantile(
+        version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    batched = _own_recipe_gradients(model, cached)
+    # The same batches, kept until the backward pass.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            checkpoint,
+            "checkpoint",
+            lambda run, *args, use_reentrant: run(*args),
+        )
+        kept = _own_recipe_gradients(model, cached)
+        # All 8 members in one batch, which rounds apart in float32.
+        patch.setattr(causilo, "_MEMBER_BATCH", 8)
+        whole = _own_recipe_gradients(model, cached)
+    for part, kept_part, whole_part in zip(batched, kept, whole, strict=True):
+        torch.testing.assert_close(part, kept_part, rtol=0, atol=0)
+        torch.testing.assert_close(
+            part, whole_part, rtol=0, atol=1e-5 * float(whole_part.abs().max())
+        )
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
+def test_15s_pass_reads_upstreams_budget_once_for_forward_and_backward(
+    random_network, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    chunks = pytest.importorskip("causilo.v1_5.execution.chunks")
+    X, y, _, _ = _gaps()
+    model = lazy.CausiloQuantile(
+        version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    calls = []
+
+    def changing(device):
+        """A budget of 1 byte, the smallest chunks, then one of a TiB."""
+        calls.append(device)
+        return 1 if len(calls) == 1 else 2**40
+
+    monkeypatch.setattr(chunks, "execution_budget", changing)
+    changed = _own_recipe_gradients(model)
+    # Forward and backward read the first budget, kept on the pass.
+    assert len(calls) == 1
+    monkeypatch.setattr(chunks, "execution_budget", lambda device: 1)
+    smallest = _own_recipe_gradients(model)
+    for part, expected in zip(changed, smallest, strict=True):
+        torch.testing.assert_close(part, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
+def test_15s_pass_caches_on_the_device_and_streams_no_layer_outside_predict(
+    random_network, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    runner = pytest.importorskip("causilo.v1_5.execution.runner")
+    chunks = pytest.importorskip("causilo.v1_5.execution.chunks")
+    calls = []
+
+    def spy(name, upstream):
+        """Upstream's function, recording each call by ``name``."""
+
+        def recorded(*args, **kwargs):
+            calls.append(name)
+            return upstream(*args, **kwargs)
+
+        return recorded
+
+    for name in ("build_cache", "_build_cache_direct"):
+        monkeypatch.setattr(
+            runner.ModelRunner,
+            name,
+            spy(name, getattr(runner.ModelRunner, name)),
+        )
+    monkeypatch.setattr(
+        chunks,
+        "streamable_layers",
+        spy("streamable_layers", chunks.streamable_layers),
+    )
+    X, y, X_test, _ = _gaps()
+    model = lazy.CausiloQuantile(
+        n_estimators=2, version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    # Upstream's own fit chooses its cache, which it may keep on the host.
+    assert "build_cache" in calls
+    calls.clear()
+    with _differentiable.constant_context():
+        model._differentiable_density(
+            torch.tensor(X_test, requires_grad=True), torch.tensor(X), y
+        ).mean().sum().backward()
+    # The pass's caches, in the forward pass and again in the backward,
+    # are upstream's direct ones, on the device, and none is streamed.
+    assert calls == ["_build_cache_direct"] * 4
+    calls.clear()
+    model.predict_distribution(X_test)
+    # Upstream's own predict still asks whether to stream.
+    assert "streamable_layers" in calls
+
+
+@pytest.mark.parametrize("version", ["v1.5"])
+@pytest.mark.parametrize(
+    "check",
+    [
+        "the_gradient_pass_matches_predict",
+        "the_gradient_pass_reads_missing_values",
+        "explain_gives_gradients",
+    ],
+)
+def test_lazys_gradient_checks_pass_on_15s_own_recipe(random_network, check):
+    testing.backend_checks(
+        "causilo", version="v1.5", transforms="auto", device="cpu"
+    )[check]()
 
 
 def _ranks_15(values, context, n_points, whole=True):
@@ -731,3 +1059,41 @@ def test_the_pass_reads_missing_values_as_predict_does_on_the_checkpoint(
     density.log_prob(torch.tensor(y_test)).sum().backward()
     _assert_missing_values_have_no_gradient(query, context)
     assert all(p.grad is None for p in model._network().parameters())
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(("kv_cache", "gaps"), [(True, False), (False, True)])
+def test_15s_own_recipe_pass_matches_predict_on_the_checkpoint(kv_cache, gaps):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    X, y, X_test, y_test = _gaps() if gaps else _data(n_rows=100)
+    # Three columns, two of them equal in the context.
+    X, X_test = X[:, [0, 1, 4]], X_test[:, [0, 1, 4]]
+    model = lazy.CausiloQuantile(
+        version="v1.5", device="cpu", progress=False, kv_cache=kv_cache
+    ).fit(X, y)
+    expected = model.predict_distribution(X_test).mean()
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(query, context, y)
+    # A context on the graph runs upstream's direct path, whose float32
+    # rounding differs from its cache's: upstream's own predict differs by
+    # up to 8e-7 of the targets' spread with and without it. Through the
+    # same path, the pass matches predict to float64 rounding.
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        expected,
+        rtol=0,
+        atol=(1e-5 if kv_cache else 1e-6) * y.std(),
+    )
+    density.log_prob(torch.tensor(y_test)).sum().backward()
+    _assert_missing_values_have_no_gradient(query, context)
+    assert all(p.grad is None for p in model._network().parameters())
+    if kv_cache:
+        with _differentiable.constant_context():
+            cached = model._differentiable_density(
+                torch.tensor(X_test), torch.tensor(X), y
+            )
+        np.testing.assert_allclose(
+            cached.mean().numpy(), expected, rtol=0, atol=1e-6 * y.std()
+        )

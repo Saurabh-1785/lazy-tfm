@@ -111,9 +111,9 @@ float64 rounding in 1.5 ($2\times 10^{-16}$ of it with the checkpoint, on 100
 context rows of 3 columns). On an RTX 5080 GPU, under upstream's float16
 autocast, 1.0's agree within $2\times 10^{-3}$ of it when the pass puts the
 context on the graph and `predict` reads it from the cache, and to float64
-rounding when both read the cache or neither does. 1.5's agree within
-$5\times 10^{-3}$ of it in every case, with the checkpoint on 160 context
-rows of 4 columns: there `predict` runs upstream's fused kernels, which run
+rounding when both read the cache or neither does. 1.5's differed by
+$2\times 10^{-3}$ to $7\times 10^{-3}$ of it in every case measured, with
+the checkpoint on 160 to 3,000 context rows of 4 to 8 columns: there `predict` runs upstream's fused kernels, which run
 only without autograd, and the pass runs their torch equivalents, so they
 round apart in float16.
 
@@ -123,8 +123,52 @@ its network, so the gradient methods smooth the ranks of the queries (see
 Where two columns are equal in a context row, 1.5's sort of the two is a kink
 of the pass in the context: with the checkpoint, the gradient of the mean in
 such a column was up to 300 times the largest in a column without an equal
-one, of opposite signs in the two columns. Causilo's own recipe
-(`transforms="auto"`) has no differentiable pass yet.
+one, of opposite signs in the two columns.
+
+Causilo 1.5's own recipe (`transforms="auto"`, the default) has a
+differentiable pass too, so `LazyModel("causilo")` needs no change of recipe
+for the gradient methods, `explain_context` or the adaptive reducer. LAZY
+computes the three views on the graph from the context it is given: the
+standardized view as above; the robust view, the standardized column less its
+median, over its interquartile range, soft-clipped at 3 and bounded as the
+standardized view; and the Gaussian ranks. It flips the signs of each
+member's columns and target as upstream's plan says, runs every member
+through upstream's network, and combines their quantiles as `predict` does:
+it negates and reverses the quantiles of a member whose target was flipped,
+drops a quarter of the members at each end of every level, and averages the
+rest in double precision. Each view equals upstream's bit for bit on the
+tested tables, missing values among them. A Gaussian rank is a step function
+of a context value, so the ranks of the context take no gradient, and their
+normal quantiles, their standardization and their bounds are those that
+upstream fits on the context. The rank of a query value is linear between
+consecutive context values, as upstream interpolates it, so its gradient
+reaches the query value and the two context values on either side of it;
+beyond the context's range the rank is constant. The network then ranks each
+view's values again, and the gradient methods smooth those ranks of the
+queries, as above. On a CPU the pass's mean equals that of `predict` to
+float64 rounding when both read upstream's key/value cache or neither does,
+with the random test network and with the checkpoint (8 members, on 80 and
+100 context rows of 3 columns, with and without missing values). When the
+pass puts the context on the graph and `predict` reads it from the cache,
+they agree within $5\times 10^{-7}$ of the targets' standard deviation with
+the checkpoint: upstream's own `predict` differs by as much with and without
+its cache. The pass runs the members one at a time, and the backward pass
+runs each member again rather than keep its activations, so its memory does
+not grow with `n_estimators`: on a CPU, with the checkpoint on 200 context
+and 200 query rows of 8 columns, the backward pass of the log-likelihood
+peaked 3.4 GiB above the loaded model with 1 member and 3.6 GiB with 8. On
+an RTX 5080 GPU, with 200 query rows of 8 columns, the pass with
+8 members peaked at 3.5 GiB on 200 context rows, against 3.2 GiB with 1, and
+at 7.0 GiB on 1,000 context rows; on 3,000 context rows it ran out of the
+GPU's 16 GB with the context on the graph, which one member's attention
+fills, and peaked at 4.8 GiB with a constant context, which upstream's cache
+holds once per member, as when the adaptive reducer trains. Upstream sizes its chunks of each stage by the free memory; within
+a pass LAZY reads that budget once, so the backward pass chunks each member
+as the forward pass did. For the same reason the pass builds a constant
+context's cache through upstream's direct path, on the device, and never
+streams it from the host, which upstream's `predict` may do on a GPU for a
+large context. Causilo 1.0's own recipe has no differentiable
+pass yet: fit it with `transforms=("none",)`.
 
 The pass reads a missing value, `NaN`, in the context or in the queries, as
 `predict` does: the view keeps it missing, and the network embeds it. A
