@@ -332,26 +332,41 @@ def test_missing_values_reach_the_fake_as_they_reach_upstream(
 # -- the differentiable forward pass -----------------------------------------
 
 
-def test_a_clip_upstream_applies_is_refused(monkeypatch, data):
-    torch = pytest.importorskip("torch")
-    X, y, X_test = data
-    model = fakes.install("tabicl", monkeypatch)(
-        n_estimators=2,
-        device="cpu",
-        progress=False,
-        transforms=("none",),
-        outlier_threshold=4.0,
-    ).fit(X, y)
-    with pytest.raises(ValueError, match="no feature transform or clip"):
-        model._differentiable_density(torch.tensor(X_test), torch.tensor(X), y)
-
-
-def test_a_column_constant_in_the_context_has_finite_gradients(
-    monkeypatch, data
+@pytest.mark.parametrize(
+    "recipe", [{}, {"transforms": ("none",), "outlier_threshold": 3.0}]
+)
+def test_tabicls_own_recipe_and_clip_follow_a_context_that_moves(
+    monkeypatch, data, recipe
 ):
     torch = pytest.importorskip("torch")
     X, y, X_test = data
-    model = _fit_plain(monkeypatch, X, y)
+    model = fakes.install("tabicl", monkeypatch)(
+        n_estimators=4, device="cpu", progress=False, **recipe
+    ).fit(X, y)
+    model._check_differentiable(context_moves=True)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(query, context, y)
+    density.locs.sum().backward()
+    assert query.grad.isfinite().all()
+    assert context.grad.isfinite().all()
+    assert context.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_a_column_constant_in_the_context_has_finite_gradients(
+    monkeypatch, data, auto
+):
+    torch = pytest.importorskip("torch")
+    X, y, X_test = data
+    if auto:
+        # The default recipe's power members fit their powers again on the
+        # context, which moves.
+        model = fakes.install("tabicl", monkeypatch)(
+            n_estimators=4, device="cpu", progress=False
+        ).fit(X, y)
+    else:
+        model = _fit_plain(monkeypatch, X, y)
     context = torch.tensor(X)
     context[:, 0] = 1.0
     context.requires_grad_()
@@ -369,20 +384,39 @@ def _fit_plain(monkeypatch, X, y, **params):
     ).fit(X, y)
 
 
+def _skewed_with_outlier(X):
+    """``X`` with a skewed column and an outlier that the clip bends."""
+    X = X.copy()
+    X[:, 1] = np.exp(X[:, 1])
+    X[3, 2] = 25.0
+    return X
+
+
 @pytest.mark.parametrize("gaps", [False, True])
+@pytest.mark.parametrize("auto", [False, True])
 def test_the_members_features_are_upstreams_ensemble_view(
-    monkeypatch, data, gaps
+    monkeypatch, data, gaps, auto
 ):
     torch = pytest.importorskip("torch")
     X, y, X_test = data
     if gaps:
         rng = np.random.default_rng(8)
         X, X_test = fakes.with_gaps(rng, X), fakes.with_gaps(rng, X_test)
-    model = _fit_plain(monkeypatch, X, y, n_estimators=3)
+    if auto:
+        # TabICL's own recipe: "none" and "power" members, and its clip at
+        # 4 standard deviations.
+        X, X_test = _skewed_with_outlier(X), _skewed_with_outlier(X_test)
+        model = fakes.install("tabicl", monkeypatch)(
+            n_estimators=4, device="cpu", progress=False
+        ).fit(X, y)
+    else:
+        model = _fit_plain(monkeypatch, X, y, n_estimators=3)
     regressor = model.handles_[0].regressors[0]
-    expected = regressor.ensemble_generator_.transform(
+    views = regressor.ensemble_generator_.transform(
         regressor.X_encoder_.transform(X_test), mode="both"
-    )["none"][0]
+    )
+    assert list(views) == (["none", "power"] if auto else ["none"])
+    expected = np.concatenate([view[0] for view in views.values()])
     features = tabicl._members_features(
         regressor, torch.tensor(X), torch.tensor(X_test)
     )
@@ -467,7 +501,12 @@ def test_a_missing_value_gets_no_gradient(monkeypatch, data):
 @pytest.mark.checkpoint
 @pytest.mark.parametrize(
     ("params", "gaps"),
-    [({}, False), ({"bag_size": 60, "n_estimators": 3}, False), ({}, True)],
+    [
+        ({}, False),
+        ({"bag_size": 60, "n_estimators": 3}, False),
+        ({}, True),
+        ({"transforms": "auto", "outlier_threshold": "auto"}, True),
+    ],
 )
 def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
     params, gaps
@@ -475,13 +514,20 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(0)
     X = rng.normal(size=(120, 3))
+    if params.get("transforms") == "auto":
+        X = _skewed_with_outlier(X)
     if gaps:
         X = fakes.with_gaps(np.random.default_rng(10), X)
     y = 2.0 + np.nan_to_num(X[:, 0]) + 0.1 * rng.normal(size=120)
     model = lazy.TabICLQuantile(
-        **{"n_estimators": 4, "device": "cpu", "progress": False, **params},
-        transforms=("none",),
-        outlier_threshold=None,
+        **{
+            "n_estimators": 4,
+            "device": "cpu",
+            "progress": False,
+            "transforms": ("none",),
+            "outlier_threshold": None,
+            **params,
+        }
     ).fit(X[:100], y[:100])
     expected = model.predict_distribution(X[100:])
     query = torch.tensor(X[100:], requires_grad=True)

@@ -281,6 +281,85 @@ def soft_clip_bounds(
     return lower, upper
 
 
+def yeo_johnson(x: Any, lmbda: Any) -> Any:
+    """The Yeo-Johnson power transform, scipy's, on the graph.
+
+    ``((x + 1)**lmbda - 1) / lmbda`` where ``x >= 0`` and
+    ``-((1 - x)**(2 - lmbda) - 1) / (2 - lmbda)`` where ``x < 0``, each by
+    ``expm1`` of a ``log1p`` as scipy computes them, and a ``log1p`` where
+    the power is 0 to float64's machine precision. A missing value stays
+    missing.
+
+    Args:
+        x: A torch tensor of shape (n_rows, n_columns).
+        lmbda: Each column's power, a torch tensor of shape (n_columns,).
+
+    Returns:
+        The transformed values, of the shape of ``x``.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    positive = x >= 0
+    log1p = torch.where(positive, x, -x).log1p()
+    power = torch.where(positive, lmbda, 2 - lmbda)
+    # sklearn's test for a power of 0 (np.spacing(1.0)), on any dtype.
+    zero = power.abs() < np.spacing(1.0)
+    safe = torch.where(zero, 1.0, power)
+    out = torch.where(zero, log1p, torch.expm1(safe * log1p) / safe)
+    return torch.where(positive, out, -out)
+
+
+def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
+    """Each column's Yeo-Johnson power, with the gradient of its fit.
+
+    The power maximizes each column's log-likelihood,
+    ``l(lmbda) = -n/2 log var(psi(x, lmbda)) + (lmbda - 1) sum(sign(x)
+    log1p|x|)``, as scipy's ``yeojohnson_normmax`` finds it. Its value is
+    ``fitted``, that maximum; its gradient in ``x`` is the implicit function
+    theorem's, ``-(d2l/dlmbda dx) / (d2l/dlmbda2)``, where ``l`` is concave
+    and its slope is 0 to the optimizer's tolerance. A power that the
+    optimizer left on a bound of its search, and a constant column's,
+    keep a gradient of 0.
+
+    Args:
+        x: The context, a torch tensor of shape (n_rows, n_columns), with no
+            missing value.
+        fitted: Each column's maximum, shape (n_columns,).
+
+    Returns:
+        The powers, a torch tensor of shape (n_columns,), on the graph of
+        ``x`` if ``x`` requires a gradient.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    lmbda = torch.as_tensor(fitted, dtype=x.dtype, device=x.device)
+    if not x.requires_grad or len(x) < 2:
+        return lmbda
+    lmbda = lmbda.clone().requires_grad_()
+    # A constant column's transform has no variance to take the log of: a
+    # stand-in column keeps its gradient finite, and it takes none.
+    constant = (x == x[:1]).all(dim=0)
+    stand_in = torch.linspace(-1, 1, len(x), dtype=x.dtype, device=x.device)
+    x = torch.where(constant, stand_in[:, None], x)
+    with torch.enable_grad():
+        psi = yeo_johnson(x, lmbda)
+        log_likelihood = -len(x) / 2 * psi.var(dim=0, correction=0).log() + (
+            lmbda - 1
+        ) * (x.sign() * x.abs().log1p()).sum(dim=0)
+        (slope,) = torch.autograd.grad(
+            log_likelihood.sum(), lmbda, create_graph=True
+        )
+        # The columns are apart, so this is the diagonal of the Hessian.
+        (curvature,) = torch.autograd.grad(
+            slope.sum(), lmbda, retain_graph=True
+        )
+    step = slope / curvature.detach()
+    at_maximum = (curvature < 0) & (step.detach().abs() < 1e-5) & ~constant
+    step = torch.where(at_maximum, step, 0.0)
+    # The value of fitted, with the gradient of -step.
+    return lmbda.detach() - (step - step.detach())
+
+
 def observed_mean(x: Any, keepdim: bool = False) -> tuple[Any, Any, Any]:
     """Each column's mean over its present values, on the graph.
 
@@ -329,17 +408,121 @@ def mean_filled(context: Any, query: Any) -> tuple[Any, Any]:
     )
 
 
+def standardized_view(context: Any, query: Any, keep: Any) -> tuple[Any, Any]:
+    """The kept columns, filled and standardized, as TabICL's lineage does.
+
+    In-context models of TabICL's lineage (TabICL, TabFM) fill a missing
+    numeric value with its context column's mean (:func:`mean_filled`),
+    then standardize the columns kept at fit on the context, with ``eps``
+    1e-6, and clip them to [-100, 100] (upstream's
+    ``CustomStandardScaler``).
+
+    Args:
+        context: Context features, a torch tensor of shape (n_rows,
+            n_features).
+        query: Query features, a torch tensor of shape (n_queries,
+            n_features).
+        keep: Which columns the model kept, bool, shape (n_features,).
+
+    Returns:
+        A tuple (context, query), float64 on the CPU, of shapes (n_rows,
+        n_kept) and (n_queries, n_kept).
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    keep = torch.as_tensor(keep)
+    # On the CPU for float64, which an Apple GPU lacks.
+    context, query = standardized(
+        *mean_filled(
+            context.cpu()[:, keep].double(), query.cpu()[:, keep].double()
+        ),
+        1e-6,
+    )
+    return context.clamp(-100, 100), query.clamp(-100, 100)
+
+
+def power_standardized(
+    context: Any, query: Any, normalizer: Any, moves: bool
+) -> tuple[Any, Any]:
+    """A ``"power"`` member of TabICL's lineage, sklearn's, on the graph.
+
+    A Yeo-Johnson power of each column (:func:`yeo_johnson`), then a
+    standardization on the context, as sklearn's
+    ``PowerTransformer(standardize=True)`` does. The powers are the fit's;
+    for a context that moves, they are fitted again on it, as a fit on it
+    would fit them, with the gradient of their fit
+    (:func:`yeo_johnson_lambda`).
+
+    Args:
+        context: The standardized context, a float64 torch tensor of shape
+            (n_rows, n_kept), with no missing value.
+        query: The standardized queries, shape (n_queries, n_kept).
+        normalizer: The member's fitted ``PowerTransformer``.
+        moves: Whether the context may differ from the fit's.
+
+    Returns:
+        A tuple (context, query) of the transformed values.
+    """
+    from sklearn import preprocessing  # noqa: PLC0415 - only for a refit.
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    fitted = normalizer.lambdas_
+    if moves:
+        fitted = (
+            preprocessing.PowerTransformer(method="yeo-johnson")
+            .fit(context.detach().numpy())
+            .lambdas_
+        )
+    lmbda = yeo_johnson_lambda(context, fitted)
+    context, query = yeo_johnson(context, lmbda), yeo_johnson(query, lmbda)
+    # sklearn's StandardScaler: the population variance, and a scale of 1
+    # for a constant column.
+    var = context.var(dim=0, correction=0)
+    std = torch.where(var > 0, var, 1.0).sqrt()
+    std = torch.where(std < 10 * np.finfo(np.float64).eps, 1.0, std)
+    mean = context.mean(dim=0)
+    return (context - mean) / std, (query - mean) / std
+
+
+def outlier_removed(
+    context: Any, query: Any, threshold: float
+) -> tuple[Any, Any]:
+    """The ``OutlierRemover`` of TabICL's lineage, on the graph.
+
+    Each column's bounds are fitted on the context in two passes
+    (:func:`soft_clip_bounds`, with upstream's floor of 1e-6 on the
+    standard deviation), and a value beyond a bound is bent back towards
+    it: ``max(-log1p|x| + lower, x)``, then ``min(log1p|x| + upper, x)``.
+
+    Args:
+        context: The context, a torch tensor of shape (n_rows, n_kept).
+        query: The queries, shape (n_queries, n_kept).
+        threshold: The bounds' standard deviations from the mean; infinite
+            for no clip.
+
+    Returns:
+        A tuple (context, query) of the clipped values.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    if math.isinf(threshold):
+        return context, query
+    lower, upper = soft_clip_bounds(context, threshold, std_floor=1e-6)
+
+    def clipped(x: Any) -> Any:
+        x = torch.maximum(-x.abs().log1p() + lower, x)
+        return torch.minimum(x.abs().log1p() + upper, x)
+
+    return clipped(context), clipped(query)
+
+
 def standardized_members(
     context: Any, query: Any, keep: Any, shuffles: list[Any]
 ) -> Any:
-    """Each member's view of the features, standardized, on the graph.
+    """Each ``"none"`` member's view of the features, on the graph.
 
-    The ``"none"`` view of in-context models whose members fill a missing
-    numeric value with its context column's mean (:func:`mean_filled`),
-    standardize the features and shuffle their columns: the columns kept at
-    fit, standardized on the context with ``eps`` 1e-6 and clipped to
-    [-100, 100], then each member's column order, the context rows before
-    the queries.
+    :func:`standardized_view`, then each member's column order, the context
+    rows before the queries.
 
     Args:
         context: Context features, a torch tensor of shape (n_rows,
@@ -356,15 +539,7 @@ def standardized_members(
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    keep = torch.as_tensor(keep)
-    # On the CPU for float64, which an Apple GPU lacks.
-    context, query = standardized(
-        *mean_filled(
-            context.cpu()[:, keep].double(), query.cpu()[:, keep].double()
-        ),
-        1e-6,
-    )
-    both = torch.cat([context, query]).clamp(-100, 100)
+    both = torch.cat(standardized_view(context, query, keep))
     return torch.stack([both[:, shuffle] for shuffle in shuffles]).float()
 
 

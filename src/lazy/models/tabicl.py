@@ -43,6 +43,7 @@ from collections.abc import Callable, Iterator
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
 from typing import Any
 
@@ -602,6 +603,18 @@ class TabICLQuantile(
             ),
         )
 
+    def _differentiates_own_recipe(self) -> bool:
+        # The pass runs TabICL's "none" and "power" members and its clip
+        # (_members_features), whatever the threshold.
+        regressors = itertools.chain.from_iterable(
+            handle.regressors for handle in self.handles_
+        )
+        return all(
+            set(regressor.ensemble_generator_.ensemble_configs_)
+            <= {"none", "power"}
+            for regressor in regressors
+        )
+
     def _recipe(self) -> dict[str, Any]:
         threshold = self.outlier_threshold_
         return {
@@ -943,29 +956,49 @@ def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
 def _members_features(regressor: Any, X: Any, query: Any) -> Any:
     """Upstream's ensemble view of the context and the queries, in torch.
 
-    What ``EnsembleGenerator.transform(query, mode="both")`` gives under
-    ``norm_methods=["none"]`` with no clip, on the graph
-    (:func:`lazy.models._differentiable.standardized_members`), after
-    upstream's imputer, which fills a missing value with its context
-    column's mean.
+    What ``EnsembleGenerator.transform(query, mode="both")`` gives, on the
+    graph, after upstream's imputer, which fills a missing value with its
+    context column's mean: the columns kept at fit, standardized on the
+    context (:func:`lazy.models._differentiable.standardized_view`); for a
+    ``"power"`` member, then a Yeo-Johnson power, standardized
+    (:func:`~lazy.models._differentiable.power_standardized`); then
+    upstream's soft clip
+    (:func:`~lazy.models._differentiable.outlier_removed`); then each
+    member's column order, the context rows before the queries.
 
     Args:
-        regressor: A ``TabICLRegressor`` fitted on ``X``.
+        regressor: A ``TabICLRegressor`` fitted on ``X``, whose norm methods
+            are ``"none"`` and ``"power"``.
         X: Context features, a torch tensor of shape (n_rows, n_features).
         query: Query features, a torch tensor of shape (n_queries,
             n_features).
 
     Returns:
         The members' features, float32 on the CPU, shape (n_members, n_rows
-        + n_queries, n_kept).
+        + n_queries, n_kept), each norm method's members in turn, as upstream
+        orders them.
     """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
     generator = regressor.ensemble_generator_
-    return _differentiable.standardized_members(
-        X,
-        query,
-        generator.unique_filter_.features_to_keep_,
-        generator.feature_shuffles_["none"],
+    context, query = _differentiable.standardized_view(
+        X, query, generator.unique_filter_.features_to_keep_
     )
+    members = []
+    for method, configs in generator.ensemble_configs_.items():
+        view = (context, query)
+        if method == "power":
+            view = _differentiable.power_standardized(
+                context,
+                query,
+                generator.preprocessors_[method].normalizer_,
+                moves=X.requires_grad,
+            )
+        both = torch.cat(
+            _differentiable.outlier_removed(*view, generator.outlier_threshold)
+        )
+        members += [both[:, shuffle] for shuffle, _ in configs]
+    return torch.stack(members).float()
 
 
 @contextlib.contextmanager
