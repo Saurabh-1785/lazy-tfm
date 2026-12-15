@@ -103,7 +103,7 @@ column constant in the fit's context gets no gradient, even in a context that
 moves, as when a reducer trains. The view equals upstream's to float32
 rounding: bit for bit on the tested tables, and within about $10^{-17}$ at
 values next to a column's mean, where the sums run in another order. On a CPU the pass's mean equals that of `predict` within
-$2\times 10^{-6}$ of the targets' standard deviation in 1.0, the float32
+$5\times 10^{-6}$ of the targets' standard deviation in 1.0, the float32
 rounding of upstream's key/value cache and of its chunks of queries, and to
 float64 rounding in 1.5 ($2\times 10^{-16}$ of it with the checkpoint, on 100
 context rows of 3 columns). On an RTX 5080 GPU, under upstream's float16
@@ -121,9 +121,20 @@ its network, so the gradient methods smooth the ranks of the queries (see
 Where two columns are equal in a context row, 1.5's sort of the two is a kink
 of the pass in the context: with the checkpoint, the gradient of the mean in
 such a column was up to 300 times the largest in a column without an equal
-one, of opposite signs in the two columns. The pass does not yet read a
-missing value. Causilo's own recipe (`transforms="auto"`) has no
-differentiable pass yet.
+one, of opposite signs in the two columns. Causilo's own recipe
+(`transforms="auto"`) has no differentiable pass yet.
+
+The pass reads a missing value, `NaN`, in the context or in the queries, as
+`predict` does: the view keeps it missing, and the network embeds it. A
+missing value has a gradient of 0, and the other values finite ones. In 1.5,
+the smoothed rank of a query value counts only the present context values of
+its column, as upstream's rank does, and a missing query value keeps
+upstream's rank, which is missing. On a CPU, with the checkpoints on 80
+context rows of 5 columns and missing values in the context and the queries,
+the pass's mean equals that of `predict` within $5\times 10^{-6}$ of the
+targets' standard deviation in 1.0 with upstream's key/value cache, as on the
+same table without missing values ($3\times 10^{-6}$), and to float64 rounding
+in 1.0 without the cache and in 1.5.
 
 On a CPU, and on an NVIDIA GB10 GPU, our prediction equals that of
 `CausiloRegressor` loading the same checkpoint itself, bit for bit, for both
