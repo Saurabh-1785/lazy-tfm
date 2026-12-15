@@ -296,24 +296,29 @@ change the API.
   `reducer='pls'` as before, or the `Source` or `table` shortcut. This
   changes the output of such fits
   ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
-- On a GPU, TabICL sets upstream's `batch_size`, the most members per pass, to
-  the largest of 8, 4, 2 or 1 that keeps one pass's column embeddings and
-  every member's key/value cache within 0.6 of the GPU memory the process may
-  still allocate, and keeps the embeddings on the GPU. Before, a pass of 4
-  members whose embeddings took more than half the free memory left them in
+- On a CUDA GPU with memory of its own, TabICL sets upstream's `batch_size`,
+  the most members per pass, to the largest of 8, 4, 2 or 1 whose column
+  embeddings, beside the key/value caches recorded before them, take at most
+  0.6 of the memory the process may still allocate: its allowance less what it
+  has allocated, not less what other processes hold. The fit plans for its
+  context and each prediction for its own rows. Before, a pass of 4 members
+  whose embeddings took more than half the free memory left them in
   page-locked host memory, which PyTorch rounds up to a power of two and keeps
   cached. On a 16 GB GPU, a fit of 773 columns by 5,000 context rows was
   stopped when the system's memory in use passed 20 GiB; with 2 members per
   pass it peaked at 2.2 GiB of host memory and took 10.1 s (see the TabICL
-  page for the setup). Where not even one member fits, the embeddings wait in
-  ordinary host memory, one member at a time, with a `PerformanceWarning`.
-  Upstream's chunks of rows are now sized for at most a quarter of the memory
-  the process may hold, not for the memory free at the time, so another
-  process's use of the GPU no longer changes the answer. By the rounding of
+  page for the setup). Where not even one member's embeddings fit, they wait
+  in ordinary host memory, one member at a time, with a `PerformanceWarning`;
+  caches that alone exceed the share warn too, and keep the embeddings on the
+  GPU. On a CPU, an Apple GPU and an integrated GPU, upstream's own choice
+  stands. Upstream's chunks of rows are now sized for at most a quarter of the
+  process's allowance, or 2 GiB where that is more, not for the memory free at
+  the time. With both, another process's use of the GPU no longer changes the
+  answer, as long as the memory the plan counts on is free. By the rounding of
   mixed precision, the chunks change TabICL's answers on a GPU at every width,
   and fewer members per pass change them for wide inputs.
-  `provenance_["tabicl"]` records the `"batch_size"` and where the embeddings
-  waited (`"offload"`) for each regressor of each group, in place of one
+  `provenance_["tabicl"]` records, for each regressor of each group, the plan
+  of its context pass, `"batch_size"` and `"planned_offload"`, in place of one
   `"batch_size"` ([#666](https://github.com/biprateep/lazy-tfm/issues/666)).
 - The default network of `image.Pretrained`, and so of the `"image"` encoder,
   is CLIP ViT-B/16 (`model="clip-vit-base-patch16"`) where it was DINOv2-small

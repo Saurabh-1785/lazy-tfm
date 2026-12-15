@@ -9,11 +9,13 @@ model's cache on the network itself, and its pickles reload a network of
 their own, from the pickled path, as soon as they are unpickled.
 """
 
+import collections
 import io
 import pathlib
 import pickle
 import time
 import types
+import warnings
 
 import fakes
 from fakes import tabicl as fake_tabicl
@@ -266,8 +268,9 @@ def test_upstream_is_handed_the_cuda_device_with_its_index(monkeypatch, data):
     monkeypatch.setattr(_device, "resolve_device", lambda device: "cuda")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
-    # A GPU with room for every member, measured without one.
-    monkeypatch.setattr(_device, "free_memory", lambda device: 10**12)
+    # Measured without a GPU: one that shares the system's memory, which
+    # upstream plans for itself.
+    monkeypatch.setattr(_device, "has_dedicated_memory", lambda device: False)
     X, y, _ = data
     model = fakes.Backend("tabicl", monkeypatch)(device="cuda").fit(X, y)
     restored = pickle.loads(pickle.dumps(model))
@@ -275,8 +278,8 @@ def test_upstream_is_handed_the_cuda_device_with_its_index(monkeypatch, data):
         assert regressor.device == "cuda:3"
 
 
-def _on_a_fake_gpu(monkeypatch, free):
-    """Runs the fake on "cuda:0", with ``free`` bytes left to allocate.
+def _on_a_fake_gpu(monkeypatch, left):
+    """Runs the fake on "cuda:0", with ``left`` bytes for the process.
 
     Each member's column embeddings take 100 bytes and its key/value cache
     10.
@@ -288,34 +291,46 @@ def _on_a_fake_gpu(monkeypatch, free):
     monkeypatch.setattr(_device, "resolve_device", lambda device: "cuda")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(_device, "free_memory", lambda device: free)
+    monkeypatch.setattr(_device, "has_dedicated_memory", lambda device: True)
+    monkeypatch.setattr(_device, "dedicated_memory_left", lambda device: left)
+    return _sized_bytes(monkeypatch, 100, 10)
+
+
+def _sized_bytes(monkeypatch, embeddings, cache):
+    """Makes every member's embeddings and cache take the bytes given.
+
+    Returns:
+        The arguments each sizing was given, as a list of dicts.
+    """
     sized = []
 
-    def member_bytes(config, n_rows, n_columns, *, mixed_precision):
-        sized.append(
-            {
-                "n_rows": n_rows,
-                "n_columns": n_columns,
-                "mixed_precision": mixed_precision,
-            }
-        )
-        return 100, 10
+    def member_bytes(config, n_rows, n_columns, **kwargs):
+        sized.append({"n_rows": n_rows, "n_columns": n_columns, **kwargs})
+        return embeddings, cache
 
     monkeypatch.setattr(tabicl, "_member_bytes", member_bytes)
     return sized
 
 
-# Six members on three columns are one regressor, three to a norm method:
-# a pass of up to three members' embeddings (300 bytes) beside six caches
-# (60 bytes), within 0.6 of what is free.
+def _plan_entry(model):
+    """The provenance of a model's one regressor."""
+    (group,) = model.provenance_["tabicl"]["groups"]
+    (entry,) = group["regressors"]
+    return entry
+
+
+# Six members on three columns are one regressor, three to a norm method.
+# A pass of three takes 300 bytes beside the 30 of the three cached before
+# it; passes of two and one, 240 and 150. The plan keeps within 0.6 of what
+# the process has left.
 @pytest.mark.parametrize(
-    ("free", "batch_size"),
+    ("left", "batch_size"),
     [(10**6, 8), (600, 8), (500, 2), (300, 1)],
 )
 def test_a_gpu_runs_the_most_members_per_pass_that_fit_on_it(
-    monkeypatch, data, free, batch_size
+    monkeypatch, data, left, batch_size
 ):
-    sized = _on_a_fake_gpu(monkeypatch, free)
+    sized = _on_a_fake_gpu(monkeypatch, left)
     X, y, _ = data
     model = fakes.Backend("tabicl", monkeypatch)(
         device="cuda", n_estimators=6
@@ -325,6 +340,7 @@ def test_a_gpu_runs_the_most_members_per_pass_that_fit_on_it(
             "n_rows": 60,
             "n_columns": 3,
             "mixed_precision": model.mixed_precision_,
+            "cache_mode": True,
         }
     ]
     (regressor,) = _regressors(model)
@@ -333,9 +349,12 @@ def test_a_gpu_runs_the_most_members_per_pass_that_fit_on_it(
     assert regressor.inference_config == {
         "COL_CONFIG": {"max_pinned_memory_mb": 0, "use_async": False}
     }
-    (group,) = model.provenance_["tabicl"]["groups"]
-    assert group["regressors"][0]["batch_size"] == batch_size
-    assert group["regressors"][0]["offload"] == "device"
+    assert _plan_entry(model) == {
+        "random_state": regressor.random_state,
+        "members": {"none": 3, "power": 3},
+        "batch_size": batch_size,
+        "planned_offload": "device",
+    }
 
 
 def test_a_member_too_wide_for_the_gpu_waits_in_host_memory_with_a_warning(
@@ -347,19 +366,158 @@ def test_a_member_too_wide_for_the_gpu_waits_in_host_memory_with_a_warning(
         model = fakes.Backend("tabicl", monkeypatch)(
             device="cuda", n_estimators=6
         ).fit(X, y)
-    message = str(caught[0].message)
-    assert "0.0 GB" in message
+    (message,) = [str(w.message) for w in caught]
     assert "max_features" in message
+    assert "kv_cache" not in message
     (regressor,) = _regressors(model)
     assert regressor.batch_size == 1
     assert regressor.offload_mode == "cpu"
     assert regressor.inference_config["COL_CONFIG"]["max_pinned_memory_mb"] == 0
-    (group,) = model.provenance_["tabicl"]["groups"]
-    assert group["regressors"][0]["offload"] == "host"
+    assert _plan_entry(model)["planned_offload"] == "host"
     model.predict_distribution(X_test)
 
 
-def test_a_model_fitted_on_a_gpu_and_restored_on_a_cpu_plans_again(
+def test_caches_too_large_for_the_gpu_warn_but_keep_the_embeddings_on_it(
+    monkeypatch, data
+):
+    # Six caches of 100 bytes exceed 0.6 of 500 on their own; embeddings of
+    # 10 bytes a member fit in it, in passes of three.
+    _on_a_fake_gpu(monkeypatch, 500)
+    _sized_bytes(monkeypatch, 10, 100)
+    X, y, _ = data
+    with pytest.warns(lazy.PerformanceWarning) as caught:
+        model = fakes.Backend("tabicl", monkeypatch)(
+            device="cuda", n_estimators=6
+        ).fit(X, y)
+    (message,) = [str(w.message) for w in caught]
+    assert 'kv_cache="repr"' in message
+    assert "host memory" not in message
+    (regressor,) = _regressors(model)
+    assert regressor.batch_size == 8
+    assert regressor.offload_mode == "gpu"
+
+
+def _v2_plan(monkeypatch, left, shape, *, kv_cache=True, caches=True):
+    """The plan of TabICLv2's eight members on a CUDA GPU, from arithmetic."""
+    monkeypatch.setattr(_device, "dedicated_memory_left", lambda device: left)
+    model = lazy.TabICLQuantile(kv_cache=kv_cache)
+    model.device_, model.mixed_precision_ = "cuda:0", True
+    return model._memory_plan(
+        _V2_CONFIG,
+        collections.Counter({"none": 4, "power": 4}),
+        shape,
+        caches=caches,
+    )
+
+
+_V2_CONFIG = {
+    "embed_dim": 128,
+    "row_num_cls": 4,
+    "col_num_blocks": 3,
+    "col_num_inds": 128,
+    "icl_num_blocks": 12,
+}
+"""TabICLv2's network, as far as the plan reads it."""
+
+_13_GIB = 13 * 2**30
+
+
+def test_many_context_rows_by_few_columns_keep_four_members_per_pass():
+    # 40,000 rows by 20 columns: eight caches of 0.99 GB fit in 0.6 of
+    # 13 GiB (8.4 GB), and passes of four (2.0 GB) fit beside four caches.
+    monkeypatch = pytest.MonkeyPatch()
+    with monkeypatch.context() as patch, warnings.catch_warnings():
+        warnings.simplefilter("error")
+        plan = _v2_plan(patch, _13_GIB, (40_000, 20))
+    assert plan == tabicl._MemoryPlan(8, "gpu", "device")
+
+
+def test_caches_beyond_the_share_warn_and_keep_four_members_per_pass(
+    monkeypatch,
+):
+    # 50,000 rows by 20 columns: eight caches take 9.9 GB, more than 8.4 GB;
+    # passes of four (2.5 GB) still fit beside the four cached before them.
+    with pytest.warns(lazy.PerformanceWarning, match="kv_cache"):
+        plan = _v2_plan(monkeypatch, _13_GIB, (50_000, 20))
+    assert plan == tabicl._MemoryPlan(8, "gpu", "device")
+
+
+@pytest.mark.parametrize(
+    ("kv_cache", "n_rows", "batch_size"),
+    [
+        # Cached: 8,192 query rows by 1,000 columns, 4.2 GB a member.
+        (True, 8_192, 1),
+        (True, 2_000, 8),
+        # Uncached: the 5,000 context rows and 8,192 queries, 6.8 GB.
+        (False, 5_000 + 8_192, 1),
+        (False, 5_000 + 500, 2),
+    ],
+)
+def test_a_prediction_plans_for_the_rows_it_embeds(
+    monkeypatch, kv_cache, n_rows, batch_size
+):
+    plan = _v2_plan(
+        monkeypatch, _13_GIB, (n_rows, 1_000), kv_cache=kv_cache, caches=False
+    )
+    assert plan == tabicl._MemoryPlan(batch_size, "gpu", "device")
+
+
+def test_a_gpu_sharing_the_systems_memory_keeps_upstreams_own_choice(
+    monkeypatch,
+):
+    monkeypatch.setattr(_device, "has_dedicated_memory", lambda device: False)
+    model = lazy.TabICLQuantile()
+    model.device_, model.mixed_precision_ = "mps", False
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        plan = model._memory_plan(
+            _V2_CONFIG,
+            collections.Counter({"none": 4, "power": 4}),
+            (100_000, 5_000),
+        )
+    assert plan == tabicl._UNPLANNED
+    assert plan.regressor_args() == {
+        "batch_size": 8,
+        "offload_mode": "auto",
+        "inference_config": None,
+    }
+
+
+@pytest.mark.parametrize("kv_cache", [True, False])
+def test_each_prediction_plans_its_rows_and_restores_the_fits_plan(
+    monkeypatch, data, kv_cache
+):
+    sized = _on_a_fake_gpu(monkeypatch, 500)
+    X, y, X_test = data
+    model = fakes.Backend("tabicl", monkeypatch)(
+        device="cuda", n_estimators=6, kv_cache=kv_cache
+    ).fit(X, y)
+    (regressor,) = _regressors(model)
+    fitted = (regressor.batch_size, regressor.offload_mode)
+    seen = []
+    predict = type(regressor).predict
+
+    def spy(self, X, **kwargs):
+        seen.append((self.batch_size, self.offload_mode))
+        return predict(self, X, **kwargs)
+
+    monkeypatch.setattr(type(regressor), "predict", spy)
+    sized.clear()
+    model.predict_distribution(X_test)
+    rows = len(X_test) if kv_cache else len(X) + len(X_test)
+    assert [s["n_rows"] for s in sized] == [rows]
+    # Without caches, a pass of three takes 300 bytes, which 0.6 of 500
+    # allows.
+    assert seen == [(8, "gpu")]
+    assert (regressor.batch_size, regressor.offload_mode) == fitted
+    if kv_cache:
+        assert _plan_entry(model)["batch_size"] == 2
+    else:
+        assert _plan_entry(model)["batch_size"] is None
+        assert _plan_entry(model)["planned_offload"] is None
+
+
+def test_a_model_fitted_on_a_gpu_and_restored_on_a_cpu_records_the_cpus_plan(
     monkeypatch, data
 ):
     _on_a_fake_gpu(monkeypatch, 500)
@@ -367,10 +525,12 @@ def test_a_model_fitted_on_a_gpu_and_restored_on_a_cpu_plans_again(
     model = fakes.Backend("tabicl", monkeypatch)(
         device="auto", n_estimators=6
     ).fit(X, y)
-    assert _regressors(model)[0].offload_mode == "gpu"
+    assert _plan_entry(model)["planned_offload"] == "device"
     monkeypatch.setattr(_device, "resolve_device", lambda device: "cpu")
-    monkeypatch.setattr(_device, "free_memory", lambda device: None)
+    monkeypatch.setattr(_device, "has_dedicated_memory", lambda device: False)
     restored = pickle.loads(pickle.dumps(model))
+    assert _plan_entry(restored)["batch_size"] == 8
+    assert _plan_entry(restored)["planned_offload"] is None
     restored.predict_distribution(X_test)
     (regressor,) = _regressors(restored)
     assert regressor.batch_size == 8
@@ -378,14 +538,19 @@ def test_a_model_fitted_on_a_gpu_and_restored_on_a_cpu_plans_again(
     assert regressor.inference_config is None
 
 
+@pytest.mark.parametrize("pinned", [{}, {"batch_size": 8}])
 def test_a_model_fitted_on_a_cpu_and_restored_on_a_gpu_plans_for_it(
-    monkeypatch, data
+    monkeypatch, data, pinned
 ):
+    # Also a model pickled before plans existed, which holds upstream's
+    # "auto" on a GPU too.
     X, y, X_test = data
     monkeypatch.setattr(_device, "resolve_device", lambda device: "cpu")
     model = fakes.Backend("tabicl", monkeypatch)(
         device="auto", n_estimators=6
     ).fit(X, y)
+    for regressor in _regressors(model):
+        regressor.__dict__.update(pinned)
     _on_a_fake_gpu(monkeypatch, 200)
     restored = pickle.loads(pickle.dumps(model))
     with pytest.warns(lazy.PerformanceWarning, match="host memory"):
@@ -393,13 +558,15 @@ def test_a_model_fitted_on_a_cpu_and_restored_on_a_gpu_plans_for_it(
     (regressor,) = _regressors(restored)
     assert regressor.batch_size == 1
     assert regressor.offload_mode == "cpu"
+    assert _plan_entry(restored)["planned_offload"] == "host"
 
 
 def test_a_cpu_run_keeps_the_pinned_arguments_and_records_no_offload(
     monkeypatch, data
 ):
-    X, y, _ = data
+    X, y, X_test = data
     model = fakes.Backend("tabicl", monkeypatch)(device="cpu").fit(X, y)
+    model.predict_distribution(X_test)
     for regressor in _regressors(model):
         assert regressor.batch_size == 8
         assert regressor.offload_mode == "auto"
@@ -407,7 +574,7 @@ def test_a_cpu_run_keeps_the_pinned_arguments_and_records_no_offload(
     for group in model.provenance_["tabicl"]["groups"]:
         for entry in group["regressors"]:
             assert entry["batch_size"] == 8
-            assert entry["offload"] is None
+            assert entry["planned_offload"] is None
 
 
 def test_fit_predict_and_a_rebuilt_cache_return_pinned_host_memory(
@@ -447,12 +614,19 @@ def test_the_shared_networks_chunks_are_sized_for_the_process_allowance(
         assert sizing.args == (module.inference_mgr,)
 
 
-@pytest.mark.parametrize("available", [2_000.0, 12_000.0])
-def test_capped_chunks_do_not_depend_on_free_memory_above_the_cap(
-    monkeypatch, available
-):
-    inference = pytest.importorskip("tabicl._model.inference")
+def _chunk_targets(monkeypatch, allowance, available):
+    """The memory, in MB, the capped estimate sizes upstream's chunks for.
 
+    Args:
+        monkeypatch: The test's monkeypatch.
+        allowance: Bytes the process may hold.
+        available: MB upstream finds free.
+
+    Returns:
+        The targets upstream's estimator was given, and what the capped
+        estimate returned.
+    """
+    inference = pytest.importorskip("tabicl._model.inference")
     targets = []
 
     def estimate(seq_len, target_mem, enc_name, include_inputs, in_dim):
@@ -462,8 +636,7 @@ def test_capped_chunks_do_not_depend_on_free_memory_above_the_cap(
     monkeypatch.setattr(
         inference.MemoryEstimator, "estimate_batch_size", estimate
     )
-    # Four GiB allowed in all, a quarter of which is 1,024 MB.
-    monkeypatch.setattr(_device, "memory_allowance", lambda device: 4 * 2**30)
+    monkeypatch.setattr(_device, "memory_allowance", lambda device: allowance)
     manager = types.SimpleNamespace(
         get_available_gpu_memory=lambda: available,
         exe_device="cuda:0",
@@ -471,47 +644,96 @@ def test_capped_chunks_do_not_depend_on_free_memory_above_the_cap(
         enc_name="tf_col",
         min_batch_size=1,
     )
-    assert tabicl._capped_batch_size(manager, 100) == (available, 7)
-    assert targets == [512.0]
+    returned = tabicl._capped_batch_size(manager, 100)
+    return targets, returned
+
+
+@pytest.mark.parametrize("available", [5_000.0, 12_000.0])
+def test_capped_chunks_do_not_depend_on_free_memory_above_the_cap(
+    monkeypatch, available
+):
+    # Sixteen GiB allowed in all, a quarter of which is 4,096 MB.
+    targets, returned = _chunk_targets(monkeypatch, 16 * 2**30, available)
+    assert returned == (available, 7)
+    assert targets == [2_048.0]
+
+
+@pytest.mark.parametrize(
+    ("allowance_gib", "target"),
+    # A quarter, but at least 2 GiB within the allowance.
+    [(4, 1_024.0), (1, 512.0)],
+)
+def test_capped_chunks_have_a_floor_on_small_allowances(
+    monkeypatch, allowance_gib, target
+):
+    targets, _ = _chunk_targets(monkeypatch, allowance_gib * 2**30, 50_000.0)
+    assert targets == [target]
 
 
 def test_capped_chunks_fall_back_to_free_memory_below_the_cap(monkeypatch):
-    inference = pytest.importorskip("tabicl._model.inference")
-
-    monkeypatch.setattr(
-        inference.MemoryEstimator,
-        "estimate_batch_size",
-        lambda seq_len, target_mem, *args: int(target_mem),
-    )
-    monkeypatch.setattr(_device, "memory_allowance", lambda device: 4 * 2**30)
-    manager = types.SimpleNamespace(
-        get_available_gpu_memory=lambda: 600.0,
-        exe_device="cuda:0",
-        safety_factor=0.5,
-        enc_name="tf_col",
-        min_batch_size=1,
-    )
-    assert tabicl._capped_batch_size(manager, 100, max_bs=250) == (600.0, 250)
-    assert tabicl._capped_batch_size(manager, 100) == (600.0, 300)
+    targets, returned = _chunk_targets(monkeypatch, 16 * 2**30, 600.0)
+    assert returned == (600.0, 7)
+    assert targets == [300.0]
 
 
 def test_member_bytes_match_upstreams_cache_on_a_cpu():
     # Upstream's v2 network, 300 context rows by 20 columns, in float32:
-    # its eight members' caches measured 193,462,272 bytes with tabicl 2.2.1.
-    config = {
-        "embed_dim": 128,
-        "row_num_cls": 4,
-        "col_num_blocks": 3,
-        "col_num_inds": 128,
-        "icl_num_blocks": 12,
-    }
+    # its eight members' caches measured 193,462,272 bytes with tabicl 2.2.1
+    # (80,412,672 with kv_cache="repr").
     embeddings, cache = tabicl._member_bytes(
-        config, 300, 20, mixed_precision=False
+        _V2_CONFIG, 300, 20, mixed_precision=False
     )
     assert 8 * cache == 193_462_272
     assert embeddings == 24 * 300 * 128 * 4
-    _, half = tabicl._member_bytes(config, 300, 20, mixed_precision=True)
+    _, half = tabicl._member_bytes(_V2_CONFIG, 300, 20, mixed_precision=True)
     assert 2 * half == cache
+    _, rows = tabicl._member_bytes(
+        _V2_CONFIG, 300, 20, mixed_precision=False, cache_mode="repr"
+    )
+    assert 8 * rows == 80_412_672
+    _, none = tabicl._member_bytes(
+        _V2_CONFIG, 300, 20, mixed_precision=False, cache_mode=False
+    )
+    assert none == 0
+
+
+def _tensor_bytes(found):
+    """The bytes of every tensor in nested containers and objects."""
+    torch = pytest.importorskip("torch")
+    if isinstance(found, torch.Tensor):
+        return found.numel() * found.element_size()
+    if isinstance(found, dict):
+        return sum(_tensor_bytes(value) for value in found.values())
+    if isinstance(found, (list, tuple)):
+        return sum(_tensor_bytes(value) for value in found)
+    if hasattr(found, "__dict__"):
+        return sum(_tensor_bytes(value) for value in vars(found).values())
+    return 0
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("kv_cache", [True, "repr"])
+def test_member_bytes_match_the_cache_upstream_records(kv_cache):
+    pytest.importorskip("tabicl")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(300, 20))
+    model = lazy.TabICLQuantile(
+        n_estimators=8, kv_cache=kv_cache, device="cpu", progress=False
+    ).fit(X, X.sum(axis=1))
+    (regressor,) = _regressors(model)
+    _, cache = tabicl._member_bytes(
+        regressor.model_config_,
+        300,
+        20,
+        mixed_precision=False,
+        cache_mode=kv_cache,
+    )
+    measured = _tensor_bytes(list(regressor.model_kv_cache_.values()))
+    assert measured == _members_count(regressor) * cache
+
+
+def _members_count(regressor):
+    return tabicl._members_run(regressor).total()
 
 
 @pytest.mark.checkpoint
