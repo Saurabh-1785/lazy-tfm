@@ -26,7 +26,10 @@ import fakes
 import lazy
 from lazy.encoders import _pretrained
 
-LAZY_SEAMS = ("lazy.models._hub.Checkpoint.download",)
+LAZY_SEAMS = (
+    "lazy.models._hub.Checkpoint.download",
+    "lazy.models._hub.Checkpoint.download_files",
+)
 """The private lazy names that :func:`install` patches."""
 
 PAD = 1e6
@@ -448,7 +451,12 @@ def install(monkeypatch, tmp_path):
     fakes.patch(
         monkeypatch,
         LAZY_SEAMS,
-        {"lazy.models._hub.Checkpoint.download": download},
+        {
+            "lazy.models._hub.Checkpoint.download": download,
+            "lazy.models._hub.Checkpoint.download_files": (
+                lambda checkpoint, names: download(checkpoint)
+            ),
+        },
     )
     for owner in (
         transformers.AutoModel,

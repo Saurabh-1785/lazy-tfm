@@ -278,6 +278,42 @@ class Checkpoint:
             self._warn_unconfirmed(path)
         return path
 
+    def download_files(self, names: Sequence[str]) -> pathlib.Path:
+        """Fetches (or locates) some files of a snapshot, such as a tokenizer's.
+
+        Each file is taken from the local cache if it is there, at the
+        pinned revision, and from the Hub otherwise; no other file of the
+        snapshot, such as the weights, is fetched.
+
+        Args:
+            names: The files, at least one, by their names at the root of
+                ``repo_id``.
+
+        Returns:
+            The snapshot directory, which holds them.
+
+        Raises:
+            OSError: If a file is not cached and the Hub cannot be reached,
+                as ``huggingface_hub`` raises it.
+        """
+        import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
+
+        paths = []
+        for name in names:
+            try:
+                path = huggingface_hub.hf_hub_download(
+                    self.repo_id,
+                    name,
+                    revision=self.revision,
+                    local_files_only=True,
+                )
+            except FileNotFoundError:
+                path = huggingface_hub.hf_hub_download(
+                    self.repo_id, name, revision=self.revision
+                )
+            paths.append(pathlib.Path(path))
+        return paths[0].parent
+
     def _fetch(self, *, local_files_only: bool) -> pathlib.Path:
         """One ``huggingface_hub`` download call; see :meth:`download`.
 

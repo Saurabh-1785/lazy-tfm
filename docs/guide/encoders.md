@@ -122,8 +122,11 @@ gives the largest share of one that is dropped. The part dropped gets no
 attribution in {mod}`lazy.interp`: its gradient is 0 because the network
 does not read it, not because it does not matter. To read each item whole,
 resample or bin the series, or shorten the texts, to fit, or choose a
-network with a longer context. To count a text's tokens when the cache
-serves its embedding, the encoder loads the tokenizer, but not the network.
+network with a longer context. To count a text's tokens, the encoder loads a
+tokenizer of its own, even when the cache serves every embedding, but never
+the network: it fetches only the tokenizer's files if they are not cached.
+If it cannot load the tokenizer, such as offline without those files, it
+returns the embeddings with a warning that it could not count the tokens.
 
 ### How the networks were chosen
 

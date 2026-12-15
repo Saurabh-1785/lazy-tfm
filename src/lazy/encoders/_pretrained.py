@@ -24,6 +24,7 @@ from __future__ import annotations
 import abc
 from collections.abc import Mapping
 from importlib import metadata
+import math
 import os
 from typing import Any, ClassVar
 
@@ -263,10 +264,14 @@ def warn_of_cuts(
     if not cut.any():
         return
     name = f"lazy.{encoder.modality}.{type(encoder).__name__}"
+    share = 100 * float(dropped.max())
+    # Floored to a tenth near 100%, which rounding would otherwise show.
+    if share > 99.9:
+        share = math.floor(share * 10) / 10
     _warnings.warn(
         f"{name}(model={encoder.model!r}) reads {reads}, so it cuts"
-        f" {cut.sum()} of the {len(dropped)} items given and drops up to"
-        f" {100 * dropped.max():.3g}% of one. The embedding is"
+        f" {cut.sum()} of the {len(dropped)} items that are not missing and"
+        f" drops up to {share:.3g}% of one. The embedding is"
         " of the part read, and the part dropped gets no attribution: its"
         " gradient is 0 because the network does not read it, not because"
         f" it does not matter. To read each item whole, {remedy} to fit, or"

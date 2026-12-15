@@ -530,8 +530,11 @@ part read gets 0, because the network does not read it, not because it does
 not matter; TimesFM alone reads the last finite value before the part, to
 fill a missing value at its start. The tokens of a text after the part read
 are not among those that get a value. The encoder's `transform` warns when it
-cuts an item of the context; its `forward`, which reads the explained rows,
-does not warn.
+cuts an item, and `explain` runs it on the context and on the explained rows
+whenever it predicts them, so one call can warn several times: a gradient
+method twice, a permutation once per prediction. Python's default filter
+shows a warning repeated from one line once. The encoder's `forward`, which
+takes the gradient in the explained rows, does not warn.
 
 A token of a text has no gradient, but the vector that a network looks it up
 as, its input embedding $e_j$, does. Every network of `lazy.text.Pretrained`

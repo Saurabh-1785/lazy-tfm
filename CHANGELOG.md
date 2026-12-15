@@ -173,8 +173,9 @@ change the API.
   the items cut, those the cache serves included, gives the largest share
   of one that is dropped, and says that the part dropped gets no
   attribution. The embeddings do not change. To count the tokens of texts
-  that the cache serves, `lazy.text.Pretrained` loads the tokenizer, but
-  not the network
+  that the cache serves, `lazy.text.Pretrained` loads a tokenizer, fetching
+  only its files if they are not cached, but not the network; if it cannot,
+  it returns the embeddings with a warning that it could not count them
   ([#581](https://github.com/biprateep/lazy-tfm/issues/581)).
 
 ### Changed
@@ -273,6 +274,10 @@ change the API.
 
 ### Fixed
 
+- A `LazyWarning` from a `transform` or `fit_transform` of LAZY's own
+  transformers points at the caller's line, not at the scikit-learn code
+  that these methods run through
+  ([#581](https://github.com/biprateep/lazy-tfm/issues/581)).
 - Causilo 1.5's differentiable pass gives a finite standardized view of a
   query value whose standardized value overflows float64, as upstream's
   does, where it gave infinity: upstream's logarithmic tail beyond the

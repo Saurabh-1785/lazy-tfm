@@ -12,6 +12,10 @@ _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
 # The name that contextlib's frames carry, which a relocated interpreter's
 # compiled files may keep from their build rather than take from __file__.
 _CONTEXTLIB_FILE = contextlib.ContextDecorator.__call__.__code__.co_filename
+# The modules of scikit-learn whose code lazy's classes run as their own
+# methods: the mixins' fit_transform, and the wrapper of transform that
+# set_output adds. Told by name, which a relocated environment keeps.
+_INHERITED = frozenset({"sklearn.base", "sklearn.utils._set_output"})
 
 
 class LazyWarning(UserWarning):
@@ -27,7 +31,10 @@ def warn(message: str, category: type[Warning]) -> None:
 
     The frames of ``contextlib`` are passed over too: a context manager or
     decorator that lazy wraps around its own methods, such as
-    ``own_precision``, puts one between lazy's frames.
+    ``own_precision``, puts one between lazy's frames. So are those of the
+    code that lazy's classes inherit from scikit-learn: the mixins'
+    ``fit_transform``, and the wrapper that ``set_output`` puts around a
+    ``transform``.
 
     Args:
         message: The warning's text.
@@ -45,6 +52,7 @@ def warn(message: str, category: type[Warning]) -> None:
         and (
             frame.f_code.co_filename.startswith(_PACKAGE_DIR)
             or frame.f_code.co_filename == _CONTEXTLIB_FILE
+            or frame.f_globals.get("__name__") in _INHERITED
             or (
                 frame.f_code.co_filename == "<string>"
                 and frame.f_code.co_name == "__init__"
