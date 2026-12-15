@@ -474,7 +474,7 @@ def test_a_refit_without_some_sources_keeps_each_sources_own_budget(table):
         ),
         (
             {"columns": {"curve": None}, "n_columns": 4, "reducer": "mlp"},
-            r"reducer='mlp' reads every column of items, so"
+            r"reducer='mlp' reads every source of the columns of items, so"
             r" \[\"columns\['curve'\]\"\] cannot pass unchanged",
         ),
         (

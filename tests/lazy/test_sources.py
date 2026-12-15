@@ -1264,9 +1264,9 @@ def test_the_tabularizer_refuses_a_block_it_cannot_make(images):
         ),
         (
             lazy.Tabularizer(
-                columns, reducer="mlp", statistics=lazy.Source(columns=3)
+                columns, reducer="mlp", statistics=lazy.Source(columns=None)
             ),
-            r"\['statistics'\] can set no method",
+            r"\['statistics'\] cannot pass unchanged with columns=None",
         ),
         (
             lazy.Tabularizer(

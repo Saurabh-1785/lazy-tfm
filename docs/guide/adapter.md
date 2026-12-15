@@ -73,13 +73,27 @@ columns within `n_columns`, and $k_s$ those of source $s$; the network gives
 $k$ columns in their place. A {class}`~lazy.Source` with a method or a budget
 of its own sets the default's cut of its source, and so the $k_s$ of the
 `"separate"` design below. A column of items cannot pass unchanged beside the
-network (`columns=None`); the table can, with `table="keep"` or
-`table=lazy.Source(columns=None)`.
+network (`columns=None`). The table can: where the default passes it whole,
+with `table="keep"`, `table=lazy.Source(columns=None)`, or a budget of its own
+that covers its columns, it passes whole beside the network too, and the
+network reads the embeddings alone.
+
+The default that the Tabularizer keeps is fitted on every row of the context.
+The default that the network is compared with is fitted again, on the rows
+that are not validation queries (see "Training" below), so that a method that
+reads the targets, `"pls"` or `"corr"`, reads none of theirs: the comparison is
+out of sample for both. The later steps of the pipeline are fitted again on
+its columns of those rows, and the model on its columns of the support rows;
+the model then predicts the validation queries as `predict` would, so a column
+that the default selects raw reaches it as it is, a category too. This refit
+costs one fit of the reduction, on fewer rows than the first, and one fit and
+prediction of the model.
 
 ## The networks
 
-Let $z_s$ be the standardized columns of source $s$ in a row: an embedding, as
-{doc}`encoders` standardizes it, a missing item's columns set to 0, or the
+Let $z_s$ be the standardized columns of source $s$ in a row: an embedding, or
+a column's block of statistics, as {doc}`encoders` standardizes it, a missing
+item's columns set to 0, or the
 row's columns of the table that `remainder` gives, standardized with the mean
 and standard deviation of the context's finite values (`remainder_mean_` and
 `remainder_scale_`), a missing or infinite value set to 0, the mean. Each
@@ -96,10 +110,12 @@ missing. `AdaptiveReducer(architecture=...)` sets the design, each with
 hidden layers of `hidden` units (32 by default):
 
 - `"separate"` (the default): one network per source, of the source alone,
-  which gives its $k_s$ columns, so that each column reads one source:
+  which gives its $k_s$ columns in the default's order, so that each column
+  reads one source:
   $g_s = B_s \tanh(A_s x_s + a_s) + b_s$. A missing item's own columns are
   `NaN` for the model, as the default's are. Its columns are named by their
-  source, `notes__z0` for a column of items and `table__z0` for the table.
+  source, `notes__z0` for a column of items, `poster__statistics__z0` for a
+  block of statistics and `table__z0` for the table.
 - `"shared"`: an encoder per source, $h_s = \tanh(A_s x_s + a_s)$, 0 where the
   row lacks the item, whose codes and the mask feed one output layer:
   $g = B\,[h_1, \dots, h_S, m] + b$.
@@ -213,9 +229,13 @@ step as its best. If the best step is the last of `n_steps`, $L_V$ was still
 falling, and `fit` warns that the training may not have converged.
 
 The default reduction's loss on the same validation queries, $L_V^0$, given
-the same support rows, mapped by the default, is the floor. Let $d_v$ be the
-network's loss of validation query $v$, at its best step, less the default's.
-The Tabularizer keeps the network if
+the same support rows, both mapped by the default fitted again without the
+validation queries, is the floor. It is the loss of the model's predicted
+distributions, the NLL or the CRPS on the model's grid, as for the network;
+the model's differentiable pass gives the network's densities, and `predict`
+the default's, which agree to float rounding for a model whose pass
+qualifies. Let $d_v$ be the network's loss of validation query $v$, at its
+best step, less the default's. The Tabularizer keeps the network if
 
 $$
 \bar d + \frac{s_d}{\sqrt{|V|}} < 0,
@@ -223,11 +243,14 @@ $$
 
 where $\bar d$ is the mean of the $d_v$ and $s_d$ their standard deviation:
 the network must be better by more than one standard error of the difference.
-The best of many validated steps is lower than its own loss on new rows, and
-the margin guards against keeping a network for that alone. If a loss is
-infinite, the network is kept if its mean loss is lower. Otherwise the
-default is kept, so with `reducer="mlp"` the reducer is never worse than the
-default on the validation queries, up to that margin. `history_` holds $L_Q$
+The best step is the lowest of many validated steps, so its loss on the
+validation queries is lower than its loss on new rows. The margin lowers the
+chance of keeping a network for that alone, but it is not calibrated for it:
+one standard error is no test of the minimum over many validations. If a loss
+is infinite, the network is kept if its mean loss is lower. With fewer than 2
+validation queries there is no standard error, and the default is kept.
+Otherwise the default is kept, so with `reducer="mlp"` the reducer is never
+worse than the default on the validation queries, up to that margin. `history_` holds $L_Q$
 at each step run and $L_V$ where it ran (`NaN` elsewhere), in the columns
 `train_nll` and `validation_nll`, or `train_crps` and `validation_crps`;
 `best_step_` the network's best step; `kept_` whether the Tabularizer kept
@@ -248,12 +271,12 @@ its best step is kept, and step 0 is the module as given.
   Another backend holds the graph of the support rows too, which grows with
   them, the columns and the members; lower `support_size` then, as one lowers
   a batch size. `fit` also fits the model twice: on
-  the support rows, for the forward pass, mapped by the default reduction
+  the support rows, for the forward pass, mapped by the network at step 0
   (by the module as given, for a module), and on the whole context, mapped
-  by the reduction kept; and it runs the model's pass once more, on the
-  validation queries mapped by the default. Given parameters, as metadata
-  routing passes them, it also fits the model with them on the whole context
-  before the training.
+  by the reduction kept. For `"mlp"`, it fits the default again, the later
+  steps and the model once more, and predicts the validation queries, for
+  the default's loss. Given parameters, as metadata routing passes them, it
+  also fits the model with them on the whole context before the training.
 - The items are encoded once, and the network trains on their embeddings, in
   float64 on the CPU. The model's pass runs on the model's device.
 - The model needs a differentiable forward pass, and every step between the
@@ -265,11 +288,15 @@ its best step is kept, and step 0 is the module as given.
   and TabICL's: their passes compute the fingerprint, the soft clip's bounds
   and TabICL's Yeo-Johnson powers from the mapped context at each step, as
   `predict` would, with the gradient of the powers' fit.
-- The columns of the table must be numeric. A missing or infinite value is
-  read as its column's mean, and an item may be missing. When the table
-  passes unchanged, or the default selects some of its columns, the model
-  reads the table's values as they are, so they must be finite, but for a
-  missing value where the model's differentiable pass reads one.
+- The network reads the table as the default does: its numeric columns, and
+  each other column through `categorical_encoder`, a one-hot encoding by
+  default. A missing or infinite value is read as its column's mean, and an
+  item may be missing. A column that the default selects raw, a category
+  too, reaches the model only in the default's score, which runs `predict`.
+  A table that passes whole beside the network reaches the model's
+  differentiable pass as it is, so its columns must be numeric and finite,
+  but for a missing value where the model's pass reads one; `fit` refuses
+  another.
 - Under the NLL, a query whose target falls outside the model's buckets has an
   infinite NLL. A step whose validation loss is infinite is never kept.
 - The model's own limits hold for the new columns too. TabPFN, for example,

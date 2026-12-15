@@ -293,11 +293,16 @@ change the API.
   at its full width, the weighted standardized embeddings and table, where
   it started at the principal components and learned a correction to them.
   It gives as many columns as the default reduction (each source cut by its
-  own method, as `reducer="pca"` cuts it with the same `Source` settings)
-  does within `n_columns`, and the Tabularizer keeps it only if its
-  validation loss beats the default's by more than one standard error of
-  their difference over the validation queries; otherwise it keeps the
-  default. Outside a `LazyPipeline`, and before training, it gives that
+  own method, as `reducer="pca"` cuts it with the same `Source` settings,
+  but that the sources sharing the budget are reduced even where their
+  columns fit in it) does within `n_columns`, and the Tabularizer keeps it
+  only if its validation loss beats the default's by more than one standard
+  error of their difference over the validation queries; otherwise, and
+  with fewer than 2 validation queries, it keeps the default. The default
+  it is compared with is fitted again without the validation queries, and
+  scored by the model's predictions, so `"pls"` and `"corr"` read none of
+  their targets and a category that the default selects is read as it
+  is. Outside a `LazyPipeline`, and before training, it gives that
   default, named as `"pca"` names it, where it gave the principal
   components named `__z0`. `AdaptiveReducer(architecture=...)` takes four
   designs: `"separate"` (the default for now), one network per source,
@@ -315,8 +320,14 @@ change the API.
   default's validation loss, and `LazyPipeline.provenance_` records
   `kept_` under `"trained"`. `best_step_` is the network's best step. A
   `Source` with a method or a budget of its own now sets the default's
-  cut of its source, and the `"separate"` network's share of it; a column
-  of items cannot pass unchanged (`columns=None`) beside `reducer="mlp"`.
+  cut of its source, and the `"separate"` network's share of it, whose
+  columns follow the default's order; a block of statistics is one more
+  source, named `<column>__statistics__z0` by `"separate"`; a column of
+  items or a block cannot pass unchanged (`columns=None`) beside
+  `reducer="mlp"`. A table that the
+  default passes whole, by `columns=None` or by a budget or a selection
+  that covers its columns, passes whole beside the network, and its
+  columns must then be numeric.
   A module as `reducer` keeps its contract: it reads the standardized
   sources and the mask, starts as given, is compared with no default, and
   trains by Adam unless `weight_decay` is given. A Tabularizer pickled with

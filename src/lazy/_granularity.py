@@ -455,10 +455,33 @@ def features(
     where = _AT_INPUT if stage is None else f"at={stage!r}"
     sources = {one.source for one in described}
     unknown = [column for column in expand if column not in sources]
+    # The columns of a network that mixes every source, which reads each
+    # input column; what they read, where it is known.
+    mixing = [
+        one
+        for one in described
+        if one.kind == "mixed" and one.source == "embedding"
+    ]
+    for column in unknown:
+        if any(one.reads and column in one.reads for one in mixing):
+            raise ValueError(
+                f"expand[{column!r}]={expand[column].how!r} cannot be given"
+                f" {where}: its reduced columns, such as {mixing[0].name!r},"
+                " mix every input column, as an adaptive reducer's do, so no"
+                " column is the source column's alone; attribute to them"
+                " (the default here), or at an earlier stage"
+            )
     if unknown:
+        hint = (
+            "; an input column has no feature of its own here, as the"
+            " adaptive reducer's columns mix every input column: attribute"
+            " to them (the default here), or at an earlier stage"
+            if any(one.reads is None for one in mixing)
+            else ""
+        )
         raise ValueError(
             f"expand names {unknown}, which are no source columns {where}:"
-            f" {sorted(sources)}"
+            f" {sorted(sources)}{hint}"
         )
     base: list[str] = []
     level_of: dict[str, str] = {}

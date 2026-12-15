@@ -39,6 +39,7 @@ from sklearn.utils import validation
 
 from lazy import _typing
 from lazy import grid as grid_lib
+from lazy import metrics
 from lazy.models import _differentiable as differentiable
 
 __all__ = ["AdaptiveReducer"]
@@ -91,12 +92,14 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
 
     The ``"mlp"`` network competes with the Tabularizer's default
     reduction: each source cut by its own method, as ``reducer="pca"``
-    cuts it with the same :class:`~lazy.encoders.Source` settings. The
-    Tabularizer keeps the network's best step only if its validation loss
-    is lower than the default's by more than one standard error of their
-    difference over the validation queries; otherwise it keeps the
-    default. A module starts as it is given, and its best step is kept, as
-    step 0 is the module itself.
+    cuts it with the same :class:`~lazy.encoders.Source` settings, but
+    that the sources sharing the budget are reduced even where their
+    columns fit in it, which ``"pca"`` passes unchanged. The Tabularizer
+    keeps the network's best step only if its validation loss is lower
+    than the default's by more than one standard error of their
+    difference over the validation queries, the default fitted again
+    without them; otherwise it keeps the default. A module starts as it
+    is given, and its best step is kept, as step 0 is the module itself.
 
     The training is episodic, as a network is trained in mini-batches:
     each step draws its own training queries (``query_size``) and support
@@ -424,6 +427,73 @@ def residual(
     return base + hidden @ network["output_weight"].T + network["output_bias"]
 
 
+def _walk(
+    architecture: str,
+    inputs: Any,
+    present: Any,
+    starts: Sequence[int],
+    shares: Sequence[int],
+    layer: Callable[[str, Any, int | None, int | None], Any],
+) -> Any:
+    """Runs a design of the ``"mlp"`` network, layer by layer.
+
+    Args:
+        architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or
+            ``"linear"``.
+        inputs: The scaled sources side by side, shape (n_rows, n_inputs).
+        present: Which items each row has, as numbers of the kind of
+            ``inputs``, shape (n_rows, n_items).
+        starts: The first column of each source in ``inputs``, then their
+            width, length n_sources + 1.
+        shares: For ``"separate"``, the columns that each source gives,
+            length n_sources; else one entry, the number of columns.
+        layer: Gives a dense layer's output: its arguments are the layer's
+            name, its input, its number of outputs (``None`` for a hidden
+            layer) and the source whose rows it reads (``None`` for
+            every row).
+
+    Returns:
+        The columns, shape (n_rows, sum(shares)), each source's together
+        for ``"separate"``, in the order of the sources.
+    """
+    xp = array_api_compat.array_namespace(inputs)
+    sources = [
+        inputs[:, starts[k] : starts[k + 1]] for k in range(len(starts) - 1)
+    ]
+    if architecture == "linear":
+        both = xp.concat([inputs, present], axis=1)
+        return layer("output", both, shares[0], None)
+    if architecture == "joint":
+        both = xp.concat([inputs, present], axis=1)
+        codes = xp.tanh(layer("hidden", both, None, None))
+        return layer("output", codes, shares[0], None)
+    n_items = present.shape[1]
+    if architecture == "shared":
+        # Each source's codes, 0 where a row lacks the source.
+        codes = [
+            xp.tanh(layer(f"hidden{k}", source, None, k))
+            * (present[:, k : k + 1] if k < n_items else 1.0)
+            for k, source in enumerate(sources)
+        ]
+        both = xp.concat([*codes, present], axis=1)
+        return layer("output", both, shares[0], None)
+    return xp.concat(
+        [
+            layer(
+                f"output{k}",
+                xp.tanh(layer(f"hidden{k}", source, None, k)),
+                share,
+                k,
+            )
+            for k, (source, share) in enumerate(
+                zip(sources, shares, strict=True)
+            )
+            if share
+        ],
+        axis=1,
+    )
+
+
 def initial(
     architecture: str,
     inputs: _typing.FloatArray,
@@ -449,10 +519,8 @@ def initial(
             sources side by side, shape (n_rows, n_inputs).
         absent: Which items each row lacks, shape (n_rows, n_items); a
             source after the items, the table, is never absent.
-        starts: The first column of each source in ``inputs``, then their
-            width, length n_sources + 1.
-        shares: For ``"separate"``, the columns that each source gives,
-            length n_sources; else one entry, the number of columns.
+        starts: As :func:`_walk` takes them.
+        shares: Likewise.
         hidden: The units of each hidden layer.
         rng: The generator that draws the weights.
 
@@ -464,16 +532,22 @@ def initial(
     every = np.ones(len(inputs), dtype=bool)
     network: dict[str, _typing.FloatArray] = {}
 
-    def rows_of(source: int) -> _typing.BoolArray:
-        """The rows that have a source, or every row if too few do."""
-        if source >= present.shape[1] or present[:, source].sum() < 2:
-            return every
-        return present[:, source]
-
     def layer(
-        name: str, x: _typing.FloatArray, n_out: int, rows: _typing.BoolArray
+        name: str, x: _typing.FloatArray, width: int | None, source: int | None
     ) -> _typing.FloatArray:
-        """Draws a dense layer, scaled on some rows, and gives its output."""
+        """Draws a dense layer, scaled on a source's rows, and gives its output.
+
+        The rows are those that have the source, or every row if fewer
+        than 2 do, or the source is the table or ``None``.
+        """
+        rows = every
+        if (
+            source is not None
+            and source < present.shape[1]
+            and present[:, source].sum() >= 2
+        ):
+            rows = present[:, source]
+        n_out = hidden if width is None else width
         weight = rng.standard_normal((n_out, x.shape[1])) / math.sqrt(
             max(x.shape[1], 1)
         )
@@ -485,31 +559,14 @@ def initial(
         network[f"{name}_bias"] = -before.mean(axis=0) / spread
         return x @ network[f"{name}_weight"].T + network[f"{name}_bias"]
 
-    mask = present.astype(np.float64)
-    sources = [
-        inputs[:, starts[k] : starts[k + 1]] for k in range(len(starts) - 1)
-    ]
-    if architecture == "linear":
-        layer("output", np.hstack([inputs, mask]), shares[0], every)
-    elif architecture == "joint":
-        codes = np.tanh(
-            layer("hidden", np.hstack([inputs, mask]), hidden, every)
-        )
-        layer("output", codes, shares[0], every)
-    elif architecture == "shared":
-        # Each source's codes, 0 where a row lacks the source.
-        encoded = [
-            np.tanh(layer(f"hidden{k}", source, hidden, rows_of(k)))
-            * (present[:, k : k + 1] if k < present.shape[1] else 1.0)
-            for k, source in enumerate(sources)
-        ]
-        layer("output", np.hstack([*encoded, mask]), shares[0], every)
-    else:
-        for k, (source, share) in enumerate(zip(sources, shares, strict=True)):
-            if share:
-                rows = rows_of(k)
-                codes = np.tanh(layer(f"hidden{k}", source, hidden, rows))
-                layer(f"output{k}", codes, share, rows)
+    _walk(
+        architecture,
+        inputs,
+        present.astype(np.float64),
+        starts,
+        shares,
+        layer,
+    )
     return network
 
 
@@ -534,71 +591,95 @@ def forward(
             tensor, which keeps its gradient, shape (n_rows, n_inputs).
         absent: Which items each row lacks, bool of that kind, shape
             (n_rows, n_items).
-        starts: As :func:`initial` takes them.
+        starts: As :func:`_walk` takes them.
         shares: Likewise.
 
     Returns:
-        The columns, shape (n_rows, sum(shares)).
+        The columns, as :func:`_walk` gives them.
     """
     xp = array_api_compat.array_namespace(inputs)
-    present = xp.astype(~absent, inputs.dtype)
 
-    def dense(x: Any, name: str) -> Any:
-        """A dense layer of the network."""
+    def layer(name: str, x: Any, *_: Any) -> Any:
+        """The network's dense layer of that name, applied to ``x``."""
         return x @ network[f"{name}_weight"].T + network[f"{name}_bias"]
 
-    sources = [
-        inputs[:, starts[k] : starts[k + 1]] for k in range(len(starts) - 1)
-    ]
-    if architecture == "linear":
-        return dense(xp.concat([inputs, present], axis=1), "output")
-    if architecture == "joint":
-        codes = xp.tanh(dense(xp.concat([inputs, present], axis=1), "hidden"))
-        return dense(codes, "output")
-    n_items = absent.shape[1]
-    if architecture == "shared":
-        codes = [
-            xp.tanh(dense(source, f"hidden{k}"))
-            * (present[:, k : k + 1] if k < n_items else 1.0)
-            for k, source in enumerate(sources)
-        ]
-        return dense(xp.concat([*codes, present], axis=1), "output")
-    return xp.concat(
-        [
-            dense(xp.tanh(dense(source, f"hidden{k}")), f"output{k}")
-            for k, (source, share) in enumerate(
-                zip(sources, shares, strict=True)
-            )
-            if share
-        ],
-        axis=1,
+    return _walk(
+        architecture,
+        inputs,
+        xp.astype(~absent, inputs.dtype),
+        starts,
+        shares,
+        layer,
     )
 
 
 def improves(
-    losses: _typing.FloatArray | None, default: _typing.FloatArray
+    losses: _typing.FloatArray | None, floor: _typing.FloatArray
 ) -> bool:
     """Whether a network's validation losses beat the default's.
 
     They do if their mean is lower by more than one standard error of the
     mean of the differences, query by query. If a loss is not finite,
-    the means are compared alone.
+    the means are compared alone. With fewer than 2 queries there is no
+    standard error, and the default is kept.
 
     Args:
         losses: The network's loss of each validation query, shape
             (n_queries,), or ``None`` if none was finite.
-        default: The default reduction's, of that shape.
+        floor: The default reduction's, of that shape.
 
     Returns:
         Whether to keep the network.
     """
-    if losses is None:
+    if losses is None or len(losses) < 2:
         return False
-    difference = losses - default
-    if len(difference) < 2 or not np.isfinite(difference).all():
-        return bool(np.mean(losses) < np.mean(default))
+    difference = losses - floor
+    if not np.isfinite(difference).all():
+        return bool(np.mean(losses) < np.mean(floor))
     error = difference.std(ddof=1) / math.sqrt(len(difference))
     return bool(difference.mean() + error < 0)
+
+
+# The rows of a distribution whose densities are read at once.
+_CHUNK = 256
+
+
+def scored(
+    distribution: Any,
+    y: _typing.FloatArray,
+    objective: str,
+    grid: grid_lib.Grid,
+) -> _typing.FloatArray:
+    """Each row's loss under a model's prediction, as :func:`train` scores it.
+
+    Args:
+        distribution: The predicted distribution of each row, as
+            ``predict_distribution`` gives it.
+        y: Each row's target, shape (n_rows,).
+        objective: ``"nll"``, minus the log of the density at the row's
+            own target; or ``"crps"``, as :func:`lazy.metrics.crps` gives
+            it, of the densities on ``grid``.
+        grid: The model's grid, on which the CRPS is computed.
+
+    Returns:
+        The losses, shape (n_rows,); an NLL is ``inf`` where the density
+        is 0.
+    """
+    if objective == "crps":
+        return metrics.per_object_crps(y, grid, distribution.on_grid(grid))
+    density = np.concatenate(
+        [
+            # Each row's density at every row's target of the chunk.
+            np.diagonal(
+                distribution[start : start + _CHUNK].pdf(
+                    y[start : start + _CHUNK]
+                )
+            )
+            for start in range(0, len(y), _CHUNK)
+        ]
+    )
+    with np.errstate(divide="ignore"):
+        return -np.log(density)
 
 
 def _episode(
@@ -642,8 +723,8 @@ def train(  # noqa: GS030 - scikit-learn's y.
     objective: str,
     grid: grid_lib.Grid,
     takes_nan: bool,
-    default: Callable[[_typing.IntArray], Any] | None = None,
-) -> tuple[Any, list[tuple[float, float]], int, float]:
+    floor: _typing.FloatArray | None = None,
+) -> tuple[Any, list[tuple[float, float]], int]:
     """Trains a network's weights by Adam, through a frozen backend.
 
     Each step draws as many support rows and training queries as ``parts``
@@ -684,17 +765,16 @@ def train(  # noqa: GS030 - scikit-learn's y.
         takes_nan: Whether the features hold ``NaN`` for a missing item,
             which the model reads; if not, a ``NaN`` is a diverged network,
             as an infinite value is, and stops the training.
-        default: Gives some rows' features of the default reduction, as
-            ``features`` does but constant; the network is kept only if it
+        floor: The default reduction's loss of each validation query,
+            shape (n_validation,); the network is kept only if it
             :func:`improves` on them. ``None`` keeps the best step.
 
     Returns:
-        A tuple (kept, history, step, floor): the snapshot of the step with
-        the lowest finite validation loss, or of step 0 if none is finite,
-        or ``None`` if it does not improve on ``default``; the (training,
+        A tuple (kept, history, step): the snapshot of the step with the
+        lowest finite validation loss, or of step 0 if none is finite, or
+        ``None`` if it does not improve on ``floor``; the (training,
         validation) loss of each step run, the validation loss ``NaN``
-        where none ran; that step; and the default's validation loss,
-        ``NaN`` without ``default``.
+        where none ran; and that step.
 
     Raises:
         ValueError: If the backend refuses the pass, or torch's inference
@@ -747,10 +827,6 @@ def train(  # noqa: GS030 - scikit-learn's y.
     checking = np.concatenate([support, held_out])
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad(), differentiable.constant_context():
-        floor = None
-        if default is not None:
-            with torch.no_grad():
-                floor = losses(default(checking), support, held_out).numpy()
         for step in range(reducer.n_steps + 1):
             episode = _episode(pool, *sizes, rng, askable)
             columns = features(True, np.concatenate(episode))
@@ -787,8 +863,6 @@ def train(  # noqa: GS030 - scikit-learn's y.
                 optimizer.zero_grad()
                 value.backward()
                 optimizer.step()
-    if floor is None:
-        return kept, history, best_step, math.nan
-    if not improves(kept_losses, floor):
+    if floor is not None and not improves(kept_losses, floor):
         kept = None
-    return kept, history, best_step, float(floor.mean())
+    return kept, history, best_step

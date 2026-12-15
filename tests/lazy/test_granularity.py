@@ -773,7 +773,7 @@ class TestGradients:
         )
         assert explanation.levels == ("mixed",) * 4
         # No column is the poster's.
-        with pytest.raises(ValueError, match="which are no source columns"):
+        with pytest.raises(ValueError, match="mix every input column"):
             _explain(
                 model,
                 films,

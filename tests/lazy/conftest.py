@@ -67,7 +67,7 @@ def beaten(monkeypatch):
     makes of the default reduction.
     """
     monkeypatch.setattr(
-        lazy.encoders._adaptive, "improves", lambda losses, default: True
+        lazy.encoders._adaptive, "improves", lambda losses, floor: True
     )
 
 
