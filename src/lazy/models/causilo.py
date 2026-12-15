@@ -1018,8 +1018,9 @@ def _ranked(upstream: Callable[..., Any], features: Any, context: Any) -> Any:
 
     Upstream's rank of a value is its midrank among its column's context
     values, (the rows below it plus half the rows equal to it) over the
-    rows, so 0 below the context's range and 1 above it: everywhere the
-    exact count that ``_differentiable.soft_rank_offsets`` assumes. The
+    rows, so 0 below the context's range and 1 above it: in a context
+    with no value missing, everywhere the exact count that
+    ``_differentiable.soft_rank_offsets`` assumes. The
     smoothed rank adds the offsets over the rows, held in [0, 1] against
     rounding. Upstream's ranks carry no gradient; the offsets carry one to
     the query cells, and none to the context.
@@ -1037,7 +1038,8 @@ def _ranked(upstream: Callable[..., Any], features: Any, context: Any) -> Any:
         The ranks in [0, 1], of the shape of ``features``.
 
     Raises:
-        RuntimeError: If the rows are not the pass's context and queries.
+        RuntimeError: If the rows are not the pass's context and queries,
+            or, when smoothing, if a context value is missing.
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
@@ -1045,6 +1047,12 @@ def _ranked(upstream: Callable[..., Any], features: Any, context: Any) -> Any:
     graph = _GRAPH_PASS.get()
     if graph is None or graph.n_points is None:
         return ranks
+    if not context.isfinite().all():
+        # Upstream counts each column's present values and pads the rest
+        # with infinity, which the offsets do not yet leave out.
+        raise RuntimeError(
+            "Causilo 1.5's smoothed ranks need a context without missing values"
+        )
     first_query = features.shape[-2] - graph.n_queries
     if (
         first_query not in (0, graph.n_context)

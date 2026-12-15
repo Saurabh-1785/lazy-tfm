@@ -414,6 +414,50 @@ def test_smoothing_changes_15s_query_gradient_and_nothing_outside_it(
     np.testing.assert_allclose(means, expected, rtol=0, atol=1e-6 * y.std())
 
 
+def test_15s_pass_is_the_same_when_upstream_runs_each_stage_in_chunks(
+    monkeypatch, tmp_path
+):
+    torch = pytest.importorskip("torch")
+    chunks = pytest.importorskip("causilo.v1_5.execution.chunks")
+    fake_causilo.install_random_network(monkeypatch, tmp_path, "v1.5")
+    model = _fit("v1.5")
+    X, y, X_test, _ = _data()
+
+    def run():
+        """The pass's means, and the gradients of their sum."""
+        query = torch.tensor(X_test, requires_grad=True)
+        context = torch.tensor(X, requires_grad=True)
+        mean = model._differentiable_density(query, context, y).mean()
+        mean.sum().backward()
+        return mean.detach(), query.grad, context.grad
+
+    whole = run()
+    budgets = []
+    # A budget of one byte makes upstream run every stage in its smallest
+    # chunks, which it copies into one buffer.
+    monkeypatch.setattr(
+        chunks, "execution_budget", lambda device: budgets.append(device) or 1
+    )
+    chunked = run()
+    assert budgets
+    for part, whole_part in zip(chunked, whole, strict=True):
+        torch.testing.assert_close(part, whole_part, rtol=0, atol=0)
+
+
+def test_15s_smoothed_ranks_refuse_a_context_with_a_missing_value():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    context = torch.tensor([[[0.0], [1.0], [float("inf")]]])
+    graph = causilo._GraphPass(n_context=3, n_queries=1, n_points=1)
+    with (
+        causilo._graph_pass(graph),
+        pytest.raises(RuntimeError, match="without missing"),
+    ):
+        causilo._ranked(
+            lambda features, _: features, torch.zeros((1, 4, 1)), context
+        )
+
+
 @pytest.mark.checkpoint
 @pytest.mark.parametrize("params", [{}, {"bag_size": 60, "n_estimators": 3}])
 def test_the_pass_matches_predict_on_the_checkpoint(params):

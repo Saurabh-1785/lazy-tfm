@@ -13,14 +13,14 @@ change the API.
   `transforms`, so the gradient methods of `lazy.interp` and the adaptive
   reducer run on `LazyModel("causilo", version="v1.0", transforms=("none",))`.
   The pass computes Causilo's standardized view on the graph, equal to
-  upstream's in float32, and runs upstream's network as `predict` does; its
+  upstream's to float32 rounding, and runs upstream's network as `predict` does; its
   means match `predict` to float32 rounding. It does not yet read a missing
   value, and Causilo 1.5 and Causilo's own recipe have no pass yet
   ([#618](https://github.com/biprateep/lazy-tfm/issues/618)).
 - Causilo 1.5 has a differentiable forward pass under an explicit
   `transforms` too. The pass orders the columns and computes the
-  standardized view as upstream does, on the graph, equal to upstream's in
-  float32, and runs upstream's network on the graph; on a CPU its means
+  standardized view as upstream does, on the graph, equal to upstream's to
+  float32 rounding, and runs upstream's network on the graph; on a CPU its means
   match `predict` to float64 rounding. Causilo 1.5 ranks each value among
   the context's values of its column, so the gradient methods smooth the
   ranks of the queries, as for TabPFN v3.5. It does not yet read a missing

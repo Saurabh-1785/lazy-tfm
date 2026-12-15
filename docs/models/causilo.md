@@ -100,8 +100,9 @@ sorts within each row the columns that are equal in the context. It
 standardizes the targets as upstream does, and then runs upstream's network,
 as `predict` runs it. The columns are those that upstream kept at the fit: a
 column constant in the fit's context gets no gradient, even in a context that
-moves, as when a reducer trains. The view equals upstream's to the last bit
-of float32. On a CPU the pass's mean equals that of `predict` within
+moves, as when a reducer trains. The view equals upstream's to float32
+rounding: bit for bit on the tested tables, and within about $10^{-17}$ at
+values next to a column's mean, where the sums run in another order. On a CPU the pass's mean equals that of `predict` within
 $2\times 10^{-6}$ of the targets' standard deviation in 1.0, the float32
 rounding of upstream's key/value cache and of its chunks of queries, and to
 float64 rounding in 1.5 ($2\times 10^{-16}$ of it with the checkpoint, on 100
