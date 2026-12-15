@@ -15,7 +15,7 @@ step before the model in a pipeline::
 from __future__ import annotations
 
 import abc
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Hashable, Iterator, Mapping, Sequence
 import copy
 import dataclasses
 import itertools
@@ -120,10 +120,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     ``reducer="pls"`` and ``reducer="random"`` reduce each source in its
     place, as linear maps of the standardized source that train nothing.
     ``"pls"`` keeps partial least squares directions (PLS1, by NIPALS),
-    whose scores covary most with the targets given to ``fit``; it ranks
-    them by the share of the targets' variance each explains times its
-    source's total weight, each source keeping its first ones. An
-    embedding is fitted on the targets of its rows that have an item.
+    whose scores covary most with the targets given to ``fit``. Each
+    source keeps its first components up to the peak of their
+    cross-validated ``Q^2`` over five folds of its rows, shuffled from
+    ``random_state``, and they are ranked by each one's share of that
+    rise times the source's total weight; a source with no component that
+    predicts out of fold keeps no column, with a warning. An embedding is
+    fitted on the targets of its rows that have an item.
     ``"random"`` keeps orthonormal directions drawn at random from
     ``random_state``, and shares the columns among the sources in
     proportion to their weights; a source narrower than its share keeps
@@ -189,7 +192,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             augmentation its own seed. It also seeds the directions of
             ``reducer="random"``: those of the source at place ``k`` (the
             table's is ``len(columns)``) are drawn from
-            ``SeedSequence([random_state, k])``, ``None`` as 0.
+            ``SeedSequence([random_state, k])``, ``None`` as 0, and so
+            are the folds of ``reducer="pls"``.
         encoders_: The fitted encoder of each column of items, by the
             column's name, in the order of ``columns``.
         augmentations_: The fitted augmentations of each column of items,
@@ -835,10 +839,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 numbers.append(number)
         # Stable: components that tie keep their order.
         kept = np.sort(np.argsort(-np.array(scores), kind="stable")[:target])
-        if len(kept) < min(target, total):
+        if kind == "pls":
+            self._warn_unpredictive(owners, scores)
+            # A component that predicts nothing out of fold is left out,
+            # unless no source has one that does.
+            kept = (
+                kept[np.array(scores)[kept] > 0]
+                if max(scores) > 0
+                else kept[:1]
+            )
+        elif len(kept) < min(target, total):
             reason = "too few rows or linearly dependent columns"
-            if kind == "pls":
-                reason = f"{reason}, or too few that covary with the target"
             _warnings.warn(
                 f"the sources reduced to n_columns={target} span only"
                 f" {len(kept)} directions in the context, which has {reason},"
@@ -869,6 +880,33 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         )
         return fitted
 
+    def _warn_unpredictive(
+        self, owners: Sequence[int], scores: Sequence[float]
+    ) -> None:
+        """Warns of the sources whose PLS components predict nothing.
+
+        Args:
+            owners: The source of each component, as positions among the
+                columns of items fitted, then the table.
+            scores: The score of each component; a source with none
+                positive has no component that predicts out of fold.
+
+        Warns:
+            LazyWarning: If a source has no component of positive score.
+        """
+        labels = [*map(str, self.encoders_), "table"]
+        best: dict[int, float] = {}
+        for owner, score in zip(owners, scores, strict=True):
+            best[owner] = max(best.get(owner, 0.0), score)
+        idle = [labels[owner] for owner, score in best.items() if score <= 0]
+        if idle:
+            _warnings.warn(
+                "reducer='pls' found no direction of these sources that"
+                " predicts the target in cross-validation, so they keep no"
+                f" column: {idle}",
+                _warnings.LazyWarning,
+            )
+
     def _directions(
         self,
         kind: str,
@@ -893,7 +931,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 ``v``, 0 if no column varies, as :func:`_factors` gives
                 them.
             place: The source's place in ``columns``, the table's
-                ``len(columns)``, which seeds its random directions.
+                ``len(columns)``, which seeds its random directions, or
+                the folds of its cross-validation for ``"pls"``.
 
         Returns:
             A tuple (mean, directions, scores): the mean of the rows,
@@ -902,13 +941,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             :meth:`_fit_reduction` ranks the directions of all sources.
         """
         factor, total = weight
+        seed = 0 if self.random_state is None else self.random_state
+        rng = np.random.default_rng([seed, place])
         if kind == "random":
-            seed = 0 if self.random_state is None else self.random_state
             # Drawn, not fitted: any number of rows spans them.
             directions = _random_directions(
-                source.shape[1],
-                min(source.shape[1], target),
-                np.random.default_rng([seed, place]),
+                source.shape[1], min(source.shape[1], target), rng
             )
             # Sainte-Lague's highest averages: each source's share of the
             # columns is its v over the sum of the v, rounded.
@@ -923,10 +961,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
             return mean, directions, variances * factor**2
         assert y is not None  # Given for "pls".
-        mean, directions, shares = _partial_least_squares(source, y, most, eps)
-        # Each component reads what the earlier ones leave, so a source
-        # keeps its first ones.
-        return mean, directions, np.minimum.accumulate(shares) * total
+        mean, directions, gains = _partial_least_squares(
+            source, y, most, eps, rng
+        )
+        return mean, directions, gains * total
 
     def _module_map(
         self,
@@ -1662,81 +1700,295 @@ def _principal_components(
     return mean, vt[:n_kept], variances[:n_kept]
 
 
+# The most folds of the cross-validation that ranks the PLS components.
+_PLS_FOLDS = 5
+
+
 def _partial_least_squares(
     standardized: _typing.FloatArray,
     y: _typing.FloatArray,
     n_components: int,
     eps: float,
+    rng: np.random.Generator,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
-    """The leading partial least squares directions of one source.
+    """The partial least squares directions of one source that predict.
 
-    PLS1 by NIPALS: each weight is the covariance of the columns left
-    with the centred target, normalized, with its largest element
-    positive; the columns then lose their regression on its score. The
-    rotations map the centred rows to those scores, as scikit-learn's
-    ``PLSRegression(scale=False).x_rotations_`` do.
-
-    It stops when the columns left are rounding, their Frobenius norm at
-    most ``eps * width * ||X||``, as :func:`_principal_components` counts
-    the rank but with the Frobenius norm ``||X||`` of the centred rows in
-    place of their largest singular value; or at a weight whose
-    covariance is within the rounding of the values,
-    ``eps * ||X|| * ||y||`` with the norm of the centred target, the most
-    that a relative error of ``eps`` in each value moves it. A first such
-    weight is kept as zeros, as is the weight of a target constant up to
-    rounding. Each component costs four products of the rows,
-    ``O(n_rows * n_columns)``.
+    The components are PLS1's (:func:`_nipals`) on all the rows, kept up
+    to the peak of their cross-validated ``Q^2``
+    (:func:`_cross_validated_q2`); each one's gain is its share of the
+    rise to the peak (:func:`_concave_slopes`). The target is divided by
+    its largest absolute value first, and again once centred, so that no
+    product overflows or underflows; neither the rotations nor the gains
+    depend on its scale.
 
     Args:
         standardized: Standardized rows of one source, shape
             ``(n_rows, n_columns)``.
-        y: Their targets, shape ``(n_rows,)``.
+        y: Their targets, finite, shape ``(n_rows,)``.
         n_components: The most components to keep, at least 1.
         eps: The machine epsilon of the precision the source was
             computed in.
+        rng: The generator that shuffles the rows into folds.
 
     Returns:
         The column means, shape ``(n_columns,)``; the rotations, shape
-        ``(n_kept, n_columns)``, ``n_kept <= n_components``; and the share
-        of the variance of ``y`` that each score explains, shape
-        ``(n_kept,)``.
+        ``(n_kept, n_columns)``, which map the centred rows to the scores,
+        as scikit-learn's ``PLSRegression(scale=False).x_rotations_`` do;
+        and the gain of each, shape ``(n_kept,)``. A source with no
+        component of positive gain, as when the targets are constant,
+        keeps one rotation of zeros, of gain 0.
     """
     mean = standardized.mean(axis=0)
-    residual = standardized - mean
-    _, _, varies = _finite_moments(y[:, None], float(np.finfo(np.float64).eps))
-    target = y - y.mean() if varies[0] else np.zeros_like(y)
-    total = float(target @ target)
+    centred = standardized - mean
+    target = _unit_target(y)
+    gains = _concave_slopes(
+        _cross_validated_q2(centred, target, n_components, eps, rng)
+    )
+    found = list(itertools.islice(_nipals(centred, target, eps), len(gains)))
+    if not found:
+        return mean, np.zeros((1, len(mean))), np.zeros(1)
+    weights = np.array([weight for weight, _, _ in found])
+    loadings = np.array([loading for _, loading, _ in found])
+    # R = W (P^T W)^-1, as rows: R^T solves (W P^T) R^T = W.
+    rotations = np.linalg.solve(weights @ loadings.T, weights)
+    return mean, rotations, gains[: len(found)]
+
+
+def _unit_target(y: _typing.FloatArray) -> _typing.FloatArray:
+    """The targets centred, with a largest absolute value of 1.
+
+    Args:
+        y: Finite targets, shape ``(n_rows,)``.
+
+    Returns:
+        The targets less their mean, over the largest absolute value of
+        that, shape ``(n_rows,)``; zeros if they are constant up to
+        float64 rounding.
+    """
+    largest = float(np.abs(y).max(initial=0.0))
+    if largest == 0:
+        return np.zeros_like(y)
+    # Divided first, so that the mean and the spread cannot overflow.
+    unit = y / largest
+    _, _, varies = _finite_moments(unit[:, None], float(np.finfo(float).eps))
+    if not varies[0]:
+        return np.zeros_like(y)
+    centred = unit - unit.mean()
+    return centred / np.abs(centred).max()
+
+
+def _nipals(
+    centred: _typing.FloatArray, target: _typing.FloatArray, eps: float
+) -> Iterator[tuple[_typing.FloatArray, _typing.FloatArray, float]]:
+    """PLS1's components of centred rows, one at a time, by NIPALS.
+
+    Each weight is the covariance of the columns left with the target,
+    normalized, with its largest element positive; the columns then lose
+    their regression on its score. The columns left are orthogonal to the
+    earlier scores, so their covariance with the target is that with the
+    target left, which need not be deflated.
+
+    It stops when the columns left are rounding, their Frobenius norm at
+    most ``eps * width * ||X||``, as :func:`_principal_components` counts
+    the rank but with the Frobenius norm ``||X||`` of the rows in place
+    of their largest singular value; or at a weight whose covariance is
+    within the rounding of the values, ``eps * ||X|| * ||y||``, the most
+    that a relative error of ``eps`` in each value moves it. Each
+    component costs four products of the rows, ``O(n_rows * n_columns)``.
+
+    Args:
+        centred: Centred rows, shape ``(n_rows, n_columns)``; not
+            modified.
+        target: Their centred targets, shape ``(n_rows,)``.
+        eps: The machine epsilon of the precision of the rows.
+
+    Yields:
+        Each component's weight and loading, shape ``(n_columns,)``, and
+        the coefficient of the target's regression on its score.
+    """
+    residual = centred.copy()
     spread = float(np.linalg.norm(residual))
-    rounded_columns = eps * standardized.shape[1] * spread
-    rounded_covariance = eps * spread * math.sqrt(total)
-    weights: list[_typing.FloatArray] = []
-    loadings: list[_typing.FloatArray] = []
-    shares: list[float] = []
-    for _ in range(n_components):
-        if weights and np.linalg.norm(residual) <= rounded_columns:
-            break
+    rounded_columns = eps * centred.shape[1] * spread
+    rounded_covariance = eps * spread * float(np.linalg.norm(target))
+    first = True
+    while first or np.linalg.norm(residual) > rounded_columns:
+        first = False
         covariance = residual.T @ target
         size = float(np.linalg.norm(covariance))
         if size <= rounded_covariance:
-            if not weights:
-                return mean, np.zeros((1, len(mean))), np.zeros(1)
-            break
+            return
         weight = covariance / size
         weight *= np.sign(weight[np.argmax(np.abs(weight))])
         score = residual @ weight
         norm = float(score @ score)
         loading = residual.T @ score / norm
-        # The columns left are orthogonal to the earlier scores, so their
-        # covariance with the target is that with the target left, which
-        # need not be deflated; nor does the share of each score.
         residual -= np.outer(score, loading)
-        weights.append(weight)
-        loadings.append(loading)
-        shares.append(size**2 / (norm * total))
-    weight_rows = np.array(weights)
-    # R = W (P^T W)^-1, as rows: R^T solves (W P^T) R^T = W.
-    rotations = np.linalg.solve(weight_rows @ np.array(loadings).T, weight_rows)
-    return mean, rotations, np.array(shares)
+        yield weight, loading, float(score @ target) / norm
+
+
+def _cross_validated_q2(
+    centred: _typing.FloatArray,
+    target: _typing.FloatArray,
+    n_components: int,
+    eps: float,
+    rng: np.random.Generator,
+) -> _typing.FloatArray:
+    """The share of the target's variance that PLS1 predicts out of fold.
+
+    The rows are shuffled into ``min(5, n_rows)`` folds. Each fold is
+    predicted by PLS1 fitted on the others, centred on their means, with
+    ``a`` components; ``PRESS_a`` sums the squared errors over the folds,
+    and ``Q^2_a = 1 - PRESS_a / PRESS_0``.
+
+    Args:
+        centred: Centred rows of one source, shape ``(n_rows,
+            n_columns)``.
+        target: Their centred targets, shape ``(n_rows,)``.
+        n_components: The most components.
+        eps: The machine epsilon of the precision of the rows.
+        rng: The generator that shuffles the rows into folds.
+
+    Returns:
+        ``Q^2_a`` for ``a = 1, 2, ...``, shape ``(n_evaluated,)``, until
+        ``n_components`` or until no fold has another component above
+        rounding; empty for a constant target. It costs
+        ``min(5, n_rows)`` fits of PLS1 on most of the rows.
+    """
+    folds = [
+        _Fold.of(centred, target, held, eps)
+        for held in _folds(len(centred), rng)
+    ]
+    total = sum(fold.press() for fold in folds)
+    q2: list[float] = []
+    while total > 0 and len(q2) < n_components:
+        moved = [fold.step() for fold in folds]
+        if not any(moved):
+            break
+        q2.append(1.0 - sum(fold.press() for fold in folds) / total)
+    return np.array(q2)
+
+
+def _concave_slopes(q2: _typing.FloatArray) -> _typing.FloatArray:
+    """Each component's share of the rise of ``Q^2`` to its peak.
+
+    The slopes of the least concave majorant of the points ``(0, 0)``
+    and ``(a, Q^2_a)`` up to the first largest ``Q^2_a``: positive and
+    non-increasing, so that ranking components by them keeps each source's
+    first ones, and they add up to the peak. A component that predicts
+    nothing on its own, but sets up the next that does, shares its slope.
+
+    Args:
+        q2: ``Q^2_a`` for ``a = 1, 2, ...``, shape ``(n,)``.
+
+    Returns:
+        The slopes of components ``1`` to the peak, shape ``(n_peak,)``;
+        empty if no ``Q^2_a`` is positive.
+    """
+    if not len(q2) or q2.max() <= 0:
+        return np.zeros(0)
+    points = np.r_[0.0, q2[: int(np.argmax(q2)) + 1]]
+    hull = [0]
+    for k in range(1, len(points)):
+        # Drop a vertex on or under the chord from the one before it.
+        while len(hull) > 1 and (points[hull[-1]] - points[hull[-2]]) * (
+            k - hull[-2]
+        ) <= (points[k] - points[hull[-2]]) * (hull[-1] - hull[-2]):
+            hull.pop()
+        hull.append(k)
+    slopes = np.empty(len(points) - 1)
+    for start, end in itertools.pairwise(hull):
+        slopes[start:end] = (points[end] - points[start]) / (end - start)
+    return slopes
+
+
+@dataclasses.dataclass
+class _Fold:
+    """One fold of the cross-validation of PLS1, a component at a time.
+
+    Attributes:
+        steps: The components of PLS1 on the other rows, from
+            :func:`_nipals`.
+        held: The held-out rows, less the mean of the others, shape
+            ``(n_held, n_columns)``.
+        target: Their targets, shape ``(n_held,)``.
+        guess: Their predictions with the components so far, shape
+            ``(n_held,)``.
+        rotations: The rotation of each component so far.
+        loadings: The loading of each component so far.
+    """
+
+    steps: Iterator[tuple[_typing.FloatArray, _typing.FloatArray, float]]
+    held: _typing.FloatArray
+    target: _typing.FloatArray
+    guess: _typing.FloatArray
+    rotations: list[_typing.FloatArray] = dataclasses.field(
+        default_factory=list
+    )
+    loadings: list[_typing.FloatArray] = dataclasses.field(default_factory=list)
+
+    @classmethod
+    def of(
+        cls,
+        centred: _typing.FloatArray,
+        target: _typing.FloatArray,
+        held: _typing.IntArray,
+        eps: float,
+    ) -> _Fold:
+        """The fold that holds out some rows, with no component yet.
+
+        Args:
+            centred: All the rows, shape ``(n_rows, n_columns)``.
+            target: Their targets, shape ``(n_rows,)``.
+            held: The positions of the rows held out.
+            eps: The machine epsilon of the precision of the rows.
+
+        Returns:
+            The fold, whose predictions are the other rows' mean target.
+        """
+        others = np.ones(len(centred), dtype=bool)
+        others[held] = False
+        rows, values = centred[others], target[others]
+        mean, level = rows.mean(axis=0), float(values.mean())
+        return cls(
+            _nipals(rows - mean, values - level, eps),
+            centred[held] - mean,
+            target[held],
+            np.full(len(held), level),
+        )
+
+    def press(self) -> float:
+        """The sum of the squared errors of the predictions so far."""
+        return float(((self.target - self.guess) ** 2).sum())
+
+    def step(self) -> bool:
+        """Adds the next component; whether there was one above rounding."""
+        step = next(self.steps, None)
+        if step is not None:
+            weight, loading, coefficient = step
+            # The newest rotation: its product with each earlier loading
+            # is 0 and with its own 1, as for R = W (P^T W)^-1.
+            rotation = weight.copy()
+            for earlier, one in zip(self.rotations, self.loadings, strict=True):
+                rotation -= earlier * (one @ weight)
+            self.rotations.append(rotation)
+            self.loadings.append(loading)
+            self.guess = self.guess + (self.held @ rotation) * coefficient
+        return step is not None
+
+
+def _folds(n_rows: int, rng: np.random.Generator) -> list[_typing.IntArray]:
+    """The rows held out by each fold of a cross-validation, shuffled.
+
+    Args:
+        n_rows: The number of rows, at least 2.
+        rng: The generator of the shuffle.
+
+    Returns:
+        ``min(5, n_rows)`` arrays of row positions, of sizes that differ
+        by at most 1, which together hold each row once.
+    """
+    order = rng.permutation(n_rows)
+    return np.array_split(order, min(_PLS_FOLDS, n_rows))
 
 
 def _random_directions(

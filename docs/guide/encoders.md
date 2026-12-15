@@ -470,42 +470,67 @@ $$
 each weight $w_{ki}$ with its largest element positive. The output columns
 are the scores $t_{ki}$, the products of the rows with the rotations, the
 columns of $C_k = W_k (P_k^\top W_k)^{-1}$: scikit-learn's
-`PLSRegression(scale=False).x_rotations_` on $z_k$. All the components are
-ranked together by
+`PLSRegression(scale=False).x_rotations_` on $z_k$. The targets are first
+divided by their largest absolute value, and again once centred, which
+changes neither the directions nor what follows, and keeps every product
+within float64's range.
+
+A share of the targets' variance that a score explains in the context would
+reward fitting the context: $w_k$ columns of noise explain a share of about
+$w_k / (n_k + w_k)$ of any target on $n_k$ rows. So the components are
+judged out of fold instead. The source's rows are shuffled into
+$K = \min(5, n_k)$ folds, from `SeedSequence([random_state, k])` with $k$ the
+source's place in `columns` (`random_state=None` as 0); each fold is
+predicted by PLS1 fitted on the others, with $a$ components, and
 
 $$
-s_{ki} = v_k \min_{j \le i} r_{kj}, \qquad
-r_{ki} = \frac{(t_{ki}^\top \tilde y)^2}
-{(t_{ki}^\top t_{ki})\,(\tilde y^\top \tilde y)},
+Q^2_{ka} = 1 - \frac{\mathrm{PRESS}_{ka}}{\mathrm{PRESS}_{k0}},
 $$
 
-where $r_{ki}$ is the share of the variance of the targets that score $i$
-explains. The scores are orthogonal, so the shares of a source add up to the
-$R^2$ of the targets' regression on its scores. A share does not change with
-the scale of a source, so the total variance $v_k$ that `weights` gives
-multiplies it as it is; and it does not change sign with the direction. The
-running minimum keeps the components of each source in their order, since
-each reads what the earlier ones leave. The first component of every source
-is kept, if there is room, as for PCA. A source keeps at most
-$\min(w_k, n_k - 1)$ components. It stops when the columns left are
-rounding, $\lVert Z^{(i)} \rVert_F \le \lVert Z^{(1)} \rVert_F \, w_k \,
-\epsilon_k$, the threshold of the principal components with the Frobenius
-norm in place of the largest singular value; or at a weight whose covariance
-is within the rounding of the values,
+where $\mathrm{PRESS}_{ka}$ sums the squared errors of those predictions over
+the folds, and $\mathrm{PRESS}_{k0}$ those of the other folds' mean target. A
+source keeps its components $1$ to $a^*_k$, the first $a$ at which $Q^2_{ka}$
+is largest, fitted on all its rows. Each component's gain $g_{ki}$ is the
+slope of the least concave majorant of the points $(0, 0)$ and
+$(a, Q^2_{ka})$ for $a \le a^*_k$, over the component's step: the gains are
+positive, do not increase, add up to $Q^2_{ka^*}$, and a component that
+predicts nothing alone but sets up the next one that does shares its slope.
+All the components are ranked together by
+
+$$
+s_{ki} = v_k \, g_{ki},
+$$
+
+with the total variance $v_k$ that `weights` gives, and the first component
+of every source is kept, if there is room, as for PCA. A source whose
+$Q^2_{ka}$ is never positive keeps no column, with a warning that names it,
+as the columns of noise above do; if no source has a component that
+predicts, the first source keeps one column of zeros, so that the model reads
+a constant. So `"pls"` often keeps fewer than `n_columns` columns.
+
+The PLS1 of a source, on all its rows and in each fold, stops when the
+columns left are rounding, $\lVert Z^{(i)} \rVert_F \le \lVert Z^{(1)}
+\rVert_F \, w_k \, \epsilon_k$, the threshold of the principal components
+with the Frobenius norm in place of the largest singular value; or at a
+weight whose covariance is within the rounding of the values,
 
 $$
 \lVert Z^{(i)\top} \tilde y \rVert \le
 \lVert Z^{(1)} \rVert_F \, \lVert \tilde y \rVert \, \epsilon_k,
 $$
 
-the most that a relative error of $\epsilon_k$ in each value can move it (the
-running minimum would rank the components after it last anyway). A source
-whose first weight is within rounding, as when the targets of its rows are
-constant, keeps one column of zeros. An embedding is fitted on its rows that
+the most that a relative error of $\epsilon_k$ in each value can move it; and
+at $\min(w_k, n_k - 1, n)$ components. The cross-validation costs $K$ more
+fits of PLS1, each up to that stop. An embedding is fitted on its rows that
 have an item and their targets, the table on every row. `fit` without `y`,
 or with a target that is not finite, raises an error when PLS reduces. The
-context's columns are fitted to the context's targets and a query's are not,
-as for an encoder trained on the context.
+context's columns still come from directions fitted to the context's
+targets, as for an encoder trained on the context.
+
+With few columns, PLS1 can need more than one component for a direction that
+predicts: its first weight is the columns' covariance with the targets, which
+a direction of large variance pulls on whenever it covaries with them at all
+in the sample.
 
 A random projection (`"random"`) keeps orthonormal directions of each source
 drawn uniformly at random: the Q of the QR decomposition of
