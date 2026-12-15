@@ -929,13 +929,15 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         # must be "none" (v3.5's own), adding no column (no originals, SVD
         # or polynomial features), and read every column (v3.5 subsamples
         # above 768).
+        configs = itertools.chain.from_iterable(
+            handle.ensemble_configs_ for handle in self.handles_
+        )
         return all(
             config.preprocess_config.name == "none"
             and not config.preprocess_config.append_original
             and config.preprocess_config.global_transformer_name is None
             and config.polynomial_features == "no"
-            for handle in self.handles_
-            for config in handle.ensemble_configs_
+            for config in configs
         ) and not any(map(_subsamples_features, self.handles_))
 
     def _native_grid(self) -> grid_lib.Grid:
