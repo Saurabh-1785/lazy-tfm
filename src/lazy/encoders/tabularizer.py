@@ -30,6 +30,7 @@ import numpy.typing as npt
 import pandas as pd
 from scipy import linalg
 from scipy import sparse
+from scipy import special
 from scipy import stats
 from sklearn import base as sklearn_base
 from sklearn import preprocessing
@@ -83,16 +84,16 @@ class Source:
             Projections make new columns: ``"pca"``, ``"pls"`` and
             ``"random"``, as the Tabularizer's ``reducer`` makes them.
             Selections keep some of the source's own columns, raw, as
-            ``table="keep"`` passes them: ``"corr"`` those that go most
-            with the ranks of the targets given to ``fit``, by an effect
-            size corrected for chance (the squared Spearman correlation for
-            a number, the Kruskal-Wallis epsilon squared for a category of
-            the table); ``"qr"`` those that a column-pivoted QR of the
-            standardized source picks first; and ``"leverage"`` those of the
-            largest rank-``k`` leverage. ``"qr"`` and ``"leverage"`` read a
-            category of the table as one unit of as many dimensions as its
-            values less one, and score it per dimension. ``None`` takes the
-            Tabularizer's ``reducer``.
+            ``table="keep"`` passes them: ``"corr"`` those whose
+            association with the ranks of the targets given to ``fit`` has
+            the smallest p-value (Spearman's test for a number, the
+            Kruskal-Wallis test for a category of the table); ``"qr"`` those
+            that a column-pivoted QR of the standardized source picks
+            first, ties in the columns' order; and ``"leverage"`` those of
+            the largest rank-``k`` leverage. ``"qr"`` and ``"leverage"``
+            read a category of the table as one unit of as many dimensions
+            as its values less one, and score it per dimension. ``None``
+            takes the Tabularizer's ``reducer``.
         columns: The source's budget: ``"share"`` (the default) shares
             ``n_columns`` with the other sources that share it; a positive
             integer reduces it alone to at most that many columns, which
@@ -300,15 +301,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     source narrower than its share keeps all its columns, and the rest go
     to the others. A source's own budget bounds the components that
     ``"pls"`` cross-validates, and keeps the first directions of
-    ``"random"``. The sources that share the budget rank their
-    components by their method's score when every projection among them
-    is of one method, ``"pls"``, ``"random"`` or ``"pca"``; when their
-    projections are of several methods, all rank by the principal
-    components' variance, and each source's share is then cut by its own
-    method, so ``"pls"`` may keep fewer columns than its share. A
-    selection always takes its share from the principal components'
-    ranking; ``"corr"`` falls back to PCA, with a warning, when ``fit``
-    gets no targets.
+    ``"random"``. A selection takes its share from the principal
+    components' variance, so it counts as ``"pca"`` here. The sources that
+    share the budget rank their components by their method's score when
+    they all have one, ``"pls"``, ``"random"`` or ``"pca"``; when they
+    have several, all rank by the principal components' variance, and
+    each source's share is then cut by its own method, so ``"pls"`` may
+    keep fewer columns than its share, with a warning, and the rest go to
+    no other source. ``"corr"`` falls back to PCA, with a warning, when
+    ``fit`` gets no targets.
 
     ``reducer="mlp"``, or a torch module, makes the reduction adaptive:
     a network that :meth:`lazy.pipeline.LazyPipeline.fit` trains through
@@ -1290,11 +1291,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             return (center, components), scores
 
         while True:
-            # Projections that share the budget by one method rank by its
+            # Sources that share the budget by one projection rank by its
             # score; by several, by the principal components' variance, a
-            # score of one unit, as selections do.
+            # score of one unit. A selection's share comes from that
+            # variance, so it counts as "pca".
             mixed = (
-                len({methods[i] for i in pooled if methods[i] in _FIXED}) > 1
+                len(
+                    {
+                        "pca" if methods[i] in _SELECT else methods[i]
+                        for i in pooled
+                    }
+                )
+                > 1
             )
             fits: dict[int, tuple[_typing.FloatArray, _typing.FloatArray]] = {}
             values: dict[int, _typing.FloatArray] = {}
@@ -1320,6 +1328,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 )
             )
             first = (kept, owners)
+            shares: dict[int, int] = {}
             if mixed:
                 # Each source's share is then a budget of its own, which a
                 # projection other than PCA fills by its own method.
@@ -1355,6 +1364,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 and index not in whole
                 and (owned[kept] == index).any()
             }
+            # The shares of a mixed pool that "pls" fills in part, and the
+            # columns that the pool keeps; one it fills not at all, the
+            # warning of _warn_unpredictive names.
+            unfilled = {
+                index: (int((owned[kept] == index).sum()), share)
+                for index, share in shares.items()
+                if methods[index] == "pls"
+                and 0 < (owned[kept] == index).sum() < share
+            }
+            filled = int(np.isin(owned[kept], pool).sum())
             # The components that project, which the reduction keeps.
             kept = kept[~np.isin(owned[kept], [*chosen, *whole])]
             raw = [
@@ -1382,6 +1401,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ]
         if "pls" not in methods:
             self._warn_short(*first, starts, pool, budget, plan)
+        elif unfilled:
+            self._warn_unfilled(unfilled, filled, pool, budget)
         # Only the kept components get a row over all the sources.
         rows_of = np.zeros((len(kept), starts[-1]))
         offsets = np.empty(len(kept))
@@ -1620,10 +1641,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # Each budget: its words, the columns it asks, those it keeps.
         budgets = [
             (
-                f"n_columns={target}"
-                if target == self.n_columns
-                else f"the {target} columns that n_columns={self.n_columns}"
-                f" leaves to {[labels[index] for index in pooled]}",
+                self._budget_words(target, pooled),
                 min(target, sum(spans[index] for index in pooled)),
                 int(np.isin(got, pooled).sum()),
             )
@@ -1645,6 +1663,58 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     f" they keep {found} columns",
                     _warnings.LazyWarning,
                 )
+
+    def _budget_words(self, target: int, pooled: Sequence[int]) -> str:
+        """The shared budget, as a warning names it.
+
+        Args:
+            target: The budget that ``pooled`` share.
+            pooled: The sources that share it, by their places.
+
+        Returns:
+            ``"n_columns=..."``, or the columns it leaves to ``pooled``.
+        """
+        if target == self.n_columns:
+            return f"n_columns={target}"
+        labels = self._source_labels()
+        return (
+            f"the {target} columns that n_columns={self.n_columns} leaves to"
+            f" {[labels[index] for index in pooled]}"
+        )
+
+    def _warn_unfilled(
+        self,
+        unfilled: Mapping[int, tuple[int, int]],
+        found: int,
+        pooled: Sequence[int],
+        target: int,
+    ) -> None:
+        """Warns of a budget that ``"pls"`` leaves short, in a mixed pool.
+
+        Args:
+            unfilled: The columns that ``"pls"`` keeps of each source it
+                cut to fewer than its share, and the share, by the source's
+                place.
+            found: The columns that the sources of the budget keep.
+            pooled: The sources that share the budget.
+            target: The budget.
+
+        Warns:
+            LazyWarning: Always: the columns that ``"pls"`` leaves go to no
+                other source.
+        """
+        labels = self._source_labels()
+        cuts = ", ".join(
+            f"{got} of the {share} columns of the share of {labels[index]!r}"
+            for index, (got, share) in unfilled.items()
+        )
+        _warnings.warn(
+            f"the sources reduced to {self._budget_words(target, pooled)} keep"
+            f" {found} columns: {self._pls_origin(sorted(unfilled))} keeps"
+            f" {cuts}, ranked by the principal components' variance beside"
+            " other methods, and the rest go to no other source",
+            _warnings.LazyWarning,
+        )
 
     def _warn_unpredictive(
         self,
@@ -3065,19 +3135,18 @@ def _selection(
 
     Each column of the source, as given, may be encoded to several columns
     read as numbers, such as a category of the table; it is chosen once,
-    with all of them. Without such a column, ``"qr"`` and ``"leverage"``
-    read the standardized source as it is; with one, each category reads
-    as its unit: an orthonormal basis of its columns, at unit variance per
+    with all of them. ``"qr"`` and ``"leverage"`` read each category as
+    its unit: an orthonormal basis of its columns, at unit variance per
     dimension, so that neither its number of values nor ``spread`` sets
-    its weight (:func:`_units`).
+    its weight (:func:`_units`); a number is read as it is.
 
     Args:
-        method: ``"qr"``, the order in which a column-pivoted QR picks the
-            columns, or a category's dimensions, of the largest residual
-            norm per dimension (:func:`_block_pivots`); ``"leverage"``, the
-            sum of each column's squared loadings on the ``k`` leading
-            right singular vectors, a category's over its dimensions; or
-            ``"corr"``, the effect size of :func:`_association`.
+        method: ``"qr"``, the order in which a QR pivoting by blocks picks
+            the columns (:func:`_block_pivots`); ``"leverage"``, the sum of
+            each column's squared loadings on the ``k`` leading right
+            singular vectors, a category's over its dimensions and divided
+            by their number; or ``"corr"``, from the smallest p-value of
+            :func:`_association` up.
         source: The standardized rows, shape (n_rows, n_read).
         owners: The column that each column read encodes, shape (n_read,).
         grouped: The columns that are categories.
@@ -3086,39 +3155,25 @@ def _selection(
         width: The number of columns of the source, as given; one that is
             read as no column comes last.
         varies: Whether each column read varies, shape (n_read,); a column
-            that does not, ``"corr"`` scores 0.
+            that does not, ``"corr"`` puts last.
 
     Returns:
         The positions of the columns kept, from the first chosen; ties
         in the order of the columns.
     """
-    categories = bool(grouped & set(owners.tolist()))
     if method == "corr":
         assert y is not None  # Given for "corr".
-        scores = _association(source, owners, grouped, y, width, varies)
-        return np.argsort(-scores, kind="stable")[:k].tolist()
-    if categories:
-        units, unit_of, dimensions = _units(source, owners, grouped, width)
-        if method == "qr":
-            return _block_pivots(units, unit_of, dimensions, k)
-        _, _, vt = linalg.svd(units, full_matrices=False)
-        loadings = np.bincount(
-            unit_of, weights=(vt[:k] ** 2).sum(axis=0), minlength=width
-        )
-        scores = np.divide(
-            loadings,
-            dimensions,
-            out=np.zeros(width),
-            where=dimensions > 0,
-        )
-        return np.argsort(-scores, kind="stable")[:k].tolist()
+        log_p = _association(source, owners, grouped, y, width, varies)
+        return np.argsort(log_p, kind="stable")[:k].tolist()
+    units, unit_of, dimensions = _units(source, owners, grouped, width)
     if method == "qr":
-        _, pivots = linalg.qr(source, mode="r", pivoting=True)
-        order = [*owners[pivots].tolist(), *range(width)]
-        return list(dict.fromkeys(order))[:k]
-    _, _, vt = linalg.svd(source, full_matrices=False)
-    scores = np.bincount(
-        owners, weights=(vt[:k] ** 2).sum(axis=0), minlength=width
+        return _block_pivots(units, unit_of, dimensions, k)
+    _, _, vt = linalg.svd(units, full_matrices=False)
+    loadings = np.bincount(
+        unit_of, weights=(vt[:k] ** 2).sum(axis=0), minlength=width
+    )
+    scores = np.divide(
+        loadings, dimensions, out=np.zeros(width), where=dimensions > 0
     )
     return np.argsort(-scores, kind="stable")[:k].tolist()
 
@@ -3241,19 +3296,22 @@ def _association(
     width: int,
     varies: npt.NDArray[np.bool_],
 ) -> _typing.FloatArray:
-    """How strongly each column of a source goes with the targets' ranks.
+    """The log p-value of each column's association with the targets' ranks.
 
-    An effect size on the targets' ranks, corrected for chance so that a
-    column independent of the targets scores 0 in expectation, whatever
-    its number of values. A numeric column of Spearman correlation
-    ``rho`` scores ``((n - 1) rho^2 - 1) / (n - 2)``; a category of ``g``
-    values (its columns read, a row's values together) scores
-    ``epsilon^2 = (H - (g - 1)) / (n - g)``, with ``H = (n - 1) eta^2``
-    the Kruskal-Wallis statistic and ``eta^2`` the share of the ranks'
-    variance between its values. Under independence and without ties,
-    ``E[rho^2] = 1 / (n - 1)`` and ``E[H] = g - 1``. A category of two
-    values scores as its 0/1 column does. Both are clipped at 0; a column
-    that does not vary, or a constant target, scores 0.
+    Each column is scored by how unlikely its association with the ranks
+    of the targets is if the two are independent, so that columns of any
+    number of values compare on one scale. A numeric column of Spearman
+    correlation ``rho`` over ``n`` rows takes the two-sided p-value of
+    ``t = rho sqrt((n - 2) / (1 - rho^2))`` under Student's t with
+    ``n - 2`` degrees of freedom, as :func:`scipy.stats.spearmanr` gives
+    it. A category (its columns read, a row's values together) of ``g``
+    values takes the p-value of the Kruskal-Wallis test of the ranks over
+    its values: ``H = (n - 1) eta^2``, with ``eta^2`` the share of the
+    ranks' variance between its values (with ties, the corrected ``H``),
+    under chi-squared with ``g - 1`` degrees of freedom, as
+    :func:`scipy.stats.kruskal` gives it. A column that does not vary, a
+    category of one value, a constant target, or fewer than 3 rows give
+    ``inf``, after every p-value.
 
     Args:
         source: The standardized rows, shape (n_rows, n_read).
@@ -3264,24 +3322,32 @@ def _association(
         varies: Whether each column read varies, shape (n_read,).
 
     Returns:
-        The score of each column, in [0, 1], shape (width,).
+        The natural log of each column's p-value, in [-inf, 0], or
+        ``inf``; shape (width,).
     """
     n_rows = len(y)
     ranked = stats.rankdata(y)
     ranked -= ranked.mean()
     spread = float(ranked @ ranked)
-    scores = np.zeros(width)
+    log_p = np.full(width, np.inf)
     if spread == 0 or n_rows < 3:
-        return scores
+        return log_p
     numeric = ~np.isin(owners, list(grouped)) & varies
     ranks = stats.rankdata(source[:, numeric], axis=0)
     ranks -= ranks.mean(axis=0)
     norms = np.sqrt((ranks**2).sum(axis=0) * spread)
     products = ranks.T @ ranked
-    rho = np.divide(
-        products, norms, out=np.zeros_like(products), where=norms > 0
+    rho = np.clip(
+        np.divide(
+            products, norms, out=np.zeros_like(products), where=norms > 0
+        ),
+        -1.0,
+        1.0,
     )
-    scores[owners[numeric]] = ((n_rows - 1) * rho**2 - 1) / (n_rows - 2)
+    log_p[owners[numeric]] = [
+        _log_t_tail(r**2, n_rows - 2) if norm > 0 else np.inf
+        for r, norm in zip(rho.tolist(), norms.tolist(), strict=True)
+    ]
     for owner in grouped:
         mine = owners == owner
         if not varies[mine].any():
@@ -3289,13 +3355,99 @@ def _association(
         _, groups = np.unique(source[:, mine], axis=0, return_inverse=True)
         groups = groups.ravel()
         counts = np.bincount(groups)
-        n_groups = len(counts)
-        if n_groups >= n_rows:
+        if len(counts) < 2:
             continue
         means = np.bincount(groups, weights=ranked) / counts
         statistic = (n_rows - 1) * float(counts @ means**2) / spread
-        scores[owner] = (statistic - (n_groups - 1)) / (n_rows - n_groups)
-    return np.clip(scores, 0.0, None)
+        log_p[owner] = _log_chi2_tail(statistic, len(counts) - 1)
+    return log_p
+
+
+# The relative change of a continued fraction at which it has converged,
+# and the most terms it takes.
+_CONVERGED = 1e-15
+_TERMS = 10_000
+
+
+def _log_t_tail(rho_squared: float, dof: int) -> float:
+    """The log two-sided p-value of a correlation by Student's t.
+
+    It is ``log(2 sf(|t|))`` for ``t = rho sqrt(dof / (1 - rho^2))``
+    under ``dof`` degrees of freedom, which is ``log I_x(dof / 2, 1 / 2)``,
+    the regularized incomplete beta function at ``x = 1 - rho^2``. Where
+    :func:`scipy.stats.t.logsf` underflows to ``-inf``, it is the
+    continued fraction of Numerical Recipes (Press et al. 2007, section
+    6.4), which converges there.
+
+    Args:
+        rho_squared: The squared correlation, in [0, 1].
+        dof: The degrees of freedom, positive.
+
+    Returns:
+        The natural log of the p-value; ``-inf`` at ``rho^2 = 1``.
+    """
+    x = 1.0 - rho_squared
+    if x <= 0.0:
+        return -np.inf
+    with np.errstate(divide="ignore"):
+        t = math.sqrt(rho_squared * dof / x)
+        log_p = float(stats.t.logsf(t, dof)) + math.log(2.0)
+    if np.isfinite(log_p):
+        return log_p
+    a, b = dof / 2.0, 0.5
+    # The fraction of I_x(a, b), x below (a + 1) / (a + b + 2) here.
+    c, d = 1.0, 1.0 / (1.0 - (a + b) * x / (a + 1.0))
+    h = d
+    for m in range(1, _TERMS):
+        for numerator in (
+            m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m)),
+            -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1)),
+        ):
+            d = 1.0 / (1.0 + numerator * d)
+            c = 1.0 + numerator / c
+            h *= d * c
+        if abs(d * c - 1.0) < _CONVERGED:
+            break
+    return (
+        a * math.log(x)
+        + b * math.log1p(-x)
+        - float(special.betaln(a, b))
+        + math.log(h / a)
+    )
+
+
+def _log_chi2_tail(statistic: float, dof: int) -> float:
+    """The log upper tail of chi-squared at ``statistic``.
+
+    It is :func:`scipy.stats.chi2.logsf`, which is ``log Q(dof / 2,
+    statistic / 2)``, the regularized upper incomplete gamma function;
+    where that underflows to ``-inf``, it is the continued fraction of
+    Numerical Recipes (Press et al. 2007, section 6.2), which converges
+    there.
+
+    Args:
+        statistic: The statistic, at least 0.
+        dof: The degrees of freedom, positive.
+
+    Returns:
+        The natural log of the upper tail.
+    """
+    log_p = float(stats.chi2.logsf(statistic, dof))
+    if np.isfinite(log_p):
+        return log_p
+    s, x = dof / 2.0, statistic / 2.0
+    b = x + 1.0 - s
+    c, d = math.inf, 1.0 / b
+    h = d
+    for i in range(1, _TERMS):
+        numerator = -i * (i - s)
+        b += 2.0
+        d = 1.0 / (numerator * d + b)
+        c = b + numerator / c
+        h *= d * c
+        if abs(d * c - 1.0) < _CONVERGED:
+            break
+    return -x + s * math.log(x) - float(special.gammaln(s)) + math.log(h)
 
 
 def _factors(

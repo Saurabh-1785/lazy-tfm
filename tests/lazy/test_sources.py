@@ -127,61 +127,122 @@ def test_corr_keeps_the_columns_that_go_with_the_target_raw(data):
     assert tab.sources_[-2:] == [("table", "x2"), ("table", "kind")]
 
 
-def _corrected(rho_squared, n_rows):
-    """Spearman's rho squared, corrected for chance and clipped at 0."""
-    return max(((n_rows - 1) * rho_squared - 1) / (n_rows - 2), 0.0)
-
-
-def test_corr_scores_numbers_and_categories_by_effect_sizes_corrected():
+def test_corr_scores_numbers_and_categories_by_the_log_p_values_of_scipy():
     rng = np.random.default_rng(1)
     n_rows = 50
-    y = rng.normal(size=n_rows)
-    numbers = rng.normal(size=(n_rows, 3))
+    # Rounded, so that the targets and the numbers have ties.
+    y = np.round(rng.normal(size=n_rows), 1)
+    numbers = np.round(rng.normal(size=(n_rows, 3)), 1)
     numbers[:, 1] += y
     kinds = np.digitize(y + rng.normal(size=n_rows), [-0.5, 0.5])
     # The category, of three values, as three columns read as numbers.
     onehot = (kinds[:, None] == np.arange(3)).astype(float)
     source = np.column_stack([numbers, onehot])
     owners = np.array([0, 1, 2, 3, 3, 3])
-    scores = tabularizer._association(
+    log_p = tabularizer._association(
         source, owners, {3}, y, 4, np.ones(6, dtype=bool)
     )
     expected = [
-        _corrected(stats.spearmanr(column, y)[0] ** 2, n_rows)
-        for column in numbers.T
+        np.log(stats.spearmanr(column, y).pvalue) for column in numbers.T
     ]
-    np.testing.assert_allclose(scores[:3], expected, rtol=1e-12)
-    # The Kruskal-Wallis epsilon squared of the category's three values.
-    statistic = stats.kruskal(*(y[kinds == value] for value in range(3)))[0]
-    np.testing.assert_allclose(
-        scores[3], (statistic - 2) / (n_rows - 3), rtol=1e-12
+    expected.append(
+        np.log(stats.kruskal(*(y[kinds == k] for k in range(3))).pvalue)
     )
+    np.testing.assert_allclose(log_p, expected, rtol=1e-12)
 
 
-def test_a_category_of_two_values_scores_as_its_0_1_column_does():
+def test_corr_ranks_numbers_whose_p_values_underflow_by_their_log_p():
+    rng = np.random.default_rng(6)
+    y = rng.normal(size=2000)
+    noise = rng.normal(size=2000)
+    numbers = np.column_stack([y + 0.5 * noise, y + 0.1 * noise, -y])
+    # Spearman's p-value of each is 0 in float64; their log p-values are
+    # finite but the last, of rho = -1, and keep their order.
+    assert all(stats.spearmanr(column, y).pvalue == 0 for column in numbers.T)
+    log_p = tabularizer._association(
+        numbers, np.arange(3), set(), y, 3, np.ones(3, dtype=bool)
+    )
+    assert np.isfinite(log_p[:2]).all()
+    assert log_p[0] > log_p[1] > log_p[2] == -np.inf
+    assert tabularizer._selection(
+        "corr", numbers, np.arange(3), set(), 3, y, 3, np.ones(3, dtype=bool)
+    ) == [2, 1, 0]
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_the_log_tails_match_an_arbitrary_precision_computation(seed):
+    mpmath = pytest.importorskip("mpmath")
+    mpmath.mp.dps = 50
+    rng = np.random.default_rng(seed)
+    for _ in range(40):
+        # Spread so that most of the draws fall where scipy underflows.
+        dof = int(rng.integers(1, 20_000))
+        rho_squared = float(rng.uniform() ** 0.3)
+        exact = mpmath.log(
+            mpmath.betainc(
+                dof / 2, 0.5, 0, 1 - mpmath.mpf(rho_squared), regularized=True
+            )
+        )
+        np.testing.assert_allclose(
+            tabularizer._log_t_tail(rho_squared, dof), float(exact), rtol=1e-12
+        )
+        dof = int(rng.integers(1, 3000))
+        statistic = float(rng.uniform(0, 20_000))
+        exact = mpmath.log(
+            mpmath.gammainc(
+                dof / 2, statistic / 2, mpmath.inf, regularized=True
+            )
+        )
+        np.testing.assert_allclose(
+            tabularizer._log_chi2_tail(statistic, dof),
+            float(exact),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+
+def test_a_category_of_two_values_takes_its_0_1_columns_statistic():
+    # H is (n - 1) rho squared, its p-value under chi-squared of 1 degree
+    # of freedom; Spearman's is under t of n - 2. Over 200 draws of 80
+    # rows whose Spearman p-value is 1e-3 or more, the two log p-values
+    # are within 5% of each other: at p = 0.05 they differ by a factor of
+    # 1.01, at 1e-3 by 1.33.
     rng = np.random.default_rng(2)
-    y = rng.normal(size=80)
-    kinds = (y + rng.normal(size=80) > 0).astype(float)
-    as_category = tabularizer._association(
-        np.column_stack([kinds, 1 - kinds]),
-        np.array([0, 0]),
-        {0},
-        y,
-        1,
-        np.ones(2, dtype=bool),
-    )
-    as_number = tabularizer._association(
-        kinds[:, None], np.array([0]), set(), y, 1, np.ones(1, dtype=bool)
-    )
-    assert as_number[0] > 0
-    np.testing.assert_allclose(as_category, as_number, rtol=1e-12)
+    n_rows = 80
+    compared = 0
+    for _ in range(200):
+        y = rng.normal(size=n_rows)
+        kinds = (rng.uniform(0, 0.5) * y + rng.normal(size=n_rows) > 0).astype(
+            float
+        )
+        as_category = tabularizer._association(
+            np.column_stack([kinds, 1 - kinds]),
+            np.array([0, 0]),
+            {0},
+            y,
+            1,
+            np.ones(2, dtype=bool),
+        )[0]
+        as_number = tabularizer._association(
+            kinds[:, None], np.array([0]), set(), y, 1, np.ones(1, dtype=bool)
+        )[0]
+        rho = stats.spearmanr(kinds, y).statistic
+        np.testing.assert_allclose(
+            as_category,
+            stats.chi2.logsf((n_rows - 1) * rho**2, 1),
+            rtol=1e-12,
+        )
+        if as_number >= np.log(1e-3):
+            compared += 1
+            np.testing.assert_allclose(as_category, as_number, rtol=0.05)
+    assert compared >= 150
 
 
 def test_corr_ranks_a_category_of_60_noisy_values_below_a_weak_number():
-    # Its correlation ratio by chance, about (60 - 1) / (n - 1), is above
-    # the rho squared of a number of rho about 0.15, which the ratio
-    # ranked below it in each of 20 draws; corrected for chance, the
-    # category scores about 0, and wins only when chance lifts it.
+    # Its squared correlation ratio by chance, about (60 - 1) / (n - 1),
+    # is above the rho squared of a number of rho about 0.15, which the
+    # ratio ranked below it in each of 20 draws; by p-values, the
+    # category wins only when chance lifts it.
     rng = np.random.default_rng(3)
     n_rows = 1000
     wins = 0
@@ -207,6 +268,36 @@ def test_corr_ranks_a_category_of_60_noisy_values_below_a_weak_number():
     assert wins <= 4
 
 
+def test_corr_ranks_a_noisy_category_below_a_number_at_100_rows():
+    # A category of 50 values that is noise, against a number of rho about
+    # 0.33: chance corrected, the epsilon squared of a one-way ANOVA on
+    # the ranks, clipped at 0, ranked the category first in about 21% of
+    # draws; its p-value does in about 1%, so 3 or fewer of 40 here.
+    rng = np.random.default_rng(7)
+    n_rows = 100
+    wins = 0
+    for _ in range(40):
+        x = rng.normal(size=n_rows)
+        X = pd.DataFrame(
+            {
+                "x": x,
+                "z": rng.normal(size=n_rows),
+                "noise": pd.Categorical(
+                    rng.integers(0, 50, n_rows).astype(str)
+                ),
+                "curve": [rng.normal(size=8).cumsum() for _ in range(n_rows)],
+            }
+        )
+        y = 0.35 * x + rng.normal(size=n_rows)
+        tab = lazy.Tabularizer(
+            {"curve": "time_statistics"},
+            n_columns=3,
+            table=lazy.Source(method="corr", columns=1),
+        ).fit(X, y)
+        wins += tab.selected_["table", None] == ["remainder__noise"]
+    assert wins <= 3
+
+
 def test_corr_scores_a_column_constant_but_for_rounding_0(data):
     X, y = data
     rng = np.random.default_rng(4)
@@ -229,8 +320,18 @@ def test_qr_and_leverage_choose_as_a_direct_computation_does(data, method):
     table = X.drop(columns=list(ITEMS)).to_numpy()
     standardized = (table - table.mean(axis=0)) / table.std(axis=0)
     if method == "qr":
-        _, pivots = linalg.qr(standardized, mode="r", pivoting=True)
-        expected = pivots[:3]
+        # The column of the largest residual norm, ties within a relative
+        # 1e-9 to the first: the columns standardized tie at first.
+        expected = []
+        residual = standardized.copy()
+        for _ in range(3):
+            norms = (residual**2).sum(axis=0)
+            norms[expected] = -1.0
+            best = int(np.flatnonzero(norms >= norms.max() * (1 - 1e-9))[0])
+            expected.append(best)
+            column = residual[:, best] / np.linalg.norm(residual[:, best])
+            residual -= np.outer(column, column @ residual)
+        assert expected[0] == 0
     else:
         _, _, vt = linalg.svd(standardized, full_matrices=False)
         expected = np.argsort(-(vt[:3] ** 2).sum(axis=0), kind="stable")[:3]
@@ -367,11 +468,12 @@ def test_corr_selects_the_columns_of_an_embedding_too(data):
         remainder="drop",
     )
     out = tab.fit_transform(X, y)
-    scores = [
-        _corrected(np.nan_to_num(stats.spearmanr(column, y)[0]) ** 2, len(y))
+    # A constant column, of no p-value, comes last.
+    log_p = [
+        np.log(np.nan_to_num(stats.spearmanr(column, y).pvalue, nan=np.inf))
         for column in curve.T
     ]
-    chosen = np.argsort(-np.array(scores), kind="stable")[:3]
+    chosen = np.argsort(log_p, kind="stable")[:3]
     names = tab.embedding_names_["curve"]
     assert tab.selected_["items", "curve"] == [names[k] for k in chosen]
     # Raw, in the embedding's order.
@@ -575,6 +677,73 @@ def test_projections_of_several_methods_take_shares_by_pca_variance():
         assert 1 <= k <= share
         if method == "random":
             assert k == share
+
+
+def _signal_in_the_curve():
+    """Twelve numbers of noise, and a curve whose last value is the signal."""
+    rng = np.random.default_rng(0)
+    n_rows = 300
+    X = pd.DataFrame({f"t{i}": rng.normal(size=n_rows) for i in range(12)})
+    curves = rng.normal(size=(n_rows, 30)).cumsum(axis=1)
+    X["curve"] = list(curves)
+    return X, curves[:, -1] / 5 + 0.5 * rng.normal(size=n_rows)
+
+
+def _fit_warned(X, y, **options):
+    """A Tabularizer fitted, and the messages it warned of."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tab = lazy.Tabularizer(n_columns=8, random_state=0, **options)
+        tab.fit(X, y)
+    return tab, [str(warning.message) for warning in caught]
+
+
+@pytest.mark.parametrize("table", ["corr", "qr", "leverage"])
+def test_a_selection_beside_pls_takes_its_share_by_pca_variance(table):
+    X, y = _signal_in_the_curve()
+    pls = {"curve": lazy.Source("time_statistics", method="pls")}
+    # A selection counts as "pca", so its share is what "pca" gets beside
+    # "pls", the principal components ranking both.
+    selected, _ = _fit_warned(X, y, columns=pls, table=table)
+    pca, _ = _fit_warned(X, y, columns=pls, table="pca")
+    assert selected.methods_["table", None] == (
+        table,
+        pca.methods_["table", None][1],
+    )
+    assert selected.methods_["items", "curve"] == pca.methods_["items", "curve"]
+
+
+@pytest.mark.parametrize("table", ["pca", "corr"])
+def test_a_mixed_pool_that_pls_leaves_short_warns_of_it(table):
+    X, y = _signal_in_the_curve()
+    by_pca, _ = _fit_warned(
+        X, y, columns={"curve": "time_statistics"}, table=table
+    )
+    share = by_pca.methods_["items", "curve"][1]
+    tab, messages = _fit_warned(
+        X,
+        y,
+        columns={"curve": lazy.Source("time_statistics", method="pls")},
+        table=table,
+    )
+    kept = tab.methods_["items", "curve"][1]
+    # PLS keeps fewer than the share that PCA gives the curve.
+    assert 1 <= kept < share
+    width = kept + tab.methods_["table", None][1]
+    assert width < 8
+    assert (
+        f"the sources reduced to n_columns=8 keep {width} columns: 'pls',"
+        " from columns['curve']=Source(method='pls'), keeps"
+        f" {kept} of the {share} columns of the share of 'curve',"
+    ) in " ".join(messages)
+
+
+def test_a_pool_of_pls_alone_does_not_warn_of_its_shares():
+    X, y = _signal_in_the_curve()
+    _, messages = _fit_warned(
+        X, y, columns={"curve": "time_statistics"}, reducer="pls"
+    )
+    assert not any("of the share of" in message for message in messages)
 
 
 @pytest.mark.parametrize("where", ["items", "table"])

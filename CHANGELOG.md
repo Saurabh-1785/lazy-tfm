@@ -29,11 +29,14 @@ change the API.
   `"random"`, `"corr"`, `"qr"` or `"leverage"`. A `Source`'s `method` is a
   projection, `"pca"`, `"pls"` or `"random"`, as `reducer` makes it, or a
   selection, which keeps some of the source's own columns raw, as
-  `table="keep"` passes them: `"corr"` by an effect size on the targets'
-  ranks corrected for chance (Spearman's rho squared for a number, the
-  Kruskal-Wallis epsilon squared for a category of the table), `"qr"` by a
-  column-pivoted QR and `"leverage"` by rank-k leverage, which read a
-  category of the table as one unit of its values less one dimensions;
+  `table="keep"` passes them: `"corr"` by the log p-value of each column's
+  association with the targets' ranks, smallest first (Spearman's t test of
+  n - 2 degrees of freedom for a number, the Kruskal-Wallis test,
+  `chi2.logsf(H, g - 1)`, for a category of the table; ties in the
+  columns' order, a constant column last), `"qr"` by a column-pivoted QR,
+  ties in the columns' order, and `"leverage"` by rank-k leverage, which
+  read a category of the table as one unit of its values less one
+  dimensions;
   `None` takes `reducer`. Its `columns` is `"share"`, the default, a
   positive integer (a numpy one too), a budget of its own within
   `n_columns`, or `None`, which passes the source unchanged outside
@@ -45,13 +48,14 @@ change the API.
   allocated as before, and a selected source keeps as many columns as its
   share; one whose share covers its columns passes whole, and the columns
   it does not use go to the sources still sharing, ranked again until no
-  selected source covers its columns. Projections of one method rank by its
-  score, as before; of several, by the principal components' variance,
-  each share then cut by its own method. A selected table encodes none of
-  its columns at `transform`. A source of `"corr"` fitted without targets,
-  by a `fit` outside a pipeline, is reduced by `"pca"` instead, with a
-  warning. An adaptive reducer refuses every source's method and budget but
-  the table's `columns=None`, naming
+  selected source covers its columns. Sources that share by one method
+  rank by its score, as before; by several, a selection counting as
+  `"pca"`, by the principal components' variance, each share then cut by
+  its own method, with a warning when `"pls"` leaves part of one unused. A
+  selected table encodes none of its columns at `transform`. A source of
+  `"corr"` fitted without targets, by a `fit` outside a pipeline, is
+  reduced by `"pca"` instead, with a warning. An adaptive reducer refuses
+  every source's method and budget but the table's `columns=None`, naming
   [#678](https://github.com/biprateep/lazy-tfm/issues/678). `methods_` gives
   each source's method and number of columns, and `selected_` the columns
   that each selection keeps. Every setting of a bare encoder, and every

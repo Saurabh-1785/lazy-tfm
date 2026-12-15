@@ -546,22 +546,31 @@ The methods come in three families:
 - **Select** keeps some of the source's own columns, raw, as `table="keep"`
   passes them. A category of the table counts as one column: it is selected
   whole, and reaches the model as a category.
-  - `"corr"` keeps the columns that go most with the ranks of the targets
-    given to `fit`, by an effect size corrected for chance, so that a column
-    independent of the targets scores about 0 whatever its number of values.
-    For a number of Spearman correlation $\rho$ over $n$ rows, it is
-    $((n - 1)\rho^2 - 1) / (n - 2)$. For a category of $g$ values, it is
-    $\varepsilon^2 = (H - (g - 1)) / (n - g)$, with $H$ the Kruskal-Wallis
-    statistic of the targets' ranks over its values. Without ties, a column
-    independent of the targets has $E[\rho^2] = 1 / (n - 1)$ and
-    $E[H] = g - 1$. Both are clipped at 0, and ties go in the columns'
-    order. A category of two values scores as its 0/1 column does, and a
-    column that standardizing reads as constant scores 0. Uncorrected, a
-    category of 60 values that is noise has a squared correlation ratio of
-    about $59 / (n - 1)$, more than a number of $\rho = 0.15$ has.
+  - `"corr"` keeps the columns whose association with the ranks of the
+    targets given to `fit` has the smallest p-value, so that columns of any
+    number of values compare on one scale. For a number of Spearman
+    correlation $\rho$ over $n$ rows, it is the two-sided p-value of
+    $t = \rho \sqrt{(n - 2) / (1 - \rho^2)}$ under Student's $t$ with
+    $n - 2$ degrees of freedom, as `scipy.stats.spearmanr` gives it. For a
+    category of $g$ values, it is the p-value of the Kruskal-Wallis test of
+    the targets' ranks over its values, $H$ under $\chi^2$ with $g - 1$
+    degrees of freedom, as `scipy.stats.kruskal` gives it. The log of each
+    is ranked, so that a p-value below the smallest float64 still ranks: a
+    continued fraction for the incomplete beta or gamma function gives it
+    where scipy's log rounds to $-\infty$. Ties go in the columns' order,
+    and a column that standardizing reads as constant comes last. A
+    category of two values has $H = (n - 1)\rho^2$ of its 0/1 column, under
+    $\chi^2$ with 1 degree of freedom rather than $t$; the two p-values
+    meet as $n$ grows. At $n = 80$ the category's is 1.01 times the
+    number's at $p = 0.05$, 1.33 times at $p = 10^{-3}$ and 4.6 times at
+    $p = 10^{-6}$. A squared correlation ratio would not compare: for a
+    category of 60 values that is noise it is about $59 / (n - 1)$, more
+    than a number of $\rho = 0.15$ has.
   - `"qr"` keeps the columns that a column-pivoted QR of the standardized
     source picks first, each new one the farthest from the span of those
-    before it.
+    before it. Residual norms within a relative $10^{-9}$ of each other
+    tie, and the first column wins, so the first pick of a source whose
+    standardized columns all have one norm is its first column.
   - `"leverage"` keeps those of the largest rank-$k$ leverage, the sum of a
     column's squared loadings on the source's first $k$ principal
     directions.
@@ -601,14 +610,17 @@ The Tabularizer fits the sources step by step:
    none, as it is outside the budget. The other sources share what is left
    by the rule above: their weighted principal components are ranked
    together, the top ones kept, and each source's share $k$ is how many of
-   its components are kept, at least one each if there is room. When every
-   projection among them is of one method, its components are ranked by
-   that method's score, as `reducer` ranks them: `reducer="pls"` or
-   `"random"` gives what it gave before `Source`. When the projections are
-   of several methods, as `reducer="pls"` beside `table="pca"`, every
-   source is ranked by its principal components' variance, so that the
-   scores share one unit; each share is then cut by the source's own
-   method. A selection always takes its share from that ranking.
+   its components are kept, at least one each if there is room. A
+   selection takes its share from its principal components' variance, so
+   it counts as `"pca"` here. When every source that shares is of one
+   method, its components are ranked by that method's score, as `reducer`
+   ranks them: `reducer="pls"` or `"random"` gives what it gave before
+   `Source`. When they are of several methods, as `reducer="pls"` beside
+   `table="pca"` or `table="corr"`, every source is ranked by its
+   principal components' variance, so that the scores share one unit;
+   each share is then cut by the source's own method. `"pls"` may keep
+   fewer columns than its share; the rest go to no other source, and a
+   warning says so.
 4. **Reduce** each source to $k$ columns by its method. A selected source
    whose $k$ covers its columns, as `remainder` gives them before
    `categorical_encoder` widens a category, passes whole, and the columns
@@ -665,10 +677,11 @@ percentage points of `"keep"`, within the budget. `"qr"` and `"leverage"`,
 measured on painting_price and letterboxd_movies alone, were much worse on
 painting_price: +10.8% and +17.7% with TabPFN, +9.8% and +16.1% with TabICL;
 on letterboxd_movies, -1.4% with TabPFN and -1.2% with TabICL, each. On
-each seed's training rows, this release's `"corr"`, corrected for chance,
-keeps the same columns of the table as the prototype on painting_price and
-letterboxd_movies, at the table's share of the budget there (68 to 71
-columns, and 21); the other six tables were not checked again.
+each seed's training rows, this release's `"corr"`, which ranks by
+p-values, keeps the same columns of the table as the prototype on
+painting_price and letterboxd_movies, at the table's share of the budget
+there (68 to 71 columns, and 21), in the same order on painting_price; the
+other six tables were not checked again.
 
 So `"corr"` suits a wide table that predicts the target through some of
 its columns, when the targets are known at `fit`; `"keep"` passes every
