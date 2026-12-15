@@ -12,6 +12,7 @@ import dataclasses
 from importlib import metadata
 import json
 import sys
+import warnings
 
 import fakes as backend_fakes
 from fakes import encoders as fake_encoders
@@ -263,6 +264,49 @@ def test_trailing_padding_of_a_series_is_dropped_before_its_window(fakes):
     padded = np.concatenate([[np.nan] * 5, series, [np.nan] * 2000])
     rows = encoder.fit_transform([series, padded])
     np.testing.assert_allclose(rows[1], rows[0])
+
+
+def _cut_warnings(method, items):
+    """The messages of the LazyWarnings that ``method(items)`` issues."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        method(items)
+    return [str(w.message) for w in caught if w.category is lazy.LazyWarning]
+
+
+def test_a_series_longer_than_the_context_warns_once_per_call_cached_or_not(
+    fakes, tmp_path
+):
+    # Chronos-T5 reads the last 512 values: the long series loses 75% of
+    # its 2,048, and the padded one has 500 values between its NaNs.
+    long = np.sin(np.arange(2048.0))
+    padded = np.concatenate([[np.nan] * 100, np.arange(500.0), [np.nan] * 9])
+    encoder = lazy.time.Pretrained(device="cpu", cache=tmp_path)
+    for method in (encoder.fit_transform, encoder.transform):
+        (message,) = _cut_warnings(method, [padded, long, None])
+        assert "512 values of a series, so it cuts 1 of the 2 items" in message
+        assert "drops up to 75% of one." in message
+        assert "resample or bin the series" in message
+    assert not _cut_warnings(encoder.transform, [padded, long[:512]])
+
+
+def test_a_text_longer_than_its_model_reads_warns_once_per_call_cached_or_not(
+    fakes, tmp_path
+):
+    # The fake reads a word as a token; E5 reads 512 tokens, of which the
+    # prefix and the first and last take 3, so 509 of 1,018 words.
+    long = " ".join(["word"] * 1018)
+    short = " ".join(["word"] * 509)
+    encoder = lazy.text.Pretrained(device="cpu", cache=tmp_path)
+    for method in (encoder.fit_transform, encoder.transform):
+        (message,) = _cut_warnings(method, [short, long, long[:9]])
+        assert "512 tokens of a text, so it cuts 1 of the 3 items" in message
+        assert "drops up to 50% of one." in message
+    lazy.clear_model_cache()
+    # The cache serves the text; only the tokenizer loads to count it.
+    assert len(_cut_warnings(encoder.transform, [long])) == 1
+    assert fakes["text:e5-small-v2"] == 1
+    assert not _cut_warnings(encoder.transform, [short, ""])
 
 
 def test_a_subclass_loads_its_own_network(fakes):

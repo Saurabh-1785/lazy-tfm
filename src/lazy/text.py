@@ -37,6 +37,7 @@ from lazy import _steps
 from lazy import _typing
 from lazy.encoders import _base
 from lazy.encoders import _pretrained
+from lazy.models import _weights
 
 __all__ = ["STATISTICS", "Hashing", "Pretrained", "Statistics"]
 
@@ -246,7 +247,16 @@ class Pretrained(_pretrained.PretrainedEncoder):
     reads a document. :doc:`/guide/encoders` lists the networks and gives
     the evidence behind the choice.
 
-    A text longer than its model reads is cut to its first tokens.
+    A text longer than its model reads (512 tokens, 256 for
+    all-MiniLM-L6-v2 and 8,192 for gte-modernbert-base and
+    Qwen3-Embedding-0.6B, the special and prefix tokens included) is cut
+    to its first tokens, and ``transform`` warns once per call, with a
+    :class:`~lazy.LazyWarning`, if it cuts any: the warning counts the
+    texts cut, those the cache serves included, and gives the largest
+    share of one's tokens that is dropped. A token dropped gets no
+    attribution, since the network does not read it. To count the
+    tokens, ``transform`` loads the tokenizer, but not the network, even
+    when the cache serves every text.
 
     A forward pass holds every text of its batch padded to the longest, so
     its memory grows with the texts' count times that length. A batch
@@ -323,15 +333,58 @@ class Pretrained(_pretrained.PretrainedEncoder):
         """The number of characters, which the tokens grow with."""
         return len(item) if isinstance(item, str) else 0
 
+    def _warn_of_cuts(self, items: list[Any]) -> None:
+        """Warns once if a text has more tokens than the network reads."""
+        if not items:
+            return
+        recipe = self._recipe()
+        # The prefix alone has the special tokens and the prefix's own.
+        # Not verbose: transformers would log each text longer than its
+        # tokenizer's own maximum. Only the ids: the masks would add half
+        # again to the time.
+        tokens = self._tokenizer()(
+            [recipe.prefix + text for text in items] + [recipe.prefix],
+            verbose=False,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+        )
+        lengths = np.array([len(ids) for ids in tokens["input_ids"]])
+        read = recipe.max_tokens - lengths[-1]
+        _pretrained.warn_of_cuts(
+            self,
+            1 - read / np.maximum(lengths[:-1] - lengths[-1], read),
+            f"the first {recipe.max_tokens:,} tokens of a text",
+            "shorten the texts",
+        )
+
+    def _tokenizer(self) -> Any:
+        """The model's tokenizer, loaded once per process, apart from it."""
+        import transformers  # noqa: PLC0415 - an optional, heavy extra.
+
+        checkpoint = self._checkpoint()
+        path = checkpoint.download()
+        # The class is part of the key, as of the network's.
+        key = _weights.key(
+            checkpoint.backend,
+            checkpoint.version,
+            path,
+            "",
+            "",
+            "tokenizer",
+            type(self),
+        )
+        return _weights.network(
+            key, lambda: transformers.AutoTokenizer.from_pretrained(path)
+        )
+
     def _load(self, path: os.PathLike[str], device: str) -> Any:
         """The tokenizer and the network, on ``device``."""
         import transformers  # noqa: PLC0415 - an optional, heavy extra.
 
-        tokenizer = transformers.AutoTokenizer.from_pretrained(path)
         model = transformers.AutoModel.from_pretrained(
             path, **_pretrained.PINNED
         )
-        return tokenizer, model.to(device).eval()
+        return self._tokenizer(), model.to(device).eval()
 
     def _embed(self, network: Any, items: list[Any]) -> _typing.FloatArray:
         """The unit-length pooled token states of each text."""

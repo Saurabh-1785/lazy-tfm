@@ -731,6 +731,14 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
     :doc:`/guide/encoders` lists the networks and gives the evidence behind
     the choice.
 
+    A series longer than that is cut to its last values, and ``transform``
+    warns once per call, with a :class:`~lazy.LazyWarning`, if it cuts any:
+    the warning counts the series cut, those the cache serves included,
+    and gives the largest share of one that is dropped. A value dropped
+    gets no attribution, since the network does not read it; TimesFM reads
+    the last finite one alone, to fill a missing value at the start of the
+    window.
+
     The embedding is the mean of the network's final states over the
     tokens that hold an observed value and over its summary token, if it
     has one (TimesFM has none), or, for TiRex, each layer's such mean,
@@ -809,6 +817,23 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
     def _length(self, item: Any) -> int:
         """The number of values, which the tokens grow with."""
         return int(np.size(item))
+
+    def _warn_of_cuts(self, items: list[Any]) -> None:
+        """Warns once if a series is longer than the network's context."""
+        context = self._recipe().context
+        # A series is no longer than its item, so most are never trimmed.
+        lengths = np.array(
+            [
+                len(_observed(item)) if np.size(item) > context else 0
+                for item in items
+            ]
+        )
+        _pretrained.warn_of_cuts(
+            self,
+            1 - context / np.maximum(lengths, context),
+            f"the last {context:,} values of a series",
+            "resample or bin the series",
+        )
 
     def _package(self) -> str:
         """The module that loads ``model``, which its family names."""

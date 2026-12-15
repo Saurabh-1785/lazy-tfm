@@ -165,6 +165,17 @@ change the API.
   all the pixels of the images that `fit` gets. Brightness and colour then
   compare across images. The default, `stretch="item"`, stretches each image
   by its own percentiles, as before.
+- `lazy.time.Pretrained` and `lazy.text.Pretrained` warn, with a
+  `LazyWarning`, once per `transform` (and so once per `fit_transform`)
+  that reads only part of some items: a series longer than the network's
+  context, of which it reads the last values, or a text with more tokens
+  than the network reads, of which it reads the first. The warning counts
+  the items cut, those the cache serves included, gives the largest share
+  of one that is dropped, and says that the part dropped gets no
+  attribution. The embeddings do not change. To count the tokens of texts
+  that the cache serves, `lazy.text.Pretrained` loads the tokenizer, but
+  not the network
+  ([#581](https://github.com/biprateep/lazy-tfm/issues/581)).
 
 ### Changed
 

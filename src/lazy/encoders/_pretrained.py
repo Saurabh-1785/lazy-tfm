@@ -30,6 +30,7 @@ from typing import Any, ClassVar
 import numpy as np
 
 from lazy import _typing
+from lazy import _warnings
 from lazy.encoders import _base
 from lazy.models import _device
 from lazy.models import _differentiable
@@ -37,7 +38,13 @@ from lazy.models import _ensemble
 from lazy.models import _hub
 from lazy.models import _weights
 
-__all__ = ["EXTRA", "PINNED", "PretrainedEncoder", "load_quietly"]
+__all__ = [
+    "EXTRA",
+    "PINNED",
+    "PretrainedEncoder",
+    "load_quietly",
+    "warn_of_cuts",
+]
 
 EXTRA = "encoders"
 """The extra of lazy-tfm that installs the packages of the encoders."""
@@ -233,3 +240,37 @@ def load_quietly(network: Any, path: os.PathLike[str]) -> Any:
         return network.from_pretrained(path, **PINNED).eval()
     finally:
         transformers.logging.set_verbosity(verbosity)
+
+
+def warn_of_cuts(
+    encoder: PretrainedEncoder,
+    dropped: _typing.FloatArray,
+    reads: str,
+    remedy: str,
+) -> None:
+    """Warns once if the network of an encoder reads only part of some items.
+
+    Args:
+        encoder: The encoder.
+        dropped: The share of each item, none of them missing, that the
+            network does not read, shape (n_items,), each in [0, 1).
+        reads: What the network reads, as ``"the last 512 values of a
+            series"``.
+        remedy: What fits an item to it, as ``"resample or bin the
+            series"``.
+    """
+    cut = dropped > 0
+    if not cut.any():
+        return
+    name = f"lazy.{encoder.modality}.{type(encoder).__name__}"
+    _warnings.warn(
+        f"{name}(model={encoder.model!r}) reads {reads}, so it cuts"
+        f" {cut.sum()} of the {len(dropped)} items given and drops up to"
+        f" {100 * dropped.max():.3g}% of one. The embedding is"
+        " of the part read, and the part dropped gets no attribution: its"
+        " gradient is 0 because the network does not read it, not because"
+        f" it does not matter. To read each item whole, {remedy} to fit, or"
+        f" use a network with a longer context; {name} lists each"
+        " network's.",
+        _warnings.LazyWarning,
+    )

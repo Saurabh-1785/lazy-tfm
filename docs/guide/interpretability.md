@@ -523,6 +523,16 @@ value, over the values that the context has. `explain` takes no gradient in
 the context: it reads the context through the encoders' `transform`, with
 their cache, and holds the items of the explained rows alone.
 
+A network reads a bounded part of an item: the last values of a series, or
+the first tokens of a text (see
+[Pretrained encoders](encoders.md#pretrained-encoders)). A value before the
+part read gets 0, because the network does not read it, not because it does
+not matter; TimesFM alone reads the last finite value before the part, to
+fill a missing value at its start. The tokens of a text after the part read
+are not among those that get a value. The encoder's `transform` warns when it
+cuts an item of the context; its `forward`, which reads the explained rows,
+does not warn.
+
 A token of a text has no gradient, but the vector that a network looks it up
 as, its input embedding $e_j$, does. Every network of `lazy.text.Pretrained`
 takes the input embeddings of the tokens it reads of each text, padded on the
