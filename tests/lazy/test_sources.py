@@ -8,6 +8,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
+from PIL import Image
 import pytest
 from scipy import linalg
 from scipy import stats
@@ -813,3 +814,459 @@ def test_the_pls_warning_and_error_name_what_set_pls(data, options, origin):
         tab.fit(X, noise)
     with pytest.raises(ValueError, match=re.escape(f"{origin} needs")):
         tab.fit(X, np.r_[np.nan, y[1:]])
+
+
+@pytest.fixture(name="images")
+def _images(data):
+    """``data`` with an image per row, one of them missing.
+
+    The target also follows the mean of the image's first band.
+    """
+    X, y = data
+    rng = np.random.default_rng(5)
+    posters = [rng.uniform(size=(5, 5, 3)) for _ in range(N_ROWS)]
+    posters[3] = None
+    brightness = [0.0 if p is None else p[..., 0].mean() for p in posters]
+    return X.assign(poster=posters), y + 6.0 * np.array(brightness)
+
+
+def _pictured(X):
+    """``X`` with the poster as its one column of items."""
+    return X.drop(columns=list(ITEMS))
+
+
+def _beside_a_copy(X, **options):
+    """A Tabularizer whose image is a second column of items, ``copy``.
+
+    It sees what a Tabularizer that gives the poster a block of statistics
+    sees: the same sources, in the same order, the copy cut by the table's
+    method as the block is.
+    """
+    table = tabularizer.Tabularizer({}, **options)._table_source()
+    copy = lazy.Source("image_statistics", method=table.method)
+    columns = {"poster": "image_pixels", "copy": copy}
+    return lazy.Tabularizer(columns, **options), X.assign(copy=X["poster"])
+
+
+def _as_copy(name):
+    """A name of the poster's block, or of ``copy``'s, as ``copy__<name>``."""
+    for prefix in ("poster__statistics__", "copy__image_statistics_"):
+        name = name.replace(prefix, "copy__")
+    return name
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"n_columns": 10},
+        {"n_columns": 10, "table": "keep"},
+        {"n_columns": 10, "table": "corr"},
+        {"n_columns": 10, "table": "qr"},
+        {"n_columns": 10, "table": "leverage"},
+        {"n_columns": 10, "weights": None},
+        {"n_columns": 10, "weights": [2.0, 2.0, 0.5]},
+        {"n_columns": None},
+        {"n_columns": 500},
+    ],
+)
+def test_a_block_of_statistics_is_reduced_as_a_column_of_its_statistics(
+    images, options
+):
+    X, y = images
+    tab = lazy.Tabularizer(
+        {"poster": lazy.Source("image_pixels", statistics=True)}, **options
+    )
+    reference, X_copy = _beside_a_copy(X, **options)
+    if isinstance(options.get("weights"), list):
+        # The poster's entry weighs its embedding and its statistics.
+        options = options | {"weights": [2.0, 0.5]}
+        tab.set_params(weights=options["weights"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        out = tab.fit_transform(X[["x0", "x1", "x2", "poster"]], y)
+        expected = reference.fit_transform(
+            X_copy[["x0", "x1", "x2", "poster", "copy"]], y
+        )
+    np.testing.assert_array_equal(
+        out.to_numpy(dtype=float), expected.to_numpy(dtype=float)
+    )
+    assert [*map(_as_copy, out)] == [*map(_as_copy, expected)]
+    np.testing.assert_array_equal(tab.weights_, reference.weights_)
+    rename = {("statistics", "poster"): ("items", "copy")}
+    assert {rename.get(k, k): v for k, v in tab.methods_.items()} == (
+        reference.methods_
+    )
+    assert {
+        rename.get(k, k): [*map(_as_copy, v)] for k, v in tab.selected_.items()
+    } == {k: [*map(_as_copy, v)] for k, v in reference.selected_.items()}
+    assert [rename.get(k, k) for k in tab.origins_] == reference.origins_
+    assert set(tab.sources_) <= {("items", "poster"), ("table", None)} | {
+        ("table", name) for name in ("x0", "x1", "x2")
+    }
+    assert list(tab.statistics_) == ["poster"]
+    assert tab.table_block_ == 2
+
+
+def test_a_block_has_its_own_names_origins_and_encoder(images):
+    X, y = images
+    X = X.drop(columns="curve")
+    tab = lazy.Tabularizer(
+        {"poster": "image_pixels", "notes": "text_hashing"},
+        statistics=True,
+        n_columns=None,
+    ).fit(X, y)
+    names = list(tab.get_feature_names_out())
+    block = [f"poster__statistics__{name}" for name in _image_statistics()]
+    assert tab.embedding_names_["poster"][-len(block) :] == block
+    assert names[192 : 192 + len(block)] == block
+    assert isinstance(tab.statistics_["poster"], lazy.image.Statistics)
+    origins = dict(zip(names, tab.origins_, strict=True))
+    sources = dict(zip(names, tab.sources_, strict=True))
+    assert origins[block[0]] == ("statistics", "poster")
+    assert origins["poster__image_pixels_y0x0c0"] == ("items", "poster")
+    assert (
+        sources[block[0]]
+        == sources["poster__image_pixels_y0x0c0"]
+        == (
+            "items",
+            "poster",
+        )
+    )
+    assert list(tab.methods_) == [
+        ("items", "poster"),
+        ("statistics", "poster"),
+        ("items", "notes"),
+        ("table", None),
+    ]
+    # The block is the statistics of the images, NaN for the missing one.
+    out = tab.transform(X)
+    statistics = lazy.image.Statistics().fit_transform(X["poster"])
+    np.testing.assert_array_equal(out[block].to_numpy(), statistics)
+    assert np.isnan(out[block].loc[3].to_numpy(dtype=float)).all()
+
+
+def _image_statistics():
+    """The names of image.Statistics' columns of an RGB image."""
+    return [
+        name.removeprefix("image_statistics_")
+        for name in lazy.image.Statistics().fit([]).get_feature_names_out()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("options", "method"),
+    [
+        ({}, "pca"),
+        ({"table": "corr"}, "corr"),
+        ({"table": "keep"}, "pca"),
+        ({"table": "keep", "reducer": "random"}, "random"),
+        ({"table": "corr", "statistics": lazy.Source(method="qr")}, "qr"),
+        ({"statistics": lazy.Source(columns=3)}, "pca"),
+    ],
+)
+def test_a_block_takes_the_tables_method_unless_its_source_sets_one(
+    images, options, method
+):
+    X, y = images
+    X = _pictured(X)
+    tab = lazy.Tabularizer(
+        {"poster": "image_pixels"},
+        **{"statistics": True, "n_columns": 10} | options,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        tab.fit(X, y)
+    assert tab.methods_["statistics", "poster"][0] == method
+    assert tab.methods_["items", "poster"][0] == options.get("reducer", "pca")
+
+
+def test_a_block_takes_its_own_budget_and_weight(images):
+    X, y = images
+    X = _pictured(X)
+    budgeted = lazy.Tabularizer(
+        {"poster": "image_pixels"},
+        statistics=lazy.Source(columns=3),
+        n_columns=10,
+    ).fit(X, y)
+    assert budgeted.methods_["statistics", "poster"] == ("pca", 3)
+    assert sum(budgeted.methods_[k][1] for k in budgeted.methods_) == 10
+    passed = lazy.Tabularizer(
+        {"poster": "image_pixels"},
+        statistics=lazy.Source(columns=None),
+        n_columns=10,
+    ).fit(X, y)
+    assert passed.methods_["statistics", "poster"] == ("pass", 24)
+    assert list(passed.get_feature_names_out()[-24:]) == [
+        f"poster__statistics__{name}" for name in _image_statistics()
+    ]
+    weighted = lazy.Tabularizer(
+        {"poster": "image_pixels"},
+        statistics=lazy.Source(weight=5.0),
+        weights=[2.0, 1.0],
+        n_columns=10,
+    ).fit(X, y)
+    # The poster's entry of weights is its embedding's, as without a block.
+    alone = lazy.Tabularizer(
+        {"poster": "image_pixels"}, weights=[2.0, 1.0], n_columns=10
+    ).fit(X, y)
+    block = weighted.statistics_["poster"].transform(X["poster"].dropna())
+    varying = int((np.ptp(block, axis=0) > 0).sum())
+    np.testing.assert_allclose(
+        weighted.weights_,
+        [alone.weights_[0], np.sqrt(5.0 / varying), alone.weights_[1]],
+    )
+
+
+def test_a_columns_source_weighs_its_block_as_its_entry_of_weights_does(
+    images,
+):
+    X, y = images
+    X = _pictured(X)
+    by_entry = lazy.Tabularizer(
+        {"poster": "image_pixels"},
+        statistics=True,
+        weights=[3.0, 1.0],
+        n_columns=10,
+    ).fit(X, y)
+    by_source = lazy.Tabularizer(
+        {"poster": lazy.Source("image_pixels", weight=3.0)},
+        statistics=True,
+        weights=[1.0, 1.0],
+        n_columns=10,
+    ).fit(X, y)
+    np.testing.assert_array_equal(by_source.weights_, by_entry.weights_)
+    pd.testing.assert_frame_equal(
+        by_source.transform(X), by_entry.transform(X), check_exact=True
+    )
+
+
+def test_a_blocks_own_weight_or_budget_wins_over_its_columns_weight(images):
+    X, y = images
+    X = _pictured(X)
+    by_entry = lazy.Tabularizer(
+        {"poster": "image_pixels"},
+        statistics=True,
+        weights=[3.0, 1.0],
+        n_columns=10,
+    ).fit(X, y)
+    own = lazy.Tabularizer(
+        {
+            "poster": lazy.Source(
+                "image_pixels",
+                weight=3.0,
+                statistics=lazy.Source(weight=0.5),
+            )
+        },
+        weights=[1.0, 1.0],
+        n_columns=10,
+    ).fit(X, y)
+    np.testing.assert_array_equal(own.weights_[0], by_entry.weights_[0])
+    assert own.weights_[1] < by_entry.weights_[1]
+    budgeted = lazy.Tabularizer(
+        {
+            "poster": lazy.Source(
+                "image_pixels",
+                weight=3.0,
+                statistics=lazy.Source(columns=2),
+            )
+        },
+        n_columns=10,
+    ).fit(X, y)
+    assert budgeted.methods_["statistics", "poster"] == ("pca", 2)
+
+
+@pytest.mark.parametrize(
+    ("encoder", "shape", "bands"),
+    [
+        (lazy.image.Pixels(size=2, n_channels=1), (5, 5), 1),
+        (lazy.image.Pixels(size=2, n_channels=1), (5, 5, 1), 1),
+        (lazy.image.Pixels(size=2), (5, 5, 3), 3),
+    ],
+)
+def test_a_blocks_statistics_read_the_columns_channels(
+    data, encoder, shape, bands
+):
+    X, y = data
+    rng = np.random.default_rng(7)
+    posters = [rng.uniform(size=shape) for _ in range(N_ROWS)]
+    posters[2] = None
+    X = X.drop(columns=list(ITEMS)).assign(poster=posters)
+    tab = lazy.Tabularizer(
+        {"poster": encoder}, statistics=True, n_columns=None
+    ).fit(X, y)
+    assert tab.statistics_["poster"].n_channels == bands
+    out = tab.transform(X)
+    expected = lazy.image.Statistics(n_channels=bands).fit_transform(posters)
+    block = [name for name in out if name.startswith("poster__statistics__")]
+    np.testing.assert_array_equal(out[block].to_numpy(dtype=float), expected)
+
+
+@pytest.mark.parametrize(
+    ("first", "bands"),
+    [
+        (np.zeros((4, 4)), 1),
+        (np.zeros((4, 4, 1)), 1),
+        (np.zeros((4, 4, 3)), 3),
+        (Image.new("L", (4, 4)), 1),
+        (Image.new("I;16", (4, 4)), 1),
+        (Image.new("RGBA", (4, 4)), 3),
+    ],
+)
+def test_a_block_beside_no_n_channels_takes_the_first_images(first, bands):
+    # An encoder without n_channels, as a network's, leaves it to the
+    # first image that is not missing.
+    beside = lazy.text.Hashing()
+    items = [None, np.nan, first, np.zeros((4, 4, 3))]
+    block = lazy.image.Statistics()._as_block_beside(beside, items)
+    assert block.n_channels == bands
+    assert (
+        lazy.image.Statistics()._as_block_beside(beside, [None]).n_channels == 3
+    )
+
+
+def test_the_tabularizers_statistics_reach_columns_of_images_alone(images):
+    X, y = images
+    columns = {**ITEMS, "poster": "image_pixels"}
+    tab = lazy.Tabularizer(columns, statistics=True, n_columns=12).fit(X, y)
+    assert list(tab.statistics_) == ["poster"]
+    columns["notes"] = lazy.Source("text_hashing", statistics=True)
+    columns["poster"] = lazy.Source("image_pixels", statistics=False)
+    tab = lazy.Tabularizer(columns, statistics=True, n_columns=12).fit(X, y)
+    assert list(tab.statistics_) == ["notes"]
+    assert isinstance(tab.statistics_["notes"], lazy.text.Statistics)
+    assert ("statistics", "notes") in tab.methods_
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"n_columns": 8},
+        {"n_columns": 8, "reducer": "pls"},
+        {"n_columns": 8, "reducer": "random", "table": "keep"},
+        {"n_columns": 8, "table": "corr"},
+        {"n_columns": 8, "reducer": "mlp"},
+        {"n_columns": None},
+    ],
+)
+def test_statistics_that_reach_no_column_leave_the_output_bit_for_bit(
+    images, options
+):
+    X, y = images
+    columns = {**ITEMS, "poster": "image_pixels"}
+    default = lazy.Tabularizer(columns, random_state=1, **options)
+    off = [
+        # The Tabularizer's statistics reach no text and no time series.
+        lazy.Tabularizer(ITEMS, statistics=True, random_state=1, **options),
+        lazy.Tabularizer(
+            {
+                **columns,
+                "poster": lazy.Source("image_pixels", statistics=False),
+            },
+            statistics=True,
+            random_state=1,
+            **options,
+        ),
+        lazy.Tabularizer(columns, statistics=False, random_state=1, **options),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        expected = default.fit_transform(X, y)
+        alone = lazy.Tabularizer(ITEMS, random_state=1, **options)
+        expected_alone = alone.fit_transform(X.drop(columns="poster"), y)
+        for tab in off:
+            given = X.drop(columns="poster") if tab.columns is ITEMS else X
+            out = tab.fit_transform(given, y)
+            reference = expected_alone if tab.columns is ITEMS else expected
+            pd.testing.assert_frame_equal(out, reference, check_exact=True)
+            assert not tab.statistics_
+
+
+def test_a_fit_from_before_statistics_loads_and_transforms_alike(images):
+    X, y = images
+    for statistics in (False, True):
+        tab = lazy.Tabularizer(
+            {**ITEMS, "poster": "image_pixels"},
+            statistics=statistics,
+            n_columns=8,
+        ).fit(X, y)
+        restored = pickle.loads(pickle.dumps(tab))
+        pd.testing.assert_frame_equal(restored.transform(X), tab.transform(X))
+        assert restored.methods_ == tab.methods_
+        assert restored.origins_ == tab.origins_
+    # A pickle of a fit from before statistics lacks both attributes.
+    old = tab.set_params(statistics=False).fit(X, y)
+    state = pickle.loads(pickle.dumps(old)).__getstate__()
+    del state["statistics"], state["statistics_"]
+    again = tabularizer.Tabularizer.__new__(tabularizer.Tabularizer)
+    again.__setstate__(state)
+    pd.testing.assert_frame_equal(again.transform(X), old.transform(X))
+    assert again.methods_ == old.methods_
+    assert again.get_params()["statistics"] is False
+    assert not again.statistics_
+
+
+def test_each_item_is_encoded_once_by_its_block(images, monkeypatch, tmp_path):
+    X, y = images
+    X = _pictured(X)
+    counted = []
+    encode = lazy.image.Statistics._encode
+
+    def counting(self, items):
+        counted.append(len(items))
+        return encode(self, items)
+
+    monkeypatch.setattr(lazy.image.Statistics, "_encode", counting)
+    present = int(X["poster"].notna().sum())
+    statistics = lazy.image.Statistics(cache=tmp_path)
+    tab = lazy.Tabularizer({"poster": "image_pixels"}, statistics=statistics)
+    tab.fit_transform(X, y)
+    assert sum(counted) == present
+    # Another fit reads each block from the cache.
+    lazy.Tabularizer({"poster": "image_pixels"}, statistics=statistics).fit(
+        X, y
+    )
+    assert sum(counted) == present
+
+
+@pytest.mark.parametrize(
+    ("statistics", "match"),
+    [
+        (3, "must be True, False, an encoder, its name or a lazy.Source"),
+        (lazy.Source(statistics=True), "has no block of its own"),
+        (
+            lazy.Source(["dihedral", "image_statistics"]),
+            "after the column's augmentations",
+        ),
+    ],
+)
+def test_a_source_refuses_a_block_it_cannot_make(statistics, match):
+    with pytest.raises(ValueError, match=match):
+        lazy.Source("image", statistics=statistics)
+
+
+def test_the_tabularizer_refuses_a_block_it_cannot_make(images):
+    X, y = images
+    X = _pictured(X)
+    columns = {"poster": "image_pixels"}
+    refused = [
+        (lazy.Tabularizer(columns, statistics=None), "statistics must be"),
+        (
+            lazy.Tabularizer(columns, table=lazy.Source(statistics=True)),
+            "takes no block of statistics",
+        ),
+        (
+            lazy.Tabularizer(
+                columns, reducer="mlp", statistics=lazy.Source(columns=3)
+            ),
+            r"\['statistics'\] can set no method",
+        ),
+        (
+            lazy.Tabularizer(
+                {"poster": lazy.Source("image_pixels", statistics="nothing")}
+            ),
+            "nothing",
+        ),
+    ]
+    for tab, match in refused:
+        with pytest.raises(ValueError, match=match):
+            tab.fit(X, y)

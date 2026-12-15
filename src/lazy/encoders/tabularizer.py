@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import abc
 import collections
-from collections.abc import Hashable, Iterator, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 import copy
 import dataclasses
 import itertools
@@ -64,6 +64,40 @@ _SHARE = "share"
 # The label of the table among the sources, in warnings and names.
 _TABLE_KEY = "table"
 
+# The kind of a column's block of statistics, in its key among the sources
+# and in its names, as ``poster__statistics__mean0``.
+_STATISTICS = "statistics"
+
+
+def _check_statistics(value: object, name: str) -> None:
+    """Checks a setting of a block of statistics, as :class:`Source` says.
+
+    Args:
+        value: The setting.
+        name: Where it was given, to start the error.
+
+    Raises:
+        ValueError: If it is none of the values :class:`Source` lists.
+    """
+    if isinstance(value, Source):
+        if value.statistics not in (None, False):
+            raise ValueError(
+                f"{name} is the Source of a block of statistics, which has"
+                f" no block of its own: statistics={value.statistics!r}"
+            )
+        if isinstance(value.encoder, (list, tuple)):
+            raise ValueError(
+                f"{name}: a block of statistics reads its column's items"
+                " after the column's augmentations, so its encoder takes"
+                f" none: encoder={value.encoder!r}"
+            )
+        return
+    if not isinstance(value, (bool, str, _base.BaseEncoder)):
+        raise ValueError(
+            f"{name} must be True, False, an encoder, its name or a"
+            f" lazy.Source of the block: {value!r}"
+        )
+
 
 @dataclasses.dataclass(frozen=True)
 class Source:
@@ -101,24 +135,33 @@ class Source:
             wider; ``None`` passes it unchanged, outside ``n_columns``.
         weight: The source's claim on the shared budget, its total
             variance, a finite number of at least 0; ``None`` takes its
-            entry of the Tabularizer's ``weights``. Only a source that
-            shares the budget takes one.
-        statistics: For a column of images, whether to add a block of
-            statistics as a source; not implemented yet.
+            entry of the Tabularizer's ``weights``, or for a block of
+            statistics its column's Source's ``weight`` if that is set.
+            Only a source that shares the budget takes one.
+        statistics: For a column of items, a block of statistics of its
+            items beside its embedding, which is a source of its own:
+            ``False`` for none; ``True`` for the statistics encoder of the
+            column's modality, such as :class:`lazy.image.Statistics` with
+            its defaults for images; an encoder, or its name, for another;
+            or a Source of the block, whose ``encoder`` is that encoder
+            (``None`` for the modality's) and which sets the block's method,
+            budget and weight. A block reads the column's items after its
+            augmentations. ``None``, the default, takes the Tabularizer's
+            ``statistics``, which reaches columns of images alone.
 
     Raises:
-        ValueError: If ``method``, ``columns`` or ``weight`` is not one of
-            the values above, ``method`` is given beside ``columns=None``,
-            which reduces nothing, or ``weight`` beside a ``columns`` other
-            than ``"share"``, which shares no budget.
-        NotImplementedError: If ``statistics`` is true.
+        ValueError: If ``method``, ``columns``, ``weight`` or
+            ``statistics`` is not one of the values above, ``method`` is
+            given beside ``columns=None``, which reduces nothing, or
+            ``weight`` beside a ``columns`` other than ``"share"``, which
+            shares no budget.
     """
 
     encoder: Any = None
     method: str | None = None
     columns: int | str | None = _SHARE
     weight: float | None = None
-    statistics: bool = False
+    statistics: Any = None
 
     def __post_init__(self) -> None:
         """Checks the settings, as the class says."""
@@ -159,10 +202,8 @@ class Source:
                 f" columns={self.columns!r} does not share; leave its weight"
                 f" None: weight={weight!r}"
             )
-        if self.statistics:
-            raise NotImplementedError(
-                "Source's statistics are not implemented yet; see #675"
-            )
+        if self.statistics is not None:
+            _check_statistics(self.statistics, "Source's statistics")
 
 
 # The values of ``table`` that are shortcuts for a Source.
@@ -200,6 +241,7 @@ class _Plan:
 _FITTED = (
     "encoders_",
     "augmentations_",
+    "statistics_",
     "remainder_",
     "table_encoders_",
     "table_numeric_",
@@ -260,6 +302,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     ``n_columns``. A source with ``columns=None`` passes unchanged, outside
     ``n_columns``. The reduced columns come first, then the embeddings and
     the table that pass unchanged or selected.
+
+    A column of items may have a block of statistics of its items beside
+    its embedding (``statistics``, or its :class:`Source`'s), such as
+    :class:`lazy.image.Statistics` of its images. The block is a source of
+    its own, standardized, weighted, budgeted and cut as any other: by its
+    Source's method, or else by the table's, or else by ``reducer``. Its
+    columns are named ``<column>__statistics__<name>``, as
+    ``poster__statistics__mean0``, and ``<column>__statistics__pc0``
+    onwards when reduced. Beside a block, an encoder may leave some of its
+    columns to it: :class:`lazy.image.Pretrained` with ``append=None``
+    keeps no statistic in its embedding, and the bounds of its stretch at
+    ``"item"`` or the fraction clipped at ``"context"`` join the block, as
+    ``stretch_low0`` or ``stretch_clipped0`` onwards.
 
     ``table="keep"`` is ``table=Source(columns=None)``: the table is no
     source, the embeddings alone share the ``n_columns`` columns, and the
@@ -331,7 +386,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             it: a modality, an encoder name or an encoder, or a list of
             augmentations that ends with one of those; or a
             :class:`Source`, which holds that as its ``encoder`` beside the
-            column's method, budget and weight.
+            column's method, budget, weight and block of statistics.
         n_columns: The most output columns, a positive integer, of the
             sources that share it and those with a budget of their own; the
             sources with ``columns=None``, such as the table with
@@ -345,6 +400,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ``"leverage"`` are ``Source(method=...)``; and ``"keep"`` is
             ``Source(columns=None)``, which passes its columns unchanged
             after the reduced columns, outside the budget.
+        statistics: The block of statistics of each column of images whose
+            :class:`Source` sets none, as a Source's ``statistics`` takes
+            it: ``False`` (the default) for none, ``True``, an encoder or
+            its name, or a Source of the block. A column of text or of
+            time series has a block only through its own Source.
         weights: The share of each source in the budget: ``"equal"``
             ranks the components as if every source had the same total
             variance, 1, whatever its width; ``None`` leaves every
@@ -352,8 +412,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             takes more of the budget; a list gives each source its total
             variance: one entry per column of items, in the order of
             ``columns``, then one for the table, which is ignored when
-            there is no table or ``table="keep"``. A :class:`Source`'s
-            ``weight`` replaces its source's total variance.
+            there is no table or ``table="keep"``; a column's entry is
+            also its block of statistics'. A :class:`Source`'s ``weight``
+            replaces its source's total variance, and a column's
+            Source's is also its block's, unless the block's Source sets
+            its own or a budget of its own.
         reducer: What reduces the weighted sources whose :class:`Source`
             sets no method: ``"pca"``, the
             principal components; ``"pls"``, the partial least squares
@@ -388,14 +451,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             default is seeded from ``SeedSequence([random_state, k, j])``;
             one given another seed keeps it. ``None`` leaves each
             augmentation its own seed. It also seeds the directions of
-            ``reducer="random"``: those of the source at place ``k`` (the
-            table's is ``len(columns)``) are drawn from
-            ``SeedSequence([random_state, k])``, ``None`` as 0, and so
-            are the folds of ``reducer="pls"``.
+            ``reducer="random"``: those of the embedding of the column at
+            place ``k`` of ``columns`` are drawn from
+            ``SeedSequence([random_state, k])``, those of its block of
+            statistics from ``SeedSequence([random_state, k, 1])``, and the
+            table's from ``SeedSequence([random_state, len(columns)])``,
+            ``None`` as 0; and so are the folds of ``reducer="pls"``.
         encoders_: The fitted encoder of each column of items, by the
             column's name, in the order of ``columns``.
         augmentations_: The fitted augmentations of each column of items,
             a list in their order, by the column's name.
+        statistics_: The fitted encoder of the block of statistics of each
+            column of items that has one, by the column's name.
         mean_: The mean of each column of the embeddings, side by side,
             shape (n_embedding_columns,).
         scale_: The standard deviation of each of those columns, of that
@@ -405,12 +472,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             unchanged.
         remainder_scale_: Their standard deviation, 1 for a column that
             is constant or has no finite value, of that shape.
-        weights_: The factor of each source, the table last if it is
-            one, whose square multiplies the variance of its components
-            when ``"pca"`` ranks them, shape (n_sources,).
+        weights_: The factor of each source, in the order of the keys of
+            :attr:`methods_`: each column's embedding, then its block of
+            statistics if it has one, and the table last if it is one;
+            its square multiplies the variance of its components when
+            ``"pca"`` ranks them, shape (n_sources,).
         table_block_: The table's place among the sources, as
-            ``weights_`` and ``blocks_`` number them: after the columns of
-            items, ``len(encoders_)``.
+            ``weights_`` and ``blocks_`` number them: after the sources of
+            the columns of items.
         history_: Set when a pipeline trains the reducer: the mean loss of
             the training queries and of the validation queries before each
             step's update, one row per step from 0 to the last step run, in
@@ -426,14 +495,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         modalities_: The modality of each column of items, such as
             ``"image"``, by the column's name, in the order of ``columns``.
         embedding_names_: The columns of each column's embedding,
-            ``<column>__<name>`` with its encoder's names, a list by the
-            column's name, in the order of ``columns``.
+            ``<column>__<name>`` with its encoder's names, then those of its
+            block of statistics, ``<column>__statistics__<name>``, a list by
+            the column's name, in the order of ``columns``.
 
     A fitted Tabularizer also gives :attr:`components_`,
     :attr:`offset_`, :attr:`blocks_` and :attr:`network_`, the reduction,
-    :attr:`sources_`, what each output column reads, :attr:`methods_`,
-    how each source was cut, and :attr:`selected_`, the columns that each
-    selection kept.
+    :attr:`sources_`, what each output column reads, :attr:`origins_`,
+    the source each comes from, :attr:`methods_`, how each source was cut,
+    and :attr:`selected_`, the columns that each selection kept.
     """
 
     # Set by fit, declared for the type checker: the reduction, a
@@ -446,6 +516,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         *,
         n_columns: int | None = 120,
         table: str | Source = "reduce",
+        statistics: Any = False,
         weights: str | Sequence[float] | None = "equal",
         reducer: Any = "pca",
         remainder: Any = "passthrough",
@@ -455,6 +526,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.columns = columns
         self.n_columns = n_columns
         self.table = table
+        self.statistics = statistics
         self.weights = weights
         self.reducer = reducer
         self.remainder = remainder
@@ -548,8 +620,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     def blocks_(self) -> _typing.IntArray | None:
         """The source of each component kept, shape (n_columns_kept,).
 
-        Its column's position in ``columns``, or ``len(columns)`` for the
-        table; ``None`` with :attr:`components_`.
+        Its place among the sources, as :attr:`weights_` orders them; the
+        table's is :attr:`table_block_`. ``None`` with :attr:`components_`.
         """
         validation.check_is_fitted(self, "encoders_")
         return self._map.blocks
@@ -582,15 +654,35 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             sklearn.exceptions.NotFittedError: If it is not fitted.
         """
         validation.check_is_fitted(self, "encoders_")
-        return self._map.sources(list(self.encoders_))
+        return self._map.sources(self._item_keys())
+
+    @property
+    def origins_(self) -> list[tuple[str | None, Any]]:
+        """The source each output column comes from, a pair per column.
+
+        The pairs are in the order of :meth:`get_feature_names_out`, and
+        are the keys of :attr:`methods_`: ``("items", column)`` for a
+        column of the embedding of a column of items, ``("statistics",
+        column)`` for one of its block of statistics, ``("table", None)``
+        for a column of the table, reduced or not, and ``(None, None)`` for
+        a module's column, which reads every source. :attr:`sources_` gives
+        ``("items", column)`` for both blocks of a column.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If it is not fitted.
+        """
+        validation.check_is_fitted(self, "encoders_")
+        return self._map.origins(self._item_keys())
 
     @property
     def methods_(self) -> dict[tuple[str, Any], tuple[str, int | None]]:
         """How each source was cut, and how many output columns it gives.
 
-        Keyed as :attr:`sources_` names a source: ``("items", column)``
-        for each column of items, in the order of ``columns``, then
-        ``("table", None)`` for the table, if it has columns. Each value
+        Keyed as :attr:`origins_` names a source: ``("items", column)``
+        for the embedding of each column of items, in the order of
+        ``columns``, each followed by ``("statistics", column)`` for its
+        block of statistics if it has one, then ``("table", None)`` for
+        the table, if it has columns. Each value
         is a pair (method, k): the method that cut the source, ``"pca"``,
         ``"pls"``, ``"random"``, ``"corr"``, ``"qr"`` or ``"leverage"``,
         or ``"pass"`` for a source that passes unchanged, and the number of
@@ -605,9 +697,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             sklearn.exceptions.NotFittedError: If it is not fitted.
         """
         validation.check_is_fitted(self, "encoders_")
-        return self._map.methods(
-            list(self.encoders_), len(self.remainder_mean_)
-        )
+        return self._map.methods(self._item_keys(), len(self.remainder_mean_))
 
     @property
     def selected_(self) -> dict[tuple[str, Any], list[str]]:
@@ -624,15 +714,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         validation.check_is_fitted(self, "encoders_")
         found: dict[tuple[str, Any], list[str]] = {}
-        columns = list(self.encoders_)
+        keys, names = self._item_keys(), self._source_names()
         for index, chosen in zip(
             getattr(self._map, "raw", ()),
             getattr(self._map, "raw_columns", ()),
             strict=False,
         ):
             if chosen is not None:
-                names = self.embedding_names_[columns[index]]
-                found["items", columns[index]] = [names[j] for j in chosen]
+                found[keys[index]] = [names[index][j] for j in chosen]
         positions = getattr(self._map, "table_positions", None)
         if positions is not None:
             found["table", None] = _remainder_names(
@@ -741,9 +830,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         packed, given = self._given(X)
         frame = _frame(packed)
         positions = [_position(frame, column) for _, column, _ in given]
-        encoders, augmentations, blocks = self._fit_items(
-            frame, given, positions, y
-        )
+        items, encoded = self._fit_items(frame, given, positions, y)
         rest = frame.drop(columns=frame.columns[positions])
         remainder = self.remainder
         if not isinstance(remainder, str):
@@ -754,22 +841,21 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 else "drop"
             )
         validation.validate_data(self, packed, skip_check_array=True)
-        self.encoders_ = encoders
-        self.augmentations_ = augmentations
+        self.__dict__.update(items)
         self.modalities_ = {
-            column: encoder.modality for column, encoder in encoders.items()
+            column: encoder.modality
+            for column, encoder in self.encoders_.items()
         }
-        self.embedding_names_ = _embedding_names(encoders)
         self.remainder_ = remainder
         self._positions = positions
         try:
+            blocks = self._split(encoded)
+            del encoded
             kept = self._kept(rest)
             # The table is a source unless it is kept out of the budget.
             outside = self._table_source().columns is None
             n_raw = 0 if kept is None or outside else kept.shape[1]
-            plan = self._plan(
-                list(encoders), [block.shape[1] for block in blocks], n_raw
-            )
+            plan = self._plan([block.shape[1] for block in blocks], n_raw)
             reducing = bool(n_raw) and not plan.passing[-1]
             if kept is not None and not reducing:
                 if self.trains_through_model:
@@ -788,7 +874,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 else _table_encoders(kept, self.categorical_encoder)
             )
             others = self._others(rest)
-            if others.shape[1] and "table" in map(str, encoders):
+            if others.shape[1] and "table" in map(str, self.encoders_):
                 raise ValueError(
                     "columns names a column of items 'table', which is the"
                     " name of the source of the other columns; rename it, or"
@@ -821,11 +907,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Raises:
             ValueError: If ``categorical_encoder``, ``n_columns``,
-                ``random_state``, ``remainder`` or ``table`` is not valid,
-                or an adaptive reducer is given a :class:`Source` with a
-                method or a budget of its own.
+                ``random_state``, ``remainder``, ``statistics`` or ``table``
+                is not valid, or an adaptive reducer is given a
+                :class:`Source` with a method or a budget of its own.
         """
         table = self._table_source()
+        _check_statistics(self.statistics, "statistics")
         if self.categorical_encoder is not None and not (
             hasattr(self.categorical_encoder, "fit")
             and hasattr(self.categorical_encoder, "transform")
@@ -858,9 +945,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if self._settings() is None:
             return
         # An adaptive network reads every source it reduces at once.
+        specs = {"statistics": self.statistics}
+        for column, spec in self.columns.items():
+            if isinstance(spec, Source):
+                specs[f"columns[{column!r}]"] = spec
+                specs[f"columns[{column!r}].statistics"] = spec.statistics
         own = [
-            f"columns[{column!r}]"
-            for column, spec in self.columns.items()
+            name
+            for name, spec in specs.items()
             if isinstance(spec, Source)
             and (spec.method is not None or spec.columns != _SHARE)
         ]
@@ -887,6 +979,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     "the table has no encoder, so its Source takes none:"
                     f" encoder={self.table.encoder!r}"
                 )
+            if self.table.statistics not in (None, False):
+                raise ValueError(
+                    "the table has no items, so its Source takes no block of"
+                    f" statistics: statistics={self.table.statistics!r}"
+                )
             return self.table
         if isinstance(self.table, str) and self.table in _TABLES:
             return _TABLES[self.table]
@@ -907,9 +1004,62 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         spec = self.columns[column]
         return spec if isinstance(spec, Source) else Source()
 
-    def _plan(
-        self, columns: Sequence[Hashable], widths: Sequence[int], n_table: int
-    ) -> _Plan:
+    def _statistics_of(
+        self, column: Hashable, modality: str | None
+    ) -> Source | None:
+        """The :class:`Source` of a column's block of statistics, if any.
+
+        Args:
+            column: A column of ``columns``.
+            modality: The modality of its encoder, as the Tabularizer's
+                ``statistics`` reaches columns of images alone; ``None``
+                for a column known to have a block.
+
+        Returns:
+            The block's Source, whose ``encoder`` is ``None`` for the
+            modality's statistics encoder; ``None`` if it has no block.
+        """
+        spec = self.columns[column]
+        setting = spec.statistics if isinstance(spec, Source) else None
+        if setting is None:
+            reaches = modality is None or modality == "image"
+            setting = self.statistics if reaches else False
+        if setting is False:
+            return None
+        if setting is True:
+            return Source()
+        return setting if isinstance(setting, Source) else Source(setting)
+
+    def _source_spec(self, key: tuple[str, Hashable]) -> Source:
+        """The :class:`Source` of a source of the columns of items.
+
+        A block of statistics without a method of its own takes the
+        table's, if the table's Source sets one; one that shares the budget
+        without a weight of its own takes its column's Source's, as it
+        takes the column's entry of ``weights``.
+
+        Args:
+            key: The source's key, as :attr:`methods_` names it.
+
+        Returns:
+            Its Source.
+        """
+        of, column = key
+        if of != _STATISTICS:
+            return self._item_source(column)
+        block = self._statistics_of(column, None)
+        assert block is not None  # A block of statistics has a Source.
+        given: dict[str, Any] = {}
+        method = self._table_source().method
+        if block.method is None and block.columns is not None and method:
+            given["method"] = method
+        weight = self._item_source(column).weight
+        shares = block.columns == _SHARE
+        if block.weight is None and shares and weight is not None:
+            given["weight"] = weight
+        return dataclasses.replace(block, **given) if given else block
+
+    def _plan(self, widths: Sequence[int], n_table: int) -> _Plan:
         """How many columns each source of a fit may keep, and how.
 
         A source with a budget of its own takes it, or its width if that
@@ -919,8 +1069,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         fit in it; an adaptive reducer never passes them.
 
         Args:
-            columns: The columns of items fitted, in order.
-            widths: The width of each one's embedding.
+            widths: The width of each source of the columns of items, in
+                the order of :meth:`_item_keys`.
             n_table: The number of the table's columns, as ``remainder``
                 gives them, when it is a source; else 0.
 
@@ -932,9 +1082,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 up to more than ``n_columns``, or leave no column for the
                 others.
         """
-        labels = [*columns, _TABLE_KEY][: len(columns) + bool(n_table)]
+        labels = self._source_labels()[: len(widths) + bool(n_table)]
         sizes = [*widths, n_table][: len(labels)]
-        specs = [self._item_source(column) for column in columns]
+        specs = [self._source_spec(key) for key in self._item_keys()]
         specs = [*specs, self._table_source()][: len(labels)]
         default = self.reducer if self._settings() is None else "pca"
         caps = {
@@ -1024,17 +1174,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         given: Sequence[tuple[int, Hashable, Any]],
         positions: Sequence[int],
         y: Any,
-    ) -> tuple[
-        dict[Hashable, _base.BaseEncoder],
-        dict[Hashable, list[Any]],
-        list[_typing.FloatArray],
-    ]:
+    ) -> tuple[dict[str, Any], list[_typing.FloatArray]]:
         """Fits some columns' augmentations and encoders, and encodes them.
 
         Augmentation ``j`` of the entry at ``index`` of ``columns`` is
-        seeded from ``SeedSequence([random_state, index, j])``, and its
+        seeded from ``SeedSequence([random_state, index, j])``, its
         encoder, after ``k`` augmentations, from ``SeedSequence([
-        random_state, index, k])``, whichever columns are fitted.
+        random_state, index, k])``, and the encoder of its block of
+        statistics from ``SeedSequence([random_state, index, k + 1])``,
+        whichever columns are fitted. A column read as its embedding
+        (:meth:`_reads_items`) has no encoder of statistics.
 
         Args:
             frame: The table.
@@ -1045,24 +1194,55 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 encoder's ``fit`` gets; or ``None``.
 
         Returns:
-            A tuple (encoders, augmentations, blocks): the fitted encoder
-            and the fitted augmentations of each column, by its name; and
-            its embeddings of ``frame``'s rows, each of shape (n_rows,
-            width), in the order of ``given``.
+            A tuple (fitted, encoded): the fitted attributes
+            ``encoders_``, ``augmentations_``, ``statistics_`` and
+            ``embedding_names_`` of the columns, by name; and each column's
+            encoding of ``frame``'s rows, as :meth:`_encoding` gives it, in
+            the order of ``given``.
+
+        Raises:
+            ValueError: If a column's block of statistics takes the
+                encoder of a modality that has none.
         """
-        encoders, augmentations, blocks = {}, {}, []
+        encoders, augmentations, statistics, names = {}, {}, {}, {}
+        encoded = []
         for (index, column, spec), position in zip(
             given, positions, strict=True
         ):
-            steps, encoders[column] = _steps_of(
-                column, spec, self.random_state, index
+            steps, encoder = _steps_of(column, spec, self.random_state, index)
+            block = (
+                self._statistics_of(column, encoder.modality)
+                if self._reads_items(column)
+                else None
             )
-            items = _read(encoders[column], steps, frame.iloc[:, position])
+            moved: tuple[str, ...] = ()
+            if block is not None:
+                encoder, moved = encoder._beside_statistics()  # noqa: SLF001 - the encoders' contract.
+            encoders[column] = encoder
+            items = _read(encoder, steps, frame.iloc[:, position])
             for step in steps:
                 items = step.fit_transform(items)
             augmentations[column] = steps
-            blocks.append(encoders[column].fit_transform(items, y))
-        return encoders, augmentations, blocks
+            if block is not None:
+                statistics[column] = _seeded(
+                    _statistics_encoder(column, block, encoder, items),
+                    self.random_state,
+                    index,
+                    len(steps) + 1,
+                )
+            parts = [encoder.fit_transform(items, y)]
+            if block is not None:
+                parts.append(statistics[column].fit_transform(items, y))
+            names[column] = _names(
+                column, encoder, statistics.get(column), moved
+            )
+            encoded.append(_joined(parts))
+        return {
+            "encoders_": encoders,
+            "augmentations_": augmentations,
+            "statistics_": statistics,
+            "embedding_names_": names,
+        }, encoded
 
     def _weights_of(
         self, given: Sequence[tuple[int, Hashable, Any]]
@@ -1107,16 +1287,91 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restores a pickle, one from before ``table`` too.
+        """Restores a pickle, one from before ``table`` or ``statistics`` too.
 
-        Such a pickle lacks ``table``, which it gets as ``"reduce"``, as it
-        was fitted.
+        Such a pickle lacks ``table``, which it gets as ``"reduce"``, or
+        ``statistics``, which it gets as ``False``, as it was fitted; a
+        fitted one gets no encoder of statistics, ``statistics_``.
 
         Args:
             state: The pickled ``__dict__``.
         """
         state.setdefault("table", "reduce")
+        state.setdefault("statistics", False)
+        if "encoders_" in state:
+            state.setdefault("statistics_", {})
         super().__setstate__(state)
+
+    def _layout(self) -> list[tuple[tuple[str, Hashable], int, slice]]:
+        """Where each source of the columns of items is in their encodings.
+
+        A column's encoding (:meth:`_encoding`) is its embedding, then its
+        block of statistics, whose columns are those that
+        ``embedding_names_`` names ``<column>__statistics__<name>``; a
+        column read as a part of its embedding may lack either.
+
+        Returns:
+            For each source, in order: its key, as :attr:`methods_` names
+            it; its column's place among the columns fitted; and its
+            columns in the column's encoding.
+        """
+        found = []
+        for place, (column, names) in enumerate(self.embedding_names_.items()):
+            prefix = f"{column}__{_STATISTICS}__"
+            own = sum(not str(name).startswith(prefix) for name in names)
+            if own:
+                found.append((("items", column), place, slice(0, own)))
+            if own < len(names):
+                found.append(
+                    ((_STATISTICS, column), place, slice(own, len(names)))
+                )
+        return found
+
+    def _item_keys(self) -> list[tuple[str, Hashable]]:
+        """The key of each source of the columns of items, in order."""
+        return [key for key, _, _ in self._layout()]
+
+    def _source_names(self) -> list[list[str]]:
+        """The names of the columns of each source of the columns of items."""
+        return [
+            self.embedding_names_[key[1]][span]
+            for key, _, span in self._layout()
+        ]
+
+    def _split(self, encoded: Sequence[Any]) -> list[Any]:
+        """The sources of the columns of items, from their encodings.
+
+        Args:
+            encoded: Each column's encoding, as :meth:`_encoding` gives it,
+                in the order of ``encoders_``: numpy arrays or torch
+                tensors of shape (n_rows, width).
+
+        Returns:
+            Each source's columns, in the order of :meth:`_item_keys`; a
+            column's encoding itself when it is one source.
+        """
+        layout = self._layout()
+        counts = collections.Counter(place for _, place, _ in layout)
+        return [
+            encoded[place] if counts[place] == 1 else encoded[place][:, span]
+            for _, place, span in layout
+        ]
+
+    def _encoding(self, column: Hashable, items: Any) -> _typing.FloatArray:
+        """A column's embedding of some items, then its block of statistics.
+
+        Args:
+            column: A column of items of the fit.
+            items: Its items, as given.
+
+        Returns:
+            The encoding, shape (n_items, len(embedding_names_[column])).
+        """
+        items = self._augmented(column, items)
+        parts = [self.encoders_[column].transform(items)]
+        if column in self.statistics_:
+            parts.append(self.statistics_[column].transform(items))
+        return _joined(parts)
 
     def _fit_reduction(
         self,
@@ -1128,15 +1383,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     ) -> dict[str, Any]:
         """The fitted standardization, the components kept and the network.
 
-        The sources are each embedding and the table, reduced as
-        :doc:`/guide/encoders` states. An embedding is fitted on its rows
-        that have an item, and their targets for ``"pls"`` and ``"corr"``;
-        the table on every row, with a value that is not finite at its
-        column's mean.
+        The sources are each embedding, each block of statistics and the
+        table, reduced as :doc:`/guide/encoders` states. An embedding or a
+        block is fitted on its rows that have an item, and their targets
+        for ``"pls"`` and ``"corr"``; the table on every row, with a value
+        that is not finite at its column's mean.
 
         Args:
-            blocks: Each column's embeddings of the context, shape
-                (n_rows, width), a missing item's row all ``NaN``.
+            blocks: Each source's columns of the context, in the order of
+                :meth:`_item_keys`, shape (n_rows, width), a missing item's
+                row all ``NaN``.
             others: The columns of the table, shape (n_rows, n_tabular).
             weights: ``weights``, of the columns of ``blocks``.
             y: The targets of the rows, shape (n_rows,), or ``None``; only
@@ -1157,13 +1413,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         present = [~np.isnan(block).any(axis=1) for block in blocks]
         widths = [block.shape[1] for block in blocks]
-        # Each source rounds at its own precision: an embedding at its
-        # encoder's, the table at float64.
+        keys = self._item_keys()
+        # Each source rounds at its own precision: an embedding or a block
+        # of statistics at its encoder's, the table at float64. A column
+        # read as its embedding has one encoder for both.
+        encoders = [
+            self.statistics_.get(column, self.encoders_[column])
+            if of == _STATISTICS
+            else self.encoders_[column]
+            for of, column in keys
+        ]
         epsilons = [
-            *(
-                float(np.finfo(encoder.precision).eps)
-                for encoder in self.encoders_.values()
-            ),
+            *(float(np.finfo(encoder.precision).eps) for encoder in encoders),
             float(np.finfo(np.float64).eps),
         ]
         moments = [
@@ -1184,7 +1445,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         varying = [int(column_varies.sum()) for _, _, column_varies in moments]
         if n_tabular:
             varying.append(table_varying)
-        factors, totals = _factors(weights, varying, len(blocks), plan.weights)
+        # A column's entry of a list of weights is each of its sources'.
+        places = {column: place for place, column in enumerate(self.encoders_)}
+        factors, totals = _factors(
+            weights,
+            varying,
+            len(places),
+            plan.weights,
+            [places[column] for _, column in keys] + [len(places)],
+        )
         fitted: dict[str, Any] = {
             "mean_": np.concatenate([np.empty(0), *(m for m, _, _ in moments)]),
             "scale_": np.concatenate([np.ones(0), *(s for _, s, _ in moments)]),
@@ -1209,16 +1478,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # With no source to reduce, as when a refit of explain leaves out
         # every column of items beside a kept table, all pass, whatever the
         # reducer.
+        names = self._source_names()
         if all(passing):
             fitted["_map"] = _Passthrough(
-                [
-                    *itertools.chain(*self.embedding_names_.values()),
-                    *self._remainder_names(),
-                ],
+                [*itertools.chain(*names), *self._remainder_names()],
                 [
                     *itertools.chain.from_iterable(
-                        [("items", column)] * len(names)
-                        for column, names in self.embedding_names_.items()
+                        [key] * len(own)
+                        for key, own in zip(keys, names, strict=True)
                     ),
                     *(("table", name) for name in self._rest_names),
                 ],
@@ -1244,10 +1511,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         starts = np.cumsum([0, *widths, n_tabular])
         # A source with no column that varies has nothing to share.
         totals = np.where(np.array(varying) > 0, totals, 0.0)
-        # Each source's random directions are drawn by its place in
-        # columns, the table's after them, whichever columns are fitted.
-        places = [*map(list(self.columns).index, self.encoders_)]
-        places.append(len(self.columns))
+        # Each source's random directions are drawn by its column's place
+        # in columns, and a block of statistics' by that and 1, the table's
+        # after them, whichever columns are fitted.
+        order = list(self.columns)
+        seeds = [
+            (order.index(column), *((1,) if of == _STATISTICS else ()))
+            for of, column in keys
+        ]
+        seeds.append((len(order),))
         # The sources reduced: those that share the budget and those that
         # keep their own.
         reduced = [
@@ -1283,7 +1555,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     cap,
                     epsilons[index],
                     (factors[index], totals[index]),
-                    places[index],
+                    seeds[index],
                 )
                 # A copy, which frees the rest of the decomposition.
                 found[index, kind, cap] = (center, components.copy(), scores)
@@ -1352,7 +1624,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 ]
             chosen = {
                 index: self._selected_columns(
-                    index,
+                    index == len(blocks),
                     methods[index],
                     sources[index],
                     int((owned[kept] == index).sum()),
@@ -1427,7 +1699,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             passed = [self._rest_names[i] for i in sorted(chosen[table])]
         elif table in whole:
             passed = list(self._rest_names)
-        names = list(self.embedding_names_.values())
         picks = tuple(chosen.get(index) for index in raw)
         kinds = []
         for index in range(table + 1):
@@ -1515,7 +1786,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     def _selected_columns(
         self,
-        index: int,
+        table: bool,
         method: str,
         source: _typing.FloatArray,
         k: int,
@@ -1525,8 +1796,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """The ``k`` columns of a source that a selection keeps.
 
         Args:
-            index: The source's place, the table's after the columns of
-                items.
+            table: Whether the source is the table.
             method: ``"corr"``, ``"qr"`` or ``"leverage"``.
             source: The source's standardized rows in the context, shape
                 (n_rows, width).
@@ -1542,7 +1812,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         owners = np.arange(source.shape[1])
         grouped: set[int] = set()
         width = source.shape[1]
-        if index == len(self.encoders_):
+        if table:
             owners = self._table_owners()
             grouped = {position for position, _, _ in self.table_encoders_}
             width = len(self._rest_names)
@@ -1573,33 +1843,37 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """The label of each source in messages: its column, or the table's.
 
         Returns:
-            The columns of items fitted, in order, then ``"table"``.
+            Each source of the columns of items fitted, in order, as its
+            names start: its column, or ``<column>__statistics`` for a
+            block of statistics; then ``"table"``.
         """
-        return [*self.encoders_, _TABLE_KEY]
+        return [*map(_label, self._item_keys()), _TABLE_KEY]
 
     def _pls_origin(self, pls: Sequence[int]) -> str:
         """What sets ``"pls"`` for some sources, to begin a message.
 
         Args:
             pls: The places of the sources that ``"pls"`` reduces, the
-                table's after the columns of items.
+                table's after those of the columns of items.
 
         Returns:
             ``"reducer='pls'"`` when ``reducer`` sets it for them all;
             else ``"'pls', from ...,"``, naming the ``reducer``, the
             :class:`Source` or the ``table`` shortcut that sets it.
         """
-        columns = list(self.encoders_)
+        keys = self._item_keys()
         origins: list[str] = []
         for index in pls:
-            if index < len(columns):
-                spec = self._item_source(columns[index])
-                origin = (
-                    f"columns[{columns[index]!r}]=Source(method='pls')"
-                    if spec.method == "pls"
-                    else "reducer='pls'"
-                )
-            elif self._table_source().method != "pls":
+            of, column = keys[index] if index < len(keys) else ("table", None)
+            if of == "items" and self._item_source(column).method == "pls":
+                origin = f"columns[{column!r}]=Source(method='pls')"
+            elif (
+                of == _STATISTICS
+                and (self._statistics_of(column, None) or Source()).method
+                == "pls"
+            ):
+                origin = f"the statistics of {column!r}, a Source(method='pls')"
+            elif of == "items" or self._table_source().method != "pls":
                 origin = "reducer='pls'"
             elif isinstance(self.table, str):
                 origin = f"table={self.table!r}"
@@ -1785,7 +2059,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         target: int,
         eps: float,
         weight: tuple[float, float],
-        place: int,
+        place: tuple[int, ...],
     ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
         """The directions of one source, and the score that ranks each.
 
@@ -1800,9 +2074,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             weight: The source's factor ``f`` and its total variance
                 ``v``, 0 if no column varies, as :func:`_factors` gives
                 them.
-            place: The source's place in ``columns``, the table's
-                ``len(columns)``, which seeds its random directions, or
-                the folds of its cross-validation for ``"pls"``.
+            place: What seeds the source's random directions, or the folds
+                of its cross-validation for ``"pls"``: its column's place
+                in ``columns``, and 1 for a block of statistics; the
+                table's is ``len(columns)``.
 
         Returns:
             A tuple (mean, directions, scores): the mean of the rows,
@@ -1812,7 +2087,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         factor, total = weight
         seed = 0 if self.random_state is None else self.random_state
-        rng = np.random.default_rng([seed, place])
+        rng = np.random.default_rng([seed, *place])
         if kind == "random":
             # Drawn, not fitted: any number of rows spans them.
             directions = _random_directions(
@@ -1849,7 +2124,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Args:
             module: The module, of which the reduction holds a copy.
-            blocks: Each column's embeddings of the context, as
+            blocks: Each source of items' columns of the context, as
                 :meth:`_fit_reduction` takes them.
             others: The columns of the table, likewise.
             fitted: The standardization, as :meth:`_fit_reduction` fits it.
@@ -1904,27 +2179,28 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         return self._table(self._reduced(blocks, self._others(rest)), rest)
 
     def _encoded(self, X: Any) -> tuple[list[_typing.FloatArray], pd.DataFrame]:  # noqa: GS030 - scikit-learn's X.
-        """Each column's embeddings of a table, and its other columns.
+        """Each source's columns of a table's items, and its other columns.
 
         Args:
             X: A table with the columns of the one given to ``fit``, as
                 :meth:`_packed` gives it.
 
         Returns:
-            A tuple (blocks, rest): the embeddings of each column of items,
-            in the order of ``columns``, each of shape (n_rows, width); and
-            the frame of the other columns, as given.
+            A tuple (blocks, rest): the columns of each source of the
+            columns of items, in the order of :meth:`_item_keys`, each of
+            shape (n_rows, width); and the frame of the other columns, as
+            given.
         """
         frame = _frame(X)
-        blocks = [
-            self.encoders_[column].transform(
-                self._augmented(column, frame.iloc[:, position])
-            )
+        encoded = [
+            self._encoding(column, frame.iloc[:, position])
             for column, position in zip(
                 self.encoders_, self._positions, strict=True
             )
         ]
-        return blocks, frame.drop(columns=frame.columns[self._positions])
+        return self._split(encoded), frame.drop(
+            columns=frame.columns[self._positions]
+        )
 
     def _augmented(self, column: Hashable, items: Any) -> Any:
         """A column's items after its augmentations, in order."""
@@ -1941,7 +2217,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         keep their gradients.
 
         Args:
-            blocks: Each column's embeddings, in the order of ``columns``,
+            blocks: Each source's columns, as :meth:`_encoded` gives them,
                 arrays of one kind and of shape (n_rows, width).
             others: The columns of the table, of that kind and of shape
                 (n_rows, n_tabular), or ``None`` for none.
@@ -2179,8 +2455,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         For lazy's own use: :mod:`lazy._paths` starts a path of gradients
         here. A column of items is a leaf of its own: the items themselves
-        if ``items`` is set, its encoder has a forward and the items have
-        one shape, and its embedding otherwise. The other columns, which
+        if ``items`` is set, its encoders (of its embedding and of its block
+        of statistics) have a forward and the items have one shape, and its
+        encoding (:meth:`_encoding`) otherwise. The other columns, which
         must be numeric, are one last leaf, unless ``remainder`` drops
         them.
 
@@ -2211,6 +2488,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             given = [frame.iloc[:, position] for frame in frames]
             label = f"{name}[{column!r}]"
             found = _steps.barrier(label, encoder)
+            if column in self.statistics_:
+                found = found or _steps.barrier(label, self.statistics_[column])
             for step in self.augmentations_[column]:
                 found = found or _steps.barrier(label, step)
             reaches = items and self._reads_items(column)
@@ -2228,8 +2507,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             leaves.append(
                 _steps.Leaf(
                     tuple(self.embedding_names_[column]),
-                    encoder.transform(self._augmented(column, given[0])),
-                    encoder.transform(self._augmented(column, given[1])),
+                    self._encoding(column, given[0]),
+                    self._encoding(column, given[1]),
                 )
             )
         if not (isinstance(self.remainder_, str) and self.remainder_ == "drop"):
@@ -2334,17 +2613,21 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-        blocks = []
+        encoded = []
         for column, tensor, crossed in zip(
             self.encoders_, tensors, through, strict=False
         ):
             if crossed:
                 for step in self.augmentations_[column]:
                     tensor = _steps.forward(step, tensor)
-                tensor = self.encoders_[column].forward(tensor)
-            blocks.append(tensor)
+                parts = [self.encoders_[column].forward(tensor)]
+                if column in self.statistics_:
+                    parts.append(self.statistics_[column].forward(tensor))
+                tensor = _joined(parts)
+            encoded.append(tensor)
+        blocks = self._split(encoded)
         others = None
-        if len(tensors) > len(blocks):
+        if len(tensors) > len(encoded):
             kept = tensors[-1]
             others = (
                 _steps.forward(self.remainder_, kept) if through[-1] else kept
@@ -2474,24 +2757,25 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             input_features: Ignored; scikit-learn passes it.
 
         Returns:
-            ``<column>__pc0`` onwards for each column's components and
-            ``table__pc0`` onwards for the table's (``__pls0`` from
-            ``"pls"``, ``__rp0`` from ``"random"`` and ``__z0`` from
-            ``"mlp"``). If the sources pass unchanged,
+            ``<column>__pc0`` onwards for each column's components,
+            ``<column>__statistics__pc0`` onwards for its block of
+            statistics' and ``table__pc0`` onwards for the table's
+            (``__pls0`` from ``"pls"``, ``__rp0`` from ``"random"`` and
+            ``__z0`` from ``"mlp"``). If the sources pass unchanged,
             ``<column>__<name>`` with each encoder's names
-            (``notes__text_hashing_3``), then ``remainder__<column>`` for
-            each column of the table. A module's columns are
-            ``embedding__z0`` onwards. Beside reduced columns, a column of
-            items that passes unchanged follows them, with its encoder's
-            names, then ``remainder__<column>`` for each column of a table
-            that passes unchanged.
+            (``notes__text_hashing_3``, ``poster__statistics__mean0``),
+            then ``remainder__<column>`` for each column of the table. A
+            module's columns are ``embedding__z0`` onwards. Beside reduced
+            columns, a column of items that passes unchanged follows them,
+            with its encoder's names, then ``remainder__<column>`` for each
+            column of a table that passes unchanged.
 
         Raises:
             sklearn.exceptions.NotFittedError: If it is not fitted.
         """
         del input_features  # Unused: the fitted table names the columns.
         validation.check_is_fitted(self, "encoders_")
-        return np.array(self._map.names(list(self.encoders_)), dtype=object)
+        return np.array(self._map.names(self._item_keys()), dtype=object)
 
     def _remainder_names(self) -> list[str]:
         """``remainder__<column>`` for each column kept, in order."""
@@ -2515,26 +2799,121 @@ def _remainder_names(names: Sequence[Any]) -> list[str]:
     return [f"remainder__{name}" for name in names]
 
 
-def _embedding_names(
-    encoders: Mapping[Hashable, _base.BaseEncoder],
-) -> dict[Hashable, list[str]]:
-    """The columns of each column's embedding, as ``embedding_names_``.
+def _names(
+    column: Hashable,
+    encoder: _base.BaseEncoder,
+    statistics: _base.BaseEncoder | None = None,
+    moved: Sequence[str] = (),
+) -> list[str]:
+    """The columns of a column's encoding, as ``embedding_names_``.
 
     Args:
-        encoders: The fitted encoder of each column of items, by its name.
+        column: The column of items.
+        encoder: Its fitted encoder.
+        statistics: The fitted encoder of its block of statistics, or
+            ``None`` for none.
+        moved: The names in the block of the last columns of ``encoder``,
+            which join it.
 
     Returns:
-        ``<column>__<name>`` with each encoder's names, by the column's
-        name, in the order of ``encoders``.
+        ``<column>__<name>`` with each name of the encoder, then
+        ``<column>__statistics__<name>`` for each column of the block:
+        ``moved``, then each name of ``statistics`` without its encoder's
+        modality and class, as ``mean0``.
     """
-    return {
-        column: _names(column, encoder) for column, encoder in encoders.items()
-    }
+    own = [str(name) for name in encoder.get_feature_names_out()]
+    kept = len(own) - len(moved)
+    block = list(moved)
+    if statistics is not None:
+        block += _bare(statistics, statistics.get_feature_names_out())
+    return [
+        *(f"{column}__{name}" for name in own[:kept]),
+        *(f"{column}__{_STATISTICS}__{name}" for name in block),
+    ]
 
 
-def _names(column: Hashable, encoder: _base.BaseEncoder) -> list[str]:
-    """The columns of a column's embedding, ``<column>__<name>``."""
-    return [f"{column}__{name}" for name in encoder.get_feature_names_out()]
+def _bare(encoder: _base.BaseEncoder, names: Iterable[Any]) -> list[str]:
+    """Names of an encoder's columns without its modality and class."""
+    prefix = f"{encoder.modality}_{type(encoder).__name__.lower()}_"
+    return [str(name).removeprefix(prefix) for name in names]
+
+
+def _label(key: tuple[str, Hashable]) -> str:
+    """How the names of a source of the columns of items start.
+
+    Args:
+        key: The source's key, as :attr:`Tabularizer.methods_` names it.
+
+    Returns:
+        Its column, or ``<column>__statistics`` for a block of statistics.
+    """
+    of, column = key
+    return f"{column}__{_STATISTICS}" if of == _STATISTICS else str(column)
+
+
+def _as_source(key: tuple[Any, Any]) -> tuple[Any, Any]:
+    """What a source's column reads, as ``sources_`` gives it.
+
+    Args:
+        key: The source's key, as :attr:`Tabularizer.origins_` gives it.
+
+    Returns:
+        ``("items", column)`` for a block of statistics; else ``key``.
+    """
+    of, column = key
+    return ("items", column) if of == _STATISTICS else key
+
+
+def _statistics_encoder(
+    column: Hashable, block: Source, encoder: _base.BaseEncoder, items: Any
+) -> _base.BaseEncoder:
+    """A new encoder, unfitted, of a column's block of statistics.
+
+    Args:
+        column: The column, for the errors.
+        block: The block's :class:`Source`.
+        encoder: The column's encoder, unfitted.
+        items: The column's items that both encoders read.
+
+    Returns:
+        The block's encoder: if ``block`` names none, the statistics
+        encoder of ``encoder``'s modality, set to suit the column as its
+        ``_as_block_beside`` sets it.
+
+    Raises:
+        TypeError: As :func:`_encoder` raises.
+        UnknownNameError: As :func:`_encoder` raises.
+        ValueError: If ``block`` names no encoder and the modality has no
+            statistics encoder.
+    """
+    if block.encoder is not None:
+        return _encoder(column, block.encoder)
+    modality = encoder.modality
+    name = f"{modality}_{_STATISTICS}"
+    if name not in registry.list_encoders():
+        raise ValueError(
+            f"columns[{column!r}] has a block of statistics, but its"
+            f" encoder's modality, {modality!r}, has no statistics encoder;"
+            " give the block one, as statistics=lazy.Source(<encoder>)"
+        )
+    default = registry.get_encoder(name)
+    return default._as_block_beside(encoder, items)  # noqa: SLF001 - the encoders' contract.
+
+
+def _joined(parts: Sequence[Any]) -> Any:
+    """Arrays of some rows side by side; one part as it is.
+
+    Args:
+        parts: Numpy arrays or torch tensors of one kind, shape (n_rows,
+            width).
+
+    Returns:
+        Them side by side, shape (n_rows, total width).
+    """
+    if len(parts) == 1:
+        return parts[0]
+    xp = array_api_compat.array_namespace(*parts)
+    return xp.concat(list(parts), axis=1)
 
 
 # How many context items :func:`_context_mean` stacks at once.
@@ -3455,6 +3834,7 @@ def _factors(
     varying: list[int],
     n_items: int,
     overrides: Mapping[int, float],
+    entries: Sequence[int],
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """The factor that multiplies each standardized source, and its total.
 
@@ -3470,6 +3850,9 @@ def _factors(
         overrides: The total variance of each source whose
             :class:`Source` gives one, by its place, which replaces what
             ``weights`` gives it.
+        entries: The entry of a list of ``weights`` that each source of
+            ``varying`` takes: its column's place, or ``n_items`` for the
+            table.
 
     Returns:
         A tuple (factors, totals), each of shape (len(varying),): the
@@ -3507,7 +3890,7 @@ def _factors(
                 f" one for the table, last: {n_items + 1} numbers here;"
                 f" {weights=}"
             )
-        totals = given[: len(varying)]
+        totals = given[list(entries[: len(varying)])]
         factors = np.asarray(np.sqrt(totals / counts))
     for index, weight in overrides.items():
         if index < len(varying):
@@ -3785,7 +4168,7 @@ def _side_by_side(blocks: Sequence[Any], others: Any) -> Any:
     """Some rows' embeddings side by side, of the kind of ``others``.
 
     Args:
-        blocks: Each column's embeddings, shape (n_rows, width).
+        blocks: Each source of items' columns, shape (n_rows, width).
         others: The rows' columns of the table, of that kind, for the
             number of rows when there is no column of items.
 
@@ -3841,8 +4224,8 @@ def _standardized(
     """Some rows' sources as a reduction reads them.
 
     Args:
-        blocks: Each column's embeddings, in the order of ``columns``,
-            numpy arrays or torch tensors of shape (n_rows, width).
+        blocks: Each source of items' columns, as :attr:`weights_` orders
+            them, numpy arrays or torch tensors of shape (n_rows, width).
         others: The columns of the table, of that kind and of shape
             (n_rows, n_tabular).
         mean: ``mean_``.
@@ -3941,8 +4324,9 @@ class _Standardizing(abc.ABC):
         """Some rows' output columns, of their standardized sources.
 
         Args:
-            blocks: Each column's embeddings, numpy arrays or torch
-                tensors of shape (n_rows, width).
+            blocks: Each source of items' columns, each column's embedding
+                then its block of statistics if it has one, numpy arrays
+                or torch tensors of shape (n_rows, width).
             others: The columns of the table, of that kind and of shape
                 (n_rows, n_tabular).
             moments: The standardization.
@@ -4117,21 +4501,22 @@ class _Components(_Standardizing):
             )
         return xp.where(gone, _constant(np.full((), fill), joined), reduced)
 
-    def names(self, columns: Sequence[Hashable]) -> list[str]:
+    def names(self, keys: Sequence[tuple[str, Hashable]]) -> list[str]:
         """``<column>__pc0`` onwards per source, ``__z0`` with a network.
 
-        ``pls`` or ``rp`` in place of ``pc``, as ``prefix`` says; then
+        ``<column>__statistics__pc0`` for a block of statistics, ``pls``
+        or ``rp`` in place of ``pc`` as ``kinds`` or ``prefix`` says; then
         the names of the embeddings that pass unchanged, and
         ``remainder__<column>`` for each column of a table that follows.
 
         Args:
-            columns: The columns of items, in order; the table is
-                ``"table"``.
+            keys: The key of each source of the columns of items, in
+                order; the table is ``"table"``.
 
         Returns:
             The name of each output column.
         """
-        labels = [*map(str, columns), "table"]
+        labels = [*map(_label, keys), "table"]
         counts = dict.fromkeys(range(len(labels)), 0)
         names = []
         for block in self.blocks:
@@ -4146,39 +4531,56 @@ class _Components(_Standardizing):
             counts[block] += 1
         return names + list(self.raw_names) + self._passed_names()
 
-    def sources(self, columns: Sequence[Hashable]) -> list[tuple[str, Any]]:
+    def origins(
+        self, keys: Sequence[tuple[str, Hashable]]
+    ) -> list[tuple[str, Any]]:
+        """The source of each output column, as ``origins_`` gives it.
+
+        Args:
+            keys: The key of each source of the columns of items, in order.
+
+        Returns:
+            Its key, or ``("table", None)``, per reduced column, then per
+            column of a source that follows.
+        """
+        labels = [*keys, ("table", None)]
+        widths = np.diff(self.starts).tolist()
+        raw = itertools.chain.from_iterable(
+            [labels[k]] * (widths[k] if chosen is None else len(chosen))
+            for k, chosen in zip(self.raw, self._chosen(), strict=True)
+        )
+        return [
+            *(labels[block] for block in self.blocks),
+            *raw,
+            *[("table", None)] * len(self.table_names or []),
+        ]
+
+    def sources(
+        self, keys: Sequence[tuple[str, Hashable]]
+    ) -> list[tuple[str, Any]]:
         """What each output column reads, as ``sources_`` gives it.
 
         Args:
-            columns: The columns of items, in order.
+            keys: The key of each source of the columns of items, in order.
 
         Returns:
             ``("items", column)`` or ``("table", None)`` per reduced
-            column, ``("items", column)`` per column of an embedding that
-            follows, then ``("table", name)`` per column of a table that
-            follows.
+            column, ``("items", column)`` per column of an embedding or a
+            block of statistics that follows, then ``("table", name)`` per
+            column of a table that follows.
         """
-        reduced = [
-            ("table", None)
-            if block == len(columns)
-            else ("items", columns[block])
-            for block in self.blocks
-        ]
-        widths = np.diff(self.starts).tolist()
-        raw = itertools.chain.from_iterable(
-            [("items", columns[k])]
-            * (widths[k] if chosen is None else len(chosen))
-            for k, chosen in zip(self.raw, self._chosen(), strict=True)
-        )
-        return [*reduced, *raw, *self._passed_sources()]
+        passed = self._passed_sources()
+        origins = self.origins(keys)
+        inner = origins[: len(origins) - len(passed)]
+        return [*map(_as_source, inner), *passed]
 
     def methods(
-        self, columns: Sequence[Hashable], n_tabular: int
+        self, keys: Sequence[tuple[str, Hashable]], n_tabular: int
     ) -> dict[tuple[str, Any], tuple[str, int | None]]:
         """How each source was cut, as ``methods_`` gives it.
 
         Args:
-            columns: The columns of items, in order.
+            keys: The key of each source of the columns of items, in order.
             n_tabular: Unused: ``starts`` holds the table's width. A
                 :class:`_Module`, which has no ``starts``, reads it.
 
@@ -4186,11 +4588,8 @@ class _Components(_Standardizing):
             (method, number of output columns) per source.
         """
         del n_tabular  # Unused: starts holds the table's width.
-        counts = collections.Counter(
-            ("table", None) if of == "table" else (of, column)
-            for of, column in self.sources(columns)
-        )
-        labels = [*(("items", column) for column in columns), ("table", None)]
+        counts = collections.Counter(self.origins(keys))
+        labels = [*keys, ("table", None)]
         return {
             label: (kind, counts[label])
             for label, kind in zip(
@@ -4287,35 +4686,45 @@ class _Module(_Standardizing):
         del fill  # Unused: no column belongs to one item.
         return _through_module(self.network, _inputs(joined, absent))
 
-    def names(self, columns: Sequence[Hashable]) -> list[str]:
+    def names(self, keys: Sequence[tuple[str, Hashable]]) -> list[str]:
         """``embedding__z0`` onwards, then a following table's columns.
 
         Each reduced column reads every source.
         """
-        del columns  # Unused: no column belongs to one source.
+        del keys  # Unused: no column belongs to one source.
         names = [f"embedding__z{i}" for i in range(self.width)]
         return names + self._passed_names()
 
-    def sources(self, columns: Sequence[Hashable]) -> list[tuple[Any, Any]]:
+    def origins(
+        self, keys: Sequence[tuple[str, Hashable]]
+    ) -> list[tuple[Any, Any]]:
         """``(None, None)`` per reduced column, then the table's, if any."""
-        del columns  # Unused: no column belongs to one source.
+        del keys  # Unused: no column belongs to one source.
+        passed = [("table", None)] * len(self.table_names or [])
+        return [(None, None)] * self.width + passed
+
+    def sources(
+        self, keys: Sequence[tuple[str, Hashable]]
+    ) -> list[tuple[Any, Any]]:
+        """``(None, None)`` per reduced column, then the table's, if any."""
+        del keys  # Unused: no column belongs to one source.
         return [(None, None)] * self.width + self._passed_sources()
 
     def methods(
-        self, columns: Sequence[Hashable], n_tabular: int
+        self, keys: Sequence[tuple[str, Hashable]], n_tabular: int
     ) -> dict[tuple[str, Any], tuple[str, int | None]]:
         """``("module", None)`` per source it reads; a passing table's.
 
         Args:
-            columns: The columns of items, in order.
+            keys: The key of each source of the columns of items, in order.
             n_tabular: The number of the table's columns read as numbers.
 
         Returns:
             (method, number of output columns) per source.
         """
-        found: dict[tuple[str, Any], tuple[str, int | None]] = {
-            ("items", column): ("module", None) for column in columns
-        }
+        found: dict[tuple[str, Any], tuple[str, int | None]] = dict.fromkeys(
+            keys, ("module", None)
+        )
         if self.table_names:
             found["table", None] = ("pass", len(self.table_names))
         elif n_tabular:
@@ -4347,7 +4756,8 @@ class _Passthrough:
     Attributes:
         feature_names: The name of each output column.
         feature_sources: What each output column reads, as ``sources_``
-            gives it.
+            gives it, but ``("statistics", column)`` for a column of a
+            block of statistics, as ``origins_`` gives it.
     """
 
     feature_names: list[str]
@@ -4368,31 +4778,40 @@ class _Passthrough:
         del moments  # Unused: the embeddings pass as they are.
         return _side_by_side(blocks, others)
 
-    def names(self, columns: Sequence[Hashable]) -> list[str]:
+    def names(self, keys: Sequence[tuple[str, Hashable]]) -> list[str]:
         """The names of the embeddings', then the table's, columns."""
-        del columns  # Unused: the names are fitted.
+        del keys  # Unused: the names are fitted.
         return list(self.feature_names)
 
-    def sources(self, columns: Sequence[Hashable]) -> list[tuple[str, Any]]:
+    def origins(
+        self, keys: Sequence[tuple[str, Hashable]]
+    ) -> list[tuple[str, Any]]:
+        """Each source's key per column of it, as ``origins_`` gives it."""
+        del keys  # Unused: the sources are fitted.
+        return [
+            ("table", None) if of == "table" else (of, column)
+            for of, column in self.feature_sources
+        ]
+
+    def sources(
+        self, keys: Sequence[tuple[str, Hashable]]
+    ) -> list[tuple[str, Any]]:
         """``("items", column)`` per embedding column, then the table's."""
-        del columns  # Unused: the sources are fitted.
-        return list(self.feature_sources)
+        del keys  # Unused: the sources are fitted.
+        return [*map(_as_source, self.feature_sources)]
 
     def methods(
-        self, columns: Sequence[Hashable], n_tabular: int
+        self, keys: Sequence[tuple[str, Hashable]], n_tabular: int
     ) -> dict[tuple[str, Any], tuple[str, int | None]]:
         """``("pass", width)`` per source, as ``methods_`` gives it.
 
         Args:
-            columns: Unused: the sources are fitted.
+            keys: Unused: the sources are fitted.
             n_tabular: Unused: the table passes.
 
         Returns:
             (method, number of output columns) per source.
         """
-        del columns, n_tabular  # Unused: every source passes.
-        counts = collections.Counter(
-            ("table", None) if of == "table" else (of, column)
-            for of, column in self.feature_sources
-        )
+        del keys, n_tabular  # Unused: every source passes.
+        counts = collections.Counter(self.origins([]))
         return {label: ("pass", count) for label, count in counts.items()}

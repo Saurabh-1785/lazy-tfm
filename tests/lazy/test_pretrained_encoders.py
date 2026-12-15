@@ -10,6 +10,7 @@ request.
 
 import dataclasses
 from importlib import metadata
+import itertools
 import json
 import sys
 import warnings
@@ -1630,6 +1631,75 @@ def test_an_explanation_records_the_pixels_a_networks_crop_reads(
             model, X[16:], y[16:], X[:16], y[:16], method="gradient"
         )
         assert behind.crops == crops
+    # A block of statistics reads every pixel, so no window is recorded.
+    tab.set_params(columns={"cutout": encoder}, statistics=True)
+    model.fit(X[:16], y[:16])
+    beside = lazy.interp.explain(
+        model, X[16:], y[16:], X[:16], y[:16], method="gradient"
+    )
+    assert beside.crops is None
+
+
+@pytest.mark.parametrize("bands", [1, 3])
+@pytest.mark.parametrize(
+    ("stretch", "moved"),
+    [("item", ("low", "high")), ("context", ("clipped",))],
+)
+def test_beside_a_block_what_the_stretch_removes_joins_the_block(
+    fakes, bands, stretch, moved
+):
+    # What Statistics lacks of what the stretch removes, the bounds at
+    # "item" and the fraction clipped at "context", joins the block.
+    shape = (12, 8, 8) if bands == 1 else (12, 8, 8, 3)
+    images = list(np.random.default_rng(16).lognormal(size=shape))
+    X = pd.DataFrame({"cutout": images})
+    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    tab = lazy.Tabularizer(
+        {"cutout": encoder}, statistics=True, n_columns=None
+    ).fit(X)
+    width = encoder._recipe().width
+    assert tab.encoders_["cutout"].append == moved
+    assert tab.statistics_["cutout"].n_channels == bands
+    stretched = [
+        f"stretch_{name}{band}"
+        for name, band in itertools.product(moved, range(3))
+    ]
+    statistics = lazy.image.Statistics(n_channels=bands).fit(images)
+    block = [
+        f"cutout__statistics__{name.removeprefix('image_statistics_')}"
+        for name in [*stretched, *statistics.get_feature_names_out()]
+    ]
+    out = tab.transform(X)
+    assert list(out.columns[width:]) == block
+    # The network's columns and the stretch's are the encoder's alone.
+    alone = sklearn_base.clone(encoder).set_params(append=moved)
+    rows = alone.fit(images).transform(images)
+    np.testing.assert_array_equal(out.iloc[:, :width], rows[:, :width])
+    np.testing.assert_array_equal(out[block[: len(stretched)]], rows[:, width:])
+    np.testing.assert_array_equal(
+        out[block[len(stretched) :]], statistics.transform(images)
+    )
+
+
+def test_beside_a_block_an_append_given_stays_and_alone_none_changes(fakes):
+    images = list(np.random.default_rng(16).lognormal(size=(12, 8, 8)))
+    X = pd.DataFrame({"cutout": images})
+    encoder = _encoder("image:dinov2-with-registers-small")
+    width = encoder._recipe().width
+    given = sklearn_base.clone(encoder).set_params(append=("mean",))
+    kept = lazy.Tabularizer(
+        {"cutout": given}, statistics=True, n_columns=None
+    ).fit(X)
+    assert kept.encoders_["cutout"].append == ("mean",)
+    names = kept.get_feature_names_out()
+    assert names[width] == "cutout__image_pretrained_mean0"
+    assert names[width + 3] == "cutout__statistics__mean0"
+    # The encoder given is not changed, and alone appends as before.
+    lazy.Tabularizer({"cutout": encoder}, statistics=True, n_columns=None).fit(
+        X
+    )
+    assert encoder.append is None
+    assert encoder.fit(images).transform(images).shape[1] == width + 6
 
 
 def _forward_cases():

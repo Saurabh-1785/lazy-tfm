@@ -241,7 +241,10 @@ images with general networks use, with the softening $s = 20$
 | `"item"` (default) | the percentiles of the image's own band | each image's contrast, but not its brightness or its colour | the bounds `low0`, `low1`, `low2`, `high0`, `high1`, `high2` |
 | `"context"` | the percentiles of all the band's pixels in the images that `fit` gets | brightness and colour, on one scale for every image, up to the clip at $b$ | `mean0` to `mean2`, `std0` to `std2`, `clipped0` to `clipped2` |
 
-The appended columns keep what the stretch removes. They are statistics of
+The appended columns keep what the stretch removes. A Tabularizer that
+reduces them with the embedding may keep little of them: on mango_mass,
+#669 found a separate source of statistics much better (see
+[A block of statistics](#a-block-of-statistics)). They are statistics of
 each band of the image before the stretch, one column per band of RGB; a grey
 image's band is repeated. `append` chooses them, in order, from:
 
@@ -535,8 +538,8 @@ A `Source` has four settings:
 |---|---|---|
 | `method` | how the source is cut to its share | the Tabularizer's `reducer` |
 | `columns` | a budget of its own, or `None` to pass the source unchanged | `"share"`: a share of `n_columns` |
-| `weight` | its claim on the shared budget | its entry of `weights` |
-| `statistics` | for a column of images, a block of statistics as a source | off; not implemented yet (#675) |
+| `weight` | its claim on the shared budget | its entry of `weights`; for a block of statistics, its column's `Source`'s `weight` if set, else the column's entry |
+| `statistics` | for a column of items, a block of statistics beside its embedding, a source of its own (see [A block of statistics](#a-block-of-statistics)) | the Tabularizer's `statistics`, `False` |
 
 The methods come in three families:
 
@@ -687,6 +690,78 @@ So `"corr"` suits a wide table that predicts the target through some of
 its columns, when the targets are known at `fit`; `"keep"` passes every
 column when the budget can hold them; and a projection keeps the table's
 variance when no few columns carry it.
+
+### A block of statistics
+
+A column of items can have a block of statistics of its items beside its
+embedding, a source of its own. `statistics` sets it, on the column's
+`Source` or, for every column of images whose `Source` sets none, on the
+Tabularizer:
+
+```python
+lazy.Tabularizer(
+    {
+        "poster": "image",
+        "cover": lazy.Source("image", statistics=False),
+        "curve": lazy.Source("time", statistics=True),
+    },
+    statistics=True,  # the poster's block; the cover has none
+    n_columns=120,
+)
+```
+
+It takes `False`, for no block; `True`, for the statistics encoder of the
+column's modality with its defaults ({class}`lazy.image.Statistics`,
+{class}`lazy.text.Statistics` or {class}`lazy.time.Statistics`); an
+encoder, or its name, for another; or a `Source` of the block, whose
+`encoder` is that encoder (`None` for the modality's) and whose `method`,
+`columns` and `weight` are the block's. The Tabularizer's `statistics`
+reaches columns of images alone; a column of text or of time series has a
+block only through its own `Source`. The default is `False`, so no column
+has a block unless it is asked for, until a block is measured against none
+on the eight MulTaBench tables of #608 and on astronomical cutouts.
+
+The block reads the column's items after the column's augmentations, once
+for both encoders, and it is reduced as every source is: standardized,
+weighted, given a share of `n_columns` and cut to it. Its method is its
+`Source`'s, or else the table's `Source`'s, or else `reducer`, so
+`table="corr"` selects the statistics, raw, as it selects the table's
+columns. Its weight is its `Source`'s, or else, if the block shares the
+budget, the column's `Source`'s `weight`, or else the column's entry of
+`weights`: a column's weight, given either way, weighs both its embedding
+and its block. Its columns are
+named `<column>__statistics__<name>`, as `poster__statistics__mean0`, or
+`poster__statistics__pc0` onwards when projected, and reach the output
+where step 5 above puts a source's; `embedding_names_` lists them after
+the embedding's. `methods_` and `origins_` key the block `("statistics",
+column)` beside the embedding's `("items", column)`; `statistics_` holds
+its fitted encoder; `sources_` gives `("items", column)` for both, so that
+removing the column at the Tabularizer's output removes both blocks.
+Groups of the names, or of `origins_`, separate them (see
+{doc}`interpretability`).
+
+The default block of a column of images reads as many channels as the
+column's encoder, if it has `n_channels`, or else as the first image that
+is not missing has: 1 for an array of two dimensions or an image file of
+one band, and 3 for an image file of more bands, which reads as RGB.
+
+Beside a block, {class}`lazy.image.Pretrained` with `append=None` (its
+default) keeps none of its appended statistics in the embedding. What the
+stretch removes and {class}`lazy.image.Statistics` does not hold joins the
+block, first: the bounds under `stretch="item"`, named `stretch_low0` to
+`stretch_low2` and `stretch_high0` to `stretch_high2`, and the fraction
+clipped under `"context"`, `stretch_clipped0` to `stretch_clipped2`. The
+mean and the standard deviation are the block's own. The embedding then
+holds the network's columns alone. An `append` given is kept in the
+embedding, and the encoder used alone appends as above.
+
+[#669](https://github.com/biprateep/lazy-tfm/issues/669) measured the idea
+before the block existed, with two columns of items: on one fold of
+mango_mass, 182 test rows, giving the image a second source of statistics
+(`image.Pretrained` beside an `image_statistics` column of the same images)
+lowered CRPS by 29% to 44% (29.0%, 34.3%, 38.5% and 43.5% in the four
+rows of its table) against `append=("mean", "std")` reduced with the embedding. The
+block itself has not been measured.
 
 ### Partial least squares and random directions
 

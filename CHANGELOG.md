@@ -42,9 +42,8 @@ change the API.
   `n_columns`, or `None`, which passes the source unchanged outside
   `n_columns`; `table="keep"` is `Source(columns=None)`. Its `weight`
   replaces the source's entry of `weights`, which keeps its values, and is
-  refused beside a budget of its own. Its `statistics` raises
-  `NotImplementedError` for now
-  ([#675](https://github.com/biprateep/lazy-tfm/issues/675)). The budget is
+  refused beside a budget of its own. Its `statistics` gives a column a
+  block of statistics, as below. The budget is
   allocated as before, and a selected source keeps as many columns as its
   share; one whose share covers its columns passes whole, and the columns
   it does not use go to the sources still sharing, ranked again until no
@@ -64,6 +63,39 @@ change the API.
   earlier prototype, `select`, `select_leverage` and `select_target`, as
   `qr`, `leverage` and `corr`
   ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
+- A column of items can have a block of statistics of its items beside its
+  embedding, a source of its own: `Source(statistics=...)` takes `False`,
+  `True` (the modality's `Statistics` encoder, an image's with the
+  column's number of channels), an encoder or its name, or a `Source` of
+  the block with its own encoder, method, budget and weight, and
+  `Tabularizer(statistics=...)` sets the block of every column of images
+  whose `Source` sets none. The default is `False`, which gives the same
+  output as before, to the bit, and a Tabularizer pickled before
+  `statistics` existed loads with it. `Source(statistics=...)` now
+  defaults to `None`, which takes the Tabularizer's setting, rather than
+  `False`: a `Source` pickled before this change still holds `False`, and
+  so opts its column out of a Tabularizer's `statistics=True`. The block
+  reads the column's items after its augmentations, once for both
+  encoders, and is reduced as any source: its method is its `Source`'s,
+  else the table's, else `reducer`; its weight its `Source`'s, else its
+  column's `Source`'s, else the column's entry of `weights`; its random
+  directions are drawn from `SeedSequence([random_state, k, 1])`.
+  Its columns are named `<column>__statistics__<name>`; `methods_`,
+  `selected_` and the new `origins_`, the source of each output column, key
+  it `("statistics", column)`; `statistics_` holds its fitted encoder; and
+  `sources_` gives it as the column, so that removing the column at the
+  Tabularizer's output removes both. Beside a block, `image.Pretrained`
+  with `append=None` keeps no statistic in its embedding: the bounds under
+  `stretch="item"` and the fraction clipped under `"context"`, which
+  `image.Statistics` lacks, join the block as `stretch_low0`,
+  `stretch_high0` and `stretch_clipped0` onwards; used alone it appends as
+  before. [#669](https://github.com/biprateep/lazy-tfm/issues/669)
+  measured the idea with two columns of items, `image.Pretrained` beside
+  an `image_statistics` column, on one fold of mango_mass (182 test rows):
+  CRPS was 29% to 44% lower than with `append=("mean", "std")` reduced
+  with the embedding. The block itself has not been measured. The encoder
+  benchmark takes `--statistics off on`
+  ([#675](https://github.com/biprateep/lazy-tfm/issues/675)).
 - The budget per source that this release first took as a mapping in
   `n_columns`
   ([#674](https://github.com/biprateep/lazy-tfm/issues/674)) is replaced,
