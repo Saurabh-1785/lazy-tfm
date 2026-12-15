@@ -823,9 +823,12 @@ def test_limix_with_a_constant_context_gives_the_densities_of_a_whole_pass(
     X, X_test = np.nan_to_num(X), np.nan_to_num(X_test)
     whole, cached = _whole_and_cached(X, z, X_test)
     # The cache and the whole pass round differently in float32, as
-    # predict's cache and forward do.
+    # predict's cache and forward do. In float64 the two gradients agree
+    # to 3e-10; in float32 the whole pass alone, with its context rows in
+    # another order, moves them by up to 4e-3 relative, and each pass is
+    # up to 6e-3 from float64's (#641).
     torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-4)
-    torch.testing.assert_close(cached[1], whole[1], rtol=1e-3, atol=1e-4)
+    torch.testing.assert_close(cached[1], whole[1], rtol=1e-2, atol=1e-4)
 
 
 @pytest.mark.checkpoint

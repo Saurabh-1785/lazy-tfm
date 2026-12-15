@@ -2,12 +2,16 @@
 # Copyright (c) 2025 Biprateep Dey
 """Warnings that point at the user's line, not at lazy's own code."""
 
+import contextlib
 import inspect
 import os
 from typing import Any
 import warnings
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
+# The name that contextlib's frames carry, which a relocated interpreter's
+# compiled files may keep from their build rather than take from __file__.
+_CONTEXTLIB_FILE = contextlib.ContextDecorator.__call__.__code__.co_filename
 
 
 class LazyWarning(UserWarning):
@@ -20,6 +24,10 @@ class LazyWarning(UserWarning):
 
 def warn(message: str, category: type[Warning]) -> None:
     """Issues a warning attributed to the first caller outside lazy.
+
+    The frames of ``contextlib`` are passed over too: a context manager or
+    decorator that lazy wraps around its own methods, such as
+    ``own_precision``, puts one between lazy's frames.
 
     Args:
         message: The warning's text.
@@ -36,6 +44,7 @@ def warn(message: str, category: type[Warning]) -> None:
         and frame.f_back is not None
         and (
             frame.f_code.co_filename.startswith(_PACKAGE_DIR)
+            or frame.f_code.co_filename == _CONTEXTLIB_FILE
             or (
                 frame.f_code.co_filename == "<string>"
                 and frame.f_code.co_name == "__init__"

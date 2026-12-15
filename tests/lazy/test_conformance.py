@@ -126,6 +126,15 @@ def test_a_large_unbagged_context_warns(data):
     )
 
 
+def test_a_warning_from_fit_points_at_the_callers_line(data):
+    # fit runs inside own_precision, whose contextlib frame lies between
+    # lazy's frames and is not the caller's.
+    X, z, _ = data
+    with pytest.warns(lazy.ContextSizeWarning) as record:
+        _Limited().fit(X, z)
+    assert record[0].filename == __file__
+
+
 class _Pretrained(_Limited):
     context_limit_note = "was pretrained on tables of up to {limit:,} rows"
 
