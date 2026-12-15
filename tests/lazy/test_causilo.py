@@ -440,8 +440,18 @@ def test_15s_pass_is_the_same_when_upstream_runs_each_stage_in_chunks(
     )
     chunked = run()
     assert budgets
-    for part, whole_part in zip(chunked, whole, strict=True):
-        torch.testing.assert_close(part, whole_part, rtol=0, atol=0)
+    # The network is float32, and a chunk's matrix products can sum in
+    # another order: equal to float32 rounding, of the targets' spread for
+    # the means and of the largest gradient for the gradients.
+    for part, whole_part, scale in zip(
+        chunked,
+        whole,
+        (y.std(), whole[1].abs().max(), whole[2].abs().max()),
+        strict=True,
+    ):
+        torch.testing.assert_close(
+            part, whole_part, rtol=0, atol=1e-6 * float(scale)
+        )
 
 
 def test_15s_smoothed_ranks_refuse_a_context_with_a_missing_value():
