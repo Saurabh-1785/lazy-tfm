@@ -112,7 +112,7 @@ def _cases():
         "one row": X[:1],
         # A column with no present value, which one row keeps.
         "one row with gaps": gaps[:1],
-        # Its variance overflows, so its spread is infinite.
+        # Its sum of squares overflows float64.
         "huge": X * np.array([1.0, 1e160, 1.0, 1.0, 1.0, 1.0]),
     }
 
@@ -306,9 +306,7 @@ def _views_15(context, query):
     return ours, list(zip(views, query_views, strict=True))
 
 
-# Upstream 1.5 fits a column whose moments overflow in units of a power of
-# two, which the pass does not yet do.
-@pytest.mark.parametrize("name", [name for name in _cases() if name != "huge"])
+@pytest.mark.parametrize("name", list(_cases()))
 def test_each_15_view_is_upstreams_to_the_float32_bit(name):
     context = _cases()[name]
     # Queries at the context's own values too, where the ranks interpolate
@@ -318,6 +316,27 @@ def test_each_15_view_is_upstreams_to_the_float32_bit(name):
     for view, expected in zip(ours, upstream, strict=True):
         for table, table_expected in zip(view, expected, strict=True):
             np.testing.assert_array_equal(table.float().numpy(), table_expected)
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_a_15_view_of_a_column_too_large_to_square_has_finite_gradients(
+    index,
+):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
+
+    table = _cases()["huge"]
+    columns = columns_lib.CanonicalColumns.fit(table, effective_rows=len(table))
+    context = torch.tensor(table, requires_grad=True)
+    query = torch.tensor(np.vstack([_queries(), table[:5]]), requires_grad=True)
+    view = causilo._views_v1_5(
+        causilo._canonical(context, columns),
+        causilo._canonical(query, columns),
+        3,
+    )[index]
+    sum(part.nan_to_num().sum() for part in view).backward()
+    assert context.grad.isfinite().all() and query.grad.isfinite().all()
 
 
 # A context of one row has one value per column to rank against, so its
@@ -352,8 +371,17 @@ def test_the_15_views_give_missing_values_no_gradient_and_others_finite(
         assert tensor.grad.abs().sum() > 0
 
 
-@pytest.mark.parametrize("index", [0, 1, 2])
-def test_each_15_views_gradient_is_its_finite_difference(index):
+# A unit of 2**530 puts column 1 beyond the square root of float64's
+# largest value, so its standardization takes upstream's scaled moments;
+# the finite difference stays relative, as the unit multiplies inside the
+# view. The Gaussian ranks take no standardization, and at that unit the
+# gradient of their interpolation's slope, about 1 / x**2, is subnormal, so
+# they are checked at a unit of 1 only.
+@pytest.mark.parametrize(
+    ("index", "unit"),
+    [(0, 1.0), (1, 1.0), (2, 1.0), (0, 2.0**530), (1, 2.0**530)],
+)
+def test_each_15_views_gradient_is_its_finite_difference(index, unit):
     torch = pytest.importorskip("torch")
     pytest.importorskip("causilo")
     from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
@@ -365,16 +393,19 @@ def test_each_15_views_gradient_is_its_finite_difference(index):
     table[0, 1] = 60.0
     missing = torch.from_numpy(rng.random((40, 3)) < 0.1)
     query = rng.lognormal(size=(12, 3)) * 1.5
-    columns = columns_lib.CanonicalColumns.fit(table, effective_rows=40)
+    units = torch.tensor([1.0, unit, 1.0], dtype=torch.float64)
+    columns = columns_lib.CanonicalColumns.fit(
+        table * units.numpy(), effective_rows=40
+    )
 
     def view(context, query):
         """The view of both tables, with a missing value as 0."""
-        context = torch.where(missing, torch.nan, context)
+        context = torch.where(missing, torch.nan, context * units)
         return tuple(
             part.nan_to_num()
             for part in causilo._views_v1_5(
                 causilo._canonical(context, columns),
-                causilo._canonical(query, columns),
+                causilo._canonical(query * units, columns),
                 3,
             )[index]
         )

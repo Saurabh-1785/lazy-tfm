@@ -131,11 +131,18 @@ for the gradient methods, `explain_context` or the adaptive reducer. LAZY
 computes the three views on the graph from the context it is given: the
 standardized view as above; the robust view, the standardized column less its
 median, over its interquartile range, soft-clipped at 3 and bounded as the
-standardized view; and the Gaussian ranks. It flips the signs of each
-member's columns and target as upstream's plan says, runs every member
-through upstream's network, and combines their quantiles as `predict` does:
-it negates and reverses the quantiles of a member whose target was flipped,
-drops a quarter of the members at each end of every level, and averages the
+standardized view; and the Gaussian ranks. A column whose mean or standard
+deviation overflows float64, as with values of about $10^{154}$ and above,
+is standardized as upstream does it, in units of the power of two $u$ at or
+below its largest magnitude $m$. Its center $c$ is the mean of its values
+over $u$, clipped to $\pm m/u$, times $u$. Its scale $s$ is the standard
+deviation of those values about $r$, the mean of their deviations from
+$c/u$, at most $m/u$, times $u$, plus $10^{-6}$. A value $x$ becomes
+$(x/2 - c/2)/(s/2) - r u/s$. The unit and the bound take no gradient.
+LAZY flips the signs of each member's columns and target as upstream's plan
+says, runs every member through upstream's network, and combines their
+quantiles as `predict` does: it negates and reverses the quantiles of a
+member whose target was flipped, drops a quarter of the members at each end of every level, and averages the
 rest in double precision. Each view equals upstream's bit for bit on the
 tested tables, missing values among them. A Gaussian rank is a step function
 of a context value, so the ranks of the context take no gradient, and their

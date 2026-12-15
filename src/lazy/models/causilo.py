@@ -1236,8 +1236,13 @@ def _standardized(context: Any, query: Any) -> tuple[Any, Any, Any, Any]:
 
     As upstream's ``_fit_standardization`` and ``_standardize``: each column
     less the mean of its present context values, over their population
-    standard deviation plus 1e-6. A missing value is 0 here, so that no
-    ``NaN`` reaches the arithmetic and its gradient is 0.
+    standard deviation plus 1e-6. A column whose mean or deviation
+    overflows float64 (values of about 1e154 in magnitude and above) takes
+    the center, scale and offset of :func:`_scaled_moments` instead, and a
+    value ``x`` of it becomes ``(x / 2 - center / 2) / (scale / 2) -
+    offset``, which stays finite where ``x - center`` overflows. A missing
+    value is 0 here, so that no ``NaN`` reaches the arithmetic and its
+    gradient is 0.
 
     Args:
         context: Context features, a float64 torch tensor of shape
@@ -1251,17 +1256,104 @@ def _standardized(context: Any, query: Any) -> tuple[Any, Any, Any, Any]:
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
-    present, count, center = _differentiable.observed_mean(context)
-    deviation = torch.where(present, context - center, 0.0)
-    variance = deviation.square().sum(dim=0) / count.clamp(min=1)
-    scale = _arrays.deviation(variance, 0.0) + 1e-6
+    present, center, deviation, scale = _direct_moments(context)
+    extreme = ~(center.isfinite() & scale.isfinite())
     query_present = ~query.isnan()
+    if not extreme.any():
+        return (
+            present,
+            deviation / scale,
+            query_present,
+            torch.where(query_present, query - center, 0.0) / scale,
+        )
+    # An overflowed moment has no finite gradient, so such a column enters
+    # the direct moments as zeros.
+    _, center, deviation, scale = _direct_moments(
+        torch.where(extreme, 0.0, context)
+    )
+    scaled_center, scaled_scale, offset = _scaled_moments(
+        context, present & extreme
+    )
+    center = torch.where(extreme, scaled_center, center)
+    scale = torch.where(extreme, scaled_scale, scale)
+
+    def halved(values: Any, kept: Any) -> Any:
+        """Upstream's standardization of a column of scaled moments."""
+        half = torch.where(kept, values, 0.0) * 0.5 - center * 0.5
+        return torch.where(kept, half / (scale * 0.5) - offset, 0.0)
+
     return (
         present,
-        deviation / scale,
+        torch.where(extreme, halved(context, present), deviation / scale),
         query_present,
-        torch.where(query_present, query - center, 0.0) / scale,
+        torch.where(
+            extreme,
+            halved(query, query_present),
+            torch.where(query_present & ~extreme, query - center, 0.0) / scale,
+        ),
     )
+
+
+def _direct_moments(values: Any) -> tuple[Any, Any, Any, Any]:
+    """Each column's mean and deviation plus 1e-6, of its present values.
+
+    Args:
+        values: A float64 torch tensor of shape (n_rows, n_features),
+            ``NaN`` where a value is missing.
+
+    Returns:
+        A tuple (present, center, deviation, scale): which values are
+        present; each column's mean; each value less it, 0 where missing;
+        and each column's population standard deviation plus 1e-6.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    present, count, center = _differentiable.observed_mean(values)
+    deviation = torch.where(present, values - center, 0.0)
+    variance = deviation.square().sum(dim=0) / count.clamp(min=1)
+    scale = _arrays.deviation(variance, 0.0) + 1e-6
+    return present, center, deviation, scale
+
+
+def _scaled_moments(values: Any, kept: Any) -> tuple[Any, Any, Any]:
+    """Causilo 1.5's moments of columns in units of a power of two.
+
+    As upstream's ``_scaled_moments``: each column's kept values over the
+    power of two ``u`` at or below their largest magnitude ``m``, which
+    bounds the mean and the deviation by ``b = m / u``. The center is the
+    mean of the scaled values, clipped to ``b``, times ``u``; the residual
+    ``r`` is the mean of their deviations from it, and the scale is their
+    population standard deviation about ``r``, at most ``b``, times ``u``,
+    plus 1e-6. ``u`` and ``b`` take no gradient.
+
+    Args:
+        values: A float64 torch tensor of shape (n_rows, n_features).
+        kept: Which values enter, of its shape; a column with none gets
+            any finite moments.
+
+    Returns:
+        A tuple (center, scale, offset) of each column's center, scale and
+        ``r u`` over the scale, each of shape (n_features,).
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    count = kept.sum(dim=0).clamp(min=1)
+    magnitude = torch.where(kept, values, 0.0).detach().abs().amax(dim=0)
+    unit = torch.ldexp(
+        torch.ones_like(magnitude), torch.frexp(magnitude).exponent - 1
+    )
+    bound = magnitude / unit
+    scaled = torch.where(kept, values, 0.0) / unit
+    mean = scaled.sum(dim=0) / count
+    center = mean.clamp(-bound, bound) * unit
+    deviation = torch.where(kept, scaled - center / unit, 0.0)
+    residual = deviation.sum(dim=0) / count
+    variance = (
+        torch.where(kept, deviation - residual, 0.0).square().sum(dim=0) / count
+    )
+    root = _arrays.deviation(variance, 0.0).clamp(max=bound)
+    scale = root * unit + 1e-6
+    return center, scale, residual * unit / scale
 
 
 def _bounded(
@@ -1300,9 +1392,9 @@ def _identity_view(context: Any, query: Any) -> tuple[Any, Any]:
     applies it: each column standardized (:func:`_standardized`), each tail
     beyond the context's bounds compressed by an arcsinh, and a missing
     value kept as ``NaN``, with a gradient of 0 (:func:`_bounded`).
-    Upstream computes the view of a query value too large to standardize
-    in float64 (beyond about 1e308 in magnitude) from its logarithm; this
-    does not, as lazy refuses an infinite feature.
+    Upstream computes the view of a query value whose standardized value
+    overflows float64 from its logarithm, ``log(|x / 2 - center / 2|) -
+    log(scale) + log(4)`` beyond the bound; here that view is infinite.
 
     Args:
         context: Context features, a float64 torch tensor of shape
@@ -1326,11 +1418,7 @@ def _robust_view(context: Any, query: Any) -> tuple[Any, Any]:
     at 3, ``v / hypot(1, v / 3)``, or 3 of its sign where it overflows, and
     bounded as the identity view is (:func:`_bounded`). A column with no
     present context value has no median, and its view is ``NaN``, as
-    upstream's is, with a gradient of 0. Upstream standardizes a column
-    whose sum or sum of squares overflows float64 (values beyond about
-    1e154 in magnitude) in scaled units (its ``_scaled_moments``); this
-    does not, nor does :func:`_identity_view`, so such a column's views
-    differ from upstream's.
+    upstream's is, with a gradient of 0.
 
     Args:
         context: Context features, a float64 torch tensor of shape
