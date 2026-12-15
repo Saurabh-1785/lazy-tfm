@@ -7,8 +7,21 @@ likelihood: it starts at the principal components and learns which directions
 of the embeddings the model needs.
 
 It trains weights, the network's and never the model's, so it is opt-in (see
-{doc}`philosophy`). Whether it beats PCA on the benchmarks is an open research
-question, [#331](https://github.com/biprateep/lazy-tfm/issues/331).
+{doc}`philosophy`): a Tabularizer reduces by PCA unless `reducer="mlp"` is
+given. Whether it beats PCA on the benchmarks is an open research question,
+[#331](https://github.com/biprateep/lazy-tfm/issues/331). On four tables of
+MulTaBench (amazon_bestseller, book_price, mango_mass and
+chocolate_bar_ratings), with TabPFN v3.5 and TabICL v2, its CRPS was never
+more than 0.7% below PCA's. With TabPFN it kept the PCA start in 3 of the 4
+runs, and its fits took 38 to 161 s against PCA's 1.5 to 6.2 s, 12 to 71
+times as long (from 38/3.2 to 106/1.5)
+([#665](https://github.com/biprateep/lazy-tfm/issues/665)). That run used
+lazy at commit c867928, with the training settings of that commit
+(validation every 10 steps, `patience=10`), the pretrained encoders
+(DINOv2-small with registers for images, E5-small-v2 for text),
+`n_columns=120` with equal weights, fold 0, at most 5,000 training and 2,000
+test rows, an NVIDIA RTX 5080, `OMP_NUM_THREADS=6`, torch 2.14.0, tabpfn
+10.3.0 and tabicl 2.2.1; it is one seed, 42.
 
 ```python
 import lazy
@@ -133,11 +146,15 @@ training, their mean, and `NaN` at prediction. The validation loss drops
 nothing. It reads one support of $|S|$ rows, the first episode's, on which the
 model is fitted for the training.
 
-Validation runs at step 0, every `validate_every` steps (10 by default) and at
-the last step. The reducer keeps the validated step with the lowest validation
-loss $L_V(\theta_t)$. Step 0 is a candidate, so the reducer falls back to PCA
-when training does not help. Training stops early after `patience` validations
-in a row (10 by default) without a lower $L_V$, so `n_steps` is a cap. If the
+Validation runs at each step from 0 through `validate_first` (20 by default),
+then at each multiple of `validate_every` (10 by default), and at the last
+step. The reducer keeps the validated step with the lowest validation loss
+$L_V(\theta_t)$. Step 0 is a candidate, so the reducer falls back to PCA when
+training does not help. Training stops early after `patience` validations in a
+row (3 by default) without a lower $L_V$, but not before step `validate_first`,
+so `n_steps` is a cap. With the defaults, a training whose $L_V$ never falls
+below step 0's stops at step 20 and keeps step 0, and a training whose $L_V$ is
+lowest at one of its first 20 steps keeps that step. If the
 kept step is the last of `n_steps`, $L_V$ was still falling, and `fit` warns
 that the training may not have converged. `history_` holds $L_Q$ at each step
 run and $L_V$ where it ran (`NaN` elsewhere), in the columns `train_nll` and
