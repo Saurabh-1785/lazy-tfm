@@ -825,6 +825,55 @@ def test_each_members_features_on_the_graph_are_upstreams_to_the_bit(case):
                 assert (tensor.grad[np.isnan(values)] == 0).all()
 
 
+def test_the_features_read_every_fitted_statistic_from_upstreams_fit():
+    """A fit on another device rounds its sums otherwise; the pass follows."""
+    torch = pytest.importorskip("torch")
+    sp = fake_kumo.import_sdm().processing
+    X, Q, members = _edge_tables()["missing"]
+    # No rank member: its knots are the context's values, which a moved
+    # statistic upstream of them would no longer give.
+    recipe = sp.execution.RecipeExecution(
+        kumo._recipe(
+            sp,
+            ("identity", "power", "robust"),
+            feature_shuffle=True,
+            outlier_threshold=kumo.AUTO_OUTLIER_THRESHOLD,
+        )
+    )
+    with torch.no_grad():
+        recipe.fit_transform(
+            x=torch.tensor(X),
+            y=torch.zeros(len(X), 1),
+            related_tables=None,
+            num_members=6,
+            generator=torch.Generator().manual_seed(3),
+        )
+        # Each fitted statistic one float64 step up, as another device's
+        # sums may round it.
+        for module in recipe.recipe._features.modules():
+            for name, buffer in module.named_buffers(recurse=False):
+                if buffer.dtype == torch.float64 and name != "max":
+                    buffer.copy_(buffer.nextafter(torch.tensor(np.inf)))
+        contexts = recipe.transform(x=torch.tensor(X), related_tables=None)
+        queries = recipe.transform(x=torch.tensor(Q), related_tables=None)
+    for k in range(6):
+        ours = kumo._member_features(
+            recipe, k, torch.tensor(X), torch.tensor(Q)
+        )
+        for got, upstream in zip(
+            ours, (contexts[k].x.numerical, queries[k].x.numerical)
+        ):
+            np.testing.assert_array_equal(got, upstream)
+
+
+def test_kumos_own_recipe_has_no_pass_on_mps(monkeypatch):
+    X, y, _ = _plain_data()
+    model = fakes.Backend("kumo", monkeypatch)(n_estimators=4).fit(X, y)
+    model.device_ = "mps"
+    with pytest.raises(ValueError, match="own"):
+        model._check_differentiable()
+
+
 def _fitted(step, context):
     """Upstream's step fitted on a context laid out as the recipe lays it."""
     sdm = fake_kumo.import_sdm()

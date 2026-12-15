@@ -534,9 +534,10 @@ class KumoQuantile(
         target, offset, scale = _scaled_target(y)
         recipe = execution.RecipeExecution(copy.deepcopy(handle.recipe))
         generator = self._generator(handle)
+        values = X.detach().cpu().numpy()
         with torch.no_grad():
             contexts = recipe.fit_transform(
-                x=self._features(X.detach().cpu().numpy(), None),
+                x=self._features(values, None),
                 y=self._tensors(target)[0],
                 related_tables=None,
                 num_members=handle.n_members,
@@ -546,8 +547,11 @@ class KumoQuantile(
                 x=self._features(query.detach().cpu().numpy(), None),
                 related_tables=None,
             )
-        # On the CPU for float64, which an Apple GPU lacks.
-        X, query = X.cpu().double(), query.cpu().double()
+        # On the fit's device, whose kernels upstream's recipe ran on, so
+        # that the features are upstream's to the bit; on the CPU for an
+        # Apple GPU, which lacks float64.
+        device = "cpu" if self.device_ == "mps" else self.device_
+        X, query = X.to(device).double(), query.to(device).double()
         network = self._network()
         _differentiable.frozen(network)
         cache = None
@@ -559,7 +563,7 @@ class KumoQuantile(
                 self._fit_context(
                     network,
                     handle,
-                    self._features(X.detach().numpy(), None),
+                    self._features(values, None),
                     self._tensors(target)[0],
                 )
                 cache = network._cache  # noqa: SLF001 - upstream's cache.
@@ -610,8 +614,10 @@ class KumoQuantile(
         ]
 
     def _differentiates_own_recipe(self) -> bool:
-        # The pass runs every step of Kumo's recipe (_member_features).
-        return True
+        # The pass runs every step of Kumo's recipe (_member_features), on
+        # the fit's device. On MPS, upstream runs the recipe in float32,
+        # which the pass, in float64 on the CPU, does not reproduce.
+        return self.device_ != "mps"
 
     def _upstream_recipe(self, group: _members.MemberGroup) -> Any:
         """The group's recipe, as upstream's preprocessing objects."""
@@ -847,7 +853,8 @@ def _member_features(
     and fitted statistics, and each step is computed again from ``X``, so
     that the gradient reaches every value that the statistics depend on.
     The steps of Kumo's recipe on numerical columns are known, each by its
-    exact class: the standardization and the hard clip, the four
+    exact class: the standardization (:func:`_standardized`) and the hard
+    clip, the four
     transforms of ``"auto"`` (:func:`_power`, :func:`_robust`,
     :func:`_saturated`, :func:`_rank_gaussian`), the soft clip
     (:func:`_sigma_clipped`), the sign flips, the column shuffle and the
@@ -857,12 +864,13 @@ def _member_features(
     Args:
         recipe: Upstream's ``RecipeExecution``, fitted on ``X``.
         member: The member's index.
-        X: The group's context features, a float64 torch tensor on the CPU,
-            shape (n_rows, n_features).
+        X: The group's context features, a float64 torch tensor on the
+            device the recipe was fitted on, or on the CPU for MPS, shape
+            (n_rows, n_features).
         query: The query features, likewise, shape (n_queries, n_features).
 
     Returns:
-        A tuple (context, query) of float32 tensors on the CPU.
+        A tuple (context, query) of float32 tensors on that device.
 
     Raises:
         ValueError: If the recipe has a step this function does not know.
@@ -923,7 +931,13 @@ def _member_features(
             kept = list(step._kept_indices[member])  # noqa: SLF001 - upstream's.
             return context[:, kept], query[:, kept]
         if kind is sp.Standardize and processor.eps > 0:
-            return _differentiable.standardized(context, query, processor.eps)
+            group, batch = step._fitted_locations[member]  # noqa: SLF001 - upstream's.
+            return _standardized(
+                context,
+                query,
+                step._processors[group],  # noqa: SLF001 - upstream's.
+                batch,
+            )
         if kind is sp.Clip and processor.method == "hard":
             low, high = processor.min_value, processor.max_value
             return context.clamp(low, high), query.clamp(low, high)
@@ -932,10 +946,10 @@ def _member_features(
         if kind is sp.Identity:
             return context, query
         if kind is _kumo_draws.FlipSign:
-            sign = step._signs[member][0].cpu().to(context.dtype)  # noqa: SLF001 - upstream's.
+            sign = step._signs[member][0].to(context)  # noqa: SLF001 - upstream's.
             return context * sign, query * sign
         if kind is _kumo_draws.ShuffleColumns:
-            order = step._permutations[member].cpu()  # noqa: SLF001 - upstream's.
+            order = step._permutations[member].to(context.device)  # noqa: SLF001 - upstream's.
             return context[:, order], query[:, order]
         if kind is sp.SelectColumns and processor.method == "first":
             n = processor.max_columns
@@ -982,6 +996,41 @@ def _on_present(
     return tuple(out)
 
 
+def _standardized(
+    context: Any, query: Any, fitted: Any, batch: int
+) -> tuple[Any, Any]:
+    """Upstream's ``Standardize`` of both tables, on the graph.
+
+    Each column less the mean of the context's present values, over their
+    population standard deviation plus ``eps``
+    (:func:`lazy.models._differentiable.standardized`'s statistics). The
+    mean and deviation are upstream's
+    (:func:`lazy.models._differentiable.pinned`): a sum rounds by the order
+    of its terms, which differs between devices and layouts.
+
+    Args:
+        context: The member's context, a float64 torch tensor of shape
+            (n_rows, n_columns), ``NaN`` where a value is missing.
+        query: The member's queries, shape (n_queries, n_columns).
+        fitted: Upstream's ``Standardize`` fitted on the context.
+        batch: The member's index in the batch it was fitted in.
+
+    Returns:
+        A tuple (context, query), standardized.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    present, count, mean = _differentiable.observed_mean(context)
+    variance = torch.where(present, context - mean, 0.0).square().sum(
+        dim=0
+    ) / count.clamp(min=1)
+    mean = _differentiable.pinned(fitted.mean[batch, 0], mean)
+    scale = _differentiable.pinned(
+        fitted.scale[batch, 0], _arrays.deviation(variance, 0.0) + fitted.eps
+    )
+    return _on_present(lambda x: (x - mean) / scale, context, query)
+
+
 def _power(
     context: Any, query: Any, fitted: Any, batch: int
 ) -> tuple[Any, Any]:
@@ -1011,7 +1060,7 @@ def _power(
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     lmbda = _differentiable.yeo_johnson_lambda(
-        context, fitted.lambdas[batch, 0]
+        context, fitted.lambdas[batch, 0].to(context)
     )
     present, count, _ = _differentiable.observed_mean(context)
     count = count.clamp(min=1)
@@ -1075,7 +1124,9 @@ def _robust(
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     low, high = (value / 100 for value in fitted.quantile_range)
-    levels = torch.tensor([low, 0.5, high], dtype=context.dtype)
+    levels = torch.tensor(
+        [low, 0.5, high], dtype=context.dtype, device=context.device
+    )
     lower, median, upper = context.nanquantile(levels, dim=0)
     median = _differentiable.pinned(fitted.median[batch, 0], median)
     scale = _differentiable.pinned(
@@ -1145,8 +1196,10 @@ def _rank_gaussian(
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
-    values = fitted._values[batch]  # noqa: SLF001 - upstream's knots.
-    ranks = fitted._probabilities[batch]  # noqa: SLF001 - upstream's.
+    # Upstream's buffers are on the fit's device, which is the pass's but
+    # on MPS.
+    values = fitted._values[batch].to(context)  # noqa: SLF001 - knots.
+    ranks = fitted._probabilities[batch].to(context)  # noqa: SLF001
     # Each column's present values in order, as rows: (n_columns, n_rows).
     ordered = (
         torch.where(context.isnan(), torch.inf, context)
@@ -1215,8 +1268,12 @@ def _sigma_clipped(
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
-    lower = torch.as_tensor(fitted.lower_bound[batch, 0], dtype=context.dtype)
-    upper = torch.as_tensor(fitted.upper_bound[batch, 0], dtype=context.dtype)
+    lower, upper = (
+        torch.as_tensor(
+            bound[batch, 0], dtype=context.dtype, device=context.device
+        )
+        for bound in (fitted.lower_bound, fitted.upper_bound)
+    )
     if len(context) > 1:
         bounds = _differentiable.soft_clip_bounds(
             context, fitted.threshold, std_floor=1e-6

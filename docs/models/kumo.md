@@ -156,6 +156,14 @@ query value is linear between two knots, so its gradient reaches the query
 value and the two context values on either side of it. The members' quantiles
 are trimmed and averaged as `predict` does, in the same order.
 
+The features are made on the device the model was fitted on, in float64, as
+upstream fitted its recipe there: a sum rounds by the order of its terms,
+which differs between devices, so the fitted statistics take upstream's
+values, and the rank knots, which are the context's values, come from the
+same kernels. An Apple GPU has no float64, and upstream runs its recipe there
+in float32, which the pass, in float64, would not reproduce; on MPS the pass
+takes `transforms=("none",)` and `outlier_threshold=None` only.
+
 On a CPU, with the small size, 8 members and 100 context rows of 3 columns,
 the pass's quantiles equal those of `predict` bit for bit, with and without
 the key/value cache, with a constant context, and with missing values in
@@ -174,5 +182,11 @@ chunk while gradients are on, and its attention chunks a batch by the
 device's total memory, on CUDA only, which the second run of a member reads
 the same. A constant context goes into upstream's cache without autograd, as
 at fit, and each member reads its queries against its own part of the cache,
-on the device. The categorical columns have no pass: fit them as numbers, or
+on the device. On an NVIDIA RTX 5080 (CUDA, torch 2.14.0), with 8 members, 200 or 1,000
+context rows of 8 columns and 100 queries, and float16 autocast off, the
+pass's quantiles equal those of `predict` bit for bit, with and without the
+cache and with a constant context. Under float16 autocast, the default, the
+means differ by about $10^{-3}$ of the target's standard deviation, as much
+as under `transforms=("none",)` and without gradients, so the gap is the
+network's under autocast rather than the recipe's. The categorical columns have no pass: fit them as numbers, or
 leave them out.
