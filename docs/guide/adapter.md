@@ -55,6 +55,10 @@ with one hidden layer of `hidden` units, added to $h$ as a residual. The
 columns keep the names of the components, with `z` in place of `pc`:
 `notes__z0` for a column of items, `table__z0` for the table.
 
+With `table="keep"`, or `n_columns={"table": None, "total": k}`, the table is
+no source: the network reads $x = [z, m]$, and the model reads the table's
+columns as they are, beside the network's, in training as at prediction.
+
 Each row of $W$ is zero outside one source, an embedding or the table, at
 step 0 and through training. Where a row's item is missing, its entries of
 $z$ and $h$ are 0 inside the network, the mask says so, and its own
@@ -63,11 +67,11 @@ components are `NaN` for the model, as without a network.
 At step 0, $W$ holds the principal components kept, and $B$ and $b$ are zero,
 so that $f = h$: PCA. $A$ and $a$ are drawn uniformly within
 $1 / \sqrt{d + r + K}$ of zero, for $d$ embedding columns, $r$ columns of the
-table and $K$ columns of items. The standardizations stay as fitted.
+table ($r = 0$ with `table="keep"`) and $K$ columns of items. The standardizations stay as fitted.
 
 `AdaptiveReducer(network=module)`, or a `torch.nn.Module` given as `reducer`,
 trains that module in place of the network above. It maps $x$, of shape
-(rows, $d + r + K$), to every column the model reads, at most `n_columns`,
+(rows, $d + r + K$), to every column it reduces to, at most `n_columns`,
 named `embedding__z0` onwards, and it starts as it is given. A copy of the module is trained, and
 the one given is left as it is.
 
@@ -166,7 +170,10 @@ step kept.
   and TabICL's Yeo-Johnson powers from the mapped context at each step, as
   `predict` would, with the gradient of the powers' fit.
 - The columns of the table must be numeric. A missing or infinite value is
-  read as its column's mean, and an item may be missing.
+  read as its column's mean, and an item may be missing. When the table
+  passes unchanged, the model reads the table's values as they are, so they
+  must be finite, but for a missing value where the model's differentiable
+  pass reads one.
 - Under the NLL, a query whose target falls outside the model's buckets has an
   infinite NLL. A step whose validation loss is infinite is never kept.
 - The model's own limits hold for the new columns too. TabPFN, for example,

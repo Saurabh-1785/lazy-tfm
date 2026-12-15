@@ -148,6 +148,40 @@ def test_every_kind_of_arm_and_reducer_scores_a_table_of_items(
     assert fold["n_train"] == len(train) and fold["n_test"] == len(test)
 
 
+def test_a_kept_table_reaches_the_model_beside_the_items_reduced(
+    benchmark, tmp_path
+):
+    rows, _ = _run(
+        benchmark,
+        tmp_path / "results.csv",
+        *("--arms", "classical"),
+        *("--n-columns", "2"),
+        *("--table", "reduce", "keep"),
+    )
+    assert rows["error"].isna().all(), rows["error"].dropna().tolist()
+    assert rows["table"].tolist() == ["reduce", "keep"]
+    # The budget holds the table too, or the items alone beside the
+    # table's two columns, the number and the category.
+    assert rows["n_features"].tolist() == [2, 4]
+
+
+def test_a_budget_per_source_passes_the_table_within_the_total(
+    benchmark, tmp_path
+):
+    rows, _ = _run(
+        benchmark,
+        tmp_path / "results.csv",
+        *("--arms", "classical"),
+        *("--n-columns", "table=none,total=4"),
+    )
+    assert rows["error"].isna().all(), rows["error"].dropna().tolist()
+    # The table's two columns, the number and the category, and the items
+    # reduced to the 2 columns left.
+    assert rows["n_features"].tolist() == [4]
+    with pytest.raises(SystemExit):
+        benchmark._parser().parse_args(["--out", "x", "--n-columns", "a=b"])
+
+
 def test_a_row_that_fails_records_its_error_and_the_run_goes_on(
     benchmark, tmp_path
 ):

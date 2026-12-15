@@ -611,9 +611,10 @@ and `"loco"` refit the later steps and the model on the stage's columns, and
 Tabularizer, which reduces the embedding's columns that are present, refitted
 for a removal method, or trained again through the model for a trained
 reducer. A Tabularizer that a coalition leaves without a column of items
-refits without it; with no column of items at all, it reduces the table as
-it would beside embeddings, and a column of noise stands in if there is no
-table.
+refits without it, each source it fits keeping its own budget in a mapping
+`n_columns`; with no column of items at all, it reduces the table as it would
+beside embeddings, or passes it unchanged where the table passes, and a
+column of noise stands in if there is no table.
 
 A gradient method takes the gradient in the stage's columns, so every later
 step needs a forward; at an embedding, the Tabularizer's other columns of
@@ -714,8 +715,11 @@ features. A gradient method sums each element's attribution into its patch.
 
 The columns of an adaptive reducer (`reducer="mlp"`, or a module) mix every
 input column: the network reads all the embeddings and the tabular columns at
-once. At that Tabularizer's output each column is a feature of its own by
-default, the tabular ones included,
+once. When the table passes unchanged, with `table="keep"` or
+`n_columns={"table": None, ...}`, it reads the embeddings alone, and each tabular
+column passes beside it as its own feature. At that Tabularizer's output each
+column of the network is a feature of its own by default, the tabular ones
+included where the network reads them,
 and `expand={column: "column"}` raises an error; attribute at
 `"tabularizer[*]"` for a feature per source column. The fixed reduction
 (`"pca"`) keeps each reduced column within one column's embedding, so the
@@ -791,7 +795,9 @@ must read each column with the same encoder, or it raises an error.
 
 At the output of an adaptive reducer, whose columns mix every source, no
 column belongs to one source column, so a group of source columns raises an
-error there: group at the input or at `"tabularizer[*]"`.
+error there: group at the input or at `"tabularizer[*]"`. When the table
+passes unchanged, its columns pass beside the network, so a group of them
+works there too.
 
 Groups also lower the cost, which depends on the number of features and not
 of columns. The gradient methods take the gradient of every column at once,

@@ -472,6 +472,52 @@ names, and the table's columns as `remainder` gives them, named
 as a category, for its own handling of them. `n_columns=None` keeps every
 column of every source likewise.
 
+`n_columns` also takes a budget per source: a mapping whose keys are the
+columns of items, `"table"` for the table and `"total"` for every source
+together. An integer caps that source alone: it keeps at most that many of
+its own components, ranked within it, or passes unchanged if it has no more
+columns. `None` passes it unchanged. A source that passes counts its width
+against the total, and a source reduced its cap: its whole cap, even when its
+rows span fewer directions, so the columns it cannot fill go to no other
+source. The table's width is its number of columns as `remainder` gives them,
+before `categorical_encoder` encodes them. The sources not named share
+what `"total"` leaves, as above, and pass unchanged if they fit in it;
+`"total": None` sets them no cap. Without `"total"`, every source must be
+named, and the total is the sum of their budgets. So `{"total": 120}` is
+`n_columns=120`, and `{"poster": 30, "table": None, "total": 120}` reduces the
+column of items `poster` to 30 columns, passes the table, and leaves the other
+embeddings what remains of 120. The reduced columns come first, then the
+embeddings that pass unchanged, with their encoders' names, then the table's
+columns. With `reducer="pls"`, a source's cap bounds the components that
+cross-validation chooses among; with `"random"`, the source keeps its first
+directions. An adaptive reducer's network reads every source it reduces, so
+its mapping sets only `"total"`, and `"table": None`. `fit` refuses a key that
+is no column of items, `"table"` or `"total"`; a budget that is not a
+positive integer or `None`; budgets that exceed the total, or leave the
+sources not named no column; and, beside a mapping, a column of items named
+`"table"` or `"total"`. A refit of {func}`lazy.interp.explain` that leaves
+out some sources keeps the budget of each source it fits.
+
+`table="keep"` is a shortcut that takes the table out of the budget. The
+embeddings alone are the sources, and share the `n_columns` columns as above;
+a list of `weights` still ends with an entry for the table, which is then
+ignored. The table's columns follow the reduced columns unchanged, as
+`remainder` gives them and named `remainder__<column>`, each keeping its
+type: a category reaches the model as a category, and a missing value as
+`NaN`, as they would without a Tabularizer. The model's width is then at most
+`n_columns` and the table's columns, so a wide table makes a wide context.
+`n_columns={"table": None, "total": k}` passes the table the same way within
+`k` columns, and a fit of it equals one of `table="keep"` with
+`n_columns` of `k` less the table's width. The two differ in a refit of
+{func}`lazy.interp.explain` that leaves out a column of the table: the
+mapping gives that column's share of `k` to the embeddings, where
+`table="keep"` keeps their budget at `n_columns`. The default, `table="reduce"`, makes the table a source. On two of MulTaBench's tables with images, texts and a table
+(fold 0, 5,000 training and 2,000 test rows, seeds 42 to 44, the default
+encoders, `n_columns=120`, an RTX 5080), `table="keep"` lowered the CRPS
+against the default on every seed: by 4.5% to 8.8% with TabPFN v3.5 and 3.1%
+to 5.8% with TabICL v2 on painting_price, whose table has 245 columns, and by
+1.3% to 2.6% with either on letterboxd_movies, whose table has 23.
+
 The budget only shrinks: sources with fewer columns than it are never
 widened. The default, 120, is not yet measured on full data. The published
 pipelines (MulTaBench, TabPFN's own text features, STRABLE) keep 30
