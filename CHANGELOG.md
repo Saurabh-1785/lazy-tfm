@@ -132,6 +132,16 @@ change the API.
 
 ### Fixed
 
+- The gradient methods of `lazy.interp.explain` refused TabFM and TabICL on
+  a GPU by default: in mixed precision a forward pass and `predict` round
+  differently, by more than the check that the context is the fitted one
+  allowed (1e-3 of the targets' scale; about 1.5e-3 measured for TabICL in
+  float16 and 3.8e-3 for TabFM in bfloat16). In mixed precision the check now
+  allows 8 unit roundoffs of the model's type, 2^-8 of that scale in float16
+  and 2^-5 in bfloat16, and an ensemble its coarsest member's; the
+  leave-one-out and exact checks allow the same. A backend names its
+  mixed-precision type in `mixed_precision_dtype`
+  ([#619](https://github.com/biprateep/lazy-tfm/issues/619)).
 - The gradient methods of `lazy.interp.explain` encode a constant context
   once on TabPFN, without autograd, so their memory no longer grows with the
   context's graph: one row's gradient against 3,000 context rows peaks at

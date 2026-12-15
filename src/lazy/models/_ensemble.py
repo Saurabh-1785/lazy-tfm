@@ -209,6 +209,14 @@ class PerformanceWarning(_warnings.LazyWarning):
     """The prediction will be correct but slower than it needs to be."""
 
 
+CONTEXT_ROUNDING = 1e-3
+"""How far a pass's means may stray from ``predict``'s by default, as a
+fraction of the targets' scale; see ``_context_rounding``."""
+
+# Each type's unit roundoff, half its machine epsilon.
+_UNIT_ROUNDOFF = {"float16": 2.0**-11, "bfloat16": 2.0**-8}
+
+
 class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     """A pretrained in-context model behind the uniform feature layer.
 
@@ -350,6 +358,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             missing value, ``NaN``, as ``predict`` reads it, with a
             gradient of 0 in it. If not, ``_differentiable_density``
             refuses a ``NaN``.
+        mixed_precision_dtype: The type the model computes in under
+            ``mixed_precision``, ``"float16"`` or ``"bfloat16"``. The
+            context check of :mod:`lazy.interp` allows the model's pass
+            and ``predict`` to differ by 8 of its unit roundoffs.
         cpu_note: What the CPU warning adds after "runs slowly on CPU", as a
             clause starting with a space; empty for nothing.
         method_note: How the model gives a distribution, in one sentence,
@@ -394,6 +406,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     cpu_friendly_versions: ClassVar[tuple[str, ...]] = ()
     ranking_versions: ClassVar[tuple[str, ...]] = ()
     differentiable_missing: ClassVar[bool] = False
+    mixed_precision_dtype: ClassVar[Literal["float16", "bfloat16"]] = "float16"
     cpu_note: ClassVar[str] = ""
     method_note: ClassVar[str] = ""
     upstream_package: ClassVar[str] = ""
@@ -822,6 +835,22 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         raise ValueError(
             f"a differentiable forward pass needs {problem}; {advice}"
         )
+
+    def _context_rounding(self) -> float:
+        """How far the pass's means may stray from ``predict``'s.
+
+        As a fraction of the targets' scale (their standard deviation plus
+        their absolute mean), for the context check of :mod:`lazy.interp`:
+        :data:`CONTEXT_ROUNDING`, or, under ``mixed_precision``, 8 unit
+        roundoffs of the type the model computes in (2**-8 for float16,
+        2**-5 for bfloat16). Its forward pass and its ``predict`` then
+        round along different paths, through many layers: by about 3 of
+        float16's on TabICL and about 1 of bfloat16's on TabFM, measured
+        on a GPU.
+        """
+        if getattr(self, "mixed_precision_", False):
+            return 8 * _UNIT_ROUNDOFF[self.mixed_precision_dtype]
+        return CONTEXT_ROUNDING
 
     def _group_weights(self) -> _typing.FloatArray:
         """Each group's weight in the pool, its share of the members."""

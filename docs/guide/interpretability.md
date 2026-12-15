@@ -215,9 +215,14 @@ correlated.
 The two gradient methods keep the fitted model, and take the derivatives of a
 metric $s$ of row $x$ in its features through the model's forward pass.
 Neither refits; both need the context the model was fitted on, as `X_context`
-and `y_context`. They compare the row with a baseline row $b$, which stands in
-for no feature at all: the mean of `X_context` by default, over the values it
-has, or the row that `baseline` gives.
+and `y_context`. They check it: the pass's means must match `predict`'s to
+1e-3 of the targets' scale (their standard deviation plus their absolute
+mean). For a model in mixed precision on a GPU, its pass and `predict` round
+along different paths, and the check allows 8 unit roundoffs of its type:
+2^-8 of the scale in float16, 2^-5 in bfloat16, such as TabFM's (for an
+ensemble, the coarsest of its members'). They compare the row with a baseline row
+$b$, which stands in for no feature at all: the mean of `X_context` by
+default, over the values it has, or the row that `baseline` gives.
 
 A missing value, `NaN`, in the row or in the context, is read as `predict`
 reads it. A missing value of the row has no gradient, so its attribution is 0.
