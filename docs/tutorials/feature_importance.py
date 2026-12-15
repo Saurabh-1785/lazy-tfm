@@ -260,32 +260,14 @@ plt.show()
 # raw columns or the items. A step without one is a barrier: the attribution
 # stops at its output, as
 # [How far a gradient reaches](https://lazy-tfm.readthedocs.io/en/latest/guide/interpretability.html#how-far-a-gradient-reaches)
-# describes. The model itself needs a differentiable forward pass, so its own
-# package must apply no feature transform or clip. TabICL's own recipe
-# applies a power transform to half of its members and clips outliers, so we
-# fit a second model without them: `transforms=("none",)` and
-# `outlier_threshold=None`. TabICL still standardizes every column. The
-# gradient methods also check that their forward pass gives the same means as
-# `predict`. On a GPU, TabICL computes in float16 by default, whose rounding
-# can fail that check, so the second model computes in float32:
-# `mixed_precision=False`. We check what the changes cost in CRPS.
-
-# %%
-smooth = lazy.LazyModel(
-    "tabicl",
-    transforms=("none",),
-    outlier_threshold=None,
-    mixed_precision=False,
-    random_state=SEED,
-    progress=False,
-)
-smooth.fit(X_train, y_train)
-smooth_crps = smooth.evaluate(X_test, y_test, method="mode")["crps"].iloc[0]
-print(f"CRPS without transforms or clip: {smooth_crps:.2f} MPa")
-
-# %% [markdown]
-# The CRPS should be close to that of the default recipe, so the second model
-# is a fair stand-in for the first.
+# describes. The model itself needs a differentiable forward pass. TabICL's
+# default recipe has one: the pass runs its power transform, its
+# standardization and its outlier clip as `predict` does, so we explain the
+# model we already fitted. The default recipes of TabFM, LimiX, Kumo Tabular
+# and Causilo have one too, as does TabPFN v3.5's; the same section of the
+# guide lists which fits qualify. The gradient methods check
+# that their forward pass gives the same means as `predict`; on a GPU in
+# mixed precision, the check allows for its rounding.
 #
 # The gradient methods need the context the model was fitted on, as
 # `X_context` and `y_context`. The predicted mean bends along the path from
@@ -294,7 +276,7 @@ print(f"CRPS without transforms or clip: {smooth_crps:.2f} MPa")
 
 # %%
 gradients = interp.explain(
-    smooth,
+    model,
     X_test,
     y_test,
     X_train,
@@ -310,24 +292,14 @@ print(f"largest {mean_gap.max():.2f} MPa")
 # %% [markdown]
 # The error of the sum should be small next to the attributions themselves,
 # which reach several MPa; a larger `n_steps` lowers it further.
-# To compare the methods on the same model, we compute Shapley values of the
-# second model too. The table gives each feature's importance for the
-# predicted mean under the two methods.
+# Both methods explain the same model, so we can set them side by side. The
+# table gives each feature's importance for the predicted mean under the two
+# methods.
 
 # %%
-smooth_shapley = interp.explain(
-    smooth,
-    X_test,
-    y_test,
-    X_train,
-    y_train,
-    metric=METRICS,
-    method="shapley",
-    random_state=SEED,
-)
 pd.DataFrame(
     {
-        "Shapley (refit)": smooth_shapley.importance(signed=False)["mean"],
+        "Shapley (refit)": shapley.importance(signed=False)["mean"],
         "Integrated gradients": gradients.importance(signed=False)["mean"],
     }
 ).sort_values("Shapley (refit)", ascending=False).round(2)
@@ -352,13 +324,13 @@ plt.show()
 # context. Its default method, `"gradient"`, gives each context row the
 # gradient of the metric in that row's features, times their offsets from
 # the baseline, summed over the features. It takes one backward pass per
-# metric and explained row, with no refit, and needs the same differentiable
-# fit. We explain three test rows.
+# metric and explained row, with no refit, and uses the same differentiable
+# pass. We explain three test rows.
 
 # %%
 X_few, y_few = X_test.iloc[:3], y_test[:3]
 context_explanation = interp.explain_context(
-    smooth, X_few, y_few, X_train, y_train, metric=METRICS
+    model, X_few, y_few, X_train, y_train, metric=METRICS
 )
 X_few.assign(strength=y_few).round(1)
 
@@ -393,8 +365,9 @@ pd.concat([top, neighbours], axis=1).round(2)
 # values by refit, the default when a context is given, remove a feature the
 # same way on every backend.
 # Integrated gradients needs no refit and gives a cheap per-row attribution,
-# but needs a fit with a differentiable forward pass, and reaches back
-# through each step of a pipeline that has a forward.
+# through the model's differentiable forward pass, which most backends'
+# default recipes have, and reaches back through each step of a pipeline that
+# has a forward.
 # `interp.explain_context` asks the same question of the context rows. Every
 # method explains rows outside the context, which the model would otherwise
 # recall.
