@@ -82,6 +82,42 @@ setup](../guide/scaling.md#measurement-setup)). The ratio grows as
 `chunk_size` shrinks against the context. Under an explicit `transforms`, LAZY turns off both the soft clip
 and the 500-feature cap.
 
+## The differentiable pass
+
+TabFM has a differentiable forward pass under its own recipe
+(`transforms="auto"`, the default) and under any explicit `transforms` and
+`outlier_threshold`, so `LazyModel("tabfm")` needs no change of recipe for
+the gradient methods of {func}`lazy.interp.explain`, `explain_context` or
+the adaptive reducer. For each classifier of the hierarchy, LAZY fits
+upstream's classifier on the context it is given, for the columns it keeps,
+its fitted preprocessing, its members' column orders (500 columns each, drawn
+at random, above 500 columns) and their class shifts. It then computes each
+member's features on the graph: the mean imputation, the standardization,
+for a `"power"` member the Yeo-Johnson power and a second standardization,
+and the two-pass soft clip. Their values are upstream's, bit for bit on the
+tested tables (ties, a constant column, missing values, outliers, two rows,
+an offset of $10^6$, 520 columns), and their gradients are those of the same
+steps on the graph; a Yeo-Johnson power has the gradient of its fit, from the
+implicit function theorem. A missing value has a gradient of 0. The members
+run through the backbone as the streamed `predict` runs them, and their
+logits are averaged as it averages them: each member's float32 logits over
+the member count, summed in double precision.
+
+On a CPU the pass's mean equals that of `predict` to float64 rounding: with
+the v1.0 checkpoint, 8 members and 100 context rows of 3 columns, they
+differed by $6\times 10^{-16}$ of the targets' standard deviation, and by
+$3\times 10^{-16}$ with a tenth of the values missing, whether the pass put
+the context on the graph or read it from the cache. With `kv_cache=False`, `predict` runs upstream's
+`predict_proba`, which averages the members in float32, so the two differ by
+float32 rounding. The pass runs each batch of `member_batch_size` members
+under a checkpoint: the backward pass runs it again rather than keep its
+activations, so the memory does not grow in proportion to `n_estimators`:
+in that setting, with 20 query rows, the pass and the backward pass of the
+log-likelihood peaked 1.3 GiB above the loaded model with 1 member and
+2.0 GiB with 8. Upstream's backbone chunks its stages by fixed sizes (4,096
+rows, 16 columns and 8,192 tokens), never by the free memory, so a member
+run again runs as it ran first.
+
 ## Choosing the bins
 
 By default (`"auto"`), TabFM picks its bins from the size of the context. Each

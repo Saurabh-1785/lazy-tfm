@@ -60,6 +60,18 @@ change the API.
   grow with `n_estimators`. Causilo 1.0's own recipe has no pass yet
   ([#397](https://github.com/biprateep/lazy-tfm/issues/397),
   [#618](https://github.com/biprateep/lazy-tfm/issues/618)).
+- TabFM's default recipe has a differentiable forward pass too, as has its
+  soft clip at any `outlier_threshold`, so the gradient methods of
+  `lazy.interp`, `explain_context` and the adaptive reducer run on
+  `LazyModel("tabfm")` with no change of recipe. The pass fits every
+  classifier of the hierarchy on the context it is given and computes its
+  `"none"` and `"power"` members' features on the graph, equal to
+  upstream's bit for bit on the tested tables, with the gradient of the
+  same steps, the Yeo-Johnson powers' from their fit. It averages the
+  members' logits as `predict` does; on a CPU its means match `predict` to
+  float64 rounding ($6\times 10^{-16}$ of the targets' standard deviation
+  with the v1.0 checkpoint)
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - The gradient checks of `lazy.testing.backend_checks` fit under the
   caller's `transforms` and `outlier_threshold` when it gives them and the
   backend's pass runs that recipe, so that they check a backend's own
@@ -201,6 +213,10 @@ change the API.
 
 ### Fixed
 
+- TabFM's differentiable pass no longer fails with an `IndexError` when a
+  column has no value in the context rows of one level of the hierarchy:
+  it drops the column for that level, as upstream's imputer does
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - The documentation of Causilo 1.0 now says what its `"none"` view does:
   it standardizes each column on the context and compresses it with an
   arcsinh beyond four standard deviations, as every 1.0 view does. It said

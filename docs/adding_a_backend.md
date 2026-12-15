@@ -99,9 +99,9 @@ writes upstream's preprocessing in torch and runs its network's training
 forward, which gives the inference forward's quantiles; LimiX-2's refits
 each member's pipeline on the context passed, which under `"none"` only
 selects and shuffles columns, and runs its network outside inference mode;
-TabFM's fits each level's classifier on the detached context, for its column
-orders and class shifts, and runs the backbone on features it makes again in
-torch. A model that trims over its members implements `_forward_members`
+TabFM's fits each level's classifier on the detached context, for its
+preprocessing, column orders and class shifts, and runs the backbone on
+features it makes again in torch. A model that trims over its members implements `_forward_members`
 instead, as it implements `_predict_members`; Kumo Tabular's fits upstream's
 recipe for its draws and makes its features again in torch, since the recipe
 changes its tensors in place.
@@ -115,7 +115,12 @@ upstream's `predict` does, before upstream's differentiable input. TabICL's
 covers its `"none"` and `"power"` members and its clip: it writes them in
 torch, and fits a `"power"` member's Yeo-Johnson powers again for a context
 that moves, with the gradient of their fit
-(`_differentiable.yeo_johnson_lambda`). Causilo's covers 1.5's recipe: it
+(`_differentiable.yeo_johnson_lambda`). TabFM's covers the same members and
+clip, which TabFM shares with TabICL (`_differentiable.ensemble_views`), and
+its members' subsets of the columns; it fits every level's classifier on the
+context at hand, and takes the views' values from upstream's fit, with the
+gradient of the torch steps (`_differentiable.pinned`), so that the network
+reads what `predict` hands it, to the bit. Causilo's covers 1.5's recipe: it
 writes the three views in torch and runs every member of upstream's plan. The
 Gaussian ranks of the context are steps, so it takes them, and the constants
 fitted from them, from upstream's own fit on the context at hand.

@@ -957,13 +957,8 @@ def _members_features(regressor: Any, X: Any, query: Any) -> Any:
     """Upstream's ensemble view of the context and the queries, in torch.
 
     What ``EnsembleGenerator.transform(query, mode="both")`` gives, on the
-    graph, after upstream's imputer, which fills a missing value with its
-    context column's mean: the columns kept at fit, standardized on the
-    context (:func:`lazy.models._differentiable.standardized_view`); for a
-    ``"power"`` member, then a Yeo-Johnson power, standardized
-    (:func:`~lazy.models._differentiable.power_standardized`); then
-    upstream's soft clip
-    (:func:`~lazy.models._differentiable.outlier_removed`); then each
+    graph: each norm method's view of the columns kept at fit
+    (:func:`lazy.models._differentiable.ensemble_views`), then each
     member's column order, the context rows before the queries.
 
     Args:
@@ -978,27 +973,15 @@ def _members_features(regressor: Any, X: Any, query: Any) -> Any:
         + n_queries, n_kept), each norm method's members in turn, as upstream
         orders them.
     """
-    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
-
     generator = regressor.ensemble_generator_
-    context, query = _differentiable.standardized_view(
-        X, query, generator.unique_filter_.features_to_keep_
+    views = _differentiable.ensemble_views(
+        generator,
+        X,
+        query,
+        generator.unique_filter_.features_to_keep_,
+        moves=X.requires_grad,
     )
-    members = []
-    for method, configs in generator.ensemble_configs_.items():
-        view = (context, query)
-        if method == "power":
-            view = _differentiable.power_standardized(
-                context,
-                query,
-                generator.preprocessors_[method].normalizer_,
-                moves=X.requires_grad,
-            )
-        both = torch.cat(
-            _differentiable.outlier_removed(*view, generator.outlier_threshold)
-        )
-        members += [both[:, shuffle] for shuffle, _ in configs]
-    return torch.stack(members).float()
+    return _differentiable.ensemble_members(views, generator)
 
 
 @contextlib.contextmanager
