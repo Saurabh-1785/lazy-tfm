@@ -27,10 +27,10 @@
 #
 # Real tables are rarely a clean block of numbers, as they have categorical
 # columns, missing entries and columns in an arbitrary order. In this tutorial,
-# we predict the distribution of house sale prices from such a table, encode
-# the categorical columns inside a scikit-learn pipeline, measure how the
-# predicted distributions degrade as features are removed, and check what
-# `lazy` does when the columns are shuffled.
+# we predict the distribution of house sale prices from such a table with its
+# categorical columns as they are, measure how the predicted distributions
+# degrade as features are removed, and check what `lazy` does when the
+# columns are shuffled.
 
 # %% [markdown]
 # ## Setup
@@ -53,10 +53,7 @@ import matplotlib.pyplot as plt  # Plotting
 import numpy as np  # Arrays
 import pandas as pd  # Tables
 from sklearn import base  # Cloning estimators
-from sklearn import compose  # Column-wise preprocessing
 from sklearn import model_selection  # Splits and cross-validation
-from sklearn import pipeline  # Chaining estimators
-from sklearn import preprocessing  # Encoders
 
 import lazy
 from lazy import datasets
@@ -94,50 +91,38 @@ X_train[categorical[:6]].head()
 # %% [markdown]
 # ## Categorical columns
 #
-# Every model in `lazy` treats every column as a number and rejects a
-# non-numeric column rather than guessing (see
-# [Limits](https://lazy-tfm.readthedocs.io/en/latest/guide/limits.html)).
-# Passing the table as it is therefore fails, with an error that names the
-# offending columns.
+# Every model in `lazy` takes categorical columns as they are, through its
+# `categorical_features` parameter. Its default, `"from_dtype"`, marks the
+# columns of pandas' `category` type that are not ordered, which here are
+# all 46 of them, so we fit the model on the table as it is.
+#
+# Each marked column reaches the model as the codes 0 to k - 1 of the k
+# categories that the context holds, and a missing value, or a category that
+# the context does not hold, becomes `NaN`, a missing value. TabPFN, the
+# default model, is told which columns are categorical and encodes them
+# itself, as do Kumo Tabular and Causilo, while TabICL, TabFM and LimiX-2 read
+# the codes as numbers, in the order of the categories (see
+# [Limits](https://lazy-tfm.readthedocs.io/en/latest/guide/limits.html#categorical-columns)).
+# A column of pandas' ordered `category` type is not marked by default, and
+# its codes reach every model as numbers, in the order of its categories.
+# Numeric columns stay numeric unless marked. To mark other columns, we
+# would pass their names, positions or a boolean mask, such as
+# `categorical_features=[*categorical, "Mo_Sold"]` to read the month of sale
+# as a category too; `None` marks none.
 
 # %%
-try:
-    lazy.LazyModel(random_state=SEED).fit(X_train, y_train)
-except ValueError as error:
-    print(str(error)[:200], "...")
+model = lazy.LazyModel(random_state=SEED).fit(X_train, y_train)
+neighborhoods = model.categories_[X.columns.get_loc("Neighborhood")]
+print(f"{model.is_categorical_.sum()} columns read as categories")
+print(f"Neighborhood: {len(neighborhoods)} categories, codes 0 for", end=" ")
+print(f"{neighborhoods[0]!r} to {len(neighborhoods) - 1} for", end=" ")
+print(f"{neighborhoods[-1]!r}")
 
 # %% [markdown]
-# We encode the categories as integer codes with scikit-learn's
-# `OrdinalEncoder`. To learn the encoding from the context alone, we put it in
-# a `Pipeline` with the model, so that `fit` fits both and the pair is a single
-# estimator. A category not seen in the context
-# (`handle_unknown="use_encoded_value"`) becomes `NaN`, which the model accepts
-# as a missing value. The codes impose an order that most categories do not
-# have, and the model treats it as an ordered quantity. One-hot columns avoid
-# this at the cost of many more features.
-
-# %%
-encoder = compose.make_column_transformer(
-    (
-        preprocessing.OrdinalEncoder(
-            handle_unknown="use_encoded_value",
-            unknown_value=np.nan,
-            encoded_missing_value=np.nan,
-        ),
-        compose.make_column_selector(dtype_include="category"),
-    ),
-    remainder="passthrough",  # Numeric columns pass through unchanged
-    verbose_feature_names_out=False,  # Keep the original column names
-).set_output(transform="pandas")
-
-model = pipeline.make_pipeline(encoder, lazy.LazyModel(random_state=SEED))
-model.fit(X_train, y_train)
-
-# %% [markdown]
-# Since the pipeline is a scikit-learn estimator, `cross_val_score` works on it
-# and refits the encoder and the context on each of three folds of the full
-# dataset. The score of a `lazy` model is the negative CDE loss, so higher is
-# better (the CDE loss can be negative, which makes these scores positive).
+# Since the model is a scikit-learn estimator, `cross_val_score` works on it
+# and refits the context on each of three folds of the full dataset. The
+# score of a `lazy` model is the negative CDE loss, so higher is better (the
+# CDE loss can be negative, which makes these scores positive).
 
 # %%
 cv = model_selection.KFold(3, shuffle=True, random_state=SEED)
@@ -148,10 +133,8 @@ print("Score per fold:", np.round(scores, 4))
 # On the test set, we score the predicted distributions with the continuous
 # ranked probability score (CRPS), which is in the units of the target and
 # reduces to the absolute error for a point prediction, and compute how often
-# the true price falls inside the central 90% interval. The pipeline passes
-# `y_grid` to the model, for which we use 400 bins between 0 and 800 thousand
-# USD. For the interval, we call the last step of the pipeline, the model, on
-# the encoded features.
+# the true price falls inside the central 90% interval. We use 400 bins
+# between 0 and 800 thousand USD for the CRPS.
 
 
 # %%
@@ -159,11 +142,11 @@ grid = lazy.Grid.from_edges(np.linspace(0, 800, 401), normalization="trapezoid")
 
 
 def scores_on(
-    model: pipeline.Pipeline, X: pd.DataFrame, y: np.ndarray
+    model: lazy.LazyModel, X: pd.DataFrame, y: np.ndarray
 ) -> tuple[float, float]:
-    """CRPS [thousand USD] and 90% interval coverage of a fitted pipeline."""
+    """CRPS [thousand USD] and 90% interval coverage of a fitted model."""
     pdfs = model.predict_proba(X, y_grid=grid)
-    lo, hi = model[-1].predict_interval(model[:-1].transform(X), 0.9).T
+    lo, hi = model.predict_interval(X, 0.9).T
     coverage = float(np.mean((lo <= y) & (y <= hi)))
     return metrics.crps(y, grid, pdfs), coverage
 
@@ -225,12 +208,12 @@ for f, (c1, v1), (c2, v2) in zip(fractions, test_only, both):
 # %% [markdown]
 # The figure shows the CRPS (left) and the coverage of the 90% interval (right)
 # against the fraction of removed feature cells, and the table gives the same
-# numbers. With no missing values, the CRPS is 8.52 thousand USD, and 91.9% of
+# numbers. With no missing values, the CRPS is 8.54 thousand USD, and 92.8% of
 # the true prices fall inside the 90% interval. When the cells are missing from
-# the test rows only, the CRPS grows to 15.60 thousand USD at 50%, and the
-# coverage rises to 99.7%, so the distributions are wider than they need to be.
-# When the context has the same gaps, the CRPS grows less (11.45 vs. 15.60
-# thousand USD at 50%), and the coverage stays between 91.4% and 92.4%. This
+# the test rows only, the CRPS grows to 15.56 thousand USD at 50%, and the
+# coverage rises to 99.8%, so the distributions are wider than they need to be.
+# When the context has the same gaps, the CRPS grows less (11.48 vs. 15.56
+# thousand USD at 50%), and the coverage stays between 91.4% and 92.8%. This
 # might be because a context with missing cells shows the model how much the
 # price varies when part of a house's description is unknown, which a complete
 # context cannot. While we removed the cells at random here, which real gaps
@@ -241,31 +224,28 @@ for f, (c1, v1), (c2, v2) in zip(fractions, test_only, both):
 # ## Column names and order
 #
 # When the features have column names, `fit` records them as
-# `feature_names_in_` and checks them at prediction time. The encoder puts the
-# categorical columns first, so these are the names the model saw.
+# `feature_names_in_` and checks them at prediction time.
 
 # %%
-lazy_model = model[-1]
-lazy_model.feature_names_in_[:5]
+model.feature_names_in_[:5]
 
 # %% [markdown]
 # The same columns in a different order are put back in the order of `fit`
-# before the model sees them, so reversing the columns of the encoded test
-# set leaves the predictions unchanged. A table without names (here a NumPy
-# array) is used by position, with a warning.
+# before the model sees them, so reversing the columns of the test set leaves
+# the predictions unchanged. A table without names (here a NumPy array) is
+# used by position, with a warning.
 
 # %%
-X_encoded = model[:-1].transform(X_test)
-reversed_columns = X_encoded[X_encoded.columns[::-1]]
+reversed_columns = X_test[X_test.columns[::-1]]
 same = np.array_equal(
-    lazy_model.predict(X_encoded, method="mode"),
-    lazy_model.predict(reversed_columns, method="mode"),
+    model.predict(X_test, method="mode"),
+    model.predict(reversed_columns, method="mode"),
 )
 print("Same predictions with the columns reversed:", same)
 
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
-    lazy_model.predict(X_encoded.to_numpy(), method="mode")
+    model.predict(X_test.to_numpy(), method="mode")
 print(caught[-1].message)
 
 # %% [markdown]
