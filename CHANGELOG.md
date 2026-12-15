@@ -112,6 +112,11 @@ change the API.
 
 ### Changed
 
+- Causilo 1.0's predictions on a CPU, and LimiX-2's, moved by up to 3e-6 of
+  the targets' standard deviation, since each backend's network is now frozen
+  as it loads (see Fixed). Causilo 1.0 on a CPU no longer equals upstream's
+  own `CausiloRegressor` bit for bit; 1.5 still does
+  ([#637](https://github.com/biprateep/lazy-tfm/issues/637)).
 - `image.Pretrained` sends 8-bit images to its network's device as bytes,
   and converts them to float64 there, an eighth of the bytes it sent. On an
   NVIDIA RTX 5080, 8-bit photographs embed 2.0 to 2.6 times as fast at 256

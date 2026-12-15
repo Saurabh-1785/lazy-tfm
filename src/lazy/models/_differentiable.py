@@ -165,8 +165,8 @@ def frozen_on_load(loaded: _T) -> _T:
     after its first pass than before it.
 
     A network is what was returned, an item of the tuple or list returned,
-    an item of a list in that tuple, or the ``model`` of any of these, as a
-    Chronos pipeline holds it.
+    an item of a list in that tuple, or the ``model`` attribute of any of
+    these, as a pipeline holds it. A dictionary's networks are not found.
 
     Args:
         loaded: What the loader returned.

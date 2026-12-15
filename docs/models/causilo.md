@@ -104,9 +104,11 @@ moves, as when a reducer trains. The view equals upstream's to float32
 rounding: bit for bit on the tested tables, and within about $10^{-17}$ at
 values next to a column's mean, where the sums run in another order. On a CPU the pass's mean equals
 that of `predict` to float64 rounding in 1.0 on a table without missing
-values, with and without upstream's key/value cache, and differed by
-$5\times 10^{-6}$ of the targets' standard deviation with the cache on a
-table with missing values; it equals it to float64 rounding in 1.5 ($2\times 10^{-16}$ of it with the checkpoint, on 100
+values, with and without upstream's key/value cache, and, with the
+checkpoint and the cache on a table with missing values, differed by
+$5\times 10^{-6}$ of the targets' standard deviation, the float32 rounding
+of upstream's cached context and of its chunks of queries, which upstream
+sizes by the free memory, so the figure can vary from run to run; it equals it to float64 rounding in 1.5 ($2\times 10^{-16}$ of it with the checkpoint, on 100
 context rows of 3 columns). On an RTX 5080 GPU, under upstream's float16
 autocast, 1.0's agree within $2\times 10^{-3}$ of it when the pass puts the
 context on the graph and `predict` reads it from the cache, and to float64
@@ -181,14 +183,15 @@ targets' standard deviation in 1.0 with upstream's key/value cache, and
 equals it to float64 rounding in 1.0 without the cache and in 1.5.
 
 LAZY freezes the weights of each network that its estimators share as the
-network loads. torch multiplies some inputs by a frozen weight with another
-kernel, which rounds differently in float32, so the pass and `predict` run
-the same kernels, and a prediction is the same before and after a pass. On a
-CPU our prediction equals that of `CausiloRegressor` loading the same
-checkpoint itself bit for bit in 1.5, and within $3\times 10^{-6}$ of the
-targets' standard deviation in 1.0, whose weights upstream does not freeze,
-with 5 members, 200 context and 60 query rows (causilo 1.5.1, torch 2.14.0,
-4 threads). On the GB10's Arm CPU the cached and uncached
+network loads. Since torch multiplies some inputs by a frozen weight with
+another kernel, which rounds differently in float32, freezing at load has
+the pass and `predict` run the same kernels, and a prediction is the same
+before and after a pass. Upstream freezes no weight. On a CPU our prediction
+equals that of `CausiloRegressor` loading the same checkpoint itself bit for
+bit in 1.5, whose multiplications keep their kernel, and within
+$3\times 10^{-6}$ of the targets' standard deviation in 1.0, with 5 members,
+200 context and 60 query rows (causilo 1.5.1, torch 2.14.0, 4 threads). On
+an NVIDIA GB10's Arm CPU the cached and uncached
 quantiles agree within $3\times 10^{-6}$ of their spread, and a query
 predicted on its own differs by about $10^{-5}$ of it. On the GB10's GPU, in
 float16, both differ by up to about $3\times 10^{-2}$ of the spread for a
