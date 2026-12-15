@@ -201,21 +201,22 @@ def _recipe_classifier(monkeypatch):
     return model._classifier(model._network(), model.member_groups_[0], 0)
 
 
+_VIEW_CASES = [
+    "outliers",
+    "ties",
+    "constant column",
+    "missing values",
+    "a column no context row has",
+    "two rows",
+    "large offset",
+    "columns subsampled",
+]
+"""The tables of the views' tests (:func:`_views_case`)."""
+
+
 # Upstream's imputer warns of the column that no context row has.
 @pytest.mark.filterwarnings("ignore:Skipping features without any observed")
-@pytest.mark.parametrize(
-    "case",
-    [
-        "outliers",
-        "ties",
-        "constant column",
-        "missing values",
-        "a column no context row has",
-        "two rows",
-        "large offset",
-        "columns subsampled",
-    ],
-)
+@pytest.mark.parametrize("case", _VIEW_CASES)
 def test_the_members_features_are_upstreams_to_the_bit(monkeypatch, case):
     torch = pytest.importorskip("torch")
     X, X_test, labels = _views_case(case)
@@ -233,6 +234,73 @@ def test_the_members_features_are_upstreams_to_the_bit(monkeypatch, case):
     np.testing.assert_array_equal(
         features.numpy(), np.concatenate([context, query], axis=1)
     )
+
+
+@pytest.mark.filterwarnings("ignore:Skipping features without any observed")
+@pytest.mark.parametrize("case", _VIEW_CASES)
+def test_the_views_steps_on_the_graph_follow_upstreams_values_and_refit(
+    monkeypatch, case
+):
+    torch = pytest.importorskip("torch")
+    X, X_test, labels = _views_case(case)
+    classifier = _recipe_classifier(monkeypatch)
+
+    def views(context, query, pinned=True):
+        """Each norm method's view, fitted on ``context``, as a tuple."""
+        classifier.fit(tabfm._frame(context.detach().numpy()), labels)
+        with monkeypatch.context() as patch:
+            if not pinned:
+                patch.setattr(_differentiable, "pinned", lambda _, graph: graph)
+            return tuple(tabfm._views(classifier, context, query).values())
+
+    context, query = torch.tensor(X), torch.tensor(X_test)
+    # The torch steps, without upstream's values, round apart from them by
+    # the float64 rounding of the context's values over their spread, which
+    # standardizing an offset of 1e6 magnifies.
+    spread = np.nanstd(X, axis=0)
+    ratio = np.nanmax(np.abs(X), axis=0)[spread > 0] / spread[spread > 0]
+    rounding = 16 * np.finfo(np.float64).eps * max(1.0, np.max(ratio))
+    for graph, exact in zip(
+        views(context, query, pinned=False),
+        views(context, query),
+        strict=True,
+    ):
+        np.testing.assert_allclose(graph, exact, rtol=0, atol=rounding)
+    # A directional derivative, against upstream's refit along it. A
+    # constant column stays so, since a column that varies would be kept.
+    rng = np.random.default_rng(7)
+    direction = np.nan_to_num(rng.normal(size=X.shape) * (X == X))
+    direction[:, np.nanstd(X, axis=0) == 0] = 0.0
+    query_direction = np.nan_to_num(
+        rng.normal(size=X_test.shape) * (X_test == X_test)
+    )
+    context.requires_grad_()
+    query.requires_grad_()
+    parts = views(context, query)
+    weights = [torch.tensor(rng.normal(size=part.shape)) for part in parts]
+    total = sum(
+        (part * w).sum() for part, w in zip(parts, weights, strict=True)
+    )
+    context_grad, query_grad = torch.autograd.grad(total, (context, query))
+    derivative = (np.nan_to_num(context_grad.numpy()) * direction).sum() + (
+        query_grad.numpy() * query_direction
+    ).sum()
+
+    def along(step):
+        moved = views(
+            torch.tensor(X + step * direction),
+            torch.tensor(X_test + step * query_direction),
+        )
+        return sum(
+            float((part * w).sum())
+            for part, w in zip(moved, weights, strict=True)
+        )
+
+    # A step of 1e-3 keeps the noise of the refitted powers (Brent's, about
+    # 1.5e-8) and the second-order error near 1e-5 of the derivative.
+    step = 1e-3
+    difference = (along(step) - along(-step)) / (2 * step)
+    np.testing.assert_allclose(derivative, difference, rtol=1e-4)
 
 
 def test_the_views_gradient_is_upstreams_finite_difference(monkeypatch):

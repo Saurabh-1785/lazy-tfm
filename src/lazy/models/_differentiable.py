@@ -377,10 +377,18 @@ def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
     stand_in = torch.linspace(-1, 1, len(x), dtype=x.dtype, device=x.device)
     x = torch.where(constant, stand_in[:, None], x)
     with torch.enable_grad():
+        # sign(x) log1p|x|, with the derivative 1 at 0 that x.sign() loses.
+        positive = x >= 0
+        magnitude = torch.where(positive, x, -x).log1p()
+        signed = torch.where(positive, magnitude, -magnitude)
         psi = yeo_johnson(x, lmbda)
+        # Over a constant scale, which moves the log of the variance by a
+        # constant: autograd of the variance's log divides by its square,
+        # which overflows beyond about 1e155.
+        psi = psi / psi.detach().abs().amax(dim=0)
         log_likelihood = -len(x) / 2 * psi.var(dim=0, correction=0).log() + (
             lmbda - 1
-        ) * (x.sign() * x.abs().log1p()).sum(dim=0)
+        ) * signed.sum(dim=0)
         (slope,) = torch.autograd.grad(
             log_likelihood.sum(), lmbda, create_graph=True
         )
@@ -554,10 +562,10 @@ def outlier_removed(
 def ensemble_views(
     generator: Any, context: Any, query: Any, keep: Any, moves: bool
 ) -> dict[str, Any]:
-    """Each norm method's view of the features, as TabICL's lineage makes it.
+    """Each norm method's view of the features, as an ``EnsembleGenerator``.
 
-    What the ``PreprocessingPipeline`` of each norm method of an
-    ``EnsembleGenerator`` (TabICL's, TabFM's) gives, on the graph, after
+    What the ``PreprocessingPipeline`` of each norm method of an upstream
+    ``EnsembleGenerator`` gives, on the graph, after
     upstream's imputer, which fills a missing value with its context
     column's mean: the kept columns, standardized on the context
     (:func:`standardized_view`); for ``"power"``, then a Yeo-Johnson power,
@@ -579,12 +587,21 @@ def ensemble_views(
         Each norm method's view, by method in the generator's order: a
         float64 tensor on the CPU, of shape (n_rows + n_queries, n_kept), the
         context rows before the queries.
+
+    Raises:
+        ValueError: If the generator runs a norm method other than
+            ``"none"`` and ``"power"``.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     standardized = standardized_view(context, query, keep)
     views = {}
     for method in generator.ensemble_configs_:
+        if method not in ("none", "power"):
+            raise ValueError(
+                f"the pass has no norm method {method!r}; it has 'none' "
+                "and 'power'"
+            )
         view = standardized
         if method == "power":
             view = power_standardized(

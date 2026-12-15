@@ -85,20 +85,29 @@ and the 500-feature cap.
 ## The differentiable pass
 
 TabFM has a differentiable forward pass under its own recipe
-(`transforms="auto"`, the default) and under any explicit `transforms` and
-`outlier_threshold`, so `LazyModel("tabfm")` needs no change of recipe for
-the gradient methods of {func}`lazy.interp.explain`, `explain_context` or
-the adaptive reducer. For each classifier of the hierarchy, LAZY fits
+(`transforms="auto"`, the default), and under any explicit `transforms` of
+its own `"none"` and `"power"`, at any `outlier_threshold`. So
+`LazyModel("tabfm")` needs no change of recipe for the gradient methods of
+{func}`lazy.interp.explain`, `explain_context` or the adaptive reducer.
+Under a transform that LAZY applies itself, such as `"quantile"` or
+`"robust"`, the pass takes only the context of the fit, since LAZY's fitted
+transform would not follow a context that moves: `explain` works, and
+`explain_context` and the adaptive reducer refuse the fit. For each classifier of the hierarchy, LAZY fits
 upstream's classifier on the context it is given, for the columns it keeps,
 its fitted preprocessing, its members' column orders (500 columns each, drawn
 at random, above 500 columns) and their class shifts. It then computes each
 member's features on the graph: the mean imputation, the standardization,
 for a `"power"` member the Yeo-Johnson power and a second standardization,
-and the two-pass soft clip. Their values are upstream's, bit for bit on the
+and the two-pass soft clip. The pass takes the features' values from
+upstream's own fit, so the network reads what `predict` hands it, bit for
+bit, and their gradients from the same steps on the graph; a Yeo-Johnson
+power has the gradient of its fit, from the implicit function theorem. On the
 tested tables (ties, a constant column, missing values, outliers, two rows,
-an offset of $10^6$, 520 columns), and their gradients are those of the same
-steps on the graph; a Yeo-Johnson power has the gradient of its fit, from the
-implicit function theorem. A missing value has a gradient of 0. The members
+an offset of $10^6$, 520 columns), the steps on the graph give upstream's
+values within $2\times 10^{-15}$, and within $1.4\times 10^{-10}$ for the
+offset of $10^6$, where standardizing magnifies the rounding of the values;
+and their derivative along a random direction matches that of upstream's
+refit to $10^{-4}$. A missing value has a gradient of 0. The members
 run through the backbone as the streamed `predict` runs them, and their
 logits are averaged as it averages them: each member's float32 logits over
 the member count, summed in double precision.

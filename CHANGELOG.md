@@ -65,9 +65,10 @@ change the API.
   `lazy.interp`, `explain_context` and the adaptive reducer run on
   `LazyModel("tabfm")` with no change of recipe. The pass fits every
   classifier of the hierarchy on the context it is given and computes its
-  `"none"` and `"power"` members' features on the graph, equal to
-  upstream's bit for bit on the tested tables, with the gradient of the
-  same steps, the Yeo-Johnson powers' from their fit. It averages the
+  `"none"` and `"power"` members' features on the graph, with the
+  gradient of those steps, the Yeo-Johnson powers' from their fit, and
+  takes their values from upstream's fit, so that the network reads what
+  `predict` hands it, bit for bit. It averages the
   members' logits as `predict` does; on a CPU its means match `predict` to
   float64 rounding ($6\times 10^{-16}$ of the targets' standard deviation
   with the v1.0 checkpoint)
@@ -218,6 +219,11 @@ change the API.
 
 ### Fixed
 
+- The gradient of a fitted Yeo-Johnson power in the differentiable passes
+  of TabICL's and TabFM's `"power"` members is now right where a context
+  value equals its column's mean, which it missed by 59% on one tested column
+  of tied values
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - TabFM's differentiable pass no longer fails with an `IndexError` when a
   column has no value in the context rows of one level of the hierarchy:
   it drops the column for that level, as upstream's imputer does
