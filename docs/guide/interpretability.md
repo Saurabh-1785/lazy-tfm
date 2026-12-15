@@ -445,7 +445,13 @@ recipe, its default, qualifies, and so does its own soft clip at any
 its clip as `predict` does. A `"power"` member's Yeo-Johnson powers are the
 fit's; for a context that moves, as in `explain_context` and the adaptive
 reducer, they are fitted again, with the gradient of their fit from the
-implicit function theorem. The columns must be
+implicit function theorem. On Causilo 1.5, its own recipe, its default,
+qualifies: the pass computes its three views of the columns on the graph,
+flips the signs of each member's columns and target, and trims and averages
+the members' quantiles as `predict` does. Its Gaussian ranks of the context
+take no gradient, as they are steps; those of a query interpolate linearly
+between the context's values, which the gradient reaches. Causilo 1.0's own
+recipe does not qualify yet. The columns must be
 numeric. `explain` refuses any other fit, and names what stands in the way.
 
 In a {class}`~lazy.LazyPipeline`, lazy knows the forward of these fitted

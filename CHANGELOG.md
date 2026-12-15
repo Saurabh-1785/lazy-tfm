@@ -45,6 +45,25 @@ change the API.
   moves, with the gradient of their fit, so `explain_context` and the
   adaptive reducer run on `LazyModel("tabicl")` too
   ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
+- Causilo 1.5's default recipe has a differentiable forward pass too, so the
+  gradient methods of `lazy.interp`, `explain_context` and the adaptive
+  reducer run on `LazyModel("causilo")` with no change of recipe. The pass
+  computes the three views of the columns on the graph (standardized,
+  robust-scaled and Gaussian ranks), equal to upstream's bit for bit on the
+  tested tables, flips the signs of each member's columns and target, runs
+  every member, and trims and averages their quantiles as `predict` does; on
+  a CPU its means match `predict` to float64 rounding. The Gaussian ranks of
+  the context take no gradient, as they are steps; those of a query
+  interpolate between the context's values, which the gradient reaches.
+  The pass runs the members one at a time and runs each again in the
+  backward pass rather than keep its activations, so its memory does not
+  grow with `n_estimators`. Causilo 1.0's own recipe has no pass yet
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397),
+  [#618](https://github.com/biprateep/lazy-tfm/issues/618)).
+- The gradient checks of `lazy.testing.backend_checks` fit under the
+  caller's `transforms` and `outlier_threshold` when it gives them, so that
+  they check a backend's own recipe; by default they fit under
+  `transforms=("none",)` and `outlier_threshold=None`, as before.
 - `lazy.encoders.AdaptiveReducer` takes `objective`: `"nll"`, `"crps"` or
   `"auto"`, the default, which trains a model that predicts quantiles, such as
   TabICL, on the CRPS and another on the NLL. `history_` names its columns

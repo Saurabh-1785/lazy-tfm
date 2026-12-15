@@ -390,7 +390,10 @@ def _differentiable_fit(
 ) -> _ensemble.ContextEnsembleEstimator:
     """A fit whose prediction is differentiable; skips if there is none.
 
-    ``X`` replaces the checks' context features, as in :func:`_fit`.
+    ``X`` replaces the checks' context features, as in :func:`_fit`. The
+    fit is under ``transforms=("none",)`` and ``outlier_threshold=None``
+    unless ``params`` sets them, as to check a backend's own recipe, and
+    without a key/value cache.
     """
     cls = registry.ESTIMATORS[name]
     hooks = ("_forward_group", "_forward_members", "_differentiable_density")
@@ -402,10 +405,8 @@ def _differentiable_fit(
         raise unittest.SkipTest("torch is not installed") from None
     model = _fit(
         name,
-        params,
+        {"transforms": ("none",), "outlier_threshold": None, **params},
         X=X,
-        transforms=("none",),
-        outlier_threshold=None,
         kv_cache=False,
     )
     if not isinstance(model, _ensemble.ContextEnsembleEstimator):
