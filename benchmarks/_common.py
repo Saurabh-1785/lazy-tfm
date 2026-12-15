@@ -4,17 +4,20 @@
 
 :func:`setup` records what a run ran on, as "Measurements" in CLAUDE.md
 asks; :func:`sample`, :func:`draw`, :func:`tabular` and :func:`days` prepare
-the rows, :func:`score` scores a fitted model from one prediction, and
-:func:`peak_memory` measures the peak memory of a block. The benchmarks
-import this module from their own folder::
+the rows, :func:`score` scores a fitted model from one prediction,
+:func:`peak_memory` measures the peak memory of a block, and :func:`append`
+and :func:`check_header` add rows to a file of results only under its own
+columns. The benchmarks import this module from their own folder::
 
     import _common
 
     print(_common.setup("tabpfn"))
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import contextlib
+import csv
+import gc
 from importlib import metadata
 import os
 import pathlib
@@ -53,12 +56,14 @@ _THREADS = (
 )
 
 
-def setup(*backends: str) -> dict[str, str]:
+def setup(*backends: str, root: pathlib.Path | None = None) -> dict[str, str]:
     """The commit, machine, GPU, threads and versions of a run.
 
     Args:
         *backends: The registered backends the run fits, whose upstream
             packages' versions are recorded too.
+        root: The checkout whose commit is recorded; ``None`` for the one
+            the process runs in.
 
     Returns:
         Each fact as text, by name.
@@ -70,7 +75,7 @@ def setup(*backends: str) -> dict[str, str]:
         capture_output=True,
         text=True,
         check=False,
-        cwd=pathlib.Path(__file__).parent,
+        cwd=root,
     ).stdout.strip()
     cuda = torch.cuda.is_available()
     gpu = torch.cuda.get_device_name() if cuda else "none"
@@ -80,7 +85,10 @@ def setup(*backends: str) -> dict[str, str]:
     for backend in backends:
         module = lazy.ESTIMATORS[backend].upstream_package
         upstream += distributions.get(module, [])
-    ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    try:
+        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, ValueError, OSError):  # Not on Windows.
+        ram = np.nan
     return {
         "commit": commit,
         "machine": _cpu(),
@@ -183,8 +191,13 @@ def tabular(X: pd.DataFrame, modalities: dict[str, str]) -> pd.DataFrame:
 def peak_memory() -> Iterator[dict[str, float]]:
     """Measures the peak memory of the block it runs.
 
-    The process's peak resident memory is reset where Linux allows it
-    (``/proc/self/clear_refs``), and torch's peak of GPU memory always.
+    Unreachable objects are collected, and cuBLAS's workspaces and torch's
+    cache of GPU memory are emptied first, so that what an earlier block
+    left is not counted. The process's peak resident memory is then reset
+    where Linux allows it (``/proc/self/clear_refs``), and torch's peaks of
+    GPU memory always. A block's peak includes what the process holds when
+    it starts: the data, the networks loaded, and the libraries that
+    earlier blocks loaded, which stay.
 
     Yields:
         A dict that, once the block ends, even by an error, holds the peak
@@ -195,16 +208,22 @@ def peak_memory() -> Iterator[dict[str, float]]:
     """
     import torch  # noqa: PLC0415 - every backend's extra installs it.
 
+    gc.collect()
+    cuda = torch.cuda.is_available()
+    if cuda:
+        # cuBLAS keeps a workspace per handle in torch's allocator, which an
+        # earlier block's backward pass may have grown.
+        # No public API; a torch without it keeps the workspaces.
+        clear = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)  # noqa: SLF001
+        if clear is not None:
+            clear()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
     try:
         pathlib.Path("/proc/self/clear_refs").write_text("5")
         rss = True
     except OSError:
         rss = False
-    cuda = torch.cuda.is_available()
-    if cuda:
-        # What an earlier block left in torch's cache is not this block's.
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
     found: dict[str, float] = {}
     try:
         yield found
@@ -246,6 +265,40 @@ def checkouts(
         # prunes the record once the directory is gone.
         remove = ["worktree", "remove", "--force", str(base)]
         subprocess.run(["git", *remove], check=False, cwd=root)
+
+
+def check_header(out: pathlib.Path, columns: Sequence[str]) -> None:
+    """Checks that rows of ``columns`` can be appended to ``out``.
+
+    Args:
+        out: A CSV file of results, which need not exist.
+        columns: The columns of the rows to append, in order.
+
+    Raises:
+        ValueError: If ``out`` exists with other columns.
+    """
+    if not out.exists():
+        return
+    with out.open(newline="") as results:
+        header = next(csv.reader(results), [])
+    if header != list(columns):
+        raise ValueError(
+            f"{out} has the columns {header}, not {list(columns)}: write"
+            " the results to a new file"
+        )
+
+
+def append(row: dict[str, Any], out: pathlib.Path) -> None:
+    """Prints a row and appends it to ``out``, with a header if new.
+
+    Raises:
+        ValueError: If ``out`` exists with other columns than the row's.
+    """
+    print(row, flush=True)
+    check_header(out, list(row))
+    pd.DataFrame([row]).to_csv(
+        out, mode="a", header=not out.exists(), index=False
+    )
 
 
 def days(X: pd.DataFrame) -> pd.DataFrame:

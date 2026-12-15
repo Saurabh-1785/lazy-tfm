@@ -16,20 +16,26 @@ arms, and scores it on the fold's test rows:
   for each combination of the kinds the dataset has. Each names a modality,
   for its default encoder, a registered encoder, such as
   ``"text_statistics"``, or a network of the modality's pretrained encoder,
-  such as ``"dinov2-large"``.
+  such as ``"dinov2-large"``. Names that give the same encoder run once.
 
-``--image-framing`` frames the images of every pretrained image encoder
-(``image.Pretrained``'s ``framing``), which keeps its default if not given.
+The pretrained image encoder runs the network of ``--image-model`` wherever
+no network is named (``"image"`` and ``"image_pretrained"``), and frames
+every image as ``--image-framing`` says (``image.Pretrained``'s
+``framing``), which keeps its default if not given.
 
 Each arm but ``tabular`` runs once for each reducer of ``--reducers``
-(``"mlp"`` trains through the model, in ``LazyPipeline.fit``), each column
-budget of ``--n-columns`` (``none`` keeps every column, which passes the
-sources unchanged with ``"pca"``) and each weighting of
-``--weights``. Every model of ``--models``, ``backend`` or
+(``"mlp"`` trains through the model, in ``LazyPipeline.fit``, seeded with
+``--seed``), each column budget of ``--n-columns`` (``none`` keeps every
+column, which passes the sources unchanged with ``"pca"``) and each
+weighting of ``--weights``. Every model of ``--models``, ``backend`` or
 ``backend:version``, runs at its defaults but for ``random_state``, set to
-``--seed``, and the parameters of ``--param``, such as ``limix.bag_size=5000``
-to cap LimiX's context. The run is the product of every option's values; a
-subset names fewer values, and several runs can append to one ``--out``.
+``--seed``, and the parameters of ``--param``: ``backend.name=value``, the
+value read as JSON where it parses (``5000``, ``true``, ``[1, 2]``) and as
+text otherwise, such as ``limix.bag_size=5000`` to cap LimiX's context. A
+parameter of a backend that ``--models`` does not run is ignored, with a
+warning. The run is the product of every option's values; a subset names
+fewer values, and several runs can append to one ``--out``, which must
+then hold this benchmark's columns.
 
 The datasets are MulTaBench's 40 regression tables and PLAsTiCC's Deep
 Drilling Field objects (``"plasticc_ddf"``), each split by MulTaBench's
@@ -57,13 +63,14 @@ the NLL and the RMSE of the mean on the test rows, all from one prediction,
 the seconds to fit (the first fit of a model loads its network) and to
 score, the number of columns the model saw, and the peak memory of the row:
 the process's resident memory, and the GPU memory torch allocated and
-reserved. A dataset or a row that fails records its error, and the run goes
-on. Each model starts from no loaded network, and torch may use at most
-``--gpu-memory-gb`` GB (10^9 bytes) of the GPU
+reserved. A dataset or a row that fails, out of memory too, records its
+error, and the run goes on. Each model starts from no loaded network, and
+torch may use at most ``--gpu-memory-gb`` GB (10^9 bytes) of the GPU
 (``torch.cuda.set_per_process_memory_fraction``).
 
 Beside ``--out``, ``<out>.manifest.json`` lists each run: its ``"run"``,
-the value of the rows' ``run`` column, the commit and whether the checkout
+the value of the rows' ``run`` column (the start time and a random suffix),
+the commit and whether the checkout
 was dirty, the machine, the GPU, the thread settings and the library
 versions, the command line and the settings, the split and the SHA-256 of
 each fold's training and test row positions, and when the run started and
@@ -77,11 +84,14 @@ import datetime
 import hashlib
 import itertools
 import json
+import os
 import pathlib
 import sys
 import time
 import traceback
 from typing import Any
+import uuid
+import warnings
 
 import _common
 import numpy as np
@@ -93,6 +103,9 @@ from lazy import _multabench
 from lazy import datasets
 from lazy import encoders
 from lazy import image
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+"""The checkout, whose commit the manifest records."""
 
 DATASETS = (
     *(f"multabench_{name}" for name in sorted(_multabench.DATASETS)),
@@ -183,7 +196,7 @@ def _load(
 
 
 def _encoder(
-    spec: str, modality: str, framing: str | None
+    spec: str, modality: str, args: argparse.Namespace
 ) -> encoders.BaseEncoder:
     """The encoder a name of ``--<modality>-encoders`` gives.
 
@@ -191,22 +204,33 @@ def _encoder(
         spec: A modality, a registered encoder of ``modality``, or a network
             of the modality's pretrained encoder.
         modality: The kind of item, ``"image"``, ``"text"`` or ``"time"``.
-        framing: The framing of a pretrained image encoder; ``None`` for
-            its default.
+        args: The options, whose ``image_model`` and ``image_framing`` the
+            pretrained image encoder takes.
 
     Returns:
         The unfitted encoder.
     """
     pretrained = encoders.DEFAULT_ENCODERS[modality]
-    if spec == modality:
-        name, params = pretrained, {}
-    elif spec in encoders.list_encoders(modality):
+    if spec in encoders.list_encoders(modality):
         name, params = spec, {}
     else:
-        name, params = pretrained, {"model": spec}
-    if modality == "image" and name == pretrained and framing is not None:
-        params["framing"] = framing
+        name = pretrained
+        params = {} if spec == modality else {"model": spec}
+    if modality == "image" and name == pretrained:
+        params.setdefault("model", args.image_model)
+        if args.image_framing is not None:
+            params["framing"] = args.image_framing
     return encoders.get_encoder(name, **params)
+
+
+def _unique(
+    specs: Sequence[str], modality: str, args: argparse.Namespace
+) -> list[str]:
+    """``specs`` without those that give the same encoder as an earlier one."""
+    found: dict[str, str] = {}
+    for spec in specs:
+        found.setdefault(_name(_encoder(spec, modality, args)), spec)
+    return list(found.values())
 
 
 def _check_encoders(spec: str, modality: str) -> str:
@@ -225,43 +249,34 @@ def _check_encoders(spec: str, modality: str) -> str:
     return spec
 
 
-def _arm_encoders(
+def _arm_specs(
     arm: str, modalities: dict[str, str], args: argparse.Namespace
-) -> list[dict[str, encoders.BaseEncoder]]:
-    """The encoders of each column of items, one dict per setting of an arm.
+) -> list[dict[str, str]]:
+    """What encodes each kind of item, one dict per setting of an arm.
 
     Args:
         arm: One of :data:`ARMS`.
         modalities: The modality of each column of items, by name.
-        args: The options.
+        args: The options, with ``encoders``, the names of the encoders
+            arm's encoders of each kind, without repeats.
 
     Returns:
-        The encoder of each column of items, by name: one dict for
-        ``classical`` and ``pretrained``, one per combination of the
-        encoders of the kinds of item present for ``encoders``, and none
-        for ``tabular``.
+        The name of the encoder of each kind of item present, as
+        :func:`_encoder` takes it: one dict for ``classical`` and
+        ``pretrained``, one per combination for ``encoders``, and an empty
+        one for ``tabular``.
     """
+    kinds = sorted(set(modalities.values()))
     if arm == "tabular":
-        return []
+        return [{}]
     if arm == "classical":
-        specs = [{kind: CLASSICAL[kind] for kind in modalities.values()}]
-    elif arm == "pretrained":
-        specs = [{kind: kind for kind in modalities.values()}]
-        if "image" in specs[0]:
-            specs[0]["image"] = args.image_model
-    else:
-        kinds = sorted(set(modalities.values()))
-        options = [getattr(args, f"{kind}_encoders") for kind in kinds]
-        specs = [
-            dict(zip(kinds, chosen, strict=True))
-            for chosen in itertools.product(*options)
-        ]
+        return [{kind: CLASSICAL[kind] for kind in kinds}]
+    if arm == "pretrained":
+        return [{kind: kind for kind in kinds}]
+    options = [args.encoders[kind] for kind in kinds]
     return [
-        {
-            column: _encoder(spec[kind], kind, args.image_framing)
-            for column, kind in modalities.items()
-        }
-        for spec in specs
+        dict(zip(kinds, chosen, strict=True))
+        for chosen in itertools.product(*options)
     ]
 
 
@@ -294,21 +309,25 @@ def _model(spec: str, args: argparse.Namespace) -> lazy.LazyModel:
     return lazy.LazyModel(backend, **params)
 
 
-def _params(settings: Sequence[str]) -> dict[str, dict[str, Any]]:
-    """The parameters of ``--param``, ``backend.name=value``, by backend.
+def _param(text: str) -> tuple[str, str, Any]:
+    """A ``--param``, ``backend.name=value``, for the parser.
 
-    A value is read as JSON where it parses, and is text otherwise.
+    The value is read as JSON where it parses, and is text otherwise.
+
+    Raises:
+        argparse.ArgumentTypeError: If ``text`` is not of that form, or
+            sets ``random_state``, which ``--seed`` sets.
     """
-    found: dict[str, dict[str, Any]] = {}
-    for setting in settings:
-        key, _, text = setting.partition("=")
-        backend, _, name = key.partition(".")
-        try:
-            value = json.loads(text)
-        except json.JSONDecodeError:
-            value = text
-        found.setdefault(backend, {})[name] = value
-    return found
+    key, equals, value = text.partition("=")
+    backend, dot, name = key.partition(".")
+    if not (equals and dot and backend and name):
+        raise argparse.ArgumentTypeError(f"{text!r} is not backend.name=value")
+    if name == "random_state":
+        raise argparse.ArgumentTypeError("--seed sets random_state")
+    try:
+        return backend, name, json.loads(value)
+    except json.JSONDecodeError:
+        return backend, name, value
 
 
 def _run(
@@ -347,6 +366,55 @@ def _settings(arm: str, args: argparse.Namespace) -> list[dict[str, Any]]:
     ]
 
 
+def _row(
+    model_spec: str,
+    arm: str,
+    spec: dict[str, str],
+    setting: dict[str, Any],
+    parts: tuple[tuple[pd.DataFrame, np.ndarray], ...],
+    modalities: dict[str, str],
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Fits and scores one row's model.
+
+    The model lives only in this call, so that it is released before the
+    next row's memory is measured.
+
+    Returns:
+        The row's encoders, version, scores, times and columns, or its
+        error.
+    """
+    found: dict[str, Any] = {}
+    try:
+        columns = {
+            column: _encoder(spec[kind], kind, args)
+            for column, kind in modalities.items()
+            if arm != "tabular"
+        }
+        found |= _describe(columns)
+        model = _model(model_spec, args)
+        found["version"] = model.get_params().get("version")
+        if arm != "tabular":
+            reducer = setting["reducer"]
+            if reducer == "mlp":
+                reducer = encoders.AdaptiveReducer(random_state=args.seed)
+            tabularizer = lazy.Tabularizer(
+                columns,
+                n_columns=setting["n_columns"],
+                weights=setting["weights"],
+                reducer=reducer,
+                random_state=args.seed,
+            )
+            model = lazy.make_pipeline(tabularizer, model)
+        found |= _run(model, *parts)
+        if arm != "tabular":
+            found["best_step"] = getattr(model[0], "best_step_", None)
+    except Exception as error:  # noqa: BLE001 - a benchmark records a failure and goes on.
+        traceback.print_exc()
+        found["error"] = _message(error)
+    return found
+
+
 def _fold(
     model_spec: str,
     fold: int,
@@ -364,37 +432,22 @@ def _fold(
         (test[0].drop(columns=list(modalities)), test[1]),
     )
     for arm in args.arms:
-        settings = _settings(arm, args)
-        columns_of = _arm_encoders(arm, modalities, args) or [{}]
-        for columns, setting in itertools.product(columns_of, settings):
+        specs = _arm_specs(arm, modalities, args)
+        for spec, setting in itertools.product(specs, _settings(arm, args)):
             row = {**base, "fold": fold, "arm": arm, **setting}
+            row |= {f"{kind}_encoder": name for kind, name in spec.items()}
             row |= {"n_train": len(train[1]), "n_test": len(test[1])}
+            parts = tabular if arm == "tabular" else (train, test)
             with _common.peak_memory() as peaks:
-                try:
-                    row |= _describe(columns)
-                    model = _model(model_spec, args)
-                    row["version"] = model.get_params().get("version")
-                    if arm != "tabular":
-                        tabularizer = lazy.Tabularizer(
-                            columns, random_state=args.seed, **setting
-                        )
-                        model = lazy.make_pipeline(tabularizer, model)
-                    parts = tabular if arm == "tabular" else (train, test)
-                    row |= _run(model, *parts)
-                    if arm != "tabular":
-                        row["best_step"] = getattr(model[0], "best_step_", None)
-                except Exception as error:  # noqa: BLE001 - a benchmark records a failure and goes on.
-                    traceback.print_exc()
-                    row["error"] = _message(error)
+                row |= _row(
+                    model_spec, arm, spec, setting, parts, modalities, args
+                )
             _write(row | peaks, args.out)
 
 
 def _write(row: dict[str, Any], out: pathlib.Path) -> None:
     """Prints a row and appends it to ``out``, under :data:`COLUMNS`."""
-    print(row, flush=True)
-    pd.DataFrame([row]).reindex(columns=COLUMNS).to_csv(
-        out, mode="a", header=not out.exists(), index=False
-    )
+    _common.append({column: row.get(column) for column in COLUMNS}, out)
 
 
 def _digest(rows: np.ndarray) -> str:
@@ -405,11 +458,27 @@ def _digest(rows: np.ndarray) -> str:
 
 
 def _save(manifest: dict[str, Any], path: pathlib.Path) -> None:
-    """Writes this run's entry of the manifest at ``path``, keeping others."""
-    runs = json.loads(path.read_text())["runs"] if path.exists() else []
+    """Writes this run's entry of the manifest at ``path``, keeping others.
+
+    The file is replaced whole, so that it is never left half written.
+
+    Raises:
+        ValueError: If ``path`` holds no manifest of this benchmark.
+    """
+    runs = []
+    if path.exists():
+        try:
+            runs = json.loads(path.read_text())["runs"]
+        except (json.JSONDecodeError, KeyError, TypeError) as error:
+            raise ValueError(
+                f"{path} is not a manifest of this benchmark ({error!r}):"
+                " move it away, or write the results to another --out"
+            ) from error
     runs = [run for run in runs if run["run"] != manifest["run"]]
     text = json.dumps({"runs": [*runs, manifest]}, indent=1, default=str)
-    path.write_text(text + "\n")
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(text + "\n")
+    os.replace(temporary, path)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -426,8 +495,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--param",
         action="append",
+        type=_param,
         default=[],
-        help="backend.name=value, a model's parameter; may repeat",
+        help="backend.name=value, a model's parameter, the value read as"
+        " JSON where it parses and as text otherwise; may repeat",
     )
     parser.add_argument(
         "--folds", type=int, nargs="+", choices=range(6), default=[0]
@@ -439,7 +510,8 @@ def _parser() -> argparse.ArgumentParser:
             nargs="+",
             type=lambda spec, kind=kind: _check_encoders(spec, kind),
             default=[kind],
-            help=f"the {kind} encoders of the encoders arm",
+            help=f"the {kind} encoders of the encoders arm: {kind} (its"
+            " default), a registered encoder or a pretrained network",
         )
     parser.add_argument(
         "--reducers",
@@ -469,7 +541,7 @@ def _parser() -> argparse.ArgumentParser:
         "--image-model",
         default=image.Pretrained().model,
         choices=sorted(image.Pretrained.recipes),
-        help="the pretrained image network of the pretrained arm",
+        help="the pretrained image network wherever none is named",
     )
     parser.add_argument(
         "--image-framing",
@@ -500,6 +572,20 @@ def _folds(
     return folds
 
 
+def _model_base(
+    model_spec: str, base: dict[str, Any], args: argparse.Namespace
+) -> dict[str, Any]:
+    """``base`` with the backend, the version asked for and the params."""
+    backend, _, version = model_spec.partition(":")
+    params = json.dumps(args.params.get(backend, {}), sort_keys=True)
+    return {
+        **base,
+        "backend": backend,
+        "version": version or None,
+        "params": params,
+    }
+
+
 def _now() -> str:
     """The time in UTC, in ISO 8601 to the second."""
     return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
@@ -513,16 +599,31 @@ def main(argv: Sequence[str] | None = None) -> None:
             ``None``.
     """
     args = _parser().parse_args(argv)
-    args.params = _params(args.param)
+    backends = [spec.partition(":")[0] for spec in args.models]
+    args.params = {}
+    for backend, name, value in args.param:
+        if backend not in backends:
+            warnings.warn(
+                f"--param {backend}.{name} is ignored: --models does not run"
+                f" {backend}",
+                stacklevel=1,
+            )
+        args.params.setdefault(backend, {})[name] = value
+    args.encoders = {
+        kind: _unique(getattr(args, f"{kind}_encoders"), kind, args)
+        for kind in CLASSICAL
+    }
+    _common.check_header(args.out, COLUMNS)
     if torch.cuda.is_available():
         total = torch.cuda.get_device_properties(0).total_memory
         fraction = min(1.0, args.gpu_memory_gb * 1e9 / total)
         torch.cuda.set_per_process_memory_fraction(fraction)
-    setup = _common.setup(*(spec.partition(":")[0] for spec in args.models))
+    setup = _common.setup(*backends, root=ROOT)
     print(setup, flush=True)
     start = _now()
+    run = f"{start}-{uuid.uuid4().hex[:8]}"
     manifest: dict[str, Any] = {
-        "run": start,
+        "run": run,
         "commit": setup["commit"].removesuffix("-dirty"),
         "dirty": setup["commit"].endswith("-dirty"),
         "setup": setup,
@@ -536,12 +637,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     path = args.out.with_name(args.out.name + ".manifest.json")
     _save(manifest, path)
     for name in args.datasets:
-        base = {"dataset": name, "run": start, "seed": args.seed}
+        base = {"dataset": name, "run": run, "seed": args.seed}
         try:
             data = _load(name, args.data_home, not args.no_images)
         except Exception as error:  # noqa: BLE001 - a benchmark records a failure and goes on.
             traceback.print_exc()
-            _write({**base, "error": _message(error)}, args.out)
+            for model_spec in args.models:
+                row = _model_base(model_spec, base, args)
+                _write({**row, "error": _message(error)}, args.out)
             continue
         folds = _folds(len(data[1]), args)
         manifest["datasets"][name] = {
@@ -562,9 +665,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             # Every model starts from no loaded network, so that the GPU
             # holds one model's at a time.
             lazy.clear_model_cache()
-            backend = model_spec.partition(":")[0]
-            params = json.dumps(args.params.get(backend, {}), sort_keys=True)
-            model_base = {**base, "backend": backend, "params": params}
+            model_base = _model_base(model_spec, base, args)
             for fold, rows in folds.items():
                 _fold(model_spec, fold, data, rows, model_base, args)
     manifest["ended"] = _now()

@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import pathlib
+import sys
 
 import fakes
 from fakes import encoders as fake_encoders
@@ -121,8 +122,10 @@ def test_every_kind_of_arm_and_reducer_scores_a_table_of_items(
     assert rows["error"].isna().all(), rows["error"].dropna().tolist()
     # One tabular row, and each other arm once per reducer and budget.
     assert len(rows) == 1 + 3 * 2 * 2
-    scores = rows[["crps", "cde_loss", "nll", "rmse", "peak_rss_mib"]]
+    scores = rows[["crps", "cde_loss", "nll", "rmse"]]
     assert np.isfinite(scores.to_numpy()).all()
+    if sys.platform.startswith("linux"):
+        assert np.isfinite(rows["peak_rss_mib"]).all()
     assert rows["peak_gpu_mib"].isna().all()
     encoded = rows.set_index("arm").drop(index="tabular")
     trained = encoded["reducer"] == "mlp"
@@ -157,3 +160,13 @@ def test_a_row_that_fails_records_its_error_and_the_run_goes_on(
     failed, passed = rows.iloc[0], rows.iloc[1]
     assert failed["error"].startswith("ValueError: reducer must be")
     assert pd.isna(passed["error"]) and np.isfinite(passed["crps"])
+
+
+def test_a_file_of_other_columns_is_refused_before_anything_runs(
+    benchmark, tmp_path
+):
+    out = tmp_path / "results.csv"
+    out.write_text("dataset,crps,nll\n")
+    with pytest.raises(ValueError, match="write the results to a new file"):
+        _run(benchmark, out)
+    assert out.read_text() == "dataset,crps,nll\n"
