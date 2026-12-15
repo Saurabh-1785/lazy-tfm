@@ -130,8 +130,9 @@ def _logits_graph(network, x_context, y, x_query, *, seed, mixed_precision):
     return (-4.0 * (centres - signal[:, None]) ** 2).float()
 
 
-def _logits_graph_cached(network, x_context, y, x_query, **kwargs):
+def _logits_graph_cached(network, x_context, y, x_query, *, cache, **kwargs):
     """:func:`_logits_graph` against a context that keeps no gradient."""
+    assert cache in ("cache", None), cache  # fit's prefill, or none
     return _logits_graph(network, x_context.detach(), y, x_query, **kwargs)
 
 

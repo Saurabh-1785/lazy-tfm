@@ -46,6 +46,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import dataclasses
+import functools
 from importlib import util
 import pathlib
 import types
@@ -441,11 +442,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         values = context.detach().numpy()
         # A context that needs no gradient is prefilled once per member,
         # without autograd, and the graph holds the queries alone.
-        forward = (
-            _limix_stream.forward_graph_cached
-            if self._caches_context(X)
-            and _limix_stream.cache_supported(network)
-            else _limix_stream.forward_graph
+        cached = self._caches_context(X) and _limix_stream.cache_supported(
+            network
         )
         log_probabilities = []
         for entry in handle["members"]:
@@ -454,6 +452,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                 fitted.token, fitted.seeds, shuffle=fitted.shuffle
             ).fit(values)
             member_context, member_query = pipeline.forward(context, query)
+            forward = self._graph_forward(
+                entry, member_context, target, cached=cached
+            )
             logits = forward(
                 network,
                 member_context,
@@ -469,6 +470,60 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         return _differentiable.TorchHistogram(
             edges, _differentiable.mean_of_softmaxes(log_probabilities)
         )
+
+    def _graph_forward(
+        self,
+        entry: dict[str, Any],
+        x: Any,
+        y: _typing.FloatArray,
+        *,
+        cached: bool,
+    ) -> Callable[..., Any]:
+        """The member's network on the graph, with its context's cache or not.
+
+        Args:
+            entry: The member, as :meth:`_fit_group` records it.
+            x: The member's view of the pass's context, a torch tensor of
+                shape (n_rows, n_features).
+            y: The pass's standardized targets, shape (n_rows,).
+            cached: Whether the pass may encode the context once.
+
+        Returns:
+            :func:`_limix_stream.forward_graph_cached`, with the cache that
+            fit keeps when the context is fit's, or
+            :func:`_limix_stream.forward_graph`.
+        """
+        if not cached:
+            return _limix_stream.forward_graph
+        return functools.partial(
+            _limix_stream.forward_graph_cached,
+            cache=self._fitted_cache(entry, x, y),
+        )
+
+    def _fitted_cache(
+        self, entry: dict[str, Any], x: Any, y: _typing.FloatArray
+    ) -> list[Any] | None:
+        """The member's cache from fit, if the pass gives it fit's context.
+
+        Args:
+            entry: The member, as :meth:`_fit_group` records it.
+            x: The member's view of the pass's context, a torch tensor of
+                shape (n_rows, n_features).
+            y: The pass's standardized targets, shape (n_rows,).
+
+        Returns:
+            The cache, or None if the member has none or its context
+            differs from the pass's in any value.
+        """
+        member = entry["member"]
+        if not (self.kv_cache_ and entry["use_cache"]):
+            return None
+        same = (
+            x.shape == member.x.shape
+            and np.array_equal(x.detach().numpy(), member.x, equal_nan=True)
+            and np.array_equal(y, member.y)
+        )
+        return entry["cache"] if same else None
 
     def _differentiates_own_recipe(self) -> bool:
         # The pass runs every pipeline of LimiX's (_limix_preprocess.PIPELINES),

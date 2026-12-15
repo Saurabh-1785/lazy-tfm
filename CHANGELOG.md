@@ -71,7 +71,14 @@ change the API.
   CPU, with the checkpoint, its means match `predict` without the key/value
   cache to float64 rounding. The pass runs each member's network again in
   the backward pass rather than keep its activations, so its memory does not
-  grow with `n_estimators`
+  grow with `n_estimators`. In a constant context, a member whose context is
+  the one it was fitted on reads the key/value cache its fit kept, and the
+  backward pass recomputes the queries' pass layer by layer: on a 16 GB GPU
+  capped at 13.5 GiB, one row's gradient against 3,000 context rows of 10
+  columns peaks at 5.8 GiB under the default recipe and 4.3 GiB under
+  `transforms=("none",)`, where it peaked at 7.7 and 5.7 GiB, and the pass
+  of 100 queries against 8,000 rows, which ran out of memory, peaks 1.3 GiB
+  above the fitted model
   ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - The gradient checks of `lazy.testing.backend_checks` fit under the
   caller's `transforms` and `outlier_threshold` when it gives them and the

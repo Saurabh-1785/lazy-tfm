@@ -221,18 +221,26 @@ def _edge_tables():
     # Constant to float64 once powered, so the power transform keeps it.
     near = np.c_[context[:, 0], 1e8 + 1e-7 * rng.normal(size=40)]
     near[::5, 1] = np.nan
+    # scipy cannot fit this column's power, but its standardization holds.
+    failed = rng.normal(size=(40, 2)) * [1.0, 1e150]
+    failed[::7, 1] = np.nan
     return {
         "edges": (context, query),
         "two rows": (context[:2, :3], query[:, :3]),
         "three rows": (context[:3, :3], query[:, :3]),
         "near constant": (near, np.array([[0.3, 1e8 + 2e-7], [0.1, np.nan]])),
+        "failed power": (
+            failed,
+            np.array([[0.2, -3e149], [-0.4, 2e150], [0.1, 0.0], [0.0, np.nan]]),
+        ),
     }
 
 
 @needs_limix
 @pytest.mark.filterwarnings("ignore:Degrees of freedom:RuntimeWarning")
 @pytest.mark.parametrize(
-    "case", ["edges", "two rows", "three rows", "near constant"]
+    "case",
+    ["edges", "two rows", "three rows", "near constant", "failed power"],
 )
 @pytest.mark.parametrize("token", sorted(_limix_preprocess.PIPELINES))
 def test_a_views_graph_has_upstreams_values(token, case):
@@ -358,6 +366,69 @@ def test_a_column_upstream_cannot_power_is_constant_on_the_graph():
     for table in tables:
         assert table.grad.isfinite().all()
         assert (table.grad[:, 1] == 0).all() and (table.grad[:, 0] != 0).any()
+
+
+def _powered_pipeline(context):
+    """Upstream's power pipeline, fitted on the context, unshuffled."""
+    return _limix_preprocess.MemberPipeline(
+        "auto_power", (3, 4), shuffle=False
+    ).fit(context)
+
+
+def _central_difference(statistic, tables, index, row):
+    """The statistic's slope in one value of column 1 of a table.
+
+    The step is 1e-5 of the value, which suits any scale.
+    """
+    moved = [table.copy() for table in tables]
+    step = 1e-5 * abs(moved[index][row, 1])
+    moved[index][row, 1] += step
+    up = statistic(*moved)
+    moved[index][row, 1] -= 2 * step
+    return (up - statistic(*moved)) / (2 * step)
+
+
+@needs_limix
+def test_a_column_whose_power_scipy_cannot_fit_has_upstreams_gradient():
+    """Under sklearn 1.9, upstream powers it by scipy's ``NaN`` branch.
+
+    It makes a value of 0 or more missing, and a negative one ``-log1p(-x)``;
+    sklearn up to 1.8 keeps the column as it is instead. Either way the
+    view moves with the column, and the gradient is that of a central
+    difference of upstream's pipeline refitted: the power stays ``NaN``, so
+    no fit adds noise.
+    """
+    torch = pytest.importorskip("torch")
+    tables = _edge_tables()["failed power"]
+    power = _powered_pipeline(tables[0])._rebalance.worker.named_transformers_[
+        "feat_transform_power"
+    ]["power_transformer"]
+    assert np.isnan(power.lambdas_[1])
+    assert np.isfinite(power._scaler.scale_[1])
+    weights = np.random.default_rng(7).normal(size=2)
+
+    def statistic(context, query):
+        """A weighted sum of the views."""
+        pipeline = _powered_pipeline(context)
+        return sum(
+            float((pipeline.transform(table) @ weights).sum())
+            for table in (context, query)
+        )
+
+    graph = tuple(torch.tensor(table, requires_grad=True) for table in tables)
+    views = _powered_pipeline(tables[0]).forward(*graph)
+    sum((view @ torch.tensor(weights)).sum() for view in views).backward()
+    # Nonzero values of each sign: the context's rows 1 to 4, the queries'
+    # first two.
+    for index, rows in ((0, range(1, 5)), (1, range(2))):
+        assert {-1.0, 1.0} <= set(np.sign(tables[index][rows, 1]))
+        for row in rows:
+            np.testing.assert_allclose(
+                graph[index].grad[row, 1].item(),
+                _central_difference(statistic, tables, index, row),
+                rtol=1e-6,
+            )
+    assert (graph[0].grad[:, 1] != 0).any()
 
 
 @needs_limix

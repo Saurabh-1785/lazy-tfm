@@ -757,6 +757,39 @@ def test_a_constant_context_takes_the_cached_pass_with_the_queries_graph(
     assert whole[1].abs().sum() > 0
 
 
+def test_a_constant_context_reads_fits_caches_only_when_it_is_fits_context(
+    monkeypatch, data
+):
+    pytest.importorskip("torch")
+    X, z, X_test = data
+    assert np.isnan(X).any()  # A gap equals itself here.
+    model = _fit_plain(fakes.install("limix", monkeypatch), X, z)
+    caches = []
+    cached_pass = limix._limix_stream.forward_graph_cached
+
+    def recording(*args, cache, **kwargs):
+        caches.append(cache)
+        return cached_pass(*args, cache=cache, **kwargs)
+
+    monkeypatch.setattr(limix._limix_stream, "forward_graph_cached", recording)
+    moved = X.copy()
+    row, column = np.argwhere(np.isfinite(X))[0]
+    moved[row, column] += 1.0
+    retargeted = z.copy()
+    retargeted[0] += 1.0
+    for context, target in ((X, z), (moved, z), (X, retargeted)):
+        fakes.query_pass(
+            model,
+            context,
+            target,
+            X_test,
+            lambda density: density.log_prob(z[: len(X_test)]),
+            constant=True,
+        )
+    # The fake's prefill returns "cache"; one entry per member.
+    assert caches == ["cache", "cache", None, None, None, None]
+
+
 def test_kv_cache_false_keeps_the_whole_pass_in_a_constant_context(
     monkeypatch, data
 ):

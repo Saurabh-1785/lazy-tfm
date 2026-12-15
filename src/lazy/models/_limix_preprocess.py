@@ -8,7 +8,9 @@ quantile transform, optionally with the original columns and SVD components
 appended), encode categoricals, shuffle the columns -- fits it on the
 context rows, and applies it to the context and the queries. Here every step
 is fitted on the context alone too and then applied to any rows, so a
-query's features never depend on which other queries share its chunk. The
+query's features depend on no other query's, with one exception: when any
+value of a batch overflows a power member's transform, upstream clips every
+value of that batch to the context's range and transforms it again. The
 distribution and shuffle steps are upstream's own classes, seeded exactly as
 upstream seeds them; the column filter is upstream's rule with missing
 values ignored; there is no categorical detection or encoding, as every
@@ -505,13 +507,13 @@ def _powered(
 
     power = fitted.named_steps["power_transformer"]
     inner = power._scaler  # noqa: SLF001 - upstream's fitted scaler.
-    lmbda, dead = _powers(context, power)
+    lmbda, dead, halved = _powers(context, power)
     reverts = torch.as_tensor(
         np.isin(np.arange(context.shape[1]), power.restore_indices_)
     )
     # No NaN enters the arithmetic, so that a missing value's gradient,
     # and every other, stays finite.
-    missing = context.isnan() | dead
+    missing = context.isnan() | dead | (halved & (context >= 0))
     powered = _differentiable.yeo_johnson(
         torch.where(missing, 0.0, context), lmbda
     )
@@ -531,7 +533,8 @@ def _powered(
 
     def transformed(x: Any) -> Any:
         """A table's transformed columns."""
-        missing = x.isnan() | dead
+        # A column that reverts keeps its values whatever its power gave.
+        missing = x.isnan() | dead | (halved & ~reverts & (x >= 0))
         x = torch.where(missing, 0.0, x)
         powered = _differentiable.yeo_johnson(x, lmbda)
         x = torch.where(reverts, x, (powered - center) / scale)
@@ -540,14 +543,18 @@ def _powered(
     return transformed(context), transformed(query)
 
 
-def _powers(context: Any, power: Any) -> tuple[Any, Any]:
+def _powers(context: Any, power: Any) -> tuple[Any, Any, Any]:
     """A fitted ``RobustPowerTransformer``'s powers, on the graph.
 
-    A column whose power or standardization upstream could not fit, as
-    when its values overflow, is dead: upstream makes it missing
-    throughout, and so fills it with a constant. A column whose powered
-    values are constant to float64, as its scaler found, has no
-    log-likelihood to differentiate. Their powers take no gradient.
+    A column whose standardization upstream could not fit, as when its
+    powered values overflow, is dead: upstream makes it missing throughout,
+    and so fills it with a constant. A column whose power scipy could not
+    fit has the power ``NaN``, which upstream overrides with the identity;
+    but sklearn 1.9 and later call scipy's ``yeojohnson`` directly, which
+    with ``NaN`` makes each value of 0 or more missing and transforms each
+    negative one as the power 2 does. A column whose powered values are
+    constant to float64, as its scaler found, has no log-likelihood to
+    differentiate. These powers take no gradient.
 
     Args:
         context: The context columns, a float64 torch tensor of shape
@@ -555,22 +562,36 @@ def _powers(context: Any, power: Any) -> tuple[Any, Any]:
         power: The fitted transformer.
 
     Returns:
-        A tuple (powers, dead): the powers, of shape (n_columns,), 1 for a
-        dead column, and which columns are dead, bool, of that shape.
+        A tuple (powers, dead, halved), each of shape (n_columns,): the
+        powers, which columns are dead, and which make their values of 0
+        or more missing.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     inner = power._scaler  # noqa: SLF001 - upstream's fitted scaler.
     dead = torch.as_tensor(
-        np.isnan(power.lambdas_)
-        | ~np.isfinite(inner.mean_)
-        | ~np.isfinite(inner.scale_)
+        ~np.isfinite(inner.mean_) | ~np.isfinite(inner.scale_)
     )
-    held = dead | torch.as_tensor(inner.scale_ != np.sqrt(inner.var_))
+    failed = torch.as_tensor(np.isnan(power.lambdas_)) & ~dead
+    identity = _overrides_a_failed_power()
+    held = dead | failed | torch.as_tensor(inner.scale_ != np.sqrt(inner.var_))
     lmbda = _differentiable.yeo_johnson_lambda(
         torch.where(held, torch.nan, context), power.lambdas_
     )
-    return torch.where(dead, 1.0, lmbda), dead
+    lmbda = torch.where(failed, 1.0 if identity else 2.0, lmbda)
+    return torch.where(dead, 1.0, lmbda), dead, failed & (not identity)
+
+
+def _overrides_a_failed_power() -> bool:
+    """Whether sklearn's power goes through upstream's override.
+
+    Upstream's ``RobustPowerTransformer._yeo_johnson_transform`` keeps a
+    column whose power is ``NaN``. sklearn defines and calls that method
+    up to 1.8; 1.9 calls scipy's ``yeojohnson`` instead.
+    """
+    from sklearn import preprocessing  # noqa: PLC0415 - as upstream.
+
+    return hasattr(preprocessing.PowerTransformer, "_yeo_johnson_transform")
 
 
 def _components(context: Any, query: Any, fitted: Any) -> tuple[Any, Any]:

@@ -275,9 +275,9 @@ cache, 2,000 context rows did not fit in 59 GiB. TabICL peaks at 6.9 GiB
 against 1,000 context rows and 13.4 GiB against 3,000; without the cache,
 1,000 did not fit in the GPU's memory. On a table of 10 numeric columns, with
 GPU memory capped at 13.5 GiB, one row's gradient against 3,000 context rows
-peaks at 8.3 GiB with TabFM in float32, 8.6 GiB with LimiX under
-`transforms=("none",)`, 6.5 GiB of it the cache its fit keeps, and 1.7 GiB
-with Kumo; without the cache, 1,000 rows did
+peaks at 8.3 GiB with TabFM in float32, 1.7 GiB with Kumo, and 5.8 GiB with
+LimiX-2, 5.1 GiB of it the model and the caches its fit keeps (4.3 and 4.0
+GiB under `transforms=("none",)`); without the cache, 1,000 rows did
 not fit with TabFM or Kumo, nor 250 with LimiX. `explain_context`
 differentiates with respect to the context, so it holds the context on the
 graph.
