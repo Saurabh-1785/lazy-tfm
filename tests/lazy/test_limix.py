@@ -439,11 +439,9 @@ def test_the_members_are_cached_together_or_not_at_all(
     assert calls == [0]  # measured once, before the first cache
     assert held[0] == (8 if cached else 0)
     assert model.kv_cache_ is cached
-    uses = [
-        entry["use_cache"]
-        for handle in model.handles_
-        for entry in handle["members"]
-    ]
+    uses = []
+    for handle in model.handles_:
+        uses.extend(entry["use_cache"] for entry in handle["members"])
     assert uses == [cached] * 8
     warned = [
         str(w.message)
