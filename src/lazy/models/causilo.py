@@ -867,33 +867,6 @@ def _fitted_v1_0(context: Any, method: str) -> Any:
     return normalization.Normalizer.fit(table, method)
 
 
-def _pinned(value: Any, graph: Any) -> Any:
-    """Upstream's fitted ``value``, with the gradient of ``graph``.
-
-    The pass's own arithmetic of a statistic can round apart from
-    upstream's in float64, by the order of a sum; upstream's value, with
-    the gradient of the same statistic on the graph, keeps each view
-    upstream's to the bit. Where the statistic overflows on the graph, as
-    the spread of a column of values near ``1e154`` does, it has no
-    gradient, and the value is upstream's, which overflows too.
-
-    Args:
-        value: Upstream's statistic, a numpy array of shape (n_features,).
-        graph: The same statistic computed on the graph, a torch tensor of
-            its shape.
-
-    Returns:
-        A tensor equal to ``value``, whose gradient is that of ``graph``
-        where ``graph`` is finite, and 0 elsewhere.
-    """
-    import torch  # noqa: PLC0415 - torch comes with the extra.
-
-    finite = torch.where(graph.isfinite(), graph, 0.0)
-    return torch.as_tensor(value, dtype=graph.dtype) + (
-        finite - finite.detach()
-    )
-
-
 def _scaled_v1_0(context: Any, query: Any, fitted: Any) -> tuple[Any, Any]:
     """Causilo 1.0's filled and standardized tables, on the graph.
 
@@ -902,7 +875,8 @@ def _scaled_v1_0(context: Any, query: Any, fitted: Any) -> tuple[Any, Any]:
     a column with none), then each column standardized by the mean and
     population standard deviation of the filled context (1 where that
     deviation is within float64 rounding of 0). The fill, mean and
-    deviation are ``fitted``'s (:func:`_pinned`). No ``NaN`` reaches the
+    deviation are ``fitted``'s
+    (:func:`lazy.models._differentiable.pinned`). No ``NaN`` reaches the
     arithmetic, so a missing value's gradient is 0.
 
     Args:
@@ -918,7 +892,7 @@ def _scaled_v1_0(context: Any, query: Any, fitted: Any) -> tuple[Any, Any]:
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     present, _, mean = _differentiable.observed_mean(context)
-    fill = _pinned(fitted.fill, mean)
+    fill = _differentiable.pinned(fitted.fill, mean)
     filled = torch.where(present, context, fill)
     filled_query = torch.where(query.isnan(), fill, query)
     center = filled.mean(dim=0)
@@ -926,8 +900,8 @@ def _scaled_v1_0(context: Any, query: Any, fitted: Any) -> tuple[Any, Any]:
     spread = _arrays.deviation(variance, 0.0)
     tolerance = float(np.finfo(np.float64).eps) * center.abs().clamp(min=1.0)
     spread = torch.where(spread <= tolerance, 1.0, spread)
-    center = _pinned(fitted.center, center)
-    spread = _pinned(fitted.spread, spread)
+    center = _differentiable.pinned(fitted.center, center)
+    spread = _differentiable.pinned(fitted.spread, spread)
     return (filled - center) / spread, (filled_query - center) / spread
 
 
@@ -970,8 +944,8 @@ def _restored(
         ]
         lower = torch.cat([bound[0] for bound in bounds])
         upper = torch.cat([bound[1] for bound in bounds])
-    lower = _pinned(fitted.lower, lower)
-    upper = _pinned(fitted.upper, upper)
+    lower = _differentiable.pinned(fitted.lower, lower)
+    upper = _differentiable.pinned(fitted.upper, upper)
 
     def bounded(view: Any, original: Any) -> Any:
         """The view of a table, compressed, ``NaN`` where undefined."""
@@ -1036,8 +1010,8 @@ def _robust_view_v1_0(context: Any, query: Any) -> tuple[Any, Any]:
     spread = torch.where(
         spread < 10 * np.finfo(np.float64).eps, 1.0, spread
     ) / float(special.ndtri(0.75) - special.ndtri(0.25))
-    center = _pinned(fitted.normalizer.center_, median)
-    scale = _pinned(fitted.normalizer.scale_, spread)
+    center = _differentiable.pinned(fitted.normalizer.center_, median)
+    scale = _differentiable.pinned(fitted.normalizer.scale_, spread)
     return _restored(
         ((scaled - center) / scale, (query_scaled - center) / scale),
         context,
@@ -1101,8 +1075,8 @@ def _power_view(context: Any, query: Any) -> tuple[Any, Any]:
         deviation < 10 * np.finfo(np.float64).eps, 1.0, deviation
     )
     scale = fitted.normalizer.scale
-    center = _pinned(scale.mean_, mean)
-    deviation = _pinned(scale.scale_, deviation)
+    center = _differentiable.pinned(scale.mean_, mean)
+    deviation = _differentiable.pinned(scale.scale_, deviation)
     return _restored(
         (
             torch.where(finite, (values - center) / deviation, torch.nan),

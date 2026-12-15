@@ -445,7 +445,12 @@ recipe, its default, qualifies, and so does its own soft clip at any
 its clip as `predict` does. A `"power"` member's Yeo-Johnson powers are the
 fit's; for a context that moves, as in `explain_context` and the adaptive
 reducer, they are fitted again, with the gradient of their fit from the
-implicit function theorem. On Causilo 1.5, its own recipe, its default,
+implicit function theorem. On TabFM, its own recipe, its default,
+qualifies, and so does its own soft clip at any `outlier_threshold`: the pass
+fits each classifier of the hierarchy on the context it is given, and runs
+its `"none"` and `"power"` members, its clip and its members' subsets of the
+columns as `predict` does, the powers with the gradient of their fit. On
+Causilo 1.5, its own recipe, its default,
 qualifies: the pass computes its three views of the columns on the graph,
 flips the signs of each member's columns and target, and trims and averages
 the members' quantiles as `predict` does. Its Gaussian ranks of the context
