@@ -443,6 +443,20 @@ def test_a_column_in_small_units_varies():
     np.testing.assert_allclose(scale, values.std(axis=0))
 
 
+def test_a_column_of_equal_values_is_constant_however_its_mean_rounds():
+    # A 0/1 column with one 1, standardized: its 0s hold a value that
+    # float64 does not, and their mean summed over 4,000 rows is 90 ulps
+    # off, a scale ten times float64's rounding of it.
+    x = np.zeros(5000)
+    x[0] = 1
+    z = (x - x.mean()) / x.std()
+    rng = np.random.default_rng(0)
+    values = np.column_stack([np.full(4000, z[1]), rng.normal(size=4000)])
+    _, scale, varies = tabularizer._finite_moments(values, np.finfo(float).eps)
+    np.testing.assert_array_equal(varies, [False, True])
+    assert scale[0] == 1.0
+
+
 def test_the_principal_components_are_scikit_learns_full_pca():
     rows = np.random.default_rng(0).normal(size=(60, 8)) * np.arange(1, 9)
     pca = decomposition.PCA(5, svd_solver="full").fit(rows)
@@ -851,6 +865,38 @@ def test_pls_with_no_source_that_predicts_gives_a_column_of_zeros_and_says_so():
         [torch.as_tensor(leaf.queries) for leaf in leaves], through
     )
     np.testing.assert_array_equal(forward.detach().numpy(), 0.0)
+
+
+def test_pls_predicts_as_well_beside_columns_constant_in_each_fold():
+    # A column that predicts and thirty 0/1 columns with one 1 each, all
+    # standardized on every row. A fold that holds out a 1 fits on equal
+    # values, which must read as constant and not standardize the held-out
+    # 1 to about 1e17.
+    n_rows = 2000
+    rng = np.random.default_rng(12)
+    x = rng.normal(size=n_rows)
+    rare = np.zeros((n_rows, 30))
+    ones = rng.choice(n_rows, 30, replace=False)
+    rare[ones, np.arange(30)] = 1
+    y = x + 2 * rng.normal(size=n_rows)
+    eps = np.finfo(float).eps
+    values = np.column_stack([x, rare])
+    mean, scale, _ = tabularizer._finite_moments(values, eps)
+    rows = (values - mean) / scale
+    assert all(
+        np.isin(ones, held).any()
+        for held in tabularizer._folds(n_rows, np.random.default_rng(1))
+    )
+    _, _, gains = tabularizer._partial_least_squares(
+        rows, y, 4, eps, np.random.default_rng(1)
+    )
+    _, _, alone = tabularizer._partial_least_squares(
+        rows[:, :1], y, 4, eps, np.random.default_rng(1)
+    )
+    # Q^2 is about 0.2 alone; over draws 12 to 21 the rare columns move
+    # it by at most 0.0003.
+    assert len(gains) == 1
+    assert abs(gains.sum() - alone.sum()) < 0.01
 
 
 @pytest.mark.parametrize("scale", [1e160, 1e-170])

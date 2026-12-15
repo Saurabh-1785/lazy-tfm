@@ -356,9 +356,10 @@ standardized with its mean $\mu_{kj}$ and standard deviation $\sigma_{kj}$
 over the context, $z_k = (e_k - \mu_k) / \sigma_k$. Source $k$ is computed
 in a precision of machine epsilon $\epsilon_k$: float32's, $2^{-23}$, for the
 pretrained encoders, whose networks compute in float32, and float64's,
-$2^{-52}$, for the classical encoders and the table. A column with
-$\sigma_{kj} \le 10\,\epsilon_k |\mu_{kj}|$ is constant up to
-rounding, and gets $\sigma_{kj} = 1$. Each source then gets
+$2^{-52}$, for the classical encoders and the table. A column whose
+values in the context are all equal is constant, as is one with
+$\sigma_{kj} \le 10\,\epsilon_k |\mu_{kj}|$, up to rounding; either
+gets $\sigma_{kj} = 1$. Each source then gets
 principal components of its own: component $i$ of source $k$ has the loadings
 $c_{ki}$ and explains the variance $\lambda_{ki}$ of $z_k$ in the context.
 
