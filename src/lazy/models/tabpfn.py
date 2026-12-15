@@ -48,6 +48,7 @@ import contextvars
 import copy
 import dataclasses
 import functools
+import importlib
 import io
 import itertools
 import os
@@ -59,6 +60,7 @@ from typing import Any
 
 import numpy as np
 
+from lazy import _compat
 from lazy import _typing
 from lazy import _warnings
 from lazy import distributions
@@ -474,12 +476,6 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
     method_note = "Bucket masses of TabPFN's bar distribution."
     extra = "tabpfn"
     upstream_package = "tabpfn"
-    # Its torch quantile transformer, the GPU path, computes linear
-    # quantiles; its CPU path fits this scikit-learn subclass.
-    upstream_quantile_transformers = (
-        "tabpfn.preprocessing.steps.adaptive_quantile_transformer"
-        ":AdaptiveQuantileTransformer",
-    )
     native_output = "histogram"
     native_transforms = _native_transforms()
     # A regressor per bag: upstream's own subsampling standardizes the
@@ -562,6 +558,22 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         cached = model_loading._load_checkpoint_cached  # noqa: SLF001 - upstream's.
         cached.cache_clear()
         model_loading.clear_built_model_cache()
+
+    def _import_backend(self) -> types.ModuleType:
+        """Imports ``tabpfn``, its quantiles fitted by ``quantile_method``.
+
+        TabPFN's torch quantile transformer, its GPU path, computes linear
+        quantiles; its CPU path fits ``AdaptiveQuantileTransformer``, a
+        subclass of scikit-learn's, by scikit-learn's method.
+        """
+        tabpfn = super()._import_backend()
+        steps = importlib.import_module(
+            "tabpfn.preprocessing.steps.adaptive_quantile_transformer"
+        )
+        _compat.use_quantile_method(
+            steps.AdaptiveQuantileTransformer, self.quantile_method
+        )
+        return tabpfn
 
     def _check_backend_params(self) -> None:
         if not isinstance(self.ignore_pretraining_limits, bool):
@@ -696,16 +708,12 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             Upstream's models, architecture configs, bar distribution and
             inference config.
         """
-        self._import_backend()
-        # Not tabpfn.utils: after an import of tabpfn that failed, a later
-        # one can succeed without binding the attribute.
-        from tabpfn import utils  # noqa: PLC0415 - optional extra.
-
+        tabpfn = self._import_backend()
         precision = self._inference_precision()
         loaded = load(
             model_path=path_for_tabpfn(checkpoint),
             which="regressor",
-            devices=utils.infer_devices(self.device_),
+            devices=tabpfn.utils.infer_devices(self.device_),
             # As upstream's determine_precision: autocast forces none.
             force_inference_dtype=None
             if precision == "autocast"

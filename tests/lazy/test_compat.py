@@ -2,7 +2,9 @@
 # Copyright (c) 2025 Biprateep Dey
 """The patches that let upstream packages run on newer dependencies."""
 
+import importlib
 import inspect
+import sys
 import types
 
 import numpy as np
@@ -176,3 +178,37 @@ def test_an_upstream_subclass_with_its_own_fit_is_left_as_it_is():
     for method in ("linear", "averaged_inverted_cdf"):
         _compat.use_quantile_method(module.Earlier, method)
         assert vars(module.Earlier)["_dense_fit"] is _earlier_dense_fit
+
+
+def test_a_submodule_left_unbound_by_a_failed_import_is_bound(monkeypatch):
+    package = types.ModuleType("upstream")
+    child = types.ModuleType("upstream.utils")
+    monkeypatch.setitem(sys.modules, "upstream", package)
+    monkeypatch.setitem(sys.modules, "upstream.utils", child)
+    _compat.bind_submodules(package)
+    assert package.utils is child
+
+
+def test_a_bound_attribute_is_left_as_it_is(monkeypatch):
+    package = types.ModuleType("upstream")
+    package.utils = own = object()
+    monkeypatch.setitem(sys.modules, "upstream", package)
+    monkeypatch.setitem(sys.modules, "upstream.utils", types.ModuleType("x"))
+    _compat.bind_submodules(package)
+    assert package.utils is own
+
+
+def test_tabpfns_quantile_step_fits_its_models_method():
+    pytest.importorskip("tabpfn")
+    from lazy.models import tabpfn  # noqa: PLC0415 - needs the extra.
+
+    tabpfn.TabPFNBarDistribution()._import_backend()
+    steps = importlib.import_module(
+        "tabpfn.preprocessing.steps.adaptive_quantile_transformer"
+    )
+    X = _skewed()
+    fitted = steps.AdaptiveQuantileTransformer(n_quantiles=37).fit(X)
+    np.testing.assert_array_equal(
+        fitted.quantiles_,
+        np.nanpercentile(X, fitted.references_ * 100, axis=0, method="linear"),
+    )

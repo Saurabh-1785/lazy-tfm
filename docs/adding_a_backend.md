@@ -423,7 +423,7 @@ start.
 | A real-weights entry in the shared-network test | `_REAL` in `tests/lazy/test_weights_cache.py` | `test_backend_completeness.py` |
 | A checkpoint run on an Apple silicon Mac, where MPS agrees with the CPU, and a row in its table | `docs/guide/hardware.md` | `test_golden.py` on a Mac or in the Apple-GPU workflow, review |
 | A row in the hand-written model list | `docs/installation.md` | review |
-| The quantile method the model expects, if not numpy's `"linear"`, and the upstream quantile transformers its own steps fit | the backend's `quantile_method` and `upstream_quantile_transformers` | review, `test_compat.py` |
+| The quantile method the model expects, if not numpy's `"linear"` | the backend's `quantile_method`, and its `_import_backend` for upstream's quantile steps | review, `test_compat.py` |
 | A line in the changelog | `CHANGELOG.md`, under `[Unreleased]` | review |
 
 The fake replaces what the backend needs from outside the package (the
@@ -465,11 +465,11 @@ only imports: scikit-learn 1.10 computes quantiles by numpy's
 `"averaged_inverted_cdf"` method, where earlier releases took `"linear"`. A
 backend sets `quantile_method` to the method its model was trained with;
 every model so far expects `"linear"`. lazy's own quantile transforms take
-it, and so do the upstream subclasses of scikit-learn's
-`QuantileTransformer` that the backend names in
-`upstream_quantile_transformers` as `"module:Class"`, such as TabPFN's
+it. Where the model's own steps fit a subclass of scikit-learn's
+`QuantileTransformer`, the backend's `_import_backend` passes the class to
+`lazy._compat.use_quantile_method`, as TabPFN's does for its
 `AdaptiveQuantileTransformer`. A subclass that computes its own quantiles,
-as LimiX's does, is left as it is.
+as LimiX's does, needs nothing.
 
 ## A backend in its own package
 

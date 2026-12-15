@@ -18,7 +18,8 @@ needs, and nothing more. Each patch:
 :func:`apply` runs on ``import lazy``, for the packages lazy imports itself
 (scikit-learn), so that a backend's package also imports when the user, or a
 test, imports it directly. :func:`patch_quantile_transformers` runs on
-LimiX's source as :mod:`lazy.models._limix_source` loads it.
+LimiX's source as :mod:`lazy.models._limix_source` loads it, and
+:func:`bind_submodules` on each backend's package as lazy imports it.
 
 Quantiles are the one case where a dependency's release changes outputs, not
 only what imports. scikit-learn 1.10's ``QuantileTransformer`` computes its
@@ -47,7 +48,7 @@ __all__ = [
     "QuantileMethod",
     "QuantileTransformer",
     "apply",
-    "fit_quantiles",
+    "bind_submodules",
     "patch_quantile_transformers",
     "use_quantile_method",
 ]
@@ -97,6 +98,27 @@ def _is_pandas_df(X: Any) -> bool:
     return pandas is not None and isinstance(X, pandas.DataFrame)
 
 
+def bind_submodules(package: types.ModuleType) -> None:
+    """Binds each imported submodule of ``package`` as its parent's attribute.
+
+    After an import of a package that failed part way, as ``import tabpfn``
+    did on scikit-learn 1.10 before :func:`apply`, the submodules it had
+    imported stay in ``sys.modules``. A later import of the package then
+    finds them there and does not bind them, so ``tabpfn.utils`` fails
+    although ``tabpfn.utils`` is imported.
+
+    Args:
+        package: The imported package.
+    """
+    prefix = package.__name__ + "."
+    for name, module in list(sys.modules.items()):
+        parent, _, child = name.rpartition(".")
+        if name.startswith(prefix) and module is not None:
+            owner = sys.modules.get(parent)
+            if owner is not None and not hasattr(owner, child):
+                setattr(owner, child, module)
+
+
 def patch_quantile_transformers(module: types.ModuleType) -> None:
     """Lets the module's quantile transformers take ``sample_weight=None``.
 
@@ -126,26 +148,24 @@ def patch_quantile_transformers(module: types.ModuleType) -> None:
 def _unweighted(dense_fit: Callable[..., Any]) -> Callable[..., Any]:
     """``dense_fit``, taking a ``sample_weight`` that must be ``None``."""
 
-    @functools.wraps(dense_fit)
     def _dense_fit(
         self: Any, X: Any, random_state: Any, sample_weight: Any = None
     ) -> Any:
         _refuse(self, sample_weight)
         return dense_fit(self, X, random_state)
 
-    # inspect.signature would follow __wrapped__ to the earlier signature,
-    # and a second patch would wrap this one again.
-    del _dense_fit.__wrapped__
     return _dense_fit
 
 
-def fit_quantiles(
+def _fit_quantiles(
     transformer: preprocessing.QuantileTransformer,
     X: np.ndarray,
     random_state: np.random.RandomState,
+    sample_weight: Any = None,
+    *,
     method: QuantileMethod,
 ) -> None:
-    """Fits a quantile transformer's quantiles by numpy's ``method``.
+    """A ``_dense_fit`` whose quantiles take numpy's ``method``.
 
     As scikit-learn 1.9's ``QuantileTransformer`` fits them for
     ``"linear"``: at most one quantile per row, and a subsample, if one is
@@ -157,8 +177,11 @@ def fit_quantiles(
         X: The rows it is fitted on, shape (n_rows, n_features); missing
             values are ``NaN``.
         random_state: What ``fit`` passes, for the subsample.
+        sample_weight: What ``fit`` passes from scikit-learn 1.10; only
+            ``None`` is taken.
         method: A method of :func:`numpy.percentile`, such as ``"linear"``.
     """
+    _refuse(transformer, sample_weight)
     n_rows = X.shape[0]
     transformer.n_quantiles_ = max(1, min(transformer.n_quantiles, n_rows))
     transformer.references_ = np.linspace(0, 1, transformer.n_quantiles_)
@@ -178,7 +201,7 @@ class QuantileTransformer(preprocessing.QuantileTransformer):
     """scikit-learn's quantile transform, its quantiles by a fixed method.
 
     Its quantiles do not change with the release of scikit-learn
-    (:func:`fit_quantiles`); its transform is scikit-learn's. lazy's own
+    (:func:`_fit_quantiles`); its transform is scikit-learn's. lazy's own
     quantile transforms are this, with their backend's ``quantile_method``.
 
     Attributes:
@@ -214,8 +237,7 @@ class QuantileTransformer(preprocessing.QuantileTransformer):
         sample_weight: Any = None,
     ) -> None:
         """Fits the quantiles; ``fit`` calls it, in every release."""
-        _refuse(self, sample_weight)
-        fit_quantiles(self, X, random_state, self.method)
+        _fit_quantiles(self, X, random_state, sample_weight, method=self.method)
 
 
 def use_quantile_method(cls: type, method: QuantileMethod) -> None:
@@ -225,6 +247,8 @@ def use_quantile_method(cls: type, method: QuantileMethod) -> None:
     quantile fit, such as TabPFN's ``AdaptiveQuantileTransformer``, while
     the installed scikit-learn fits them by another method. A subclass with
     a fit of its own, as LimiX's ``QTx``, has chosen, and is left as it is.
+    The patch holds for the process, so a direct use of the class after
+    lazy's gets the same quantiles.
 
     Args:
         cls: The upstream class, patched in place.
@@ -232,14 +256,7 @@ def use_quantile_method(cls: type, method: QuantileMethod) -> None:
     """
     if "_dense_fit" in vars(cls) or _fits_quantiles_by(method):
         return
-
-    def _dense_fit(
-        self: Any, X: Any, random_state: Any, sample_weight: Any = None
-    ) -> None:
-        _refuse(self, sample_weight)
-        fit_quantiles(self, X, random_state, method)
-
-    cls._dense_fit = _dense_fit  # type: ignore[attr-defined]
+    cls._dense_fit = functools.partialmethod(_fit_quantiles, method=method)  # type: ignore[attr-defined]
 
 
 def _refuse(transformer: object, sample_weight: Any) -> None:

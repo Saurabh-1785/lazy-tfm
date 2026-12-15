@@ -35,7 +35,6 @@ import abc
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 import contextlib
 import functools
-import importlib
 import itertools
 import numbers
 import pathlib
@@ -367,14 +366,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         quantile_method: How the model expects a quantile transform's
             quantiles to be computed, a method of :func:`numpy.percentile`.
             lazy's quantile transforms take it, and so do upstream's where
-            the backend points them at it (:mod:`lazy._compat`). Every
+            the backend's :meth:`_import_backend` points them at it
+            (:func:`lazy._compat.use_quantile_method`). Every
             backend's is ``"linear"``: scikit-learn's method before 1.10,
             and the one the packages reproduce in their own code (TabPFN's
             torch quantile transformer, LimiX's ``QTx``).
-        upstream_quantile_transformers: The upstream subclasses of
-            scikit-learn's ``QuantileTransformer`` the model's own steps
-            fit, as ``"module:Class"``; :meth:`_import_backend` makes their
-            quantiles take ``quantile_method``.
         cpu_note: What the CPU warning adds after "runs slowly on CPU", as a
             clause starting with a space; empty for nothing.
         method_note: How the model gives a distribution, in one sentence,
@@ -421,7 +417,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     differentiable_missing: ClassVar[bool] = False
     mixed_precision_dtype: ClassVar[Literal["float16", "bfloat16"]] = "float16"
     quantile_method: ClassVar[_compat.QuantileMethod] = "linear"
-    upstream_quantile_transformers: ClassVar[tuple[str, ...]] = ()
     cpu_note: ClassVar[str] = ""
     method_note: ClassVar[str] = ""
     upstream_package: ClassVar[str] = ""
@@ -471,18 +466,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"{type(self).__name__} must set upstream_package or "
                 "override _import_backend"
             )
-        package = import_extra(
+        return import_extra(
             self.upstream_package,
             needed_by=type(self).__name__,
             extra=self.extra,
         )
-        for name in self.upstream_quantile_transformers:
-            module, _, cls = name.partition(":")
-            _compat.use_quantile_method(
-                getattr(importlib.import_module(module), cls),
-                self.quantile_method,
-            )
-        return package
 
     def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         """Prepares a fit; runs once the backend's package is imported.
@@ -1982,7 +1970,9 @@ def import_extra(
         raise ImportError(
             f"{needed_by} needs the {module} backend: {install}"
         ) from error
-    return sys.modules[module]
+    package = sys.modules[module]
+    _compat.bind_submodules(package)
+    return package
 
 
 def _resolve_seed(random_state: int | None) -> int:
