@@ -276,6 +276,8 @@ class KumoQuantile(
     extra = "kumo"
     upstream_package = "sdm"
     native_output = "quantiles"
+    # The network fills NaN itself; the pass standardizes around it.
+    differentiable_missing = True
     # Kumo's power, robust and rank transforms are fitted on z-scored and
     # clipped columns and are not the uniform transforms of those names;
     # lazy applies those names itself.

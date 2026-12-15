@@ -63,6 +63,55 @@ def test_the_mean_fill_is_scikit_learns_imputer_with_no_gradient_in_a_gap():
     )
 
 
+def test_standardizing_skips_a_gap_and_gives_it_no_gradient():
+    nan = np.nan
+    # The last column has no value in the context.
+    context = np.array(
+        [[1.0, nan, nan], [3.0, 2.0, nan], [nan, 4.0, nan], [5.0, 6.0, nan]]
+    )
+    query = np.array([[nan, 1.0, 7.0], [2.0, nan, nan]])
+    eps = 1e-6
+    with np.errstate(all="ignore"):
+        mean = np.nan_to_num(np.nanmean(context, axis=0))
+        std = np.nan_to_num(np.nanstd(context, axis=0)) + eps
+    context_t = torch.tensor(context, requires_grad=True)
+    query_t = torch.tensor(query, requires_grad=True)
+    scaled = _differentiable.standardized(context_t, query_t, eps)
+    for got, part in zip(scaled, (context, query), strict=True):
+        np.testing.assert_allclose(
+            got.detach().numpy(), (part - mean) / std, rtol=1e-14
+        )
+
+    def total(context, query, columns=slice(None)):
+        """The sum of the present z-scores of ``columns``."""
+        parts = _differentiable.standardized(context, query, eps)
+        return sum(part[:, columns].nansum() for part in parts)
+
+    total(context_t, query_t).backward()
+    # A query cell counts 1/std; a missing cell nothing.
+    np.testing.assert_allclose(
+        query_t.grad.numpy(),
+        np.where(np.isnan(query), 0.0, 1 / std),
+        rtol=1e-14,
+    )
+    fakes.assert_no_gradient_in_gaps(context_t.grad, context)
+    # A present context cell's gradient is the central difference. The
+    # empty last column, scaled by eps alone, reads no other column, and its
+    # 7e6 would round the difference away.
+    step = 1e-6
+    for cell in zip(*np.nonzero(~np.isnan(context)), strict=True):
+        shifted = [context.copy(), context.copy()]
+        shifted[0][cell] += step
+        shifted[1][cell] -= step
+        up, down = (
+            float(total(torch.tensor(part), torch.tensor(query), slice(2)))
+            for part in shifted
+        )
+        np.testing.assert_allclose(
+            context_t.grad.numpy()[cell], (up - down) / (2 * step), atol=1e-6
+        )
+
+
 def test_a_backend_without_a_rule_for_missing_values_refuses_them(
     monkeypatch,
 ):
