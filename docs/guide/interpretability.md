@@ -426,11 +426,17 @@ through each step before it. Each step has one gradient kind:
 | `barrier` | The gradient stops at the step's output. | text hashing, a transformer that lazy does not know |
 
 The model itself is differentiable when its fit applied no transform or clip
-of the model's own package: `transforms=("none",)` and
-`outlier_threshold=None` always qualify, and so does any transform of the
+of the model's own package that its pass does not run: `transforms=("none",)`
+and `outlier_threshold=None` always qualify, and so does any transform of the
 vocabulary that lazy applies for the backend, such as `"quantile"` on TabPFN
-or TabICL. The columns must be numeric. `explain` refuses any other fit, and
-names what stands in the way.
+or TabICL. On TabPFN, so do its own soft clip at any `outlier_threshold` and
+v3.5's own recipe, its default, unless its members read subsets of the
+columns (above 768): the pass adds the fingerprint, a hash of each row, and
+softly clips the columns as `predict` does, and runs each member's transform
+of the target. The fingerprint takes
+no gradient. Along a path of integrated gradients, each point keeps its own
+row's fingerprint, so the path moves the features alone. The columns must be
+numeric. `explain` refuses any other fit, and names what stands in the way.
 
 In a {class}`~lazy.LazyPipeline`, lazy knows the forward of these fitted
 scikit-learn transformers, read from their fitted parameters:

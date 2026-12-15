@@ -240,6 +240,47 @@ def standardized(context: Any, query: Any, eps: float) -> tuple[Any, Any]:
     )
 
 
+def soft_clip_bounds(
+    x: Any, n_sigma: float, std_floor: float = 0.0
+) -> tuple[Any, Any]:
+    """A two-pass soft clip's bounds, on the graph.
+
+    Each column's bounds are its mean plus and minus ``n_sigma`` standard
+    deviations (with the N-1 correction, floored at ``std_floor``), over its
+    present values less those outside a first pass's bounds: TabPFN's
+    ``TorchSoftClipOutliers.fit``, with ``std_floor`` 0. Unlike numpy's or
+    upstream's statistics, it gives a missing value, and a constant column,
+    a gradient of 0, not ``NaN``, so the bounds follow a context that moves.
+
+    Args:
+        x: The context, a torch tensor of shape (n_rows, n_columns), ``NaN``
+            where a value is missing.
+        n_sigma: The standard deviations from the mean to each bound.
+        std_floor: The least standard deviation.
+
+    Returns:
+        A tuple (lower, upper), each of shape (n_columns,); infinite for a
+        context of one row.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    if len(x) <= 1:
+        inf = torch.full(x.shape[1:], torch.inf, dtype=x.dtype, device=x.device)
+        return -inf, inf
+    kept = ~x.isnan()
+    for _ in range(2):
+        count = kept.sum(dim=0)
+        mean = torch.where(kept, x, 0.0).sum(dim=0) / count.clamp(min=1)
+        deviation = torch.where(kept, x - mean, 0.0)
+        var = deviation.square().sum(dim=0) / (count - 1).clamp(min=1)
+        std = torch.where(var > 0, torch.where(var > 0, var, 1.0).sqrt(), 0.0)
+        std = std.clamp(min=std_floor)
+        lower, upper = mean - n_sigma * std, mean + n_sigma * std
+        # The second pass drops the first's outliers.
+        kept = kept & (x <= upper).detach() & (x >= lower).detach()
+    return lower, upper
+
+
 def observed_mean(x: Any, keepdim: bool = False) -> tuple[Any, Any, Any]:
     """Each column's mean over its present values, on the graph.
 

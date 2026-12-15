@@ -178,14 +178,38 @@ def _fake(name, monkeypatch, **params):
 @pytest.mark.parametrize(
     "params",
     [
+        {"version": "v3", "transforms": "auto"},
+        {"version": "v2.5", "transforms": "auto"},
+        {"transforms": ("none+original",)},
+    ],
+)
+def test_a_transform_of_the_models_own_package_is_refused(monkeypatch, params):
+    model, X, y, queries = _fake("tabpfn", monkeypatch, **params)
+    with pytest.raises(ValueError, match="TabPFN.s own package applies"):
+        model._differentiable_density(torch.tensor(queries), torch.tensor(X), y)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
         {"transforms": "auto"},
         {"transforms": ("none",), "outlier_threshold": 3.0},
     ],
 )
-def test_what_the_models_own_package_applies_is_refused(monkeypatch, params):
+def test_tabpfns_fingerprint_and_soft_clip_run_as_predict_runs_them(
+    monkeypatch, params
+):
     model, X, y, queries = _fake("tabpfn", monkeypatch, **params)
-    with pytest.raises(ValueError, match="TabPFN.s own package applies"):
-        model._differentiable_density(torch.tensor(queries), torch.tensor(X), y)
+    queries[0, 1] = 50.0  # Beyond the clip's bounds.
+    query = torch.tensor(queries, requires_grad=True)
+    density = model._differentiable_density(query, torch.tensor(X), y)
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        model.predict_distribution(queries).mean(),
+        rtol=1e-5,
+    )
+    density.mean().sum().backward()
+    assert query.grad.isfinite().all() and query.grad.abs().sum() > 0
 
 
 @pytest.mark.parametrize(

@@ -10,10 +10,7 @@ the mapped context. Unlike the rest of lazy, it trains weights (the
 network's, never the model's), so it is opt-in::
 
     tab = lazy.Tabularizer({"notes": "text"}, n_columns=8, reducer="mlp")
-    model = lazy.make_pipeline(
-        tab, lazy.LazyModel("tabpfn", transforms=("none",),
-                            outlier_threshold=None)
-    )
+    model = lazy.make_pipeline(tab, lazy.LazyModel("tabpfn"))
     model.fit(table, y)
     model[0].history_  # The training and validation loss at each step.
 

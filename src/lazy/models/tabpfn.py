@@ -46,6 +46,7 @@ from collections.abc import Callable, Iterator, Mapping
 import contextlib
 import contextvars
 import copy
+import dataclasses
 import functools
 import io
 import itertools
@@ -826,10 +827,11 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         query: Any,
         group: _members.MemberGroup,
     ) -> _differentiable.TorchHistogram:
-        # Upstream's differentiable path z-normalizes the features and uses
-        # the ensemble configs of a plain fit of the same seed, so it
-        # matches a group fitted with transforms=("none",), as the base
-        # class requires, unless a plain fit would subsample the features.
+        # Upstream's differentiable path z-normalizes the features where a
+        # plain fit's "none" leaves them, which its network reads alike. It
+        # runs the plain fit's own members (shuffles, target transforms),
+        # with the fingerprint and the soft clip, which read the raw
+        # values, computed here; see _differentiable_members.
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
         (config,) = handle.inference_config_.PREPROCESS_TRANSFORMS
@@ -859,7 +861,18 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                 "fit_mode": "fit_preprocessors",
             }
         )
+        members = _differentiable_members(handle.ensemble_configs_)
+        initialize = regressor._initialize_for_differentiable_input  # noqa: SLF001 - upstream's.
+
+        def with_members(X: Any, rng: Any) -> tuple[list[Any], Any]:
+            """Upstream's set-up, with the plain fit's members."""
+            _, X = initialize(X=X, rng=rng)
+            regressor.n_estimators_ = len(members)
+            return members, X
+
+        regressor._initialize_for_differentiable_input = with_members  # noqa: SLF001 - upstream's.
         device = torch.device(self.device_)
+        X, query = _raw_steps(handle.ensemble_configs_, X, query)
         regressor.fit_with_differentiable_input(
             X.to(device, torch.float32),
             torch.as_tensor(
@@ -889,21 +902,43 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             _soft_query_ranks(smoothing),
             _cached_context(regressor.models_, chunk),
         ):
-            _, outputs, _ = regressor.forward(
+            _, outputs, borders = regressor.forward(
                 query.to(device, torch.float32), use_inference_mode=True
             )
-        # The members' probabilities are averaged, as predict does with
-        # average_before_softmax=False.
+        # Each member's probabilities move onto the shared buckets, from its
+        # own where its target was transformed, then are averaged, as
+        # predict does with average_before_softmax=False.
+        shared = regressor.znorm_space_bardist_.borders
         log_masses = _differentiable.mean_of_softmaxes(
-            [output.log_softmax(-1) for output in outputs]
+            [
+                _shared_log_masses(tabpfn, output, border, shared)
+                for output, border in zip(outputs, borders, strict=True)
+            ]
         )
-        znorm = regressor.znorm_space_bardist_.borders.detach().cpu().numpy()
+        znorm = shared.detach().cpu().numpy()
         return _differentiable.TorchHistogram(
             _bucket_head.bucket_edges(
                 np.asarray(znorm, dtype=np.float64), mean, std
             ),
             log_masses,
         )
+
+    def _differentiates_own_recipe(self) -> bool:
+        # The pass runs a plain fit's members (_differentiable_members) and
+        # its fingerprint and clip (_raw_steps), not its preprocessors: each
+        # must be "none" (v3.5's own), adding no column (no originals, SVD
+        # or polynomial features), and read every column (v3.5 subsamples
+        # above 768).
+        configs = itertools.chain.from_iterable(
+            handle.ensemble_configs_ for handle in self.handles_
+        )
+        return all(
+            config.preprocess_config.name == "none"
+            and not config.preprocess_config.append_original
+            and config.preprocess_config.global_transformer_name is None
+            and config.polynomial_features == "no"
+            for config in configs
+        ) and not any(map(_subsamples_features, self.handles_))
 
     def _native_grid(self) -> grid_lib.Grid:
         return _bucket_head.native_grid(map(_bucket_borders, self.handles_))
@@ -913,6 +948,194 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
     ) -> dict[str, Any]:
         del dist  # Unused: the bucket count is fixed at fit.
         return {"buckets": self.n_buckets_}
+
+
+def _subsamples_features(handle: Any) -> bool:
+    """Whether a fitted regressor's members read subsets of the columns."""
+    preprocessor = getattr(handle, "ensemble_preprocessor_", None)
+    subsets = getattr(preprocessor, "subsample_feature_indices", None) or []
+    return any(subset is not None for subset in subsets)
+
+
+def _differentiable_members(configs: list[Any]) -> list[Any]:
+    """A plain fit's members, for upstream's differentiable path.
+
+    Each keeps its shuffle and its target transform; its preprocessor is
+    upstream's differentiable "none", and its fingerprint and soft clip are
+    left to :func:`_raw_steps`, since upstream's differentiable path would
+    apply them to z-normalized features, not to the raw ones that predict
+    reads.
+
+    Args:
+        configs: The plain fit's ``ensemble_configs_``, whose preprocessors
+            are all "none".
+
+    Returns:
+        A copy of each, as above.
+    """
+    from sklearn import base  # noqa: PLC0415 - only the pass needs it.
+
+    return [
+        dataclasses.replace(
+            config,
+            preprocess_config=dataclasses.replace(
+                config.preprocess_config, differentiable=True
+            ),
+            add_fingerprint_feature=False,
+            outlier_removal_std=None,
+            target_transform=(
+                None
+                if config.target_transform is None
+                else _TorchTarget(base.clone(config.target_transform))
+            ),
+        )
+        for config in configs
+    ]
+
+
+def _raw_steps(configs: list[Any], X: Any, query: Any) -> tuple[Any, Any]:
+    """The fingerprint and the soft clip of a plain fit, on the raw features.
+
+    As predict's: after the constant context columns are dropped, each
+    row's fingerprint, a hash of its values in float32, is appended as a
+    column, with no gradient; then every column is softly clipped at
+    ``outlier_removal_std`` standard deviations, with bounds from the
+    context (upstream's ``TorchSoftClipOutliers``). Inside
+    :func:`lazy.models._differentiable.smoothed_ranks`, each point of a
+    row's path takes the row's own fingerprint, the last block's, so that
+    the path changes the features alone. A missing value stays missing,
+    with no gradient.
+
+    Args:
+        configs: The plain fit's ``ensemble_configs_``.
+        X: The context features, a torch tensor of shape (n_rows,
+            n_features).
+        query: The query features, shape (n_queries, n_features).
+
+    Returns:
+        A tuple (context, query), float32, with the fingerprint as the last
+        column if the members have one.
+    """
+    from tabpfn.preprocessing.steps import (  # noqa: PLC0415 - optional extra.
+        add_fingerprint_features_step,
+    )
+    from tabpfn.preprocessing.torch import (  # noqa: PLC0415 - optional extra.
+        torch_soft_clip_outliers,
+    )
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    first = configs[0]
+    if any(
+        config.add_fingerprint_feature != first.add_fingerprint_feature
+        or config.outlier_removal_std != first.outlier_removal_std
+        for config in configs
+    ):
+        raise ValueError(
+            "a differentiable forward pass needs every TabPFN member to share"
+            " its fingerprint and its soft clip"
+        )
+    context = X.float()
+    query = query.to(context.device, torch.float32)
+    if first.add_fingerprint_feature:
+        # Upstream decides which columns are constant in the fit's float64.
+        wide = X.detach().double()
+        kept = (wide[:1] != wide).any(dim=0) & ~wide.isnan().all(dim=0)
+        step = add_fingerprint_features_step.AddFingerprintFeaturesStep()
+        step.n_cells_ = int(len(context) * kept.sum())
+
+        def hashed(rows: Any, is_test: bool) -> Any:
+            """Each row's fingerprint, a column of shape (n_rows, 1)."""
+            _, values, _ = step._transform(  # noqa: SLF001 - upstream's.
+                rows.detach()[:, kept].cpu(), is_test=is_test
+            )
+            return torch.as_tensor(values, dtype=torch.float32).reshape(-1, 1)
+
+        n_points = _differentiable.rank_smoothing() or 1
+        if len(query) % n_points:
+            raise ValueError(
+                f"{len(query)} queries are not {n_points} points of each row"
+            )
+        rows = query[len(query) - len(query) // n_points :]
+        context = torch.cat([context, hashed(context, False).to(context)], 1)
+        query = torch.cat(
+            [query, hashed(rows, True).repeat(n_points, 1).to(query)], 1
+        )
+    n_sigma = first.outlier_removal_std
+    if n_sigma is not None:
+        soft_clip = torch_soft_clip_outliers.TorchSoftClipOutliers(n_sigma)
+        lower, upper = _differentiable.soft_clip_bounds(context, n_sigma)
+        bounds = {"lower": lower, "upper": upper}
+
+        def clipped(x: Any) -> Any:
+            """``x`` softly clipped, a missing value kept out of the clip."""
+            missing = x.isnan()
+            inside = soft_clip.transform(torch.where(missing, 0.0, x), bounds)
+            return torch.where(missing, torch.nan, inside)
+
+        context, query = clipped(context), clipped(query)
+    return context, query
+
+
+def _shared_log_masses(
+    tabpfn: Any, output: Any, border: Any, shared: Any
+) -> Any:
+    """A member's log masses on the shared buckets.
+
+    Args:
+        tabpfn: The ``tabpfn`` module.
+        output: The member's logits over its own buckets, shape (n_queries,
+            n_buckets).
+        border: Its buckets' borders, an array.
+        shared: The shared buckets' borders, a torch tensor.
+
+    Returns:
+        Log masses over the shared buckets, shape (n_queries, n_buckets);
+        a bucket the translation leaves empty holds the log of the
+        smallest normal float, with no gradient.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    border = torch.as_tensor(border, device=output.device)
+    shared = shared.to(output.device)
+    # predict's own test for a grid that needs no translation.
+    if (
+        border.shape == shared.shape
+        and border.dtype == shared.dtype
+        and torch.equal(border, shared)
+    ):
+        return output.log_softmax(-1)
+    masses = tabpfn.regressor.translate_probs_across_borders(
+        output, frm=border, to=shared
+    )
+    # A bucket the translation leaves empty would put log(0) on the graph,
+    # whose gradient is NaN; the smallest normal float stands in for 0.
+    return masses.clamp_min(torch.finfo(masses.dtype).tiny).log()
+
+
+class _TorchTarget:
+    """A member's target transform that takes and gives torch tensors.
+
+    Upstream's differentiable path hands its sklearn pipeline the target as
+    a tensor, which it cannot read; the target takes no gradient, so it is
+    fitted here as an array. Every other attribute is the pipeline's.
+    """
+
+    def __init__(self, pipeline: Any) -> None:
+        self.pipeline = pipeline
+
+    def fit_transform(self, y: Any) -> Any:
+        """The pipeline fitted on ``y`` and applied to it, as a tensor."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        values = self.pipeline.fit_transform(
+            y.detach().cpu().double().numpy().reshape(-1, 1)
+        )
+        return torch.as_tensor(
+            np.asarray(values).ravel(), dtype=y.dtype, device=y.device
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.pipeline, name)
 
 
 # The forward passes' rank smoothing in this context: their numbers of

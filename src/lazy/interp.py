@@ -1392,9 +1392,11 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             (gradient times input) and ``"integrated_gradients"`` need
             ``model`` fitted with a differentiable forward pass: a
             backend, a pipeline that ends in one or an ensemble of them,
-            on numeric columns, with no transform or clip that the
-            backend's own package applies (``transforms=("none",)`` and
-            ``outlier_threshold=None`` always qualify).
+            on numeric columns, with no transform or clip of the
+            backend's own package that its pass does not run
+            (``transforms=("none",)`` and ``outlier_threshold=None``
+            always qualify, and so do TabPFN's own soft clip and v3.5's
+            default recipe).
         groups: Features to treat as one feature each, as
             ``{feature name: feature names}``, at the granularity that
             ``expand`` gives: all the tabular columns, say, or the source
