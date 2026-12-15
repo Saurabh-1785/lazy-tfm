@@ -146,7 +146,7 @@ def test_every_removal_method_starts_at_every_stage_from_one_model(
     items, method
 ):
     # The whole model is the same at every stage, so its statistics are.
-    model = _pipeline()
+    model = _pipeline(table="reduce", statistics=False)
     explanations = {
         at: _explain(model, items, method, at=at, y_grid=_grid(items))
         for at in interp.stages(model)
@@ -442,7 +442,8 @@ def test_a_refit_at_an_embedding_encodes_each_item_once_per_block(
 )
 def test_a_tabularizer_records_what_each_output_column_reads(items, options):
     X_context = items[0]
-    tab = _tab(**options).fit(X_context)
+    # The places of the sources assume no block of statistics.
+    tab = _tab(**{"statistics": False} | options).fit(X_context)
     names = tab.get_feature_names_out()
     owner = {}
     for column, embedded in tab.embedding_names_.items():

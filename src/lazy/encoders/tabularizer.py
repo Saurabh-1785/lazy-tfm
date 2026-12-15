@@ -275,14 +275,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     encoder, as ``[augment.Dihedral(), "image"]``.
 
     The output has at most ``n_columns`` columns, whatever the number of
-    columns of items. Its sources are each embedding and the table: the
-    other columns, as ``remainder`` gives them. Each column of each source
-    is standardized, and each source gets principal components of its own.
-    All the components of the sources that share the budget are then
-    ranked together, by the variance each explains times its source's
-    weight (``weights``), and the best are kept; every source keeps at
-    least its first, if there is room. A source's share is how many of its
-    components are kept, and its method cuts it to that share: by default
+    columns of items. Its sources are each embedding, each block of
+    statistics, and the table: the other columns, as ``remainder`` gives
+    them. Each column of each source is standardized, and each source gets
+    principal components of its own. All the components of the sources
+    that share the budget are then ranked together, by the variance each
+    explains times its source's weight (``weights``), and the best are
+    kept; every source keeps at least its first, if there is room. A
+    source's share is how many of its components are kept, and its method
+    cuts it to that share: by default the table keeps its columns most
+    associated with the targets (``table="corr"``), and every other source
     its principal components, as ``reducer`` says. A source has only the
     components that its rows in the context span beyond the rounding of its
     precision, so sources with fewer in all give fewer columns, with a
@@ -305,9 +307,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     A column of items may have a block of statistics of its items beside
     its embedding (``statistics``, or its :class:`Source`'s), such as
-    :class:`lazy.image.Statistics` of its images. The block is a source of
-    its own, standardized, weighted, budgeted and cut as any other: by its
-    Source's method, or else by the table's, or else by ``reducer``. Its
+    :class:`lazy.image.Statistics` of its images; by default, each column
+    of images has one. The block is a source of its own, standardized,
+    weighted, budgeted and cut as any other: by its Source's method, or
+    else by ``reducer``, as an embedding is, whatever the table's. Its
     columns are named ``<column>__statistics__<name>``, as
     ``poster__statistics__mean0``, and ``<column>__statistics__pc0``
     onwards when reduced. Beside a block, an encoder may leave some of its
@@ -348,8 +351,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     largest, ranked by each one's share of that ``Q^2`` times the source's
     total weight. A source keeps no column, with a warning, if that ``Q^2``
     is not more than one standard error above 0 or it has fewer than 20
-    rows; if no source keeps one and no other column is left, those
-    sources are reduced by PCA instead, with a warning. An embedding is
+    rows; if it keeps no column of any source it reduces, those sources
+    are reduced by PCA instead, with a warning, whatever passes, is kept or
+    is selected beside them. An embedding is
     fitted on the targets of its rows that have an item. ``"random"``
     keeps orthonormal directions drawn at random from ``random_state``, and
     shares the columns among the sources in proportion to their weights; a
@@ -394,17 +398,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             of the sources that share it.
         table: What becomes of the table, the columns not in ``columns``
             as ``remainder`` gives them: a :class:`Source`, or a shortcut
-            for one. ``"reduce"`` is ``Source()``, which shares the
-            ``n_columns`` columns with the embeddings, cut by ``reducer``;
-            ``"pca"``, ``"pls"``, ``"random"``, ``"corr"``, ``"qr"`` and
-            ``"leverage"`` are ``Source(method=...)``; and ``"keep"`` is
+            for one. ``"corr"``, the default, is ``Source(method="corr")``,
+            which shares the ``n_columns`` columns with the embeddings and
+            keeps the table's columns most associated with the targets, raw;
+            ``"reduce"`` is ``Source()``, cut by ``reducer``; ``"pca"``,
+            ``"pls"``, ``"random"``, ``"qr"`` and ``"leverage"`` are
+            ``Source(method=...)``; and ``"keep"`` is
             ``Source(columns=None)``, which passes its columns unchanged
             after the reduced columns, outside the budget.
         statistics: The block of statistics of each column of images whose
             :class:`Source` sets none, as a Source's ``statistics`` takes
-            it: ``False`` (the default) for none, ``True``, an encoder or
-            its name, or a Source of the block. A column of text or of
-            time series has a block only through its own Source.
+            it: ``True`` (the default) for the statistics encoder of
+            images, ``False`` for none, an encoder or its name, or a Source
+            of the block. A column of text or of time series has a block
+            only through its own Source.
         weights: The share of each source in the budget: ``"equal"``
             ranks the components as if every source had the same total
             variance, 1, whatever its width; ``None`` leaves every
@@ -515,8 +522,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         columns: Mapping[Hashable, Any],
         *,
         n_columns: int | None = 120,
-        table: str | Source = "reduce",
-        statistics: Any = False,
+        table: str | Source = "corr",
+        statistics: Any = True,
         weights: str | Sequence[float] | None = "equal",
         reducer: Any = "pca",
         remainder: Any = "passthrough",
@@ -1033,10 +1040,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     def _source_spec(self, key: tuple[str, Hashable]) -> Source:
         """The :class:`Source` of a source of the columns of items.
 
-        A block of statistics without a method of its own takes the
-        table's, if the table's Source sets one; one that shares the budget
-        without a weight of its own takes its column's Source's, as it
-        takes the column's entry of ``weights``.
+        A block of statistics without a method of its own takes
+        ``reducer``, as an embedding does, whatever the table's method; one
+        that shares the budget without a weight of its own takes its
+        column's Source's, as it takes the column's entry of ``weights``.
 
         Args:
             key: The source's key, as :attr:`methods_` names it.
@@ -1049,15 +1056,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             return self._item_source(column)
         block = self._statistics_of(column, None)
         assert block is not None  # A block of statistics has a Source.
-        given: dict[str, Any] = {}
-        method = self._table_source().method
-        if block.method is None and block.columns is not None and method:
-            given["method"] = method
         weight = self._item_source(column).weight
         shares = block.columns == _SHARE
         if block.weight is None and shares and weight is not None:
-            given["weight"] = weight
-        return dataclasses.replace(block, **given) if given else block
+            return dataclasses.replace(block, weight=weight)
+        return block
 
     def _plan(self, widths: Sequence[int], n_table: int) -> _Plan:
         """How many columns each source of a fit may keep, and how.
@@ -1653,8 +1656,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 for index in range(len(blocks))
                 if passing[index] or index in whole or index in chosen
             ]
-            beside = bool(raw or passed or len(blocks) in [*whole, *chosen])
-            fallback = bool(pls) and not len(kept) and not beside
+            # PLS keeps no column of any source it reduces, whatever passes,
+            # is kept or is selected beside them.
+            fallback = bool(pls) and not np.isin(owned[kept], list(pls)).any()
             if pls:
                 self._warn_unpredictive(
                     owners,
@@ -1662,12 +1666,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     [int(rows.sum()) for rows in rows_of_source],
                     pls,
                     fallback=fallback,
-                    alone=beside and not len(kept),
                 )
             if not fallback:
                 break
-            # No column is left to read: the sources that PLS cut to none
-            # are reduced by PCA instead.
+            # The sources that PLS cut to none are reduced by PCA instead.
             methods = [
                 "pca" if method == "pls" else method for method in methods
             ]
@@ -1873,7 +1875,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 == "pls"
             ):
                 origin = f"the statistics of {column!r}, a Source(method='pls')"
-            elif of == "items" or self._table_source().method != "pls":
+            elif of != "table" or self._table_source().method != "pls":
                 origin = "reducer='pls'"
             elif isinstance(self.table, str):
                 origin = f"table={self.table!r}"
@@ -1997,7 +1999,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         n_rows: Sequence[int],
         pls: set[int],
         fallback: bool,
-        alone: bool,
     ) -> None:
         """Warns of the sources of which PLS keeps no column, and why.
 
@@ -2009,9 +2010,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             n_rows: The number of rows each source is fitted on.
             pls: The sources that PLS reduces.
             fallback: Whether those sources are reduced by PCA instead, as
-                no column would be left.
-            alone: Whether the output is then the columns that pass
-                unchanged or are selected, beside no component.
+                PLS keeps no column of any of them.
 
         Warns:
             LazyWarning: If a source has no component of positive score.
@@ -2041,13 +2040,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         message = f"{origin} keeps no column of {', nor of '.join(reasons)}"
         if fallback:
             message += (
-                "; as no source keeps one and no other column is left, they"
-                " are reduced by 'pca' instead"
-            )
-        elif len(idle) == len(best) and alone:
-            message += (
-                "; as no source reduced keeps one, the output is the columns"
-                " that pass unchanged"
+                "; as it keeps no column of any source it reduces, they are"
+                " reduced by 'pca' instead"
             )
         _warnings.warn(message, _warnings.LazyWarning)
 

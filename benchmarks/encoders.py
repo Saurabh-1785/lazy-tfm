@@ -28,15 +28,16 @@ Each arm but ``tabular`` runs once for each reducer of ``--reducers``
 ``--seed``), each column budget of ``--n-columns`` (``none`` keeps every
 column, which passes the sources unchanged with ``"pca"``), each weighting
 of ``--weights`` and each ``table`` of ``--table``, a shortcut for the
-table's ``lazy.Source`` (``reduce`` makes the tabular columns a source of
-the reduction, cut by the reducer; ``pca``, ``pls`` and ``random`` project
-them, and ``corr``, ``qr`` and ``leverage`` select some of them, raw, in its
-share of the budget; ``keep`` passes them unchanged beside the reduced
-columns of items; the names of an earlier prototype, ``select``,
-``select_leverage`` and ``select_target``, are ``qr``, ``leverage`` and
-``corr``) and each setting of ``--statistics`` (``on`` gives each image
-column a block of its statistics beside its embedding, the Tabularizer's
-``statistics=True``; ``off``, the default, gives none). Every model of
+table's ``lazy.Source`` (``corr``, the default, as the Tabularizer's,
+``qr`` and ``leverage`` select some of the tabular columns, raw, in its share
+of the budget; ``reduce`` makes them a source of the reduction, cut by the
+reducer; ``pca``, ``pls`` and ``random`` project them; ``keep`` passes them
+unchanged beside the reduced columns of items; the names of an earlier
+prototype, ``select``, ``select_leverage`` and ``select_target``, are
+``qr``, ``leverage`` and ``corr``) and each setting of ``--statistics``
+(``on`` gives each image column a block of its statistics beside its
+embedding, the Tabularizer's ``statistics=True``, the default; ``off``
+gives none). Every model of
 ``--models``, ``backend`` or ``backend:version``, runs at its defaults but
 for ``random_state``, set to ``--seed``, and the parameters of ``--param``:
 ``backend.name=value``, the value read as JSON where it parses (``5000``,
@@ -591,7 +592,7 @@ def _parser() -> argparse.ArgumentParser:
             "qr",
             "leverage",
         ),
-        default=["reduce"],
+        default=["corr"],
         help="the Tabularizer's table, a shortcut for its lazy.Source:"
         " reduce makes the tabular columns a source of the reduction; pca,"
         " pls and random project them; corr, qr and leverage select some;"
@@ -602,7 +603,7 @@ def _parser() -> argparse.ArgumentParser:
         "--statistics",
         nargs="+",
         choices=("off", "on"),
-        default=["off"],
+        default=["on"],
         help="the Tabularizer's statistics: on gives each image column a"
         " block of its statistics beside its embedding",
     )

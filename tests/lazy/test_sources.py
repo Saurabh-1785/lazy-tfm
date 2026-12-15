@@ -12,6 +12,7 @@ from PIL import Image
 import pytest
 from scipy import linalg
 from scipy import stats
+from sklearn import base as sklearn_base
 from sklearn import preprocessing
 
 import lazy
@@ -76,16 +77,21 @@ def test_each_shortcut_of_table_is_the_source_it_names(data, shortcut, source):
     assert by_name.methods_ == by_source.methods_
 
 
-def test_pca_named_for_the_table_is_the_default_bit_for_bit(data):
+def test_pca_named_for_the_table_is_reduce_by_pca_bit_for_bit(data):
     X, y = data
-    default = lazy.Tabularizer(ITEMS, n_columns=10).fit_transform(X, y)
+    reduced = lazy.Tabularizer(ITEMS, n_columns=10, table="reduce")
     named = lazy.Tabularizer(ITEMS, n_columns=10, table="pca")
-    pd.testing.assert_frame_equal(named.fit_transform(X, y), default)
+    pd.testing.assert_frame_equal(
+        named.fit_transform(X, y), reduced.fit_transform(X, y)
+    )
 
 
 @pytest.mark.parametrize("reducer", ["pls", "random"])
 def test_reducer_is_the_method_of_every_source_that_sets_none(data, reducer):
     X, y = data
+    # A target that the curve predicts, so that "pls" keeps a column of one
+    # of its sources and does not fall back to "pca".
+    y = y + 3 * np.array([curve.mean() for curve in X["curve"]])
     tab = lazy.Tabularizer(
         ITEMS, n_columns=10, reducer=reducer, table="pca", random_state=2
     ).fit(X, y)
@@ -504,15 +510,19 @@ def test_a_selection_whose_share_covers_it_passes_and_returns_the_rest(
 ):
     X, y = data
     # The table's 7 columns, read as 11, take a share of more than 7 of 30.
-    selected = lazy.Tabularizer(ITEMS, n_columns=30, table=method)
+    selected = lazy.Tabularizer(
+        ITEMS, n_columns=30, table=method, statistics=False
+    )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", lazy.LazyWarning)
         out = selected.fit_transform(X, y)
         # The items then share what the table's 7 columns leave.
-        kept = lazy.Tabularizer(ITEMS, n_columns=23, table="keep")
+        kept = lazy.Tabularizer(
+            ITEMS, n_columns=23, table="keep", statistics=False
+        )
         expected = kept.fit_transform(X, y)
     assert (
-        lazy.Tabularizer(ITEMS, n_columns=30)
+        lazy.Tabularizer(ITEMS, n_columns=30, table="reduce", statistics=False)
         .fit(X, y)
         .methods_["table", None][1]
         > 7
@@ -583,7 +593,11 @@ def test_corr_refuses_targets_that_are_not_finite(data):
 def test_a_sources_weight_replaces_its_entry_of_weights(data):
     X, y = data
     expected = lazy.Tabularizer(
-        ITEMS, n_columns=8, weights=[3.0, 1.0, 0.5]
+        ITEMS,
+        n_columns=8,
+        weights=[3.0, 1.0, 0.5],
+        table="reduce",
+        statistics=False,
     ).fit_transform(X, y)
     columns = {**ITEMS, "curve": lazy.Source("time_statistics", weight=3.0)}
     tab = lazy.Tabularizer(
@@ -591,6 +605,7 @@ def test_a_sources_weight_replaces_its_entry_of_weights(data):
         n_columns=8,
         weights=[1.0, 1.0, 1.0],
         table=lazy.Source(weight=0.5),
+        statistics=False,
     )
     pd.testing.assert_frame_equal(tab.fit_transform(X, y), expected)
     # A weight of 0 ranks a source's components after every other's.
@@ -629,6 +644,8 @@ def test_a_fit_from_before_sources_has_its_methods_and_transforms_alike(data):
         {"n_columns": 8, "reducer": "random", "table": "keep"},
         {"n_columns": None},
     ):
+        # Before Sources, the table was reduced or kept.
+        params = {"table": "reduce"} | params
         tab = lazy.Tabularizer(ITEMS, random_state=2, **params).fit(X, y)
         expected, methods = tab.transform(X), tab.methods_
         # A pickle of a fit without the fields that Sources added.
@@ -742,7 +759,11 @@ def test_a_mixed_pool_that_pls_leaves_short_warns_of_it(table):
 def test_a_pool_of_pls_alone_does_not_warn_of_its_shares():
     X, y = _signal_in_the_curve()
     _, messages = _fit_warned(
-        X, y, columns={"curve": "time_statistics"}, reducer="pls"
+        X,
+        y,
+        columns={"curve": "time_statistics"},
+        reducer="pls",
+        table="reduce",
     )
     assert not any("of the share of" in message for message in messages)
 
@@ -816,6 +837,57 @@ def test_the_pls_warning_and_error_name_what_set_pls(data, options, origin):
         tab.fit(X, np.r_[np.nan, y[1:]])
 
 
+def test_the_pls_of_a_block_beside_a_pls_table_is_named_by_reducer(images):
+    X, _ = images
+    X = _pictured(X)
+    # A target that the block predicts, each poster's mean brightness, so
+    # that "pls" keeps a column of it and does not fall back to "pca".
+    bright = np.array(
+        [
+            np.nan if np.ndim(poster) == 0 else np.mean(poster)
+            for poster in X["poster"]
+        ]
+    )
+    bright = np.where(np.isnan(bright), np.nanmean(bright), bright)
+    tab = lazy.Tabularizer(
+        {"poster": lazy.Source("image_pixels", method="pca")},
+        n_columns=6,
+        reducer="pls",
+        table="pls",
+    )
+    origin = "'pls', from reducer='pls' and table='pls',"
+    with pytest.raises(ValueError, match=re.escape(f"{origin} needs")):
+        tab.fit(X, np.r_[np.nan, bright[1:]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        tab.fit(X, bright)
+    assert tab.methods_["statistics", "poster"][0] == "pls"
+
+
+def test_pls_of_the_defaults_that_keeps_nothing_leaves_the_table_no_more(
+    images,
+):
+    X, y = images
+    X = X.drop(columns="curve")
+    noise = np.random.default_rng(9).normal(size=len(y))
+    columns = {"poster": "image_pixels", "notes": "text_hashing"}
+    # The table selected by "corr" beside sources that PLS keeps nothing of:
+    # those take their principal components, not none.
+    tab = lazy.Tabularizer(columns, n_columns=10, reducer="pls")
+    with pytest.warns(lazy.LazyWarning, match="reduced by 'pca' instead"):
+        out = tab.fit_transform(X, noise)
+    expected = lazy.Tabularizer(columns, n_columns=10).fit_transform(X, noise)
+    pd.testing.assert_frame_equal(out, expected)
+    assert tab.methods_["table", None][0] == "corr"
+    for key in (
+        ("items", "poster"),
+        ("statistics", "poster"),
+        ("items", "notes"),
+    ):
+        assert tab.methods_[key][0] == "pca"
+        assert tab.methods_[key][1] >= 1
+
+
 @pytest.fixture(name="images")
 def _images(data):
     """``data`` with an image per row, one of them missing.
@@ -839,12 +911,11 @@ def _beside_a_copy(X, **options):
     """A Tabularizer whose image is a second column of items, ``copy``.
 
     It sees what a Tabularizer that gives the poster a block of statistics
-    sees: the same sources, in the same order, the copy cut by the table's
-    method as the block is.
+    sees: the same sources, in the same order, the copy cut by ``reducer``
+    as the block is, whatever the table's method.
     """
-    table = tabularizer.Tabularizer({}, **options)._table_source()
-    copy = lazy.Source("image_statistics", method=table.method)
-    columns = {"poster": "image_pixels", "copy": copy}
+    columns = {"poster": "image_pixels", "copy": "image_statistics"}
+    options = {"statistics": False} | options
     return lazy.Tabularizer(columns, **options), X.assign(copy=X["poster"])
 
 
@@ -984,14 +1055,18 @@ def _image_statistics():
     ("options", "method"),
     [
         ({}, "pca"),
-        ({"table": "corr"}, "corr"),
+        ({"table": "corr"}, "pca"),
+        ({"table": "qr"}, "pca"),
+        ({"table": "pls"}, "pca"),
         ({"table": "keep"}, "pca"),
         ({"table": "keep", "reducer": "random"}, "random"),
+        ({"table": "corr", "reducer": "random"}, "random"),
         ({"table": "corr", "statistics": lazy.Source(method="qr")}, "qr"),
+        ({"table": "pca", "statistics": lazy.Source(method="corr")}, "corr"),
         ({"statistics": lazy.Source(columns=3)}, "pca"),
     ],
 )
-def test_a_block_takes_the_tables_method_unless_its_source_sets_one(
+def test_a_block_takes_reducer_not_the_tables_method_unless_its_source_sets_one(
     images, options, method
 ):
     X, y = images
@@ -1005,6 +1080,10 @@ def test_a_block_takes_the_tables_method_unless_its_source_sets_one(
         tab.fit(X, y)
     assert tab.methods_["statistics", "poster"][0] == method
     assert tab.methods_["items", "poster"][0] == options.get("reducer", "pca")
+    table = options.get("table", "corr")
+    assert tab.methods_["table", None][0] == (
+        "pass" if table == "keep" else table
+    )
 
 
 def test_a_block_takes_its_own_budget_and_weight(images):
@@ -1014,6 +1093,7 @@ def test_a_block_takes_its_own_budget_and_weight(images):
         {"poster": "image_pixels"},
         statistics=lazy.Source(columns=3),
         n_columns=10,
+        table="reduce",
     ).fit(X, y)
     assert budgeted.methods_["statistics", "poster"] == ("pca", 3)
     assert sum(budgeted.methods_[k][1] for k in budgeted.methods_) == 10
@@ -1021,6 +1101,7 @@ def test_a_block_takes_its_own_budget_and_weight(images):
         {"poster": "image_pixels"},
         statistics=lazy.Source(columns=None),
         n_columns=10,
+        table="reduce",
     ).fit(X, y)
     assert passed.methods_["statistics", "poster"] == ("pass", 24)
     assert list(passed.get_feature_names_out()[-24:]) == [
@@ -1031,10 +1112,15 @@ def test_a_block_takes_its_own_budget_and_weight(images):
         statistics=lazy.Source(weight=5.0),
         weights=[2.0, 1.0],
         n_columns=10,
+        table="reduce",
     ).fit(X, y)
     # The poster's entry of weights is its embedding's, as without a block.
     alone = lazy.Tabularizer(
-        {"poster": "image_pixels"}, weights=[2.0, 1.0], n_columns=10
+        {"poster": "image_pixels"},
+        weights=[2.0, 1.0],
+        n_columns=10,
+        table="reduce",
+        statistics=False,
     ).fit(X, y)
     block = weighted.statistics_["poster"].transform(X["poster"].dropna())
     varying = int((np.ptp(block, axis=0) > 0).sum())
@@ -1180,25 +1266,26 @@ def test_statistics_that_reach_no_column_leave_the_output_bit_for_bit(
 ):
     X, y = images
     columns = {**ITEMS, "poster": "image_pixels"}
-    default = lazy.Tabularizer(columns, random_state=1, **options)
+    none = lazy.Tabularizer(
+        columns, statistics=False, random_state=1, **options
+    )
+    opted_out = {
+        **columns,
+        "poster": lazy.Source("image_pixels", statistics=False),
+    }
     off = [
         # The Tabularizer's statistics reach no text and no time series.
         lazy.Tabularizer(ITEMS, statistics=True, random_state=1, **options),
-        lazy.Tabularizer(
-            {
-                **columns,
-                "poster": lazy.Source("image_pixels", statistics=False),
-            },
-            statistics=True,
-            random_state=1,
-            **options,
-        ),
-        lazy.Tabularizer(columns, statistics=False, random_state=1, **options),
+        lazy.Tabularizer(opted_out, statistics=True, random_state=1, **options),
+        # The default, True, reaches no column that opts out.
+        lazy.Tabularizer(opted_out, random_state=1, **options),
     ]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", lazy.LazyWarning)
-        expected = default.fit_transform(X, y)
-        alone = lazy.Tabularizer(ITEMS, random_state=1, **options)
+        expected = none.fit_transform(X, y)
+        alone = lazy.Tabularizer(
+            ITEMS, statistics=False, random_state=1, **options
+        )
         expected_alone = alone.fit_transform(X.drop(columns="poster"), y)
         for tab in off:
             given = X.drop(columns="poster") if tab.columns is ITEMS else X
@@ -1230,6 +1317,101 @@ def test_a_fit_from_before_statistics_loads_and_transforms_alike(images):
     assert again.methods_ == old.methods_
     assert again.get_params()["statistics"] is False
     assert not again.statistics_
+
+
+def test_the_defaults_select_the_table_and_reduce_an_images_block_by_pca(
+    images,
+):
+    X, y = images
+    columns = {**ITEMS, "poster": "image_pixels"}
+    tab = lazy.Tabularizer(columns, n_columns=12)
+    assert tab.get_params()["table"] == "corr"
+    assert tab.get_params()["statistics"] is True
+    tab.fit(X, y)
+    # Only the column of images has a block, reduced as the embeddings are.
+    assert list(tab.statistics_) == ["poster"]
+    assert {key: method for key, (method, _) in tab.methods_.items()} == {
+        ("items", "curve"): "pca",
+        ("items", "notes"): "pca",
+        ("items", "poster"): "pca",
+        ("statistics", "poster"): "pca",
+        ("table", None): "corr",
+    }
+    spelled = lazy.Tabularizer(
+        columns, n_columns=12, table=lazy.Source(method="corr"), statistics=True
+    )
+    pd.testing.assert_frame_equal(
+        spelled.fit_transform(X, y), tab.transform(X), check_exact=True
+    )
+
+
+def test_reduce_without_statistics_reads_no_target_and_makes_no_block(images):
+    X, y = images
+    columns = {**ITEMS, "poster": "image_pixels"}
+    tab = lazy.Tabularizer(
+        columns, n_columns=12, table="reduce", statistics=False
+    )
+    # Classes as targets, as of a classifier: PCA reads none of them.
+    classes = np.digitize(y, np.quantile(y, [0.3, 0.6]))
+    out = tab.fit_transform(X, classes)
+    assert not tab.statistics_
+    assert {method for method, _ in tab.methods_.values()} == {"pca"}
+    assert "table__pc0" in out.columns
+    pd.testing.assert_frame_equal(
+        tab.fit_transform(X, y), out, check_exact=True
+    )
+    pd.testing.assert_frame_equal(tab.fit_transform(X), out, check_exact=True)
+
+
+def test_a_pickle_from_before_table_and_statistics_keeps_reduce_and_no_block(
+    images,
+):
+    X, y = images
+    fitted = lazy.Tabularizer(
+        {**ITEMS, "poster": "image_pixels"},
+        n_columns=8,
+        table="reduce",
+        statistics=False,
+    ).fit(X, y)
+    state = pickle.loads(pickle.dumps(fitted)).__getstate__()
+    del state["table"], state["statistics"], state["statistics_"]
+    old = tabularizer.Tabularizer.__new__(tabularizer.Tabularizer)
+    old.__setstate__(state)
+    old = pickle.loads(pickle.dumps(old))
+    for tab in (old, sklearn_base.clone(old)):
+        assert tab.get_params()["table"] == "reduce"
+        assert tab.get_params()["statistics"] is False
+    pd.testing.assert_frame_equal(
+        old.transform(X), fitted.transform(X), check_exact=True
+    )
+    assert old.methods_ == fitted.methods_
+
+
+def test_a_fit_whose_block_took_the_tables_method_keeps_it_when_loaded(
+    images,
+):
+    X, y = images
+    columns = {**ITEMS, "poster": "image_pixels"}
+    # A fit by the former rule, under which the block took the table's
+    # "corr": its state holds statistics=True beside a block selected.
+    fitted = lazy.Tabularizer(
+        columns,
+        n_columns=12,
+        table="corr",
+        statistics=lazy.Source(method="corr"),
+    ).fit(X, y)
+    state = pickle.loads(pickle.dumps(fitted)).__getstate__()
+    state["statistics"] = True
+    old = tabularizer.Tabularizer.__new__(tabularizer.Tabularizer)
+    old.__setstate__(state)
+    old = pickle.loads(pickle.dumps(old))
+    assert old.methods_["statistics", "poster"][0] == "corr"
+    assert old.selected_ == fitted.selected_
+    pd.testing.assert_frame_equal(
+        old.transform(X), fitted.transform(X), check_exact=True
+    )
+    # A new fit takes the rule of today: the block by "pca".
+    assert old.fit(X, y).methods_["statistics", "poster"][0] == "pca"
 
 
 def test_each_item_is_encoded_once_by_its_block(images, monkeypatch, tmp_path):
