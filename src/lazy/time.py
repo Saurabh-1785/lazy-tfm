@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import os
 import pathlib
 from typing import Any, ClassVar
@@ -631,8 +632,11 @@ class _TiRex(_Recipe):
     observed patches is scaled to unit length, and the layers' means are
     joined and standardized together, by a layer norm without weights.
     The network's matrix products run in float64, except on an Apple GPU,
-    which has none; its RMS norms round to float32, as tirex-ts writes
-    them. A row then depends on its batch only by float rounding.
+    which has none; its RMS norms round to float32 and its recurrence keeps
+    its state in bfloat16, as tirex-ts writes them, but each recurrent
+    product is summed in float64 before it is rounded to bfloat16
+    (:func:`_rounded_recurrence`). A row then depends on its batch, and on
+    the processor, only by float rounding.
     """
 
     package: ClassVar[str] = "tirex"
@@ -651,7 +655,13 @@ class _TiRex(_Recipe):
                 device=device,
             )
         apple = torch.device(device).type == "mps"
-        return network.to(torch.float32 if apple else torch.float64).eval()
+        dtype = torch.float32 if apple else torch.float64
+        recurrence = functools.partial(_rounded_recurrence, dtype)
+        for block in network.blocks:
+            # The hook through which tirex-ts compiles the recurrence.
+            cell = block.slstm_layer.slstm_cell
+            cell._impl_forward_torch = recurrence  # noqa: SLF001 - its hook.
+        return network.to(dtype).eval()
 
     def pooled(self, network: Any, series: list[Any]) -> Any:
         """Each layer's mean state over the observed patches, normalized."""
@@ -946,6 +956,67 @@ def _left_padded(windows: list[Any], length: int, fill: float = np.nan) -> Any:
             for values in windows
         ]
     )
+
+
+def _rounded_recurrence(
+    dtype: Any, inputs: Any, states: Any, kernel: Any, bias: Any
+) -> tuple[Any, Any]:
+    """TiRex's sLSTM recurrence, with each product rounded once.
+
+    tirex-ts (``sLSTMCellTorch.slstm_forward``) multiplies each step's
+    bfloat16 state by the bfloat16 recurrent kernel in bfloat16, and keeps
+    the state in bfloat16. Torch's kernel for that product, chosen by the
+    processor (oneDNN's AVX512-BF16 or AVX-512 path, or torch's own), sums
+    in float32 in its own order, so the product's bfloat16 rounding
+    differs now and then; over the recurrence, the embeddings that two of
+    those kernels give differ by up to 0.06. Here the product of the same
+    bfloat16 values is summed in ``dtype`` and then rounded to bfloat16, so
+    the kernel does not matter; the rest is tirex-ts's.
+
+    Args:
+        dtype: The torch float type each product is summed in.
+        inputs: Each step's gate inputs, a bfloat16 tensor of shape
+            (steps, batch, 4 * width).
+        states: The initial states, shape (4, batch, width).
+        kernel: The recurrent kernel, a bfloat16 tensor of shape
+            (heads, width / heads, 4 * width / heads).
+        bias: The gate biases, a float32 tensor of shape (4 * width,).
+
+    Returns:
+        Each step's output, of shape (steps, batch, width), and the last
+        states, of shape (4, batch, width), both in bfloat16.
+    """
+    from tirex.models.slstm import cell  # noqa: PLC0415 - an optional extra.
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    steps, batch, _ = inputs.shape
+    heads = kernel.shape[0]
+    summed = kernel.to(dtype)
+    state = states.to(kernel.dtype).unbind(dim=0)
+    outputs = []
+    for step in range(steps):
+        # Each head's (batch, width / heads) by (width / heads, 4 * width /
+        # heads) product, with no copy of the kernel per series.
+        head_states = state[0].to(dtype).reshape(batch, heads, -1)
+        product = (
+            torch.bmm(head_states.transpose(0, 1), summed)
+            .transpose(0, 1)
+            .to(kernel.dtype)
+            .reshape(batch, heads, 4, -1)
+            .transpose(1, 2)
+            .reshape(batch, -1)
+        )
+        state = [
+            value.to(kernel.dtype)
+            for value in cell.sLSTMCellTorch.slstm_forward_pointwise(
+                inputs[step].float(),
+                product.float(),
+                bias.float(),
+                [value.float() for value in state],
+            )
+        ]
+        outputs.append(state[0])
+    return torch.stack(outputs), torch.stack(state)
 
 
 def _interpolated(values: Any) -> Any:

@@ -262,6 +262,15 @@ change the API.
 
 ### Fixed
 
+- `lazy.time.Pretrained(model="tirex")` gives the same embedding whichever
+  matrix kernel torch picks for the processor. tirex-ts rounds each step's
+  recurrent product to bfloat16 after a float32 sum whose order the kernel
+  sets, and on one AMD Ryzen 7 9800X3D the embeddings from oneDNN's
+  AVX512-BF16 path, its AVX-512 path and torch's own kernel differed by up
+  to 0.06. lazy now sums the product of the same bfloat16 values in
+  float64 before rounding it, and those embeddings agree to 5e-16; they
+  differ from before by up to 0.06, within that spread of tirex-ts's own
+  kernels ([#425](https://github.com/biprateep/lazy-tfm/issues/425)).
 - Causilo 1.5's differentiable pass gives a finite standardized view of a
   query value whose standardized value overflows float64, as upstream's
   does, where it gave infinity: upstream's logarithmic tail beyond the

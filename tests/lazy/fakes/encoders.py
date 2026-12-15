@@ -348,6 +348,8 @@ class TiRex(Network):
         self.layers = layers
         self.tokenizer = tirex.models.patcher.PatchedTokenizer(patch)
         self.config = types.SimpleNamespace(nan_mask_value=0)
+        # No sLSTM blocks, whose recurrence lazy replaces.
+        self.blocks = []
 
     def to(self, dtype):
         """The network itself, which must be in float64 on a CPU."""
