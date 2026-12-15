@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Biprateep Dey
 """The ``device`` parameter, resolved without touching a GPU."""
 
+import contextlib
 import pathlib
 
 import pytest
@@ -88,13 +89,56 @@ def test_free_memory_on_mps_is_metals_share_less_what_torch_holds(
 
 
 def _cuda_memory(monkeypatch, *, free, total, fraction, reserved, allocated):
-    """Makes torch.cuda report the given memory, in bytes, on any device."""
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (free, total))
+    """Makes torch.cuda report the given memory, in bytes, on any device.
+
+    Returns:
+        The device indices each call was given, in order, as a list of
+        (name, index) pairs.
+    """
+    calls = []
+
+    def answer(name, value):
+        def call(index):
+            calls.append((name, index))
+            return value
+
+        return call
+
     monkeypatch.setattr(
-        torch.cuda, "get_per_process_memory_fraction", lambda i: fraction
+        torch.cuda, "device", lambda index: contextlib.nullcontext()
     )
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda i: reserved)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda i: allocated)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", answer("mem_get_info", (free, total))
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_per_process_memory_fraction",
+        answer("fraction", fraction),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "memory_reserved", answer("reserved", reserved)
+    )
+    monkeypatch.setattr(
+        torch.cuda, "memory_allocated", answer("allocated", allocated)
+    )
+    return calls
+
+
+def test_free_memory_on_cuda_reads_the_device_it_is_given(monkeypatch):
+    calls = _cuda_memory(
+        monkeypatch,
+        free=60,
+        total=100,
+        fraction=1.0,
+        reserved=30,
+        allocated=30,
+    )
+    _device.free_memory("cuda:1")
+    assert {index for _, index in calls} == {1}
+    assert len(calls) == 4
+    calls.clear()
+    _device.free_memory("cuda")
+    assert {index for _, index in calls} == {None}
 
 
 def test_free_memory_on_cuda_without_a_cap_is_the_devices_free_memory(

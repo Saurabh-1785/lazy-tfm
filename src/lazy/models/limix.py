@@ -616,7 +616,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             entry["use_cache"] = False
             self._uncached_reason = (
                 f"the caches need {self._cache_wanted / 1e9:.1f} GB and the "
-                f"device had {(self._cache_free or 0) / 1e9:.1f} GB free"
+                f"process had {(self._cache_free or 0) / 1e9:.1f} GB available"
             )
             return
         entry["cache"] = _limix_stream.prefill(
