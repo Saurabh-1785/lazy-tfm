@@ -896,6 +896,7 @@ def test_pls_predicts_as_well_beside_columns_constant_in_each_fold():
     # Q^2 is about 0.2 alone; over draws 12 to 21 the rare columns move
     # it by at most 0.0003.
     assert len(gains) == 1
+    assert gains[0] > 0
     assert abs(gains.sum() - alone.sum()) < 0.01
 
 
@@ -1234,6 +1235,26 @@ def test_a_constant_tabular_column_keeps_a_scale_of_one():
     np.testing.assert_array_equal(tab.remainder_scale_, [1.0])
     out = tab.transform(_curves().assign(number=0.2))
     assert np.abs(out.to_numpy()).max() < 1e3
+
+
+def test_a_constant_table_column_beside_a_category_has_no_budget_share():
+    # A category makes the table's array C-ordered, whose column sums
+    # round row by row: 0.1 over 4,000 rows had a scale of 5.6e-15.
+    n_rows = 4000
+    rng = np.random.default_rng(0)
+    words = np.array(["alpha beta", "gamma delta", "eps zeta", "eta theta"])
+    frame = pd.DataFrame(
+        {
+            "notes": words[rng.integers(0, 4, n_rows)],
+            "number": np.full(n_rows, 0.1),
+            "other": rng.normal(size=n_rows),
+            "kind": pd.Categorical(rng.choice(list("abc"), n_rows)),
+        }
+    )
+    tab = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=3).fit(frame)
+    assert tab.remainder_scale_[0] == 1.0
+    out = tab.transform(frame.assign(number=0.2))
+    assert np.abs(out.to_numpy(dtype=float)).max() < 1e3
 
 
 def test_an_infinite_tabular_value_stays_in_its_own_column():

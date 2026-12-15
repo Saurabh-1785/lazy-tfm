@@ -2266,8 +2266,8 @@ def _finite_moments(
     # error grows with the rows summed. A column constant but for rounding
     # has a scale of that rounding, relative to its value: a column in
     # small units still varies.
-    highest = np.where(finite, values, -np.inf).max(axis=0, initial=-np.inf)
-    lowest = np.where(finite, values, np.inf).min(axis=0, initial=np.inf)
+    highest = values.max(axis=0, where=finite, initial=-np.inf)
+    lowest = values.min(axis=0, where=finite, initial=np.inf)
     varying = (highest > lowest) & (scale > 10 * eps * np.abs(mean))
     return mean, np.where(varying, scale, 1.0), varying
 
