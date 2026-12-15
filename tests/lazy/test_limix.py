@@ -421,32 +421,57 @@ def _simulated_gpu(monkeypatch, free_bytes, cache_bytes):
     return held, calls
 
 
+@pytest.mark.parametrize(
+    ("free_bytes", "cached"),
+    [(14, True), (13, False)],  # 0.6 of 13.4 holds the 8 caches of 1 each.
+)
+def test_the_members_are_cached_together_or_not_at_all(
+    monkeypatch, data, free_bytes, cached
+):
+    # A member run uncached needs memory beside the caches held, so a
+    # budget that holds 7 of the 8 caches holds none.
+    X, z, _ = data
+    fakes.install("limix", monkeypatch)
+    held, calls = _simulated_gpu(monkeypatch, free_bytes, 1)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        model = _model(n_estimators=8).fit(X, z)
+    assert calls == [0]  # measured once, before the first cache
+    assert held[0] == (8 if cached else 0)
+    assert model.kv_cache_ is cached
+    uses = [
+        entry["use_cache"]
+        for handle in model.handles_
+        for entry in handle["members"]
+    ]
+    assert uses == [cached] * 8
+    warned = [
+        str(w.message)
+        for w in record
+        if issubclass(w.category, lazy.PerformanceWarning)
+    ]
+    assert len(warned) == (0 if cached else 1)
+    assert all("8 of its 8 members without" in m for m in warned)
+
+
 @pytest.mark.checkpoint
-def test_the_caches_that_fit_are_kept(monkeypatch, data):
+def test_an_uncached_model_predicts_as_one_without_the_cache(monkeypatch, data):
     X, z, X_test = data
-    # 0.6 of 10 units free leaves room for 6 of the 8 members' caches.
-    held, calls = _simulated_gpu(monkeypatch, 10, 1)
+    _simulated_gpu(monkeypatch, 10, 1)  # 0.6 of 10 holds 6 of 8 caches
     with pytest.warns(lazy.PerformanceWarning) as record:
         model = _model(n_estimators=8).fit(X, z)
     assert len(record) == 1
-    assert "2 of its 8 members without" in str(record[0].message)
+    assert "8 of its 8 members without" in str(record[0].message)
     assert record[0].filename == __file__
-    assert calls == [0]  # measured once, before the first cache
-    assert held[0] == 6
-    assert model.kv_cache_ is True
-    uses = [entry["use_cache"] for entry in model.handles_[0]["members"]]
-    assert uses == [True] * 6 + [False] * 2
-    uncached = _model(n_estimators=8, kv_cache=False).fit(X, z)
-    np.testing.assert_allclose(
+    assert model.kv_cache_ is False
+    np.testing.assert_array_equal(
         model.predict_proba(X_test),
-        uncached.predict_proba(X_test),
-        rtol=limix.LimiXBarDistribution.kv_cache_rtol,
-        atol=1e-7,
+        _model(n_estimators=8, kv_cache=False).fit(X, z).predict_proba(X_test),
     )
 
 
 @pytest.mark.checkpoint
-def test_an_unpickled_model_rebuilds_only_the_caches_that_fit(
+def test_an_unpickled_model_rebuilds_its_caches_only_if_all_fit(
     monkeypatch, data
 ):
     X, z, X_test = data
@@ -454,10 +479,11 @@ def test_an_unpickled_model_rebuilds_only_the_caches_that_fit(
     before = model.predict_proba(X_test)
     restored = pickle.loads(pickle.dumps(model))
     held, calls = _simulated_gpu(monkeypatch, 5, 1)  # room for 3 of 4
-    with pytest.warns(lazy.PerformanceWarning, match="1 of its 4 members"):
+    with pytest.warns(lazy.PerformanceWarning, match="4 of its 4 members"):
         after = restored.predict_proba(X_test)
     assert calls == [0]
-    assert held[0] == 3
+    assert held[0] == 0
+    assert restored.kv_cache_ is False
     np.testing.assert_allclose(after, before, rtol=1e-4, atol=1e-7)
 
 
