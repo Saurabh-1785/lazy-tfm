@@ -117,19 +117,32 @@ planned, which holds upstream's own choice on a GPU too.
 
 Upstream also splits the rows and columns of each stage into chunks, sized
 for the memory free on the GPU when the stage starts, and the chunk sizes
-change the rounding. Under a plan, LAZY sizes them instead for the allowance
-less the network's weights and what the plan counts for the pass: the
-embeddings it keeps on the GPU and the key/value caches, which for a
-prediction are every cache of the model. The chunks take at most a quarter
-of the allowance, and at least 2 GiB within it. They never depend on the
-memory free, and the members per pass depend on what this process has
-allocated, not on other processes. A model therefore gives the same answer to
-the bit whether or not another process holds memory on the GPU, unless that
-process holds memory the plan counts on. Then upstream moves embeddings that
-no longer fit to host memory, or a chunk runs out of memory and upstream
-retries the stage in smaller chunks, which raises a `PerformanceWarning`;
-either changes the answer by rounding. So can this process holding more on
-the GPU than the plan counts, such as another model's caches. On a CPU, an
+change the rounding. Under a plan, LAZY sizes them instead for a quarter of
+the allowance, raised to 2 GiB where that is more, but never for more than
+the room the plan leaves: the allowance less the network's weights, what the
+plan counts for the pass and 512 MiB for the CUDA context. The plan counts,
+from the data's shapes, the embeddings it keeps on the GPU, every key/value
+cache of the pass's regressor, which upstream allocates in full, and the
+caches the model recorded before it; for a prediction, every cache of the
+model. The allowance is the whole device's memory times the fraction, 1
+unless set, so it includes the CUDA context, which PyTorch does not count;
+the context took 329 MiB on the GPU below, and the 512 MiB is fixed, so that
+the chunks never depend on a measurement. Where the room is less than
+upstream's smallest chunk needs, the chunks are sized for that chunk, and the
+model raises a `PerformanceWarning` with the figures (`kv_cache="repr"` or
+`kv_cache=False`, fewer context rows, or a larger allowance need less).
+
+The chunks never depend on the memory free, and the members per pass depend
+on what this process has allocated, not on other processes. A model therefore
+gives the same answer to the bit whether or not another process holds memory
+on the GPU, unless that process holds memory the plan counts on. Then
+upstream moves embeddings that no longer fit to host memory, or a chunk runs
+out of memory and upstream runs the stage again in smaller chunks; either
+changes the answer by rounding. So can this process holding more on the GPU
+than the plan counts, such as another model's caches or tensors of its own.
+After upstream has recovered, a chunk that ran out of memory raises a
+`PerformanceWarning`, once per fit or prediction, so that a filter that turns
+the warning into an error still lets upstream recover first. On a CPU, an
 Apple GPU and an integrated GPU, upstream sizes the chunks itself.
 After each fit and prediction, LAZY returns to the system the page-locked
 host memory that copies between the GPU and the host used, which PyTorch
@@ -144,8 +157,11 @@ the last row. A second model fitted in the same process, after the first was
 only deleted, started from 1.9 to 2.1 GiB of host memory. On this GPU,
 capping the chunks cost no time: at 120 columns the fit took 2.1 s capped and
 2.5 s uncapped. Smaller allowances were not measured for that. In every row
-the chunks were sized for a quarter of the allowance, 3,464 MB, or in the
-last row for the 2 GiB floor, beside 1.7 to 8.9 GB that the plans counted.
+but the last, the chunks were sized for a quarter of the allowance, 3,464
+MB, beside 1.7 to 8.9 GB that the plans counted. In the last, the caches
+alone take 3.2 GB of a 5.1 GB allowance, and the chunks were sized for the
+1,226 MB the plan left; the process held up to 99.6% of its allowance on
+the GPU.
 
 | Columns | `batch_size` at fit | Where the embeddings waited | Fit | Predict | Peak host memory | Host memory after predict |
 | ------: | ------------------: | --------------------------- | --: | ------: | ---------------: | ------------------------: |
@@ -154,12 +170,22 @@ last row for the 2 GiB floor, beside 1.7 to 8.9 GB that the plans counted.
 | 773 | 2 | GPU | 10.0 s | 2.4 s | 2.2 GiB | 2.0 GiB |
 | 1,000 | 2 | GPU | 12.7 s | 2.9 s | 2.4 GiB | 2.1 GiB |
 | 1,400 | 1 | GPU | 18.3 s | 4.2 s | 2.6 GiB | 2.2 GiB |
-| 1,400, capped at 0.3 | 1 | host, with both warnings | 27.4 s | 7.8 s | 6.1 GiB | 2.3 GiB |
+| 1,400, capped at 0.3 | 1 | host, with both warnings | 27.1 s | 7.3 s | 6.0 GiB | 2.3 GiB |
 
 At 120, 520 and 773 columns, each model gave the same answer to the bit with
 the GPU's free memory reported 5 GiB lower, as another process holding that
-much would make it. With the process capped at 0.6, each also gave the same
-answer while the same process held 3 GiB more on the GPU outside PyTorch's
-allocator, as another process would. The allowance itself sizes the chunks:
-at 120 columns, the answers capped at 0.6 and at 0.85 differ by up to 0.31%
-of a row's 0.1% to 99.9% range.
+much would make it, and so did the last row's. With the process capped at
+0.6, each of the three also gave the same answer while the same process held
+3 GiB more on the GPU outside PyTorch's allocator, as another process would,
+where the allowance and the 3 GiB together fit in the device. The allowance
+itself sizes the chunks: at 120 columns, the answers capped at 0.6 and at
+0.85 differ by up to 0.31% of a row's 0.1% to 99.9% range.
+
+Where memory the plan counts on is taken, the answer changes. When the
+process took 3 GiB more after the plan of a 1,400-column prediction, its
+column and row chunks ran out of memory, upstream ran them again at half the
+size, the prediction raised one `PerformanceWarning`, and the quantiles moved
+by up to 0.26% of a row's range. In the last row, which holds up to 99.6% of its
+allowance, even 0.25 GiB more failed the fit: once a transform's caches are
+recorded, upstream joins them into one, outside its retries, and that join
+ran out of memory.
