@@ -412,20 +412,23 @@ def pinned(value: Any, graph: Any) -> Any:
     The pass's arithmetic of a statistic can round apart from the model
     package's, by the order of a sum; the package's value, with the
     gradient of the same statistic computed on the graph, keeps the pass's
-    forward values the package's to the bit.
+    forward values the package's to the bit. Where ``graph`` is not finite,
+    as the spread of a column too large to square, it has no gradient.
 
     Args:
         value: The package's statistic, a numpy array or torch tensor.
-        graph: The same statistic on the graph, a finite torch tensor of
-            its shape.
+        graph: The same statistic on the graph, a torch tensor of its shape.
 
     Returns:
-        A tensor equal to ``value``, whose gradient is that of ``graph``.
+        A tensor equal to ``value``, of the dtype and device of ``graph``,
+        whose gradient is that of ``graph`` where ``graph`` is finite, and
+        0 elsewhere.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+    finite = torch.where(graph.isfinite(), graph, 0.0)
     value = torch.as_tensor(value, dtype=graph.dtype, device=graph.device)
-    return value + (graph - graph.detach())
+    return value + (finite - finite.detach())
 
 
 def observed_mean(x: Any, keepdim: bool = False) -> tuple[Any, Any, Any]:
