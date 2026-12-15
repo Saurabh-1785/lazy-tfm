@@ -26,12 +26,15 @@ every image as ``--image-framing`` says (``image.Pretrained``'s
 Each arm but ``tabular`` runs once for each reducer of ``--reducers``
 (``"mlp"`` trains through the model, in ``LazyPipeline.fit``, seeded with
 ``--seed``), each column budget of ``--n-columns`` (``none`` keeps every
-column, which passes the sources unchanged with ``"pca"``, and
-``key=value`` pairs, as ``table=none,total=120``, set a budget per
-source), each weighting of ``--weights`` and each ``table`` of
-``--table`` (``reduce``
-makes the tabular columns a source of the reduction, ``keep`` passes them
-unchanged beside the reduced columns of items). Every model of
+column, which passes the sources unchanged with ``"pca"``), each weighting
+of ``--weights`` and each ``table`` of ``--table``, a shortcut for the
+table's ``lazy.Source`` (``reduce`` makes the tabular columns a source of
+the reduction, cut by the reducer; ``pca``, ``pls`` and ``random`` project
+them, and ``corr``, ``qr`` and ``leverage`` select some of them, raw, in its
+share of the budget; ``keep`` passes them unchanged beside the reduced
+columns of items; the names of an earlier prototype, ``select``,
+``select_leverage`` and ``select_target``, are ``qr``, ``leverage`` and
+``corr``). Every model of
 ``--models``, ``backend`` or ``backend:version``, runs at its defaults but
 for ``random_state``, set to ``--seed``, and the parameters of ``--param``:
 ``backend.name=value``, the value read as JSON where it parses (``5000``,
@@ -336,35 +339,26 @@ def _param(text: str) -> tuple[str, str, Any]:
         return backend, name, value
 
 
-def _budget(text: str) -> int | dict[str, int | None] | None:
-    """A value of ``--n-columns``, for the parser.
-
-    ``none`` is ``None``; ``key=value`` pairs joined by commas are a
-    mapping, each value an integer or ``none``; any other text an integer.
+def _budget(text: str) -> int | None:
+    """A value of ``--n-columns``, for the parser: ``none`` or an integer.
 
     Raises:
-        argparse.ArgumentTypeError: If a pair or a value is not of that
-            form.
+        argparse.ArgumentTypeError: If it is neither.
     """
+    try:
+        return None if text == "none" else int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is neither an integer nor none"
+        ) from None
 
-    def count(value: str) -> int | None:
-        """An integer, or ``None`` for ``none``."""
-        try:
-            return None if value == "none" else int(value)
-        except ValueError:
-            raise argparse.ArgumentTypeError(
-                f"{value!r} is neither an integer nor none"
-            ) from None
 
-    if "=" not in text:
-        return count(text)
-    budget = {}
-    for pair in text.split(","):
-        key, equals, value = pair.partition("=")
-        if not (equals and key):
-            raise argparse.ArgumentTypeError(f"{pair!r} is not key=value")
-        budget[key] = count(value)
-    return budget
+# The values of ``--table`` that an earlier prototype named otherwise.
+_PROTOTYPE_TABLES = {
+    "select": "qr",
+    "select_leverage": "leverage",
+    "select_target": "corr",
+}
 
 
 def _run(
@@ -563,8 +557,7 @@ def _parser() -> argparse.ArgumentParser:
         nargs="+",
         type=_budget,
         default=[120],
-        help="the Tabularizer's n_columns; none keeps every column, and"
-        " key=value pairs, such as table=none,total=120, are a mapping",
+        help="the Tabularizer's n_columns; none keeps every column",
     )
     parser.add_argument(
         "--weights",
@@ -576,10 +569,23 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--table",
         nargs="+",
-        choices=("reduce", "keep"),
+        type=lambda text: _PROTOTYPE_TABLES.get(text, text),
+        choices=(
+            "reduce",
+            "keep",
+            "pca",
+            "pls",
+            "random",
+            "corr",
+            "qr",
+            "leverage",
+        ),
         default=["reduce"],
-        help="the Tabularizer's table: reduce makes the tabular columns a"
-        " source of the reduction; keep passes them unchanged",
+        help="the Tabularizer's table, a shortcut for its lazy.Source:"
+        " reduce makes the tabular columns a source of the reduction; pca,"
+        " pls and random project them; corr, qr and leverage select some;"
+        " keep passes them unchanged (select, select_leverage and"
+        " select_target are qr, leverage and corr)",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--n-train", type=int, default=None)

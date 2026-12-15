@@ -15,6 +15,7 @@ step before the model in a pipeline::
 from __future__ import annotations
 
 import abc
+import collections
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 import copy
 import dataclasses
@@ -29,6 +30,7 @@ import numpy.typing as npt
 import pandas as pd
 from scipy import linalg
 from scipy import sparse
+from scipy import stats
 from sklearn import base as sklearn_base
 from sklearn import preprocessing
 from sklearn.utils import extmath
@@ -46,23 +48,116 @@ from lazy.models import _differentiable as differentiable
 from lazy.models import _ensemble
 from lazy.models import _members
 
-__all__ = ["Tabularizer"]
+__all__ = ["Source", "Tabularizer"]
 
-# The reducers that train nothing, and the prefix of their columns' names.
+# The methods that project a source, and the prefix of their columns'
+# names; ``reducer`` takes them too.
 _FIXED = {"pca": "pc", "pls": "pls", "random": "rp"}
 
-# The values of ``table``.
-_TABLE = ("reduce", "keep")
+# The methods that select some of a source's columns, which pass raw.
+_SELECT = ("corr", "qr", "leverage")
 
-# The keys of a mapping ``n_columns`` that name no column of items: the
-# table's budget, and the budget of every source together.
+# The value of ``Source.columns`` that shares the budget.
+_SHARE = "share"
+
+# The label of the table among the sources, in warnings and names.
 _TABLE_KEY = "table"
-_TOTAL_KEY = "total"
+
+
+@dataclasses.dataclass(frozen=True)
+class Source:
+    """How a :class:`Tabularizer` encodes, weights and reduces a source.
+
+    The sources are the columns of items, each one's embedding, and the
+    table, the other columns. A value of the Tabularizer's ``columns`` is
+    a Source or, for every default, what encodes the column alone;
+    ``table`` is a Source or a shortcut for one. :doc:`/guide/encoders`
+    explains the workflow.
+
+    Attributes:
+        encoder: What encodes a column of items, as ``columns`` takes it: a
+            modality, the name of an encoder, an encoder, or a list of
+            augmentations that ends with one of those. ``None`` for the
+            table, which has no encoder.
+        method: How the source is cut to its share of the budget.
+            Projections make new columns: ``"pca"``, ``"pls"`` and
+            ``"random"``, as the Tabularizer's ``reducer`` makes them.
+            Selections keep some of the source's own columns, raw, as
+            ``table="keep"`` passes them: ``"corr"`` those of the largest
+            absolute Spearman correlation with the targets given to
+            ``fit`` (for a category of the table, the correlation ratio of
+            the targets' ranks), ``"qr"`` those that a column-pivoted QR of
+            the standardized source picks first, and ``"leverage"`` those of
+            the largest rank-``k`` leverage. ``None`` takes the
+            Tabularizer's ``reducer``.
+        columns: The source's budget: ``"share"`` (the default) shares
+            ``n_columns`` with the other sources that share it; a positive
+            integer reduces it alone to at most that many columns, which
+            count against ``n_columns``, or passes it unchanged if it is no
+            wider; ``None`` passes it unchanged, outside ``n_columns``.
+        weight: The source's claim on the shared budget, its total
+            variance, a finite number of at least 0; ``None`` takes its
+            entry of the Tabularizer's ``weights``.
+        statistics: For a column of images, whether to add a block of
+            statistics as a source; not implemented yet.
+
+    Raises:
+        ValueError: If ``method``, ``columns`` or ``weight`` is not one of
+            the values above, or ``method`` is given beside
+            ``columns=None``, which reduces nothing.
+        NotImplementedError: If ``statistics`` is true.
+    """
+
+    encoder: Any = None
+    method: str | None = None
+    columns: int | str | None = _SHARE
+    weight: float | None = None
+    statistics: bool = False
+
+    def __post_init__(self) -> None:
+        """Checks the settings, as the class says."""
+        methods = (*_FIXED, *_SELECT)
+        if self.method is not None and self.method not in methods:
+            raise ValueError(
+                f"Source's method must be None or one of {methods}:"
+                f" method={self.method!r}"
+            )
+        if self.columns is not None and self.columns != _SHARE:
+            _base.positive_integer("Source's columns", self.columns)
+        if self.columns is None and self.method is not None:
+            raise ValueError(
+                "a Source with columns=None passes unchanged, so it takes no"
+                f" method: method={self.method!r}"
+            )
+        weight = self.weight
+        valid = weight is None or (
+            isinstance(weight, numbers.Real)
+            and not isinstance(weight, bool)
+            and math.isfinite(weight)
+            and weight >= 0
+        )
+        if not valid:
+            raise ValueError(
+                "Source's weight must be None or a finite number of at least"
+                f" 0: weight={weight!r}"
+            )
+        if self.statistics:
+            raise NotImplementedError(
+                "Source's statistics are not implemented yet; see #675"
+            )
+
+
+# The values of ``table`` that are shortcuts for a Source.
+_TABLES = {
+    "reduce": Source(),
+    "keep": Source(columns=None),
+    **{method: Source(method=method) for method in (*_FIXED, *_SELECT)},
+}
 
 
 @dataclasses.dataclass(frozen=True)
 class _Plan:
-    """How many columns each source of a fit may keep.
+    """How many columns each source of a fit may keep, and how.
 
     The sources are the columns of items fitted, in order, then the table
     if it is one.
@@ -72,11 +167,16 @@ class _Plan:
         own: The cap of each source reduced on its own, by its place.
         shared: The budget that the other sources reduced share, ``None``
             for all their columns.
+        methods: The method of each source: its own, or ``reducer``.
+        weights: The weight of each source that its Source gives, by its
+            place.
     """
 
     passing: list[bool]
     own: dict[int, int]
     shared: int | None
+    methods: list[str]
+    weights: dict[int, float]
 
 
 _FITTED = (
@@ -116,39 +216,39 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     The output has at most ``n_columns`` columns, whatever the number of
     columns of items. Its sources are each embedding and the table: the
-    other columns, as ``remainder`` gives them, which must be numeric.
-    Each column of each source is standardized, and each source gets
-    principal components of its own. All the components are then ranked
-    together, by the variance each explains times its source's weight
-    (``weights``), and the best ``n_columns`` are kept; every source
-    keeps at least its first, if there is room. A source has only the
-    components that its rows in the context span beyond the rounding of
-    its precision, so sources with fewer in all give fewer columns, with a
-    warning. :doc:`/guide/encoders` gives the equations. Sources that
-    have no more than ``n_columns`` columns between them pass unchanged:
-    the embeddings with their encoders' names, and the table's columns as
+    other columns, as ``remainder`` gives them. Each column of each source
+    is standardized, and each source gets principal components of its own.
+    All the components of the sources that share the budget are then
+    ranked together, by the variance each explains times its source's
+    weight (``weights``), and the best are kept; every source keeps at
+    least its first, if there is room. A source's share is how many of its
+    components are kept, and its method cuts it to that share: by default
+    its principal components, as ``reducer`` says. A source has only the
+    components that its rows in the context span beyond the rounding of its
+    precision, so sources with fewer in all give fewer columns, with a
+    warning. :doc:`/guide/encoders` gives the equations. Sources that have
+    no more than ``n_columns`` columns between them pass unchanged: the
+    embeddings with their encoders' names, and the table's columns as
     ``remainder`` gives them.
 
-    A mapping ``n_columns`` sets a budget per source. Its keys are the
-    columns of ``columns``, ``"table"`` for the table and ``"total"`` for
-    every source together. An integer caps that source: it is reduced
-    alone, to at most that many of its own components, or passes unchanged
-    if it is no wider. ``None`` passes it unchanged, and it counts its
-    width. The sources not named share what ``"total"`` leaves of the
-    others, as an integer ``n_columns`` is shared, and pass unchanged if
-    they fit in it; ``"total": None`` caps them not at all. With no
-    ``"total"``, every source must be named, and the total is the sum of
-    their budgets. ``{"total": k}`` is ``n_columns=k``. The reduced columns
-    come first, then the embeddings and the table that pass unchanged.
+    A :class:`Source` sets one source's method, budget and weight: a value
+    of ``columns``, or ``table``. A method that selects keeps that many of
+    the source's own columns, raw; a source whose share covers its columns
+    (the table's as ``remainder`` gives them, before ``categorical_encoder``
+    encodes them) passes whole, and the columns of its share that it does
+    not use go to the sources still sharing. A source with a budget of its
+    own, ``columns=k``, is reduced alone to at most ``k`` columns, or passes
+    unchanged if it is no wider, and the others share what is left of
+    ``n_columns``. A source with ``columns=None`` passes unchanged, outside
+    ``n_columns``. The reduced columns come first, then the embeddings and
+    the table that pass unchanged or selected.
 
-    With ``table="keep"``, the table is no source: the embeddings alone
-    share the ``n_columns`` columns, and the table's columns follow them
-    unchanged, as ``remainder`` gives them, each keeping its type, a
-    category and a missing value too, for the model to read as it reads a
-    table without a Tabularizer. It is a shortcut that takes the output
-    past ``n_columns`` by the table's width;
-    ``n_columns={"table": None, "total": k}`` passes the table likewise,
-    within ``k`` columns.
+    ``table="keep"`` is ``table=Source(columns=None)``: the table is no
+    source, the embeddings alone share the ``n_columns`` columns, and the
+    table's columns follow them unchanged, as ``remainder`` gives them,
+    each keeping its type, a category and a missing value too, for the
+    model to read as it reads a table without a Tabularizer. A table that
+    is selected keeps its columns' types likewise.
 
     Each reduced column of an embedding belongs to one column of items. A
     missing item is therefore ``NaN`` in its own columns alone, which the
@@ -166,24 +266,27 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     components are fitted on the rows given to ``fit``, the context, and
     a row's output depends on that row alone.
 
-    ``reducer="pls"`` and ``reducer="random"`` reduce each source in its
-    place, as linear maps of the standardized source that train nothing.
-    ``"pls"`` keeps partial least squares directions (PLS1, by NIPALS),
-    whose scores covary most with the targets given to ``fit``. Each
-    source keeps the fewest components whose cross-validated ``Q^2``, over
-    five folds of its rows shuffled from ``random_state``, is within one
-    standard error of the largest, ranked by each one's share of that
-    ``Q^2`` times the source's total weight. A source keeps no column, with
-    a warning, if that ``Q^2`` is not more than one standard error above 0
-    or it has fewer than 20 rows; if no source keeps one, the output is
-    one column of zeros. An embedding is fitted on the targets of its rows
-    that have an item.
-    ``"random"`` keeps orthonormal directions drawn at random from
-    ``random_state``, and shares the columns among the sources in
-    proportion to their weights; a source narrower than its share keeps
-    all its columns, and the rest go to the others. A source's own cap
-    in a mapping ``n_columns`` bounds the components that ``"pls"``
-    cross-validates, and keeps the first directions of ``"random"``.
+    ``"pls"`` and ``"random"`` reduce each source in its place, as linear
+    maps of the standardized source that train nothing. ``"pls"`` keeps
+    partial least squares directions (PLS1, by NIPALS), whose scores covary
+    most with the targets given to ``fit``. Each source keeps the fewest
+    components whose cross-validated ``Q^2``, over five folds of its rows
+    shuffled from ``random_state``, is within one standard error of the
+    largest, ranked by each one's share of that ``Q^2`` times the source's
+    total weight. A source keeps no column, with a warning, if that ``Q^2``
+    is not more than one standard error above 0 or it has fewer than 20
+    rows; if no source keeps one and no other column is left, those
+    sources are reduced by PCA instead, with a warning. An embedding is
+    fitted on the targets of its rows that have an item. ``"random"``
+    keeps orthonormal directions drawn at random from ``random_state``, and
+    shares the columns among the sources in proportion to their weights; a
+    source narrower than its share keeps all its columns, and the rest go
+    to the others. A source's own budget bounds the components that
+    ``"pls"`` cross-validates, and keeps the first directions of
+    ``"random"``. Sources of different projections rank their components
+    together by each method's score. A selection reads the principal
+    components' ranking for its share; ``"corr"`` falls back to PCA, with
+    a warning, when ``fit`` gets no targets.
 
     ``reducer="mlp"``, or a torch module, makes the reduction adaptive:
     a network that :meth:`lazy.pipeline.LazyPipeline.fit` trains through
@@ -196,23 +299,29 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     kept, each plus a correction that reads all of them. With
     ``table="keep"`` it reads no column of the table, and the model reads
     the table's columns beside its output, in training too, so they must
-    be numeric. As the network reads every source it reduces, a mapping
-    ``n_columns`` sets only its ``"total"`` and ``"table": None``, which
-    passes the table likewise, within the total.
+    be numeric. As the network reads every source it reduces, a
+    :class:`Source` beside it sets no method and no budget of its own; only
+    the table's ``columns=None``, which ``table="keep"`` is, and weights.
 
     Attributes:
         columns: Column name (or position, for an array) -> what encodes
             it: a modality, an encoder name or an encoder, or a list of
-            augmentations that ends with one of those.
-        n_columns: The most output columns, those of the embeddings and
-            of the table together, or of the embeddings alone with
-            ``table="keep"``; ``None`` keeps every column of every
-            source; a mapping sets a budget per source, as above.
+            augmentations that ends with one of those; or a
+            :class:`Source`, which holds that as its ``encoder`` beside the
+            column's method, budget and weight.
+        n_columns: The most output columns, a positive integer, of the
+            sources that share it and those with a budget of their own; the
+            sources with ``columns=None``, such as the table with
+            ``table="keep"``, pass outside it. ``None`` keeps every column
+            of the sources that share it.
         table: What becomes of the table, the columns not in ``columns``
-            as ``remainder`` gives them: ``"reduce"`` makes it a source,
-            which shares the ``n_columns`` columns with the embeddings;
-            ``"keep"`` passes its columns unchanged after the reduced
-            columns, outside the budget.
+            as ``remainder`` gives them: a :class:`Source`, or a shortcut
+            for one. ``"reduce"`` is ``Source()``, which shares the
+            ``n_columns`` columns with the embeddings, cut by ``reducer``;
+            ``"pca"``, ``"pls"``, ``"random"``, ``"corr"``, ``"qr"`` and
+            ``"leverage"`` are ``Source(method=...)``; and ``"keep"`` is
+            ``Source(columns=None)``, which passes its columns unchanged
+            after the reduced columns, outside the budget.
         weights: The share of each source in the budget: ``"equal"``
             ranks the components as if every source had the same total
             variance, 1, whatever its width; ``None`` leaves every
@@ -220,8 +329,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             takes more of the budget; a list gives each source its total
             variance: one entry per column of items, in the order of
             ``columns``, then one for the table, which is ignored when
-            there is no table or ``table="keep"``.
-        reducer: What reduces the weighted sources: ``"pca"``, the
+            there is no table or ``table="keep"``. A :class:`Source`'s
+            ``weight`` replaces its source's total variance.
+        reducer: What reduces the weighted sources whose :class:`Source`
+            sets no method: ``"pca"``, the
             principal components; ``"pls"``, the partial least squares
             directions of each source, which read the targets given to
             ``fit``; ``"random"``, random orthonormal directions of each
@@ -231,7 +342,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             mask to every output column, trained likewise; or an
             :class:`~lazy.encoders.AdaptiveReducer`, which also holds the
             settings of the training. An adaptive reducer always reduces,
-            to at most ``n_columns`` columns.
+            to at most ``n_columns`` columns, and every source together.
         remainder: What becomes of the columns not in ``columns`` before
             they form the table: ``"passthrough"`` keeps them, ``"drop"``
             drops them, and a transformer transforms them, as in
@@ -246,9 +357,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             the categories of less than 1% of the rows, and unseen ones,
             as one. A column that it makes ``k > 1`` columns of counts as
             one column in the reduction: each of its columns is scaled by
-            ``1 / sqrt(k - 1)`` after standardizing. With no reduction, or
-            with ``table="keep"``, such columns pass unchanged, for the
-            model to read as categories.
+            ``1 / sqrt(k - 1)`` after standardizing. With no reduction,
+            with ``table="keep"``, or selected, such columns pass unchanged,
+            for the model to read as categories.
         random_state: The seed of the columns' augmentations: augmentation
             ``j`` of column ``k`` whose own ``random_state`` is still its
             default is seeded from ``SeedSequence([random_state, k, j])``;
@@ -297,7 +408,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     A fitted Tabularizer also gives :attr:`components_`,
     :attr:`offset_`, :attr:`blocks_` and :attr:`network_`, the reduction,
-    and :attr:`sources_`, what each output column reads.
+    :attr:`sources_`, what each output column reads, :attr:`methods_`,
+    how each source was cut, and :attr:`selected_`, the columns that each
+    selection kept.
     """
 
     # Set by fit, declared for the type checker: the reduction, a
@@ -308,8 +421,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self,
         columns: Mapping[Hashable, Any],
         *,
-        n_columns: int | Mapping[Hashable, int | None] | None = 120,
-        table: str = "reduce",
+        n_columns: int | None = 120,
+        table: str | Source = "reduce",
         weights: str | Sequence[float] | None = "equal",
         reducer: Any = "pca",
         remainder: Any = "passthrough",
@@ -436,9 +549,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         The pairs are in the order of :meth:`get_feature_names_out`:
         ``("items", column)`` for one column of items, ``column`` as
         ``columns`` names it; ``("table", name)`` for a column of the table
-        that passes unchanged, as all do with ``table="keep"`` or
-        ``n_columns={"table": None, ...}``, ``name`` as ``remainder`` gives
-        it;
+        that passes unchanged or is selected, as all pass with
+        ``table="keep"``, ``name`` as ``remainder`` gives it;
         ``("table", None)`` for a reduced column of the table, which reads
         all its columns; and ``(None, None)`` for a module's column, which
         reads every source.
@@ -448,6 +560,62 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         validation.check_is_fitted(self, "encoders_")
         return self._map.sources(list(self.encoders_))
+
+    @property
+    def methods_(self) -> dict[tuple[str, Any], tuple[str, int | None]]:
+        """How each source was cut, and how many output columns it gives.
+
+        Keyed as :attr:`sources_` names a source: ``("items", column)``
+        for each column of items, in the order of ``columns``, then
+        ``("table", None)`` for the table, if it has columns. Each value
+        is a pair (method, k): the method that cut the source, ``"pca"``,
+        ``"pls"``, ``"random"``, ``"corr"``, ``"qr"`` or ``"leverage"``,
+        or ``"pass"`` for a source that passes unchanged, and the number of
+        output columns that come from it alone. An adaptive reducer's
+        sources are ``"mlp"``, with the components each starts from, or
+        ``"module"``, with ``None``, as a module's columns read every
+        source. A fallback shows as the method that ran: ``"pca"`` for a
+        ``"pls"`` that kept no column of any source, or a ``"corr"``
+        fitted without targets.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If it is not fitted.
+        """
+        validation.check_is_fitted(self, "encoders_")
+        return self._map.methods(
+            list(self.encoders_), len(self.remainder_mean_)
+        )
+
+    @property
+    def selected_(self) -> dict[tuple[str, Any], list[str]]:
+        """The output columns of each source that a selection kept.
+
+        Keyed as :attr:`methods_` is, for each source selected; each value
+        lists the names of its columns, as :meth:`get_feature_names_out`
+        gives them, from the first chosen. They reach the output in the
+        source's own order. A source whose share covers its columns
+        passes whole, and is not listed.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If it is not fitted.
+        """
+        validation.check_is_fitted(self, "encoders_")
+        found: dict[tuple[str, Any], list[str]] = {}
+        columns = list(self.encoders_)
+        for index, chosen in zip(
+            getattr(self._map, "raw", ()),
+            getattr(self._map, "raw_columns", ()),
+            strict=False,
+        ):
+            if chosen is not None:
+                names = self.embedding_names_[columns[index]]
+                found["items", columns[index]] = [names[j] for j in chosen]
+        positions = getattr(self._map, "table_positions", None)
+        if positions is not None:
+            found["table", None] = _remainder_names(
+                [self._rest_names[position] for position in positions]
+            )
+        return found
 
     def fit(self, X: Any, y: Any = None) -> Tabularizer:  # noqa: GS030 - scikit-learn's X, y.
         """Builds the encoders, and fits the reduction on the context.
@@ -466,20 +634,24 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Raises:
             TypeError: If ``columns`` is not a mapping, or a value of it is
-                neither text nor an encoder.
+                neither text nor an encoder, nor a :class:`Source` with an
+                encoder.
             UnknownNameError: If a text value is neither a modality nor a
                 registered encoder.
             ValueError: If ``columns`` is empty, names a column that
                 ``X`` does not have, or one named ``"table"`` beside a
-                reduced table, ``n_columns`` is not a positive integer,
-                ``None`` or a mapping as documented, ``table``,
-                ``weights``, ``reducer``, ``remainder`` or
-                ``categorical_encoder`` is not valid, the embeddings to
-                reduce have fewer than two rows with an item that is not
-                missing, ``reducer="pls"`` reduces and ``y`` is not one
-                finite target per row, an adaptive reducer passes the table
-                unchanged and a column of it is not numeric, or two output
-                columns would have one name.
+                reduced table, ``n_columns`` is neither a positive integer
+                nor ``None``, ``table``, ``weights``, ``reducer``,
+                ``remainder`` or ``categorical_encoder`` is not valid, the
+                budgets of the sources with their own exceed ``n_columns``
+                or leave the others none, an adaptive reducer is given a
+                :class:`Source` with a method or a budget of its own, the
+                embeddings to reduce have fewer than two rows with an item
+                that is not missing, ``"pls"`` or ``"corr"`` reduces and
+                ``y`` is given but is not one finite target per row,
+                ``"pls"`` reduces without ``y``, an adaptive reducer passes
+                the table unchanged and a column of it is not numeric, or
+                two output columns would have one name.
         """
         self.fit_transform(X, y)
         # Only a pipeline's training uses it.
@@ -500,7 +672,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 ``fit`` gets them: a frozen encoder ignores them, and one
                 that learns in ``fit``, such as a
                 :class:`~lazy.encoders.Network` with ``train``, uses them.
-                ``reducer="pls"`` needs them when it reduces.
+                ``"pls"`` needs them when it reduces, and ``"corr"`` reads
+                them.
 
         Returns:
             The table as :meth:`transform` returns it.
@@ -525,9 +698,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         The columns of items fitted are those of :meth:`_given`. With none,
         the table is the one source, reduced as it is beside embeddings;
-        with ``table="keep"``, it passes unchanged. A mapping
-        ``n_columns`` caps the sources it names that are fitted, and
-        ignores the others.
+        with ``table="keep"``, it passes unchanged. Each column of items
+        fitted takes its own :class:`Source` from ``columns``, by its name.
 
         Args:
             X: The table, as :meth:`fit` takes it.
@@ -570,7 +742,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         try:
             kept = self._kept(rest)
             # The table is a source unless it is kept out of the budget.
-            n_raw = 0 if kept is None or self.table == "keep" else kept.shape[1]
+            outside = self._table_source().columns is None
+            n_raw = 0 if kept is None or outside else kept.shape[1]
             plan = self._plan(
                 list(encoders), [block.shape[1] for block in blocks], n_raw
             )
@@ -625,10 +798,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Raises:
             ValueError: If ``categorical_encoder``, ``n_columns``,
-                ``random_state``, ``remainder`` or ``table`` is not valid.
+                ``random_state``, ``remainder`` or ``table`` is not valid,
+                or an adaptive reducer is given a :class:`Source` with a
+                method or a budget of its own.
         """
-        if not (isinstance(self.table, str) and self.table in _TABLE):
-            raise ValueError(f"table must be 'reduce' or 'keep': {self.table=}")
+        table = self._table_source()
         if self.categorical_encoder is not None and not (
             hasattr(self.categorical_encoder, "fit")
             and hasattr(self.categorical_encoder, "transform")
@@ -638,8 +812,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 f" and transform: {self.categorical_encoder!r}"
             )
         if isinstance(self.n_columns, Mapping):
-            self._check_budgets(self.n_columns)
-        elif self.n_columns is not None:
+            raise ValueError(
+                "n_columns must be a positive integer or None; give a source"
+                " a budget of its own with lazy.Source(columns=...) in"
+                f" columns or table: n_columns={self.n_columns!r}"
+            )
+        if self.n_columns is not None:
             _base.positive_integer("n_columns", self.n_columns)
         if self.random_state is not None:
             validation.check_scalar(
@@ -654,89 +832,68 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 "remainder must be 'passthrough', 'drop' or a transformer:"
                 f" {self.remainder=}"
             )
+        if self._settings() is None:
+            return
+        # An adaptive network reads every source it reduces at once.
+        own = [
+            f"columns[{column!r}]"
+            for column, spec in self.columns.items()
+            if isinstance(spec, Source)
+            and (spec.method is not None or spec.columns != _SHARE)
+        ]
+        if table.method is not None or isinstance(table.columns, int):
+            own.append("table")
+        if own:
+            raise ValueError(
+                f"an adaptive reducer reduces every source together, so"
+                f" {own} can set no method and no budget of its own, but"
+                " the table's columns=None (table='keep'); a reducer that"
+                " reads every source at its full width is planned in #678"
+            )
 
-    def _check_budgets(self, budgets: Mapping[Hashable, Any]) -> None:
-        """Checks a mapping ``n_columns`` against the other parameters.
-
-        Args:
-            budgets: ``n_columns``.
+    def _table_source(self) -> Source:
+        """The table's :class:`Source`, from ``table``.
 
         Raises:
-            ValueError: If a key names no column of items, nor ``"table"``
-                nor ``"total"``; a column of items is named ``"table"`` or
-                ``"total"``; ``"table"`` is a key beside ``table="keep"``
-                or ``remainder="drop"``; a value is neither ``None`` nor a
-                positive integer;
-                an adaptive reducer has a key other than ``"total"`` and
-                ``"table"``, or ``"table"`` is not ``None``; or there is no
-                ``"total"`` and a column of items is not named.
+            ValueError: If ``table`` is neither a Source without an
+                encoder nor a shortcut for one.
         """
-        keys = (_TABLE_KEY, _TOTAL_KEY)
-        clash = [column for column in self.columns if column in keys]
-        if clash:
-            raise ValueError(
-                f"columns names columns of items {clash}, which a mapping"
-                f" n_columns reads as its keys {list(keys)}; rename them, or"
-                " give n_columns as an integer or None"
-            )
-        unknown = [
-            key
-            for key in budgets
-            if key not in keys and key not in self.columns
-        ]
-        if unknown:
-            raise ValueError(
-                f"n_columns names {unknown}, which are not columns of items;"
-                f" its keys are the columns of columns, {list(self.columns)},"
-                " 'table' and 'total'"
-            )
-        if _TABLE_KEY in budgets and self.table == "keep":
-            raise ValueError(
-                "n_columns names 'table', which table='keep' leaves out of"
-                " the budget; give the table a budget with table='reduce', or"
-                " leave it out of n_columns"
-            )
-        if _TABLE_KEY in budgets and (
-            isinstance(self.remainder, str) and self.remainder == "drop"
-        ):
-            raise ValueError(
-                "n_columns names 'table', which remainder='drop' leaves out"
-            )
-        for key, value in budgets.items():
-            if value is not None:
-                _base.positive_integer(f"n_columns[{key!r}]", value)
-        if self._settings() is not None:
-            mixed = [key for key in budgets if key not in keys]
-            if mixed or budgets.get(_TABLE_KEY) is not None:
+        if isinstance(self.table, Source):
+            if self.table.encoder is not None:
                 raise ValueError(
-                    "an adaptive reducer's network reads every source it"
-                    " reduces, so n_columns can set only 'total' and"
-                    " 'table': None, which passes the table unchanged within"
-                    f" the total: n_columns={dict(budgets)}"
+                    "the table has no encoder, so its Source takes none:"
+                    f" encoder={self.table.encoder!r}"
                 )
-            if _TOTAL_KEY not in budgets:
-                raise ValueError(
-                    "an adaptive reducer takes a mapping n_columns only with"
-                    " its 'total', the most columns of its network and of a"
-                    f" table that passes: n_columns={dict(budgets)}"
-                )
-        missing = [column for column in self.columns if column not in budgets]
-        if _TOTAL_KEY not in budgets and missing:
-            raise ValueError(
-                f"n_columns has no 'total', so it must name every source;"
-                f" it does not name {missing}"
-            )
+            return self.table
+        if isinstance(self.table, str) and self.table in _TABLES:
+            return _TABLES[self.table]
+        raise ValueError(
+            f"table must be a lazy.Source or one of {list(_TABLES)}:"
+            f" {self.table=}"
+        )
+
+    def _item_source(self, column: Hashable) -> Source:
+        """The :class:`Source` of a column of items, from ``columns``.
+
+        Args:
+            column: A column of ``columns``.
+
+        Returns:
+            Its value if that is a Source; else a Source of every default.
+        """
+        spec = self.columns[column]
+        return spec if isinstance(spec, Source) else Source()
 
     def _plan(
         self, columns: Sequence[Hashable], widths: Sequence[int], n_table: int
     ) -> _Plan:
-        """How many columns each source of a fit may keep, by ``n_columns``.
+        """How many columns each source of a fit may keep, and how.
 
-        A source that ``n_columns`` names takes its own budget, its width
-        if that is ``None`` or at least its width, when it passes
-        unchanged. The others share what ``"total"`` leaves, and pass
-        unchanged if their widths fit in it; an adaptive reducer never
-        passes them.
+        A source with a budget of its own takes it, or its width if that
+        is less, and passes unchanged if it is no wider; one with
+        ``columns=None`` passes unchanged and takes none. The others share
+        what is left of ``n_columns``, and pass unchanged if their widths
+        fit in it; an adaptive reducer never passes them.
 
         Args:
             columns: The columns of items fitted, in order.
@@ -748,65 +905,68 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             The plan.
 
         Raises:
-            ValueError: If ``n_columns`` has no ``"total"`` and does not
-                name the table, which is a source; or the budgets of the
-                sources it names add up to more than its ``"total"``, or
-                leave no column for the others.
+            ValueError: If the budgets of the sources with their own add
+                up to more than ``n_columns``, or leave no column for the
+                others.
         """
-        keys = [*columns, _TABLE_KEY][: len(columns) + bool(n_table)]
-        sizes = [*widths, n_table][: len(keys)]
-        # An integer or None names no source, and is the total.
-        budgets = self.n_columns
-        if not isinstance(budgets, Mapping):
-            budgets = {_TOTAL_KEY: budgets}
-        named = {
-            index: budgets[key]
-            for index, key in enumerate(keys)
-            if isinstance(self.n_columns, Mapping) and key in budgets
+        labels = [*columns, _TABLE_KEY][: len(columns) + bool(n_table)]
+        sizes = [*widths, n_table][: len(labels)]
+        specs = [self._item_source(column) for column in columns]
+        specs = [*specs, self._table_source()][: len(labels)]
+        default = self.reducer if self._settings() is None else "pca"
+        caps = {
+            index: spec.columns
+            for index, spec in enumerate(specs)
+            if spec.columns != _SHARE
         }
-        if _TOTAL_KEY not in budgets and len(named) < len(keys):
-            # Only the table can be missing: fit checks the columns.
-            raise ValueError(
-                "n_columns has no 'total', so it must name every source; it"
-                " does not name 'table', the other columns"
-            )
-        # What each source named takes, and the cap of each it reduces.
+        # What each source with a budget of its own takes of n_columns.
         taken = {
-            index: sizes[index] if cap is None else min(cap, sizes[index])
-            for index, cap in named.items()
+            index: min(cap, sizes[index])
+            for index, cap in caps.items()
+            if isinstance(cap, int)
         }
-        own = {
-            index: cap
-            for index, cap in named.items()
-            if cap is not None and cap < sizes[index]
-        }
-        total = budgets.get(_TOTAL_KEY, sum(taken.values()))
-        shared = None if total is None else total - sum(taken.values())
-        pooled = [index for index in range(len(sizes)) if index not in named]
+        own = {index: cap for index, cap in taken.items() if cap < sizes[index]}
+        shared = (
+            None
+            if self.n_columns is None
+            else self.n_columns - sum(taken.values())
+        )
+        pooled = [index for index in range(len(sizes)) if index not in caps]
         if shared is not None and shared < bool(pooled):
             room = (
-                f"leaves none for {[keys[index] for index in pooled]}"
+                f"leaves none for {[labels[index] for index in pooled]}"
                 if shared == 0
                 else "is more than that"
             )
             raise ValueError(
-                f"the sources that n_columns={budgets} names take"
-                f" {sum(taken.values())} columns of its total, {total}, which"
-                f" {room}"
+                f"the sources with a budget of their own take"
+                f" {sum(taken.values())} columns of"
+                f" n_columns={self.n_columns}, which {room}"
             )
         adaptive = self._settings() is not None
         fits = shared is None or sum(sizes[i] for i in pooled) <= shared
         passing = [
-            index not in own if index in named else fits and not adaptive
+            index not in own if index in caps else fits and not adaptive
             for index in range(len(sizes))
         ]
-        return _Plan(passing, own, shared)
+        return _Plan(
+            passing,
+            own,
+            shared,
+            [
+                "pass" if unchanged else spec.method or default
+                for spec, unchanged in zip(specs, passing, strict=True)
+            ],
+            {
+                index: float(spec.weight)
+                for index, spec in enumerate(specs)
+                if spec.weight is not None
+            },
+        )
 
     def _passing_table(self) -> str:
         """What passes the table unchanged, for the error of a category."""
-        if self.table == "keep":
-            return "an adaptive reducer with table='keep'"
-        return "an adaptive reducer with n_columns['table']=None"
+        return "an adaptive reducer with table='keep'"
 
     def _given(self, X: Any) -> tuple[Any, list[tuple[int, Hashable, Any]]]:  # noqa: GS030 - scikit-learn's X.
         """The table that a fit reads, and the columns of items it fits.
@@ -947,8 +1107,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         The sources are each embedding and the table, reduced as
         :doc:`/guide/encoders` states. An embedding is fitted on its rows
-        that have an item, and their targets for ``"pls"``; the table on
-        every row, with a value that is not finite at its column's mean.
+        that have an item, and their targets for ``"pls"`` and ``"corr"``;
+        the table on every row, with a value that is not finite at its
+        column's mean.
 
         Args:
             blocks: Each column's embeddings of the context, shape
@@ -956,8 +1117,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             others: The columns of the table, shape (n_rows, n_tabular).
             weights: ``weights``, of the columns of ``blocks``.
             y: The targets of the rows, shape (n_rows,), or ``None``; only
-                ``"pls"`` reads them.
-            plan: How many columns each source may keep.
+                ``"pls"`` and ``"corr"`` read them.
+            plan: How many columns each source may keep, and how.
 
         Returns:
             The fitted attributes ``mean_``, ``scale_``,
@@ -967,9 +1128,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Raises:
             ValueError: If ``weights`` or ``reducer`` is not valid, an
                 embedding to reduce has fewer than two rows with an item,
-                a module gives more columns than the budget it is left, or
+                a module gives more columns than the budget it is left,
                 ``"pls"`` reduces and ``y`` is not one finite target per
-                row.
+                row, or ``"corr"`` reduces and ``y`` is given but is not.
         """
         present = [~np.isnan(block).any(axis=1) for block in blocks]
         widths = [block.shape[1] for block in blocks]
@@ -1000,7 +1161,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         varying = [int(column_varies.sum()) for _, _, column_varies in moments]
         if n_tabular:
             varying.append(table_varying)
-        factors, totals = _factors(weights, varying, len(blocks))
+        factors, totals = _factors(weights, varying, len(blocks), plan.weights)
         fitted: dict[str, Any] = {
             "mean_": np.concatenate([np.empty(0), *(m for m, _, _ in moments)]),
             "scale_": np.concatenate([np.ones(0), *(s for _, s, _ in moments)]),
@@ -1013,7 +1174,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         passing = plan.passing
         passed = (
             list(self._rest_names)
-            if self.table == "keep" or passing[len(blocks) :] == [True]
+            if self._table_source().columns is None
+            or passing[len(blocks) :] == [True]
             else None
         )
         adaptive = self._settings()
@@ -1044,17 +1206,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 adaptive.network, blocks, others, fitted, passed, plan.shared
             )
             return fitted
-        # The fixed reducer, or the one an adaptive network starts from.
-        kind = "pca" if adaptive is not None else self.reducer
-        targets = None
-        if kind == "pls":
-            try:
-                targets = inputs_lib.check_target(y, len(others))
-            except ValueError as error:
-                raise ValueError(
-                    "reducer='pls' needs the targets of the rows given to"
-                    f" fit, one finite value per row: {error}"
-                ) from error
+        methods = list(plan.methods)
+        targets = self._targets(methods, y, len(others))
         for rows, unchanged in zip(present, passing, strict=False):
             if rows.sum() < 2 and not unchanged:
                 raise ValueError(
@@ -1072,90 +1225,113 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # columns, the table's after them, whichever columns are fitted.
         places = [*map(list(self.columns).index, self.encoders_)]
         places.append(len(self.columns))
-        # The sources reduced that share the budget, and those that keep
-        # their own.
+        # The sources reduced: those that share the budget and those that
+        # keep their own.
         reduced = [
             index for index in range(len(rows_of_source)) if not passing[index]
         ]
         pooled = [index for index in reduced if index not in plan.own]
-        fits: dict[int, tuple[_typing.FloatArray, _typing.FloatArray]] = {}
-        scores: list[float] = []
-        owners: list[int] = []
-        numbers: list[int] = []
+        sources: dict[int, _typing.FloatArray] = {}
         for index in reduced:
             rows = rows_of_source[index]
             if index < len(blocks):
                 mean, scale, _ = moments[index]
-                source = (blocks[index][rows] - mean) / scale
+                sources[index] = (blocks[index][rows] - mean) / scale
             else:
                 standardized = (others - table_mean) / table_scale
-                source = np.where(np.isfinite(standardized), standardized, 0.0)
-            budget = plan.own.get(index, target)
-            center, components, values = self._directions(
-                kind,
-                source,
-                None if targets is None else targets[rows],
-                budget,
-                epsilons[index],
-                (factors[index], totals[index]),
-                places[index],
-            )
-            # A copy, which frees the rest of the decomposition.
-            fits[index] = (center, components.copy())
-            # A source's first component is kept before any other, if
-            # each source that shares its budget can keep one.
-            room = index in plan.own or target >= len(pooled)
-            for number, value in enumerate(values):
-                first = (
-                    number == 0 and room and varying[index] > 0 and value > 0
+                sources[index] = np.where(
+                    np.isfinite(standardized), standardized, 0.0
                 )
-                scores.append(np.inf if first else float(value))
-                owners.append(index)
-                numbers.append(number)
-        # The best of each budget's components; stable, so that components
-        # that tie keep their order.
-        ranked = np.array(scores)
-        sources = np.array(owners)
-        budgets = [(np.isin(sources, pooled), target)]
-        budgets.extend(
-            (sources == index, cap) for index, cap in plan.own.items()
-        )
-        kept = np.sort(
-            np.concatenate(
-                [
-                    np.flatnonzero(chosen)[
-                        np.argsort(-ranked[chosen], kind="stable")[:budget]
-                    ]
-                    for chosen, budget in budgets
+        # The number of columns each source passes whole: the table's as
+        # remainder gives them.
+        sizes = [*widths, len(self._rest_names)]
+        found: dict[tuple[int, str], tuple[Any, Any, Any]] = {}
+        while True:
+            fits: dict[int, tuple[_typing.FloatArray, _typing.FloatArray]] = {}
+            values: dict[int, _typing.FloatArray] = {}
+            for index in reduced:
+                # A selection's share comes from the principal components.
+                kind = "pca" if methods[index] in _SELECT else methods[index]
+                if (index, kind) not in found:
+                    rows = rows_of_source[index]
+                    center, components, scores = self._directions(
+                        kind,
+                        sources[index],
+                        None if targets is None else targets[rows],
+                        plan.own.get(index, target),
+                        epsilons[index],
+                        (factors[index], totals[index]),
+                        places[index],
+                    )
+                    # A copy, which frees the rest of the decomposition.
+                    found[index, kind] = (center, components.copy(), scores)
+                center, components, scores = found[index, kind]
+                fits[index], values[index] = (center, components), scores
+            pool, budget, whole, (kept, scores_of, owners, numbers) = (
+                _allocated(
+                    reduced,
+                    values,
+                    varying,
+                    pooled,
+                    plan.own,
+                    target,
+                    sizes,
+                    methods,
+                )
+            )
+            allotted = kept
+            owned = np.array(owners, dtype=int)
+            pls = {index for index in reduced if methods[index] == "pls"}
+            if pls:
+                # A component that predicts nothing out of fold is left out.
+                kept = kept[
+                    (np.array(scores_of)[kept] > 0)
+                    | ~np.isin(owned[kept], list(pls))
                 ]
-            )
-        )
-        # The embeddings that pass unchanged, after the reduced columns.
-        raw = [index for index in range(len(blocks)) if passing[index]]
-        # Whether some column passes unchanged beside the reduced ones.
-        beside = bool(raw or passed)
-        if kind == "pls":
-            self._warn_unpredictive(
-                owners,
-                scores,
-                [int(rows.sum()) for rows in rows_of_source],
-                zeros=not beside,
-            )
-            # A component that predicts nothing out of fold is left out.
-            # If no source has one that does and no column passes, the
-            # first source's column of zeros stands in: the model needs a
-            # column to read.
-            kept = (
-                kept[np.array(scores)[kept] > 0]
-                if max(scores) > 0
-                else kept[: int(not beside)]
-            )
-        else:
-            self._warn_short(kept, owners, starts, pooled, target, plan)
+            chosen = {
+                index: self._selected_columns(
+                    index,
+                    methods[index],
+                    sources[index],
+                    int((owned[kept] == index).sum()),
+                    None if targets is None else targets[rows_of_source[index]],
+                )
+                for index in reduced
+                if methods[index] in _SELECT
+                and index not in whole
+                and (owned[kept] == index).any()
+            }
+            # The components that project, which the reduction keeps.
+            kept = kept[~np.isin(owned[kept], [*chosen, *whole])]
+            raw = [
+                index
+                for index in range(len(blocks))
+                if passing[index] or index in whole or index in chosen
+            ]
+            beside = bool(raw or passed or len(blocks) in [*whole, *chosen])
+            fallback = bool(pls) and not len(kept) and not beside
+            if pls:
+                self._warn_unpredictive(
+                    owners,
+                    scores_of,
+                    [int(rows.sum()) for rows in rows_of_source],
+                    pls,
+                    fallback=fallback,
+                    alone=beside and not len(kept),
+                )
+            if not fallback:
+                break
+            # No column is left to read: the sources that PLS cut to none
+            # are reduced by PCA instead.
+            methods = [
+                "pca" if method == "pls" else method for method in methods
+            ]
+        if "pls" not in methods:
+            self._warn_short(allotted, owners, starts, pool, budget, plan)
         # Only the kept components get a row over all the sources.
         rows_of = np.zeros((len(kept), starts[-1]))
         offsets = np.empty(len(kept))
-        blocks_kept = np.array(owners)[kept]
+        blocks_kept = owned[kept]
         for row, (index, number) in enumerate(
             zip(blocks_kept, np.array(numbers)[kept], strict=True)
         ):
@@ -1171,20 +1347,141 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 np.random.default_rng(adaptive.random_state),
             )
         )
+        table = len(blocks)
+        if table in chosen:
+            passed = [self._rest_names[i] for i in sorted(chosen[table])]
+        elif table in whole:
+            passed = list(self._rest_names)
         names = list(self.embedding_names_.values())
+        picks = tuple(chosen.get(index) for index in raw)
+        kinds = []
+        for index in range(table + 1):
+            if index == table and not n_tabular:
+                kinds.append("pass" if passed else "")
+            elif index in whole or passing[index]:
+                kinds.append("pass")
+            else:
+                kinds.append("mlp" if adaptive is not None else methods[index])
         fitted["_map"] = _Components(
             rows_of,
             offsets,
             blocks_kept,
             starts,
             network,
-            _FIXED[kind],
-            constant=kind == "pls" and max(scores) <= 0 and not beside,
             table_names=passed,
             raw=tuple(raw),
-            raw_names=tuple(itertools.chain(*(names[i] for i in raw))),
+            raw_names=tuple(
+                itertools.chain.from_iterable(
+                    names[index]
+                    if pick is None
+                    else [names[index][j] for j in sorted(pick)]
+                    for index, pick in zip(raw, picks, strict=True)
+                )
+            ),
+            raw_columns=picks if any(p is not None for p in picks) else (),
+            table_positions=None if table not in chosen else chosen[table],
+            kinds=tuple(kinds),
         )
         return fitted
+
+    def _targets(
+        self, methods: list[str], y: Any, n_rows: int
+    ) -> _typing.FloatArray | None:
+        """The targets that ``"pls"`` and ``"corr"`` read, checked.
+
+        A ``"corr"`` source of a fit without targets is reduced by
+        ``"pca"`` instead: ``methods`` is changed in place.
+
+        Args:
+            methods: The method of each source.
+            y: The targets given to ``fit``, or ``None``.
+            n_rows: The number of rows of the context.
+
+        Returns:
+            The targets, float64, shape (n_rows,); ``None`` if no source
+            reads them.
+
+        Raises:
+            ValueError: If ``"pls"`` reduces and ``y`` is not one finite
+                target per row, or ``"corr"`` reduces and ``y`` is given but
+                is not.
+
+        Warns:
+            LazyWarning: If ``"corr"`` falls back to ``"pca"``.
+        """
+        labels = [*map(str, self.encoders_), _TABLE_KEY]
+        correlated = [index for index, m in enumerate(methods) if m == "corr"]
+        if correlated and y is None:
+            _warnings.warn(
+                f"method 'corr' of {[labels[i] for i in correlated]} reads"
+                " the targets, which fit was not given, so those sources are"
+                " reduced by 'pca' instead",
+                _warnings.LazyWarning,
+            )
+            for index in correlated:
+                methods[index] = "pca"
+        reader = "pls" if "pls" in methods else "corr"
+        if reader not in methods:
+            return None
+        try:
+            return inputs_lib.check_target(y, n_rows)
+        except ValueError as error:
+            words = "reducer='pls'" if reader == "pls" else "method 'corr'"
+            raise ValueError(
+                f"{words} needs the targets of the rows given to fit, one"
+                f" finite value per row: {error}"
+            ) from error
+
+    def _selected_columns(
+        self,
+        index: int,
+        method: str,
+        source: _typing.FloatArray,
+        k: int,
+        y: _typing.FloatArray | None,
+    ) -> tuple[int, ...]:
+        """The ``k`` columns of a source that a selection keeps.
+
+        Args:
+            index: The source's place, the table's after the columns of
+                items.
+            method: ``"corr"``, ``"qr"`` or ``"leverage"``.
+            source: The source's standardized rows in the context, shape
+                (n_rows, width).
+            k: How many of its columns to keep, fewer than it has.
+            y: Their targets, shape (n_rows,), for ``"corr"``.
+
+        Returns:
+            The positions of the columns kept, in the embedding or in the
+            table as ``remainder`` gives it, from the first chosen.
+        """
+        owners = np.arange(source.shape[1])
+        grouped: set[int] = set()
+        width = source.shape[1]
+        if index == len(self.encoders_):
+            owners = self._table_owners()
+            grouped = {position for position, _, _ in self.table_encoders_}
+            width = len(self._rest_names)
+        return tuple(_selection(method, source, owners, grouped, k, y, width))
+
+    def _table_owners(self) -> _typing.IntArray:
+        """The column of the table that each column read as numbers encodes.
+
+        Returns:
+            Positions in the table as ``remainder`` gives it, of the
+            numeric columns, then of each encoder's columns, as
+            :meth:`_others` orders them, shape (n_tabular,).
+        """
+        return np.array(
+            [
+                *self.table_numeric_,
+                *itertools.chain.from_iterable(
+                    [position] * width
+                    for position, _, width in self.table_encoders_
+                ),
+            ],
+            dtype=np.intp,
+        )
 
     def _warn_short(
         self,
@@ -1217,16 +1514,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         budgets = [
             (
                 f"n_columns={target}"
-                if not isinstance(self.n_columns, Mapping)
-                else f"the {target} columns that n_columns leaves to"
-                f" {[labels[index] for index in pooled]}",
+                if target == self.n_columns
+                else f"the {target} columns that n_columns={self.n_columns}"
+                f" leaves to {[labels[index] for index in pooled]}",
                 min(target, sum(spans[index] for index in pooled)),
                 int(np.isin(got, pooled).sum()),
             )
         ]
         budgets.extend(
             (
-                f"n_columns[{labels[index]!r}]={cap}",
+                f"the budget of {labels[index]!r}, {cap},",
                 min(cap, spans[index]),
                 int((got == index).sum()),
             )
@@ -1247,7 +1544,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         owners: Sequence[int],
         scores: Sequence[float],
         n_rows: Sequence[int],
-        zeros: bool,
+        pls: set[int],
+        fallback: bool,
+        alone: bool,
     ) -> None:
         """Warns of the sources of which PLS keeps no column, and why.
 
@@ -1257,16 +1556,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             scores: The score of each component; a source with none
                 positive keeps no column.
             n_rows: The number of rows each source is fitted on.
-            zeros: Whether a column of zeros stands in if no source
-                keeps one; else the columns that pass unchanged do.
+            pls: The sources that PLS reduces.
+            fallback: Whether those sources are reduced by PCA instead, as
+                no column would be left.
+            alone: Whether the output is then the columns that pass
+                unchanged or are selected, beside no component.
 
         Warns:
             LazyWarning: If a source has no component of positive score.
         """
-        labels = [*map(str, self.encoders_), "table"]
+        labels = [*map(str, self.encoders_), _TABLE_KEY]
         best: dict[int, float] = {}
         for owner, score in zip(owners, scores, strict=True):
-            best[owner] = max(best.get(owner, 0.0), score)
+            if owner in pls:
+                best[owner] = max(best.get(owner, 0.0), score)
         idle = [owner for owner, score in best.items() if score <= 0]
         if not idle:
             return
@@ -1283,15 +1586,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 f"{flat}, which have no direction that predicts the target"
                 " in cross-validation by more than one standard error"
             )
-        message = (
-            f"reducer='pls' keeps no column of {', nor of '.join(reasons)}"
-        )
-        if len(idle) == len(best) and zeros:
+        message = f"'pls' keeps no column of {', nor of '.join(reasons)}"
+        if fallback:
             message += (
-                f"; as no source keeps one, the output is a column of zeros,"
-                f" {labels[owners[0]]}__pls0"
+                "; as no source keeps one and no other column is left, they"
+                " are reduced by 'pca' instead"
             )
-        elif len(idle) == len(best):
+        elif len(idle) == len(best) and alone:
             message += (
                 "; as no source reduced keeps one, the output is the columns"
                 " that pass unchanged"
@@ -1399,13 +1700,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if limit is not None and width > limit:
             raise ValueError(
                 f"the reducer's module gives {width} columns, more than"
-                + (
-                    f" the {limit} that n_columns={self.n_columns} leaves it;"
-                    " set a larger 'total'"
-                    if isinstance(self.n_columns, Mapping)
-                    else f" n_columns={self.n_columns}; set n_columns=None,"
-                    " or a larger one"
-                )
+                f" n_columns={self.n_columns}; set n_columns=None, or a"
+                " larger one"
             )
         return dataclasses.replace(copied, width=width, table_names=passed)
 
@@ -1861,8 +2157,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         if others is None or not self._map.table_passes:
             return self._reduced(blocks, others)
-        # The table passes beside the reduction, which does not read it.
-        reduced = self._reduced(blocks, others[:, :0])
+        # The table passes beside the reduction, which reads it only as
+        # a source that keeps no component, if it is selected.
+        reduced = self._reduced(blocks, others[:, : len(self.remainder_mean_)])
+        positions = getattr(self._map, "table_positions", None)
+        if positions is not None:
+            others = others[:, sorted(positions)]
         return torch.cat([reduced, others], dim=1)
 
     def _table(
@@ -1877,7 +2177,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Returns:
             The reduced columns, with the index of ``rest``; if the
             sources pass unchanged, the embeddings; then, if the table
-            passes unchanged, its columns, as ``remainder`` gives them.
+            passes unchanged or is selected, its columns kept, as
+            ``remainder`` gives them.
         """
         names = self.get_feature_names_out()
         table = pd.DataFrame(
@@ -1886,6 +2187,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         kept = self._kept(rest) if self._map.table_passes else None
         if kept is None:
             return table
+        positions = getattr(self._map, "table_positions", None)
+        if positions is not None:
+            kept = kept.iloc[:, sorted(positions)]
         kept = kept.set_axis(names[reduced.shape[1] :], axis=1)
         return pd.concat([table, kept], axis=1)
 
@@ -2502,8 +2806,227 @@ def _random_directions(
     return (q * np.sign(np.diag(r))).T
 
 
+def _ranked(
+    reduced: Sequence[int],
+    values: Mapping[int, _typing.FloatArray],
+    varying: Sequence[int],
+    pooled: Sequence[int],
+    own: Mapping[int, int],
+    target: int,
+) -> tuple[_typing.IntArray, list[float], list[int], list[int]]:
+    """The components that each budget keeps, by their scores.
+
+    Each budget keeps its best components; a source's first component is
+    kept before any other, if each source that shares its budget can keep
+    one. The sort is stable, so that components that tie keep their
+    order.
+
+    Args:
+        reduced: The sources reduced, in order.
+        values: The score of each direction of each, by its place.
+        varying: The number of columns of each source that vary.
+        pooled: The sources that share ``target``.
+        own: The cap of each source with a budget of its own.
+        target: The budget that ``pooled`` share.
+
+    Returns:
+        A tuple (kept, scores, owners, numbers): the components kept, as
+        positions in the three lists, sorted; and the score, the source
+        and the number within its source of each component of the
+        sources of ``pooled`` and ``own``.
+    """
+    scores: list[float] = []
+    owners: list[int] = []
+    numbers: list[int] = []
+    for index in reduced:
+        if index not in pooled and index not in own:
+            continue
+        room = index in own or target >= len(pooled)
+        for number, value in enumerate(values[index]):
+            first = number == 0 and room and varying[index] > 0 and value > 0
+            scores.append(np.inf if first else float(value))
+            owners.append(index)
+            numbers.append(number)
+    ranked = np.array(scores)
+    sources = np.array(owners)
+    budgets = [(np.isin(sources, pooled), target)]
+    budgets.extend((sources == index, cap) for index, cap in own.items())
+    kept = np.sort(
+        np.concatenate(
+            [
+                np.flatnonzero(chosen)[
+                    np.argsort(-ranked[chosen], kind="stable")[:budget]
+                ]
+                for chosen, budget in budgets
+            ]
+        )
+    )
+    return kept, scores, owners, numbers
+
+
+def _allocated(
+    reduced: Sequence[int],
+    values: Mapping[int, _typing.FloatArray],
+    varying: Sequence[int],
+    pooled: Sequence[int],
+    own: Mapping[int, int],
+    target: int,
+    sizes: Sequence[int],
+    methods: Sequence[str],
+) -> tuple[
+    list[int],
+    int,
+    list[int],
+    tuple[_typing.IntArray, list[float], list[int], list[int]],
+]:
+    """Each source's share of the budget, after the shares returned.
+
+    A source selected whose share covers its columns passes whole, and the
+    rest of its share returns to the sources still sharing, which are
+    ranked again, until no other source's share covers its columns.
+
+    Args:
+        reduced: As :func:`_ranked` takes them.
+        values: Likewise.
+        varying: Likewise.
+        pooled: The sources that share ``target`` at first.
+        own: As :func:`_ranked` takes them.
+        target: The budget that ``pooled`` share at first.
+        sizes: The number of columns that each source passes whole.
+        methods: The method of each source.
+
+    Returns:
+        A tuple (pooled, target, whole, ranked): the sources still
+        sharing and their budget; the sources that pass whole, in order;
+        and the components kept, as :func:`_ranked` gives them.
+    """
+    pooled = list(pooled)
+    whole: list[int] = []
+    while True:
+        ranked = _ranked(reduced, values, varying, pooled, own, target)
+        kept, _, owners, _ = ranked
+        counts = np.bincount(
+            np.array(owners, dtype=int)[kept], minlength=len(sizes)
+        )
+        full = [
+            index
+            for index in pooled
+            if methods[index] in _SELECT and counts[index] >= sizes[index]
+        ]
+        if not full:
+            return pooled, target, sorted(whole), ranked
+        whole.extend(full)
+        pooled = [index for index in pooled if index not in full]
+        target -= sum(sizes[index] for index in full)
+
+
+def _selection(
+    method: str,
+    source: _typing.FloatArray,
+    owners: _typing.IntArray,
+    grouped: set[int],
+    k: int,
+    y: _typing.FloatArray | None,
+    width: int,
+) -> list[int]:
+    """The ``k`` columns of a source that a selection keeps, in its order.
+
+    Each column of the source, as given, may be encoded to several columns
+    read as numbers, such as a category of the table; it is chosen once,
+    with all of them.
+
+    Args:
+        method: ``"qr"``, the order of the pivots of the column-pivoted QR
+            of the columns read; ``"leverage"``, the sum of each one's
+            squared loadings on the ``k`` leading right singular vectors;
+            or ``"corr"``, the absolute Spearman correlation of a numeric
+            column with the targets, and the correlation ratio of the
+            targets' ranks over the values of a column of ``grouped``.
+        source: The standardized rows, shape (n_rows, n_read).
+        owners: The column that each column read encodes, shape (n_read,).
+        grouped: The columns that are categories.
+        k: How many columns to keep, fewer than the source has.
+        y: The targets of the rows, shape (n_rows,), for ``"corr"``.
+        width: The number of columns of the source, as given; one that is
+            read as no column comes last.
+
+    Returns:
+        The positions of the columns kept, from the first chosen; ties
+        in the order of the columns.
+    """
+    if method == "qr":
+        _, pivots = linalg.qr(source, mode="r", pivoting=True)
+        order = [*owners[pivots].tolist(), *range(width)]
+        return list(dict.fromkeys(order))[:k]
+    if method == "leverage":
+        _, _, vt = linalg.svd(source, full_matrices=False)
+        scores = np.bincount(
+            owners, weights=(vt[:k] ** 2).sum(axis=0), minlength=width
+        )
+    else:
+        assert y is not None  # Given for "corr".
+        scores = _association(source, owners, grouped, y, width)
+    return np.argsort(-scores, kind="stable")[:k].tolist()
+
+
+def _association(
+    source: _typing.FloatArray,
+    owners: _typing.IntArray,
+    grouped: set[int],
+    y: _typing.FloatArray,
+    width: int,
+) -> _typing.FloatArray:
+    """How strongly each column of a source goes with the targets' ranks.
+
+    The absolute Spearman correlation for a numeric column; for a column
+    of ``grouped``, the correlation ratio of the targets' ranks over the
+    rows' values of its columns read, the square root of the share of the
+    ranks' variance between those values, which is the absolute Spearman
+    correlation for a column of two values. A constant column, or a
+    constant target, scores 0.
+
+    Args:
+        source: The standardized rows, shape (n_rows, n_read).
+        owners: The column that each column read encodes, shape (n_read,).
+        grouped: The columns that are categories.
+        y: The targets of the rows, shape (n_rows,).
+        width: The number of columns.
+
+    Returns:
+        The score of each column, in [0, 1], shape (width,).
+    """
+    ranked = stats.rankdata(y)
+    ranked -= ranked.mean()
+    spread = float(ranked @ ranked)
+    scores = np.zeros(width)
+    if spread == 0:
+        return scores
+    numeric = ~np.isin(owners, list(grouped))
+    ranks = stats.rankdata(source[:, numeric], axis=0)
+    ranks -= ranks.mean(axis=0)
+    norms = np.sqrt((ranks**2).sum(axis=0) * spread)
+    products = np.abs(ranks.T @ ranked)
+    scores[owners[numeric]] = np.divide(
+        products, norms, out=np.zeros_like(products), where=norms > 0
+    )
+    for owner in grouped:
+        if not (owners == owner).any():
+            continue
+        _, groups = np.unique(
+            source[:, owners == owner], axis=0, return_inverse=True
+        )
+        groups = groups.ravel()
+        counts = np.bincount(groups)
+        means = np.bincount(groups, weights=ranked) / counts
+        scores[owner] = math.sqrt(float(counts @ means**2) / spread)
+    return scores
+
+
 def _factors(
-    weights: object, varying: list[int], n_items: int
+    weights: object,
+    varying: list[int],
+    n_items: int,
+    overrides: Mapping[int, float],
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """The factor that multiplies each standardized source, and its total.
 
@@ -2516,6 +3039,9 @@ def _factors(
         varying: The number of columns of each source that vary in the
             context: each embedding's, then the table's if there is one.
         n_items: The number of columns of items.
+        overrides: The total variance of each source whose
+            :class:`Source` gives one, by its place, which replaces what
+            ``weights`` gives it.
 
     Returns:
         A tuple (factors, totals), each of shape (len(varying),): the
@@ -2530,29 +3056,36 @@ def _factors(
     """
     counts = np.maximum(np.array(varying, dtype=float), 1.0)
     if weights is None:
-        return np.ones(len(varying)), counts
-    if isinstance(weights, str):
+        factors, totals = np.ones(len(varying)), counts.copy()
+    elif isinstance(weights, str):
         if weights != "equal":
             raise ValueError(
                 "weights must be 'equal', None or a list of one number per"
                 f" column of items and one for the table: {weights=}"
             )
-        return 1.0 / np.sqrt(counts), np.ones(len(varying))
-    try:
-        totals = np.asarray(weights, dtype=np.float64)
-    except (TypeError, ValueError):
-        totals = np.empty(0)
-    valid = totals.shape == (n_items + 1,) and bool(
-        (np.isfinite(totals) & (totals > 0)).all()
-    )
-    if not valid:
-        raise ValueError(
-            "weights must be 'equal', None or a list of one positive number"
-            " per column of items, in the order of columns, then one for"
-            f" the table, last: {n_items + 1} numbers here; {weights=}"
+        factors, totals = 1.0 / np.sqrt(counts), np.ones(len(varying))
+    else:
+        try:
+            given = np.asarray(weights, dtype=np.float64)
+        except (TypeError, ValueError):
+            given = np.empty(0)
+        valid = given.shape == (n_items + 1,) and bool(
+            (np.isfinite(given) & (given > 0)).all()
         )
-    totals = totals[: len(varying)]
-    return np.asarray(np.sqrt(totals / counts)), totals
+        if not valid:
+            raise ValueError(
+                "weights must be 'equal', None or a list of one positive"
+                " number per column of items, in the order of columns, then"
+                f" one for the table, last: {n_items + 1} numbers here;"
+                f" {weights=}"
+            )
+        totals = given[: len(varying)]
+        factors = np.asarray(np.sqrt(totals / counts))
+    for index, weight in overrides.items():
+        if index < len(varying):
+            totals[index] = weight
+            factors[index] = math.sqrt(weight / counts[index])
+    return factors, totals
 
 
 def _dense(values: Any) -> _typing.FloatArray:
@@ -2726,7 +3259,7 @@ def _steps_of(
     Args:
         column: The column's name, for the errors.
         spec: The entry: what names an encoder, or a list of augmentations
-            that ends with it.
+            that ends with it, or a :class:`Source` that holds either.
         random_state: The Tabularizer's seed, or ``None``.
         index: The position of the entry in ``columns``.
 
@@ -2738,11 +3271,18 @@ def _steps_of(
         own seed is still its default.
 
     Raises:
-        TypeError: If an entry of a list but the last is no transformer,
-            or as :func:`_encoder` raises.
+        TypeError: If an entry of a list but the last is no transformer, a
+            Source has no encoder, or as :func:`_encoder` raises.
         UnknownNameError: As :func:`_encoder` raises.
         ValueError: If a list is empty.
     """
+    if isinstance(spec, Source):
+        if spec.encoder is None:
+            raise TypeError(
+                f"columns[{column!r}] is a Source without an encoder; give"
+                " it one, such as Source('image')"
+            )
+        spec = spec.encoder
     if not isinstance(spec, (list, tuple)):
         return [], _seeded(_encoder(column, spec), random_state, index, 0)
     if not spec:
@@ -3026,17 +3566,28 @@ class _Components(_Standardizing):
         network: The ``"mlp"`` network's weights by name, whose
             ``"components"`` stand for ``components``, numpy arrays, or
             torch tensors that train; ``None`` for the components alone.
-        prefix: What names the components without a network: ``"pc"``,
-            ``"pls"`` or ``"rp"``, by the reducer.
-        constant: Whether the one component is ``"pls"``'s column of
-            zeros, kept when no source predicts: 0 in every row, even one
-            whose item is missing.
+        prefix: What names the components without a network and without
+            ``kinds``: ``"pc"``, ``"pls"`` or ``"rp"``, by the reducer.
+        constant: Whether the one component is a column of zeros, 0 in
+            every row, even one whose item is missing, as ``"pls"`` kept
+            before it fell back to PCA.
         spans: The rows of ``components`` and the columns of the sources
             of each source that keeps a component, as slices.
-        table_names: As :class:`_Standardizing` says.
-        raw: The columns of items whose embeddings follow the reduced
-            columns unchanged, by their place among them.
+        table_names: As :class:`_Standardizing` says: those of the
+            columns of a selected table, in the table's order.
+        raw: The columns of items whose embeddings, or some of their
+            columns, follow the reduced columns unchanged, by their place
+            among them.
         raw_names: The output names of those embeddings' columns.
+        raw_columns: For each of ``raw``, the positions of the columns
+            selected from the first chosen, or ``None`` for all; empty
+            when none is selected.
+        table_positions: The positions of the table's columns selected, as
+            ``remainder`` gives it, from the first chosen; ``None`` if the
+            table is not selected.
+        kinds: The method of each source, ``"pass"`` for one that passes
+            unchanged and ``""`` for a table that is none; empty for a
+            reduction that ``prefix`` names.
     """
 
     components: _typing.FloatArray
@@ -3049,6 +3600,9 @@ class _Components(_Standardizing):
     table_names: list[Any] | None = None
     raw: tuple[int, ...] = ()
     raw_names: tuple[str, ...] = ()
+    raw_columns: tuple[tuple[int, ...] | None, ...] = ()
+    table_positions: tuple[int, ...] | None = None
+    kinds: tuple[str, ...] = ()
     spans: list[tuple[slice, slice]] = dataclasses.field(init=False, repr=False)
     rowwise: ClassVar[bool] = True
 
@@ -3081,7 +3635,15 @@ class _Components(_Standardizing):
         reduced = super().reduce(blocks, others, moments)
         if not self.raw:
             return reduced
-        return _side_by_side([reduced, *(blocks[k] for k in self.raw)], others)
+        passed = [
+            blocks[k] if chosen is None else blocks[k][:, sorted(chosen)]
+            for k, chosen in zip(self.raw, self._chosen(), strict=True)
+        ]
+        return _side_by_side([reduced, *passed], others)
+
+    def _chosen(self) -> tuple[tuple[int, ...] | None, ...]:
+        """``raw_columns``, with ``None`` for each of ``raw`` if empty."""
+        return self.raw_columns or (None,) * len(self.raw)
 
     def __call__(self, joined: Any, absent: Any, fill: float = np.nan) -> Any:
         """The reduced columns of some rows, as the base class says."""
@@ -3139,10 +3701,16 @@ class _Components(_Standardizing):
             The name of each output column.
         """
         labels = [*map(str, columns), "table"]
-        kind = self.prefix if self.network is None else "z"
         counts = dict.fromkeys(range(len(labels)), 0)
         names = []
         for block in self.blocks:
+            kind = (
+                "z"
+                if self.network is not None
+                else _FIXED[self.kinds[block]]
+                if self.kinds
+                else self.prefix
+            )
             names.append(f"{labels[block]}__{kind}{counts[block]}")
             counts[block] += 1
         return names + list(self.raw_names) + self._passed_names()
@@ -3167,9 +3735,54 @@ class _Components(_Standardizing):
         ]
         widths = np.diff(self.starts).tolist()
         raw = itertools.chain.from_iterable(
-            [("items", columns[k])] * widths[k] for k in self.raw
+            [("items", columns[k])]
+            * (widths[k] if chosen is None else len(chosen))
+            for k, chosen in zip(self.raw, self._chosen(), strict=True)
         )
         return [*reduced, *raw, *self._passed_sources()]
+
+    def methods(
+        self, columns: Sequence[Hashable], n_tabular: int
+    ) -> dict[tuple[str, Any], tuple[str, int | None]]:
+        """How each source was cut, as ``methods_`` gives it.
+
+        Args:
+            columns: The columns of items, in order.
+            n_tabular: The number of the table's columns read as numbers.
+
+        Returns:
+            (method, number of output columns) per source.
+        """
+        del n_tabular  # Unused: starts holds the table's width.
+        counts = collections.Counter(
+            ("table", None) if of == "table" else (of, column)
+            for of, column in self.sources(columns)
+        )
+        labels = [*(("items", column) for column in columns), ("table", None)]
+        return {
+            label: (kind, counts[label])
+            for label, kind in zip(
+                labels, self.kinds or self._kinds(), strict=True
+            )
+            if kind
+        }
+
+    def _kinds(self) -> tuple[str, ...]:
+        """``kinds`` of a reduction fitted before it had them."""
+        method = (
+            "mlp"
+            if self.network is not None
+            else {prefix: kind for kind, prefix in _FIXED.items()}[self.prefix]
+        )
+        widths = np.diff(self.starts).tolist()
+        kinds = []
+        for index, width in enumerate(widths):
+            table = index == len(widths) - 1
+            if index in self.raw or (table and self.table_names):
+                kinds.append("pass")
+            else:
+                kinds.append(method if width else "")
+        return tuple(kinds)
 
     def train(self, mode: bool) -> None:
         """Sets training mode, which changes nothing here."""
@@ -3256,6 +3869,27 @@ class _Module(_Standardizing):
         del columns  # Unused: no column belongs to one source.
         return [(None, None)] * self.width + self._passed_sources()
 
+    def methods(
+        self, columns: Sequence[Hashable], n_tabular: int
+    ) -> dict[tuple[str, Any], tuple[str, int | None]]:
+        """``("module", None)`` per source it reads; a passing table's.
+
+        Args:
+            columns: The columns of items, in order.
+            n_tabular: The number of the table's columns read as numbers.
+
+        Returns:
+            (method, number of output columns) per source.
+        """
+        found: dict[tuple[str, Any], tuple[str, int | None]] = {
+            ("items", column): ("module", None) for column in columns
+        }
+        if self.table_names:
+            found["table", None] = ("pass", len(self.table_names))
+        elif n_tabular:
+            found["table", None] = ("module", None)
+        return found
+
     def train(self, mode: bool) -> None:
         """Puts the module in training mode, or in evaluation mode."""
         self.network.train(mode)
@@ -3311,3 +3945,22 @@ class _Passthrough:
         """``("items", column)`` per embedding column, then the table's."""
         del columns  # Unused: the sources are fitted.
         return list(self.feature_sources)
+
+    def methods(
+        self, columns: Sequence[Hashable], n_tabular: int
+    ) -> dict[tuple[str, Any], tuple[str, int | None]]:
+        """``("pass", width)`` per source, as ``methods_`` gives it.
+
+        Args:
+            columns: Unused: the sources are fitted.
+            n_tabular: Unused: the table passes.
+
+        Returns:
+            (method, number of output columns) per source.
+        """
+        del columns, n_tabular  # Unused: every source passes.
+        counts = collections.Counter(
+            ("table", None) if of == "table" else (of, column)
+            for of, column in self.feature_sources
+        )
+        return {label: ("pass", count) for label, count in counts.items()}

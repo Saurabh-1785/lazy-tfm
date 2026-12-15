@@ -246,9 +246,7 @@ def test_an_exact_refit_gives_a_pls_reducer_its_targets(backend, items):
     assert np.isfinite(explanation.values).all()
 
 
-@pytest.mark.filterwarnings(
-    "ignore:reducer='pls' keeps no column:lazy.LazyWarning"
-)
+@pytest.mark.filterwarnings("ignore:'pls' keeps no column:lazy.LazyWarning")
 def test_opening_a_column_of_which_the_reducer_kept_none_says_so(backend):
     rng = np.random.default_rng(0)
     signal, noise = rng.normal(size=(60, 4)), rng.normal(size=(60, 30))
@@ -1093,3 +1091,63 @@ def test_refitting_a_stage_passes_the_targets_to_a_network_that_trains(
     at = "tabularizer['cutout']"
     explanation = _explain(model.fit(*images[:2]), images, method="loco", at=at)
     assert explanation.stage == at
+
+
+def _selecting(images, method):
+    """The images beside a wider table, behind a Tabularizer that selects.
+
+    The image's embedding of four columns and the table of four keep
+    two of each by ``method``.
+    """
+    rng = np.random.default_rng(5)
+    parts = list(images)
+    for k in (0, 2):
+        parts[k] = parts[k].assign(
+            **{name: rng.normal(size=len(parts[k])) for name in ("p", "q", "r")}
+        )
+    tab = lazy.Tabularizer(
+        {
+            "cutout": lazy.Source(
+                lazy.image.Pixels(size=2, n_channels=1),
+                method=method,
+                columns=2,
+            )
+        },
+        n_columns=4,
+        table=method,
+    )
+    return tab, parts
+
+
+@pytest.mark.parametrize("method", ["corr", "qr", "leverage"])
+@pytest.mark.parametrize("at", [None, "tabularizer", "tabularizer[*]"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"method": "loco", "exact": True},
+        {"method": "shapley", "exact": True},
+        {"method": "gradient"},
+    ],
+    ids=["loco", "shapley", "gradient"],
+)
+def test_attributions_run_through_selected_sources_at_every_stage(
+    backend, images, method, at, options
+):
+    tab, parts = _selecting(images, method)
+    model = lazy.make_pipeline(tab, backend()).fit(*parts[:2])
+    assert model[0].methods_ == {
+        ("items", "cutout"): (method, 2),
+        ("table", None): (method, 2),
+    }
+    explanation = _explain(model, parts, at=at, **options)
+    assert np.isfinite(explanation.values).all()
+    if at is None:
+        assert set(explanation.feature_names) == {"cutout", *"pqr", "number"}
+    if at == "tabularizer":
+        # The embedding's columns are the cutout's, and each column of the
+        # table selected is its own.
+        table = model[0].selected_["table", None]
+        assert set(explanation.feature_names) == {
+            "cutout",
+            *(name.removeprefix("remainder__") for name in table),
+        }

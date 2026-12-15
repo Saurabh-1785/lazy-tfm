@@ -23,26 +23,39 @@ change the API.
   `remainder` beside a table's column `pc0`, raises an error. The encoder
   benchmark takes `--table reduce keep`
   ([#670](https://github.com/biprateep/lazy-tfm/issues/670)).
-- `Tabularizer`'s `n_columns` takes a budget per source: a mapping keyed by
-  the columns of items, `"table"` and `"total"`. An integer caps that source,
-  which is reduced alone to at most that many of its own components, or passes
-  unchanged if it is no wider; `None` passes it unchanged, counting its width.
-  The sources not named share what `"total"` leaves, by `weights`, as an
-  integer `n_columns` is shared; without `"total"`, every source must be named
-  and the total is their sum. `{"total": k}` gives the output of
-  `n_columns=k`, and an integer or `None` gives the same output as before,
-  but in the case fixed below.
-  `table="keep"` remains the shortcut that leaves the table out of the
-  budget; `n_columns={"table": None, "total": k}` passes it within `k`
-  columns. An adaptive reducer takes only `"total"` and `"table": None`.
-  `fit` refuses, by name, a key that names no source, a budget that is not a
-  positive integer or `None`, named budgets over the total, and a column of
-  items named `"table"` or `"total"` beside a mapping. The encoder benchmark's
-  `--n-columns` takes such a mapping as `table=none,total=120`. With
-  `reducer="pls"`, when no source reduced keeps a column, the column of zeros
-  stands in only if no column passes unchanged, a table under
-  `table="keep"` too; beside such columns the output is those columns alone
-  ([#674](https://github.com/biprateep/lazy-tfm/issues/674)).
+- `lazy.Source` sets how a `Tabularizer` encodes, budgets, weights and
+  reduces each source: a value of `columns` may be a `Source`, and `table` a
+  `Source` or a shortcut, `"reduce"`, `"keep"`, `"pca"`, `"pls"`,
+  `"random"`, `"corr"`, `"qr"` or `"leverage"`. A `Source`'s `method` is a
+  projection, `"pca"`, `"pls"` or `"random"`, as `reducer` makes it, or a
+  selection, which keeps some of the source's own columns raw, as
+  `table="keep"` passes them: `"corr"` by the absolute Spearman correlation
+  with the targets (for a category of the table, the correlation ratio of
+  the targets' ranks), `"qr"` by a column-pivoted QR and `"leverage"` by
+  rank-k leverage; `None` takes `reducer`. Its `columns` is `"share"`, the
+  default, a positive integer, a budget of its own within `n_columns`, or
+  `None`, which passes the source unchanged outside `n_columns`;
+  `table="keep"` is `Source(columns=None)`. Its `weight` replaces the
+  source's entry of `weights`, which keeps its values. Its `statistics`
+  raises `NotImplementedError` for now
+  ([#675](https://github.com/biprateep/lazy-tfm/issues/675)). The budget is
+  allocated as before, and a selected source keeps as many columns as its
+  share. An adaptive reducer refuses every source's method and budget but
+  the table's `columns=None`, naming
+  [#678](https://github.com/biprateep/lazy-tfm/issues/678). `methods_` gives
+  each source's method and number of columns, and `selected_` the columns
+  that each selection keeps. Every setting of a bare encoder, and every
+  shortcut that names `reducer`, gives the same output as before. The
+  encoder benchmark's `--table` takes every shortcut, and the names of an
+  earlier prototype, `select`, `select_leverage` and `select_target`, as
+  `qr`, `leverage` and `corr`
+  ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
+- The budget per source that this release first took as a mapping in
+  `n_columns`
+  ([#674](https://github.com/biprateep/lazy-tfm/issues/674)) is replaced,
+  before its release, by `Source(columns=...)`: `n_columns` takes only an
+  integer or `None`, and the encoder benchmark's `--n-columns` no mapping
+  ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
 - `Tabularizer` takes `reducer="pls"` and `reducer="random"`, two reducers
   that train nothing. `"pls"` keeps the partial least squares directions of
   each source, whose scores covary most with the targets given to `fit`, the
@@ -229,6 +242,21 @@ change the API.
 
 ### Changed
 
+- With `"pls"`, when no source reduced keeps a column and no other column
+  is left, those sources are reduced by `"pca"` instead, with a warning,
+  where the first kept one column of zeros, which TabPFN refuses. Beside a
+  column that passes or is selected, the output is those columns alone, as
+  before. The warning now begins `'pls' keeps no column`. This changes the
+  output of such fits
+  ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
+- A source of `"corr"` fitted without targets, by a `fit` outside a
+  pipeline, is reduced by `"pca"` instead, with a warning
+  ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
+- A selected source whose share of the budget covers its columns passes
+  whole, and the columns it does not use go to the sources still sharing,
+  ranked again until no selected source covers its columns. This changes
+  the output of a selection only; a projection keeps every component, as
+  before ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
 - The default network of `image.Pretrained`, and so of the `"image"` encoder,
   is CLIP ViT-B/16 (`model="clip-vit-base-patch16"`) where it was DINOv2-small
   with registers; `framing="crop"` stays the default. This changes the outputs

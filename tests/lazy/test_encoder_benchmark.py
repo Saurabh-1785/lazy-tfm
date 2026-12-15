@@ -165,21 +165,24 @@ def test_a_kept_table_reaches_the_model_beside_the_items_reduced(
     assert rows["n_features"].tolist() == [2, 4]
 
 
-def test_a_budget_per_source_passes_the_table_within_the_total(
+def test_a_table_selected_reaches_the_model_and_old_names_are_mapped(
     benchmark, tmp_path
 ):
     rows, _ = _run(
         benchmark,
         tmp_path / "results.csv",
         *("--arms", "classical"),
-        *("--n-columns", "table=none,total=4"),
+        *("--n-columns", "4"),
+        *("--table", "corr", "select"),
     )
     assert rows["error"].isna().all(), rows["error"].dropna().tolist()
-    # The table's two columns, the number and the category, and the items
-    # reduced to the 2 columns left.
-    assert rows["n_features"].tolist() == [4]
+    # The prototype's name is recorded as the shortcut it maps to.
+    assert rows["table"].tolist() == ["corr", "qr"]
+    assert rows["n_features"].le(4).all()
     with pytest.raises(SystemExit):
         benchmark._parser().parse_args(["--out", "x", "--n-columns", "a=b"])
+    with pytest.raises(SystemExit):
+        benchmark._parser().parse_args(["--out", "x", "--table", "select_cats"])
 
 
 def test_a_row_that_fails_records_its_error_and_the_run_goes_on(
