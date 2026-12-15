@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Biprateep Dey
 """The ``device`` parameter, resolved without touching a GPU."""
 
+import contextlib
 import pathlib
 
 import pytest
@@ -85,6 +86,125 @@ def test_free_memory_on_mps_is_metals_share_less_what_torch_holds(
     monkeypatch.setattr(torch.mps, "driver_allocated_memory", lambda: 3)
     assert _device.free_memory("mps") == 7
     assert _device.free_memory("cpu") is None
+
+
+def _cuda_memory(monkeypatch, *, free, total, fraction, reserved, allocated):
+    """Makes torch.cuda report the given memory, in bytes, on any device.
+
+    Returns:
+        The device indices each call was given, in order, as a list of
+        (name, index) pairs.
+    """
+    calls = []
+
+    def answer(name, value):
+        def call(index):
+            calls.append((name, index))
+            return value
+
+        return call
+
+    monkeypatch.setattr(
+        torch.cuda, "device", lambda index: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", answer("mem_get_info", (free, total))
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_per_process_memory_fraction",
+        answer("fraction", fraction),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "memory_reserved", answer("reserved", reserved)
+    )
+    monkeypatch.setattr(
+        torch.cuda, "memory_allocated", answer("allocated", allocated)
+    )
+    return calls
+
+
+def test_free_memory_on_cuda_reads_the_device_it_is_given(monkeypatch):
+    calls = _cuda_memory(
+        monkeypatch,
+        free=60,
+        total=100,
+        fraction=1.0,
+        reserved=30,
+        allocated=30,
+    )
+    _device.free_memory("cuda:1")
+    assert {index for _, index in calls} == {1}
+    assert len(calls) == 4
+    calls.clear()
+    _device.free_memory("cuda")
+    assert {index for _, index in calls} == {None}
+
+
+def test_free_memory_on_cuda_without_a_cap_is_the_devices_free_memory(
+    monkeypatch,
+):
+    _cuda_memory(
+        monkeypatch,
+        free=60,
+        total=100,
+        fraction=1.0,
+        reserved=30,
+        allocated=30,
+    )
+    assert _device.free_memory("cuda:0") == 60
+    assert _device.free_memory("cuda") == 60
+
+
+def test_free_memory_on_cuda_is_bounded_by_the_per_process_cap(monkeypatch):
+    # The cap is 25 of 100 bytes and torch has reserved 10 of them, so 15
+    # more can be allocated although the device has 80 free.
+    _cuda_memory(
+        monkeypatch,
+        free=80,
+        total=100,
+        fraction=0.25,
+        reserved=10,
+        allocated=10,
+    )
+    assert _device.free_memory("cuda:0") == 15
+
+
+def test_free_memory_on_cuda_counts_memory_torch_holds_unused(monkeypatch):
+    # Torch reserves 40 bytes and uses 10; its allocator reuses the other
+    # 30, which the device counts as taken.
+    _cuda_memory(
+        monkeypatch,
+        free=20,
+        total=100,
+        fraction=1.0,
+        reserved=40,
+        allocated=10,
+    )
+    assert _device.free_memory("cuda:0") == 50
+    # Under a cap of 30 bytes, only 20 more can be allocated.
+    _cuda_memory(
+        monkeypatch,
+        free=20,
+        total=100,
+        fraction=0.3,
+        reserved=40,
+        allocated=10,
+    )
+    assert _device.free_memory("cuda:0") == 20
+
+
+def test_free_memory_on_cuda_is_never_negative_past_the_cap(monkeypatch):
+    # A cap lowered after torch allocated beyond it leaves nothing free.
+    _cuda_memory(
+        monkeypatch,
+        free=50,
+        total=100,
+        fraction=0.2,
+        reserved=40,
+        allocated=40,
+    )
+    assert _device.free_memory("cuda:0") == 0
 
 
 def test_only_the_device_modules_call_torch_cuda():

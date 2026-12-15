@@ -448,6 +448,15 @@ change the API.
   bfloat16 autocast on a GPU, `image.Pretrained`'s embeddings moved by up to
   0.8 and `text.Pretrained`'s by about 2e-3, and the embedding cache kept
   them ([#594](https://github.com/biprateep/lazy-tfm/issues/594)).
+- LimiX sizes its key/value caches from the GPU memory the process may
+  still allocate under `torch.cuda.set_per_process_memory_fraction`, where
+  it took the whole device's free memory, and counts the memory PyTorch
+  holds unused as free. It caches every member or none: when only some
+  caches fit, a member run uncached needed memory beside them, and the
+  prediction ran out of it. Under a cap of 13.6 GB on a 16 GB GPU, LimiX v2
+  on random data with 2,325 context rows of 394 columns ran out of memory; it
+  now fits and predicts, with a warning that no member is cached
+  ([#664](https://github.com/biprateep/lazy-tfm/issues/664)).
 
 ## [0.7.0] - 2026-12-09
 
