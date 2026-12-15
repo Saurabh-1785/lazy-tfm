@@ -582,9 +582,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                 "this checkpoint's layer layout is not supported"
             )
             return
-        entries = [
-            entry for handle in self.handles_ for entry in handle["members"]
-        ]
+        entries = []
+        for handle in self.handles_:
+            entries.extend(handle["members"])
         dtype = _cache_dtype(network, mixed_precision=self.mixed_precision_)
         needed = sum(
             _limix_stream.cache_bytes(
