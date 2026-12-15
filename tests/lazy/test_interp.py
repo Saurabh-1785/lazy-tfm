@@ -4,6 +4,7 @@
 
 import contextlib
 import dataclasses
+import functools
 import itertools
 import warnings
 
@@ -1033,6 +1034,62 @@ def test_a_refused_context_suggests_float32_for_a_mixed_precision_model(
     model.mixed_precision_ = True
     with pytest.raises(ValueError, match="fit it with mixed_precision=False"):
         interp.explain(model, X, y, X_context, y_context + 1.0, **options)
+
+
+@pytest.mark.parametrize(
+    ("mixed", "dtype", "rounding"),
+    [
+        (False, "bfloat16", 1e-3),
+        (True, "float16", 2.0**-8),
+        (True, "bfloat16", 2.0**-5),
+    ],
+)
+def test_a_model_in_mixed_precision_is_allowed_8_of_its_roundoffs(
+    differentiable, monkeypatch, mixed, dtype, rounding
+):
+    model = differentiable[0]
+    model.mixed_precision_ = mixed
+    monkeypatch.setattr(type(model), "mixed_precision_dtype", dtype)
+    assert interp._rounding(model) == rounding
+
+
+def test_the_context_check_refuses_a_mean_beyond_its_rounding():
+    # Targets of scale 1 (standard deviation 1, mean 0): a mean off by
+    # 2e-3 passes under float16's 2**-8 and is refused under 1e-3.
+    y_context = np.array([-1.0, 1.0])
+    means = np.zeros(3)
+    check = functools.partial(
+        interp._check_context, "test", y_context, means, means + 2e-3
+    )
+    check(rounding=2.0**-8)
+    with pytest.raises(ValueError, match="differ from predict's by up to"):
+        check(rounding=1e-3)
+
+
+def test_an_ensemble_or_a_pipeline_takes_its_coarsest_members_rounding(
+    differentiable, monkeypatch
+):
+    model, X_context, y_context, *_ = differentiable
+    pair = lazy.LazyEnsembleModel([sklearn_base.clone(model)] * 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.EnsembleSizeWarning)
+        pair.fit(X_context, y_context)
+    piped = _scaled(pair).fit(X_context, y_context)
+    for whole in (pair, piped):
+        members = interp._backends(whole)
+        # The members that fit trained, which set mixed_precision_.
+        fitted = _paths._flattened(piped)[1] if whole is piped else pair
+        assert [id(b) for b in members] == [id(b) for b in fitted.estimators_]
+        assert all(hasattr(b, "mixed_precision_") for b in members)
+        assert interp._rounding(whole) == 1e-3
+        assert interp._precision_remedy(whole) == ""
+        monkeypatch.setattr(
+            type(members[0]), "mixed_precision_dtype", "bfloat16"
+        )
+        members[0].mixed_precision_ = True
+        assert interp._rounding(whole) == 2.0**-5
+        assert "mixed_precision=False" in interp._precision_remedy(whole)
+        members[0].mixed_precision_ = False
 
 
 def test_gradients_are_taken_inside_no_grad(differentiable):

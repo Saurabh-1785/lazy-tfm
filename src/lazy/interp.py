@@ -84,6 +84,7 @@ from lazy import pipeline
 from lazy.encoders import _reading
 from lazy.encoders import tabularizer as tabularizer_lib
 from lazy.models import _differentiable as differentiable
+from lazy.models import _ensemble
 from lazy.models import ensemble
 
 if typing.TYPE_CHECKING:
@@ -3696,6 +3697,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
             _table(queries_full, named_out, labels.rows)
         ).mean(),
         "; pass exact=True to refit the whole pipeline",
+        _rounding(end),
     )
 
     def distribution_of(coalition: npt.NDArray[np.bool_]) -> Any:
@@ -3934,6 +3936,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             distribution.mean()[:_QUERY_BUDGET],
             model.predict_distribution(queries[:_QUERY_BUDGET]).mean(),
             "; pass exact=True to refit the whole pipeline",
+            _rounding(model),
         )
     values = np.empty((*full.shape, len(chosen)))
     for index, row in enumerate(chosen):
@@ -4235,6 +4238,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     base = np.empty_like(full)
     distribution = model.predict_distribution(queries)
     predicted = distribution.mean()
+    remedy, rounding = _precision_remedy(model), _rounding(model)
     exact = None
     if ranked:
         # The model's own metrics, which the smoothed ones depart from;
@@ -4247,7 +4251,12 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
             path, context, [leaf.queries[rows] for leaf in path.leaves]
         )
         _check_context(
-            label, y_context, first, predicted[rows], _precision_remedy(model)
+            label,
+            y_context,
+            first,
+            predicted[rows],
+            remedy,
+            rounding,
         )
     # Inside torch.no_grad() too, which would build no graph. The context
     # takes no gradient, so a backend may encode it once, without autograd.
@@ -4294,7 +4303,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                     y_context,
                     means.reshape(n_points, -1)[-1],
                     predicted[rows],
-                    _precision_remedy(model),
+                    remedy,
+                    rounding,
                 )
             # The backward passes, one per metric, share one forward pass's
             # graph, which the last of them frees.
@@ -4777,6 +4787,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     values = np.zeros((len(attributed), len(y), n_context))
     full = np.empty((len(attributed), len(y)))
     predicted = model.predict_distribution(queries).mean()
+    remedy, rounding = _precision_remedy(model), _rounding(model)
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
         for start in range(0, len(y), _QUERY_BUDGET):
@@ -4791,7 +4802,8 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                 y_context,
                 density.mean().detach().numpy(),
                 predicted[rows],
-                _precision_remedy(model),
+                remedy,
+                rounding,
             )
             at_rows = torch.stack(
                 _distribution_metrics(density, y[rows], grid, attributed)
@@ -4823,28 +4835,64 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
 
 
 def _precision_remedy(model: Any) -> str:
-    """What a context error suggests for a model that predicts in float16.
+    """What a context error suggests for a model in mixed precision.
 
     Under ``mixed_precision`` on a GPU, a model's forward pass and its
-    ``predict`` both compute in float16, along different paths, so their
-    means can differ by more than the context check's tolerance.
+    ``predict`` both compute in float16 or bfloat16, along different paths,
+    so their means can differ by more than the context check's tolerance.
 
     Args:
-        model: The fitted model, or a pipeline that ends with one.
+        model: The fitted model, a pipeline that ends with one, or an
+            ensemble of them.
 
     Returns:
-        The suggestion, from ``"; "``, or ``""`` if the model does not run
-        in mixed precision.
+        The suggestion, from ``"; "``, or ``""`` if no backend of the model
+        runs in mixed precision.
     """
-    if isinstance(model, pipeline.LazyPipeline):
-        model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-    model = getattr(model, "estimator_", model)
-    if not getattr(model, "mixed_precision_", False):
+    if not any(getattr(b, "mixed_precision_", False) for b in _backends(model)):
         return ""
     return (
         "; the model predicts in mixed precision, whose rounding can exceed"
         " this check: fit it with mixed_precision=False"
     )
+
+
+def _rounding(model: Any) -> float:
+    """The context check's tolerance, as a fraction of the targets' scale.
+
+    The largest any backend of the model allows
+    (``_context_rounding``): under ``mixed_precision``, 2**-8 for float16
+    and 2**-5 for bfloat16; else 1e-3.
+
+    Args:
+        model: The fitted model, a pipeline that ends with one, or an
+            ensemble of them.
+
+    Returns:
+        The fraction.
+    """
+    return max(
+        b._context_rounding()  # noqa: SLF001 - lazy's own backends.
+        if hasattr(b, "_context_rounding")
+        else _ensemble.CONTEXT_ROUNDING
+        for b in _backends(model)
+    )
+
+
+def _backends(model: Any) -> list[Any]:
+    """The backend models that a fitted model predicts with.
+
+    A pipeline's last step, an ensemble's fitted members (``estimators_``,
+    not the unfitted ``models``), each unwrapped from a ``LazyModel``.
+    """
+    if isinstance(model, pipeline.LazyPipeline):
+        model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+    if isinstance(model, ensemble.LazyEnsembleModel):
+        backends = []
+        for member in model.estimators_:
+            backends.extend(_backends(member))
+        return backends
+    return [getattr(model, "estimator_", model)]
 
 
 def _check_context(
@@ -4853,6 +4901,7 @@ def _check_context(
     means: _typing.FloatArray,
     predicted: _typing.FloatArray,
     remedy: str = "",
+    rounding: float = _ensemble.CONTEXT_ROUNDING,
 ) -> None:
     """Refuses a pass that does not predict what the fitted model predicts.
 
@@ -4870,11 +4919,14 @@ def _check_context(
             (n,).
         remedy: What the error suggests after its reason, from ``"; "``;
             empty for nothing.
+        rounding: The tolerance, as a fraction of the scale of
+            ``y_context`` (its standard deviation plus its absolute mean);
+            see :func:`_rounding`.
 
     Raises:
         ValueError: If ``predicted`` differs from ``means``.
     """
-    tolerance = 1e-3 * (np.std(y_context) + np.abs(np.mean(y_context)))
+    tolerance = rounding * (np.std(y_context) + np.abs(np.mean(y_context)))
     if not np.allclose(means, predicted, rtol=0.0, atol=tolerance):
         raise ValueError(
             f"{label} needs X_context and y_context to be the"

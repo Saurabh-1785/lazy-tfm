@@ -480,6 +480,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
     upstream_package = "tabfm"
     native_output = "histogram"
     differentiable_missing = True
+    mixed_precision_dtype = "bfloat16"
     # Only TabFM's norm methods that are lazy's transforms: its robust scales
     # to unit variance, its quantile subsamples 10,000 rows and its
     # quantile_rtdl adds different noise, so those three are scaffolded.
@@ -1330,7 +1331,11 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         )
         import torch  # noqa: PLC0415 - optional backend, imported at use.
 
-        precision = torch.bfloat16 if self.mixed_precision_ else torch.float32
+        precision = (
+            getattr(torch, self.mixed_precision_dtype)
+            if self.mixed_precision_
+            else torch.float32
+        )
         return precision, tabfm_v1.load
 
     def _read_network(
@@ -1349,7 +1354,9 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             device=self.device_,
             checkpoint_path=str(checkpoint),
             # None keeps upstream's float32 network.
-            dtype=torch.bfloat16 if self.mixed_precision_ else None,
+            dtype=getattr(torch, self.mixed_precision_dtype)
+            if self.mixed_precision_
+            else None,
             use_cache=False,
         )
 
