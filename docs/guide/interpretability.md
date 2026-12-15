@@ -446,16 +446,34 @@ recipe, its default, qualifies, and so does its own soft clip at any
 its clip as `predict` does. A `"power"` member's Yeo-Johnson powers are the
 fit's; for a context that moves, as in `explain_context` and the adaptive
 reducer, they are fitted again, with the gradient of their fit from the
-implicit function theorem. On Causilo 1.5, its own recipe, its default,
+implicit function theorem. On TabFM, its own recipe, its default,
+qualifies, and so does its own soft clip at any `outlier_threshold`: the pass
+fits each classifier of the hierarchy on the context it is given, and runs
+its `"none"` and `"power"` members, its clip and its members' subsets of the
+columns as `predict` does, the powers with the gradient of their fit. On
+Causilo 1.5, its own recipe, its default,
 qualifies: the pass computes its three views of the columns on the graph,
 flips the signs of each member's columns and target, and trims and averages
 the members' quantiles as `predict` does. Its Gaussian ranks of the context
 take no gradient, as they are steps; those of a query interpolate linearly
-between the context's values, which the gradient reaches. On LimiX-2, its
+between the context's values, which the gradient reaches. On Kumo Tabular,
+its own recipe, its default, qualifies, and so does its soft clip at any
+`outlier_threshold`: the pass runs each member's transform (none, a power
+transform, a robust scaling and a Gaussian rank transform) and the clip as
+`predict` does, and trims and averages the members' quantiles. A `"power"`
+member's Yeo-Johnson powers take the gradient of their fit, from the implicit
+function theorem. A Gaussian rank is linear between its knots, as on
+Causilo 1.5; rows of the context tied on a knot share its gradient equally,
+and past 8,192 distinct values a context value that is not a knot is ranked
+as a query value is. On LimiX-2, its
 own recipe, its default, qualifies: the pass fits each member's pipeline
 again on the context it is given and computes its quantile, power and SVD
-steps on the graph, with upstream's values. Causilo 1.0's own
-recipe does not qualify yet. The columns must be
+steps on the graph, with upstream's values. On Causilo 1.0,
+its own recipe qualifies too: the pass computes its four views of the
+columns on the graph, gives each member its own order of the columns, and
+averages the members' quantiles as `predict` does. A Yeo-Johnson power of
+its power view takes the gradient of its fit, from the implicit function
+theorem. The columns must be
 numeric. `explain` refuses any other fit, and names what stands in the way.
 
 In a {class}`~lazy.LazyPipeline`, lazy knows the forward of these fitted

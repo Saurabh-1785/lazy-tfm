@@ -24,6 +24,7 @@ import contextvars
 import dataclasses
 import functools
 import math
+import operator
 from typing import Any, TypeVar
 
 import numpy as np
@@ -354,8 +355,8 @@ def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
     and its slope is 0 to the optimizer's tolerance. A power that the
     optimizer left on a bound of its search, and a constant column's,
     keep a gradient of 0. A missing value, ``NaN``, is left out of the
-    log-likelihood, as the power fit leaves it out, and gets a gradient of
-    0.
+    log-likelihood, as a fit that skips missing values leaves it out,
+    and gets a gradient of 0.
 
     Args:
         x: The context, a torch tensor of shape (n_rows, n_columns), ``NaN``
@@ -386,12 +387,20 @@ def yeo_johnson_lambda(x: Any, fitted: Any) -> Any:
     present = present | constant
     count = present.sum(dim=0)
     with torch.enable_grad():
+        # sign(x) log1p|x|, with the derivative 1 at 0 that x.sign() loses.
+        positive = x >= 0
+        magnitude = torch.where(positive, x, -x).log1p()
+        signed = torch.where(positive, magnitude, -magnitude)
         psi = yeo_johnson(x, lmbda)
+        # Over a constant scale, which moves the log of the variance by a
+        # constant: autograd of the variance's log divides by its square,
+        # which overflows beyond about 1e155.
+        psi = psi / torch.where(present, psi.detach().abs(), 0.0).amax(dim=0)
         mean = torch.where(present, psi, 0.0).sum(dim=0) / count
         variance = torch.where(present, psi - mean, 0.0).square().sum(dim=0)
         log_likelihood = -count / 2 * (variance / count).log() + (
             lmbda - 1
-        ) * torch.where(present, x.sign() * x.abs().log1p(), 0.0).sum(dim=0)
+        ) * torch.where(present, signed, 0.0).sum(dim=0)
         (slope,) = torch.autograd.grad(
             log_likelihood.sum(), lmbda, create_graph=True
         )
@@ -412,20 +421,23 @@ def pinned(value: Any, graph: Any) -> Any:
     The pass's arithmetic of a statistic can round apart from the model
     package's, by the order of a sum; the package's value, with the
     gradient of the same statistic computed on the graph, keeps the pass's
-    forward values the package's to the bit.
+    forward values the package's to the bit. Where ``graph`` is not finite,
+    as the spread of a column too large to square, it has no gradient.
 
     Args:
         value: The package's statistic, a numpy array or torch tensor.
-        graph: The same statistic on the graph, a finite torch tensor of
-            its shape.
+        graph: The same statistic on the graph, a torch tensor of its shape.
 
     Returns:
-        A tensor equal to ``value``, whose gradient is that of ``graph``.
+        A tensor equal to ``value``, of the dtype and device of ``graph``,
+        whose gradient is that of ``graph`` where ``graph`` is finite, and
+        0 elsewhere.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+    finite = torch.where(graph.isfinite(), graph, 0.0)
     value = torch.as_tensor(value, dtype=graph.dtype, device=graph.device)
-    return value + (graph - graph.detach())
+    return value + (finite - finite.detach())
 
 
 def observed_mean(x: Any, keepdim: bool = False) -> tuple[Any, Any, Any]:
@@ -584,31 +596,85 @@ def outlier_removed(
     return clipped(context), clipped(query)
 
 
-def standardized_members(
-    context: Any, query: Any, keep: Any, shuffles: list[Any]
-) -> Any:
-    """Each ``"none"`` member's view of the features, on the graph.
+def ensemble_views(
+    generator: Any, context: Any, query: Any, keep: Any, moves: bool
+) -> dict[str, Any]:
+    """Each norm method's view of the features, as an ``EnsembleGenerator``.
 
-    :func:`standardized_view`, then each member's column order, the context
-    rows before the queries.
+    What the ``PreprocessingPipeline`` of each norm method of an upstream
+    ``EnsembleGenerator`` gives, on the graph, after
+    upstream's imputer, which fills a missing value with its context
+    column's mean: the kept columns, standardized on the context
+    (:func:`standardized_view`); for ``"power"``, then a Yeo-Johnson power,
+    standardized (:func:`power_standardized`); then upstream's soft clip
+    (:func:`outlier_removed`).
 
     Args:
+        generator: The fitted ``EnsembleGenerator``, whose norm methods are
+            ``"none"`` and ``"power"``.
         context: Context features, a torch tensor of shape (n_rows,
             n_features).
         query: Query features, a torch tensor of shape (n_queries,
             n_features).
-        keep: Which columns the model kept, bool, shape
-            (n_features,).
-        shuffles: Each member's column order over the kept columns.
+        keep: Which columns the views hold, bool, shape (n_features,).
+        moves: Whether the context may differ from the one ``generator``
+            was fitted on, so that the powers are fitted again.
 
     Returns:
-        The members' features, float32 on the CPU, shape (n_members, n_rows
-        + n_queries, n_kept).
+        Each norm method's view, by method in the generator's order: a
+        float64 tensor on the CPU, of shape (n_rows + n_queries, n_kept), the
+        context rows before the queries.
+
+    Raises:
+        ValueError: If the generator runs a norm method other than
+            ``"none"`` and ``"power"``.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    both = torch.cat(standardized_view(context, query, keep))
-    return torch.stack([both[:, shuffle] for shuffle in shuffles]).float()
+    standardized = standardized_view(context, query, keep)
+    views = {}
+    for method in generator.ensemble_configs_:
+        if method not in ("none", "power"):
+            raise ValueError(
+                f"the pass has no norm method {method!r}; it has 'none' "
+                "and 'power'"
+            )
+        view = standardized
+        if method == "power":
+            view = power_standardized(
+                *standardized,
+                generator.preprocessors_[method].normalizer_,
+                moves=moves,
+            )
+        views[method] = torch.cat(
+            outlier_removed(*view, generator.outlier_threshold)
+        )
+    return views
+
+
+def ensemble_members(
+    views: dict[str, Any], generator: Any, members: slice = slice(None)
+) -> Any:
+    """The members' features, each its method's view in its column order.
+
+    Args:
+        views: Each norm method's view (:func:`ensemble_views`).
+        generator: The fitted ``EnsembleGenerator``.
+        members: Which members, in upstream's order: each norm method's
+            members in turn.
+
+    Returns:
+        The members' features, float32, of shape (n_members, n_rows +
+        n_queries, n_columns), as upstream casts them for the network.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    flat = []
+    for method, configs in generator.ensemble_configs_.items():
+        flat += [(method, config[0]) for config in configs]
+    return torch.stack(
+        [views[method][:, shuffle] for method, shuffle in flat[members]]
+    ).float()
 
 
 # The n_points of the rank smoothing of the passes run in this context, or
@@ -1060,7 +1126,9 @@ class TorchQuantiles(_OnGrid):
         Returns:
             The trimmed mean, as
             :meth:`lazy.distributions.QuantileDistribution.trimmed_average`
-            gives.
+            gives it, to the bit: the kept parts are summed one after
+            another, as numpy sums them over the first axis, and the sum is
+            divided by their number.
 
         Raises:
             ValueError: If the parts' levels differ.
@@ -1073,7 +1141,10 @@ class TorchQuantiles(_OnGrid):
         cut = int(trim_fraction * len(parts))
         if cut > 0:
             locs = torch.sort(locs, dim=0).values[cut : len(parts) - cut]
-        return cls(parts[0].levels, locs.mean(dim=0))
+        kept = locs.unbind(dim=0)
+        return cls(
+            parts[0].levels, functools.reduce(operator.add, kept) / len(kept)
+        )
 
     def log_prob(self, y: Any) -> Any:
         """The log-density of each row at its own value.

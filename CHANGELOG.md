@@ -14,8 +14,8 @@ change the API.
   reducer run on `LazyModel("causilo", version="v1.0", transforms=("none",))`.
   The pass computes Causilo's standardized view on the graph, equal to
   upstream's to float32 rounding, and runs upstream's network as `predict` does; its
-  means match `predict` to float32 rounding. Causilo's own recipe has no
-  pass yet ([#618](https://github.com/biprateep/lazy-tfm/issues/618)).
+  means match `predict` to float32 rounding
+  ([#618](https://github.com/biprateep/lazy-tfm/issues/618)).
 - Causilo 1.5 has a differentiable forward pass under an explicit
   `transforms` too. The pass orders the columns and computes the
   standardized view as upstream does, on the graph, equal to upstream's to
@@ -57,9 +57,45 @@ change the API.
   interpolate between the context's values, which the gradient reaches.
   The pass runs the members one at a time and runs each again in the
   backward pass rather than keep its activations, so its memory does not
-  grow with `n_estimators`. Causilo 1.0's own recipe has no pass yet
+  grow with `n_estimators`
   ([#397](https://github.com/biprateep/lazy-tfm/issues/397),
   [#618](https://github.com/biprateep/lazy-tfm/issues/618)).
+- Kumo Tabular's default recipe has a differentiable forward pass, so the
+  gradient methods of `lazy.interp`, `explain_context` and the adaptive
+  reducer run on `LazyModel("kumo")` with no change of recipe, and so does
+  its soft clip at any `outlier_threshold`. The pass makes each member's
+  features in torch, with the fitted statistics of upstream's recipe and
+  their gradients, equal to upstream's bit for bit on the tested tables, and
+  trims and averages the members' quantiles as `predict` does; on a CPU its
+  quantiles equal those of `predict` bit for bit. The pass runs each member
+  again in the backward pass rather than keep its activations, so its memory
+  hardly grows with `n_estimators`. The trimmed mean of a differentiable
+  pass now sums its members in numpy's order, so that it equals `predict`'s
+  bit for bit ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
+- Causilo 1.0's default recipe has a differentiable forward pass too. The
+  pass computes its four views of the columns on the graph (standardized,
+  Gaussian ranks, robust-scaled and power-transformed), equal to upstream's
+  bit for bit on the tested tables, gives each member its own order of the
+  columns, runs every member, and averages their quantiles as `predict`
+  does; on a CPU its means match `predict` to float64 rounding. The
+  Yeo-Johnson powers of the power view take the gradient of their fit. As
+  for 1.5, the members run one at a time, so the pass's memory does not grow
+  with `n_estimators`
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397),
+  [#618](https://github.com/biprateep/lazy-tfm/issues/618)).
+- TabFM's default recipe has a differentiable forward pass too, as has its
+  soft clip at any `outlier_threshold`, so the gradient methods of
+  `lazy.interp`, `explain_context` and the adaptive reducer run on
+  `LazyModel("tabfm")` with no change of recipe. The pass fits every
+  classifier of the hierarchy on the context it is given and computes its
+  `"none"` and `"power"` members' features on the graph, with the
+  gradient of those steps, the Yeo-Johnson powers' from their fit, and
+  takes their values from upstream's fit, so that the network reads what
+  `predict` hands it, bit for bit. It averages the
+  members' logits as `predict` does; on a CPU its means match `predict` to
+  float64 rounding ($6\times 10^{-16}$ of the targets' standard deviation
+  with the v1.0 checkpoint)
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - LimiX-2's default recipe has a differentiable forward pass, so the
   gradient methods of `lazy.interp`, `explain_context` and the adaptive
   reducer run on `LazyModel("limix")` with no change of recipe. The pass
@@ -226,6 +262,15 @@ change the API.
 
 ### Fixed
 
+- The gradient of a fitted Yeo-Johnson power in the differentiable passes
+  of TabICL's and TabFM's `"power"` members is now right where a context
+  value equals its column's mean, which it missed by 59% on one tested column
+  of tied values
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
+- TabFM's differentiable pass no longer fails with an `IndexError` when a
+  column has no value in the context rows of one level of the hierarchy:
+  it drops the column for that level, as upstream's imputer does
+  ([#397](https://github.com/biprateep/lazy-tfm/issues/397)).
 - A differentiable pass no longer changes later predictions. Each backend's
   shared network is frozen as it loads, not by the first pass, so `predict`
   gives the same values before and after a gradient method or a reducer's

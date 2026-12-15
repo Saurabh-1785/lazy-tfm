@@ -85,7 +85,26 @@ def test_the_yeo_johnson_transform_is_scipys():
 
 def test_the_yeo_johnson_power_has_the_gradient_of_its_refit():
     rng = np.random.default_rng(4)
-    x = np.column_stack([rng.normal(size=50), np.exp(rng.normal(size=50))])
+    # A skewed column; one with values at exactly 0, where sign(x) has no
+    # derivative; and one near 1e100, whose powered variance near 1e200
+    # would overflow the square that autograd of its log forms.
+    zeros = rng.normal(size=50)
+    zeros[[0, 17]] = 0.0
+    scales = np.array([1.0, 1.0, 1.0, 1e100])
+    # A finite difference across 0 errs by its step times the jump in
+    # psi's third derivative there, so that column takes a smaller step.
+    steps = np.array([1e-4, 1e-4, 1e-6, 1e-4]) * scales
+    x = (
+        np.column_stack(
+            [
+                rng.normal(size=50),
+                np.exp(rng.normal(size=50)),
+                zeros,
+                rng.normal(size=50),
+            ]
+        )
+        * scales
+    )
     fitted = np.array([stats.yeojohnson_normmax(column) for column in x.T])
     assert not _differentiable.yeo_johnson_lambda(
         torch.tensor(x), fitted
@@ -120,19 +139,20 @@ def test_the_yeo_johnson_power_has_the_gradient_of_its_refit():
         start = stats.yeojohnson_normmax(values)
         return optimize.brentq(slope, start - 0.5, start + 0.5, xtol=1e-15)
 
-    step = 1e-4
-    for column in range(2):
+    for column, step in enumerate(steps):
         (gradient,) = torch.autograd.grad(
             lmbda[column], context, retain_graph=True
         )
         # Another column's values do not move this column's power.
-        assert (gradient[:, 1 - column] == 0).all()
+        others = np.arange(len(scales)) != column
+        assert (gradient[:, others] == 0).all()
         for row in (0, 17, 33):
             up, down = x[:, column].copy(), x[:, column].copy()
             up[row] += step
             down[row] -= step
             difference = (maximum(up) - maximum(down)) / (2 * step)
-            # Measured within 1.6e-7 of the finite difference.
+            # Measured within 1.6e-7 of the finite difference, and within
+            # 6e-6 near 1e100, where brent's maximum is coarser.
             np.testing.assert_allclose(
                 gradient[row, column].item(), difference, rtol=1e-5
             )

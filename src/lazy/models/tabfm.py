@@ -815,6 +815,12 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             parts, np.full(len(parts), 1 / len(parts))
         )
 
+    def _differentiates_own_recipe(self) -> bool:
+        # TabFM's own norm methods here are "none" and "power" alone
+        # (native_transforms), which the pass runs with its clip and column
+        # subsets (_views), refitted on the pass's context.
+        return True
+
     def _native_grid(self) -> grid_lib.Grid:
         if self.bin_grid_ is not None:
             return self.bin_grid_
@@ -1009,17 +1015,19 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         """:meth:`_class_probabilities`, as logs, on torch's autograd graph.
 
         The classifier is fitted on the detached context, for its kept
-        columns, column orders and class shifts; the members' features are
-        then made again from ``X`` and ``query`` on the graph, and run
-        through the backbone as upstream's ``predict_proba`` runs them, the
-        members in batches of ``member_batch_size``. The backbone's
-        activations are recomputed in the backward pass rather than kept,
-        one member batch at a time, since every level's graph lives until
-        then and each would hold about a gigabyte on a CPU. Where
-        :meth:`_caches_context` allows, each member batch's context is
-        prefilled without autograd, as ``predict`` does, and the queries are
-        decoded against it on the graph; the backward pass prefills it again,
-        so that one member batch's cache is held at a time.
+        columns, its fitted preprocessing, column orders and class shifts;
+        each norm method's view is then made again from ``X`` and ``query``
+        on the graph (:func:`_views`), and the members run through the
+        backbone as the streamed ``predict`` runs them, in batches of
+        ``member_batch_size``, their logits averaged as it averages them.
+        The backbone's activations are recomputed in the backward pass
+        rather than kept, one member batch at a time, since every level's
+        graph lives until then and each would hold about a gigabyte on a
+        CPU. Where :meth:`_caches_context` allows, each member batch's
+        context is prefilled without autograd, as ``predict`` does, and the
+        queries are decoded against it on the graph; the backward pass
+        prefills it again, so that one member batch's cache is held at a
+        time.
 
         Args:
             model: The loaded TabFM backbone.
@@ -1048,9 +1056,9 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             full[:, present] = 0.0
             return full
         classifier = self._classifier(model, group, seed)
-        classifier.fit(_frame(X.detach().cpu().numpy()), labels)
-        # Upstream's fitted state, which predict_proba reads too; the
-        # checkpoint test compares the two paths.
+        classifier.fit(_frame(X.detach().cpu().double().numpy()), labels)
+        # Upstream's fitted state, which predict reads too; the checkpoint
+        # test compares the two paths.
         generator = classifier.ensemble_generator_
         offsets = _icl_stream.class_shift_offsets(classifier)
         n_rows, n_present = len(labels), int(classifier.n_classes_)
@@ -1064,15 +1072,15 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             device=self.device_,
         )
         batch = self.member_batch_size
-
         cached = self._caches_context(X) and hasattr(model, "prefill")
+        views = _views(classifier, X, query)
+        methods = list(views)
 
-        keep = generator.unique_filter_.features_to_keep_
-        shuffles = generator.feature_shuffle_patterns_["none"]
-
-        def forward(context: Any, queries: Any, start: int) -> Any:
-            part = _differentiable.standardized_members(
-                context, queries, keep, shuffles[start : start + batch]
+        def forward(start: int, *tensors: Any) -> Any:
+            part = _differentiable.ensemble_members(
+                dict(zip(methods, tensors, strict=True)),
+                generator,
+                slice(start, start + batch),
             ).to(self.device_)
             labels = targets[start : start + batch]
             if cached:
@@ -1085,25 +1093,25 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             return model(part, labels, sizes)[:, n_rows:]
 
         # In batches of members, as predict runs them, each checkpointed on
-        # its own: a level keeps only X and query, and the backward pass
-        # holds one batch's activations.
+        # its own: a level keeps only the views, and the backward pass holds
+        # one batch's activations.
         logits = torch.cat(
             [
                 checkpoint.checkpoint(
-                    forward, X, query, start, use_reentrant=False
+                    forward, start, *views.values(), use_reentrant=False
                 )
                 for start in range(0, len(targets), batch)
             ]
         )[..., :n_present]
-        # On the CPU for float64, which an Apple GPU lacks.
-        mean = torch.stack(
-            [
-                torch.roll(member, -shift, dims=-1)
-                for member, shift in zip(
-                    logits.cpu().double(), offsets, strict=True
-                )
-            ]
-        ).mean(dim=0)
+        # As the streamed predict averages: each member's float32 logits
+        # over the member count, summed in float64 in member order. On the
+        # CPU for float64, which an Apple GPU lacks.
+        mean: Any = 0.0
+        for member, shift in zip(logits.cpu().float(), offsets, strict=True):
+            mean = (
+                mean
+                + (torch.roll(member, -shift, dims=-1) / len(offsets)).double()
+            )
         full[:, np.asarray(classifier.classes_, dtype=int)] = torch.log_softmax(
             mean / self._temperature(), dim=-1
         )
@@ -1447,6 +1455,51 @@ def _member_views(
         view.ensemble_generator_ = member
         view.n_estimators = 1
         views.append(view)
+    return views
+
+
+def _views(classifier: Any, X: Any, query: Any) -> dict[str, Any]:
+    """Each norm method's view of the context and the queries, on the graph.
+
+    The views of ``classifier``'s ``EnsembleGenerator`` that ``predict``
+    reads, to the bit, with the gradient of the same steps on the graph
+    (:func:`lazy.models._differentiable.ensemble_views`, through
+    :func:`~lazy.models._differentiable.pinned`): mean imputation, the
+    standardization, the norm method and the soft clip, each fitted on the
+    context. A column that no context row has is dropped, as upstream's
+    imputer drops it.
+
+    Args:
+        classifier: A ``TabFMClassifier`` fitted on ``X``, whose norm
+            methods are ``"none"`` and ``"power"``.
+        X: Context features, a torch tensor of shape (n_rows, n_features).
+        query: Query features, a torch tensor of shape (n_queries,
+            n_features).
+
+    Returns:
+        Each norm method's view, by method in upstream's order: a float64
+        tensor on the CPU, of shape (n_rows + n_queries, n_kept), the context
+        rows before the queries.
+    """
+    generator = classifier.ensemble_generator_
+    seen = ~X.detach().isnan().all(dim=0).cpu().numpy()
+    keep = seen.copy()
+    keep[seen] = generator.unique_filter_.features_to_keep_
+    graph = _differentiable.ensemble_views(
+        generator, X, query, keep, moves=False
+    )
+    encoded = generator.unique_filter_.transform(
+        classifier.X_encoder_.transform(
+            _frame(query.detach().cpu().double().numpy())
+        )
+    )
+    views = {}
+    for method, view in graph.items():
+        preprocessor = generator.preprocessors_[method]
+        exact = np.concatenate(
+            [preprocessor.X_transformed_, preprocessor.transform(encoded)]
+        )
+        views[method] = _differentiable.pinned(exact, view)
     return views
 
 

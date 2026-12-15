@@ -144,8 +144,12 @@ class _Logits:
         del model, kwargs  # Unused: the classifier holds the backbone.
         self.record(classifier)
         logits = self.internal(classifier, targets["query"])
-        # Averaged in float64, as lazy's streamed path averages.
-        return {"query": {"mean_logits": logits.astype(np.float64).mean(0)}}
+        # Averaged as lazy's streamed path averages: each member's float32
+        # logits over the member count, summed in float64 in member order.
+        mean = np.zeros(logits.shape[1:])
+        for member in logits.astype(np.float32):
+            mean += member / len(logits)
+        return {"query": {"mean_logits": mean}}
 
 
 def install(monkeypatch, recorder):
