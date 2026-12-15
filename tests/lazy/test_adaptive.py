@@ -992,7 +992,7 @@ def test_a_kept_table_is_read_by_the_model_beside_the_network_in_training(
 
 @pytest.mark.filterwarnings("ignore:the reducer's validation:lazy.LazyWarning")
 @pytest.mark.parametrize("network", ["mlp", "module"])
-def test_a_table_passed_within_the_total_trains_as_a_kept_table(
+def test_a_table_source_of_no_budget_trains_as_a_kept_table(
     model, data, network
 ):
     X, y = _as_images(data[0]), data[1]
@@ -1011,15 +1011,16 @@ def test_a_table_passed_within_the_total_trains_as_a_kept_table(
         )
         return lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
 
-    # The table's 2 columns count against the total of 5.
     kept = fitted(n_columns=3, table="keep")
-    within = fitted(n_columns={"table": None, "total": 5})
-    pd.testing.assert_frame_equal(within[0].history_, kept[0].history_)
-    pd.testing.assert_frame_equal(within[0].transform(X), kept[0].transform(X))
+    passed = fitted(n_columns=3, table=lazy.Source(columns=None))
+    pd.testing.assert_frame_equal(passed[0].history_, kept[0].history_)
+    pd.testing.assert_frame_equal(passed[0].transform(X), kept[0].transform(X))
     if network == "module":
-        # The module's 3 columns do not fit in what a total of 4 leaves.
-        with pytest.raises(ValueError, match="the 2 that n_columns="):
-            fitted(n_columns={"table": None, "total": 4})
+        # The module's 3 columns do not fit in 2.
+        with pytest.raises(
+            ValueError, match="3 columns, more than n_columns=2"
+        ):
+            fitted(n_columns=2, table=lazy.Source(columns=None))
 
 
 def test_a_pickle_from_before_table_reduces_the_table_and_explains(model, data):

@@ -23,26 +23,85 @@ change the API.
   `remainder` beside a table's column `pc0`, raises an error. The encoder
   benchmark takes `--table reduce keep`
   ([#670](https://github.com/biprateep/lazy-tfm/issues/670)).
-- `Tabularizer`'s `n_columns` takes a budget per source: a mapping keyed by
-  the columns of items, `"table"` and `"total"`. An integer caps that source,
-  which is reduced alone to at most that many of its own components, or passes
-  unchanged if it is no wider; `None` passes it unchanged, counting its width.
-  The sources not named share what `"total"` leaves, by `weights`, as an
-  integer `n_columns` is shared; without `"total"`, every source must be named
-  and the total is their sum. `{"total": k}` gives the output of
-  `n_columns=k`, and an integer or `None` gives the same output as before,
-  but in the case fixed below.
-  `table="keep"` remains the shortcut that leaves the table out of the
-  budget; `n_columns={"table": None, "total": k}` passes it within `k`
-  columns. An adaptive reducer takes only `"total"` and `"table": None`.
-  `fit` refuses, by name, a key that names no source, a budget that is not a
-  positive integer or `None`, named budgets over the total, and a column of
-  items named `"table"` or `"total"` beside a mapping. The encoder benchmark's
-  `--n-columns` takes such a mapping as `table=none,total=120`. With
-  `reducer="pls"`, when no source reduced keeps a column, the column of zeros
-  stands in only if no column passes unchanged, a table under
-  `table="keep"` too; beside such columns the output is those columns alone
-  ([#674](https://github.com/biprateep/lazy-tfm/issues/674)).
+- `lazy.Source` sets how a `Tabularizer` encodes, budgets, weights and
+  reduces each source: a value of `columns` may be a `Source`, and `table` a
+  `Source` or a shortcut, `"reduce"`, `"keep"`, `"pca"`, `"pls"`,
+  `"random"`, `"corr"`, `"qr"` or `"leverage"`. A `Source`'s `method` is a
+  projection, `"pca"`, `"pls"` or `"random"`, as `reducer` makes it, or a
+  selection, which keeps some of the source's own columns raw, as
+  `table="keep"` passes them: `"corr"` by the log p-value of each column's
+  association with the targets' ranks, smallest first (Spearman's t test of
+  n - 2 degrees of freedom for a number, the Kruskal-Wallis test,
+  `chi2.logsf(H, g - 1)`, for a category of the table; ties in the
+  columns' order, a constant column last), `"qr"` by a column-pivoted QR,
+  ties in the columns' order, and `"leverage"` by rank-k leverage, which
+  read a category of the table as one unit of its values less one
+  dimensions;
+  `None` takes `reducer`. Its `columns` is `"share"`, the default, a
+  positive integer (a numpy one too), a budget of its own within
+  `n_columns`, or `None`, which passes the source unchanged outside
+  `n_columns`; `table="keep"` is `Source(columns=None)`. Its `weight`
+  replaces the source's entry of `weights`, which keeps its values, and is
+  refused beside a budget of its own. Its `statistics` gives a column a
+  block of statistics, as below. The budget is
+  allocated as before, and a selected source keeps as many columns as its
+  share; one whose share covers its columns passes whole, and the columns
+  it does not use go to the sources still sharing, ranked again until no
+  selected source covers its columns. Sources that share by one method
+  rank by its score, as before; by several, a selection counting as
+  `"pca"`, by the principal components' variance, each share then cut by
+  its own method, with a warning when `"pls"` leaves part of one unused. A
+  selected table encodes none of its columns at `transform`. A source of
+  `"corr"` fitted without targets, by a `fit` outside a pipeline, is
+  reduced by `"pca"` instead, with a warning. An adaptive reducer refuses
+  every source's method and budget but the table's `columns=None`, naming
+  [#678](https://github.com/biprateep/lazy-tfm/issues/678). `methods_` gives
+  each source's method and number of columns, and `selected_` the columns
+  that each selection keeps. Every setting of a bare encoder, and every
+  shortcut that names `reducer`, gives the same output as before. The
+  encoder benchmark's `--table` takes every shortcut, and the names of an
+  earlier prototype, `select`, `select_leverage` and `select_target`, as
+  `qr`, `leverage` and `corr`
+  ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
+- A column of items can have a block of statistics of its items beside its
+  embedding, a source of its own: `Source(statistics=...)` takes `False`,
+  `True` (the modality's `Statistics` encoder, an image's with the
+  column's number of channels), an encoder or its name, or a `Source` of
+  the block with its own encoder, method, budget and weight, and
+  `Tabularizer(statistics=...)` sets the block of every column of images
+  whose `Source` sets none. The default is `False`, which gives the same
+  output as before, to the bit, and a Tabularizer pickled before
+  `statistics` existed loads with it. `Source(statistics=...)` now
+  defaults to `None`, which takes the Tabularizer's setting, rather than
+  `False`: a `Source` pickled before this change still holds `False`, and
+  so opts its column out of a Tabularizer's `statistics=True`. The block
+  reads the column's items after its augmentations, once for both
+  encoders, and is reduced as any source: its method is its `Source`'s,
+  else the table's, else `reducer`; its weight its `Source`'s, else its
+  column's `Source`'s, else the column's entry of `weights`; its random
+  directions are drawn from `SeedSequence([random_state, k, 1])`.
+  Its columns are named `<column>__statistics__<name>`; `methods_`,
+  `selected_` and the new `origins_`, the source of each output column, key
+  it `("statistics", column)`; `statistics_` holds its fitted encoder; and
+  `sources_` gives it as the column, so that removing the column at the
+  Tabularizer's output removes both. Beside a block, `image.Pretrained`
+  with `append=None` keeps no statistic in its embedding: the bounds under
+  `stretch="item"` and the fraction clipped under `"context"`, which
+  `image.Statistics` lacks, join the block as `stretch_low0`,
+  `stretch_high0` and `stretch_clipped0` onwards; used alone it appends as
+  before. [#669](https://github.com/biprateep/lazy-tfm/issues/669)
+  measured the idea with two columns of items, `image.Pretrained` beside
+  an `image_statistics` column, on one fold of mango_mass (182 test rows):
+  CRPS was 29% to 44% lower than with `append=("mean", "std")` reduced
+  with the embedding. The block itself has not been measured. The encoder
+  benchmark takes `--statistics off on`
+  ([#675](https://github.com/biprateep/lazy-tfm/issues/675)).
+- The budget per source that this release first took as a mapping in
+  `n_columns`
+  ([#674](https://github.com/biprateep/lazy-tfm/issues/674)) is replaced,
+  before its release, by `Source(columns=...)`: `n_columns` takes only an
+  integer or `None`, and the encoder benchmark's `--n-columns` no mapping
+  ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
 - `Tabularizer` takes `reducer="pls"` and `reducer="random"`, two reducers
   that train nothing. `"pls"` keeps the partial least squares directions of
   each source, whose scores covary most with the targets given to `fit`, the
@@ -229,6 +288,14 @@ change the API.
 
 ### Changed
 
+- With `"pls"`, when no source reduced keeps a column and no other column
+  is left, those sources are reduced by `"pca"` instead, with a warning,
+  where the first kept one column of zeros, which TabPFN refuses. Beside a
+  column that passes or is selected, the output is those columns alone, as
+  before. The warning and the error of `"pls"` name what set it,
+  `reducer='pls'` as before, or the `Source` or `table` shortcut. This
+  changes the output of such fits
+  ([#677](https://github.com/biprateep/lazy-tfm/issues/677)).
 - On a GPU, TabICL sets upstream's `batch_size`, the most members per pass, to
   the largest of 8, 4, 2 or 1 that keeps one pass's column embeddings and
   every member's key/value cache within 0.6 of the GPU memory the process may

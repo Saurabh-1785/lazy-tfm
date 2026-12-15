@@ -2763,11 +2763,16 @@ def _crops_of(
                 # The fitted encoder, if any, knows the kind of its items.
                 encoder = getattr(tab, "encoders_", {}).get(name, encoder)
                 # An augmentation that moves the elements, or that does not
-                # say how a gradient passes it, moves the window.
+                # say how a gradient passes it, moves the window; a block of
+                # statistics reads every element.
                 moved = any(
                     getattr(step, "gradient_kind", None)
                     not in ("differentiable", "mask")
                     for step in augmentations
+                ) or (
+                    name in tab.statistics_
+                    if hasattr(tab, "statistics_")
+                    else tab._statistics_of(name, encoder.modality) is not None  # noqa: SLF001 - the Tabularizer's reading of its columns.
                 )
                 crops.setdefault(str(name), []).append(
                     None if moved else encoder._crop(shapes[str(name)])  # noqa: SLF001 - the encoders' contract.

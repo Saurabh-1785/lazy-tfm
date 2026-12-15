@@ -201,6 +201,33 @@ def test_gradients_reach_the_pixels_through_the_tabularizer(
 
 
 @pytest.mark.parametrize("n_columns", [3, None])
+@pytest.mark.parametrize("table", ["reduce", "corr"])
+def test_gradients_reach_the_pixels_through_a_block_of_statistics(
+    backend, images, n_columns, table
+):
+    model = _tabularized(
+        backend,
+        n_columns=n_columns,
+        table=table,
+        statistics=lazy.image.Statistics(n_channels=1),
+    )
+    model.fit(*images[:2])
+    assert ("statistics", "cutout") in model[0].methods_
+    reduced = n_columns is not None and table == "reduce"
+    for at in interp.stages(model):
+        explanation = _integrated(model, images, at=at)
+        assert explanation.feature_names == (
+            "cutout",
+            "table__pc0" if at == "tabularizer" and reduced else "number",
+        )
+    explanation = _integrated(model, images)
+    pixels = explanation.item_values["cutout"]
+    np.testing.assert_allclose(
+        pixels.sum(axis=(2, 3, 4)), explanation.values[..., 0]
+    )
+
+
+@pytest.mark.parametrize("n_columns", [3, None])
 def test_a_missing_item_or_number_gets_zero_through_the_tabularizer(
     backend, images, n_columns
 ):
@@ -1093,3 +1120,63 @@ def test_refitting_a_stage_passes_the_targets_to_a_network_that_trains(
     at = "tabularizer['cutout']"
     explanation = _explain(model.fit(*images[:2]), images, method="loco", at=at)
     assert explanation.stage == at
+
+
+def _selecting(images, method):
+    """The images beside a wider table, behind a Tabularizer that selects.
+
+    The image's embedding of four columns and the table of four keep
+    two of each by ``method``.
+    """
+    rng = np.random.default_rng(5)
+    parts = list(images)
+    for k in (0, 2):
+        parts[k] = parts[k].assign(
+            **{name: rng.normal(size=len(parts[k])) for name in ("p", "q", "r")}
+        )
+    tab = lazy.Tabularizer(
+        {
+            "cutout": lazy.Source(
+                lazy.image.Pixels(size=2, n_channels=1),
+                method=method,
+                columns=2,
+            )
+        },
+        n_columns=4,
+        table=method,
+    )
+    return tab, parts
+
+
+@pytest.mark.parametrize("method", ["corr", "qr", "leverage"])
+@pytest.mark.parametrize("at", [None, "tabularizer", "tabularizer[*]"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"method": "loco", "exact": True},
+        {"method": "shapley", "exact": True},
+        {"method": "gradient"},
+    ],
+    ids=["loco", "shapley", "gradient"],
+)
+def test_attributions_run_through_selected_sources_at_every_stage(
+    backend, images, method, at, options
+):
+    tab, parts = _selecting(images, method)
+    model = lazy.make_pipeline(tab, backend()).fit(*parts[:2])
+    assert model[0].methods_ == {
+        ("items", "cutout"): (method, 2),
+        ("table", None): (method, 2),
+    }
+    explanation = _explain(model, parts, at=at, **options)
+    assert np.isfinite(explanation.values).all()
+    if at is None:
+        assert set(explanation.feature_names) == {"cutout", *"pqr", "number"}
+    if at == "tabularizer":
+        # The embedding's columns are the cutout's, and each column of the
+        # table selected is its own.
+        table = model[0].selected_["table", None]
+        assert set(explanation.feature_names) == {
+            "cutout",
+            *(name.removeprefix("remainder__") for name in table),
+        }
