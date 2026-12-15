@@ -443,7 +443,8 @@ def initial(
     standardized.
 
     Args:
-        architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or ``"linear"``.
+        architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or
+            ``"linear"``.
         inputs: What the network reads of the context's rows, the scaled
             sources side by side, shape (n_rows, n_inputs).
         absent: Which items each row lacks, shape (n_rows, n_items); a
@@ -527,7 +528,8 @@ def forward(
 
     Args:
         network: The network's arrays by name, of the kind of ``inputs``.
-        architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or ``"linear"``.
+        architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or
+            ``"linear"``.
         inputs: The scaled sources side by side, a numpy array or a torch
             tensor, which keeps its gradient, shape (n_rows, n_inputs).
         absent: Which items each row lacks, bool of that kind, shape
