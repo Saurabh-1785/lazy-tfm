@@ -230,8 +230,7 @@ Integrated gradients keep it missing along the whole path, so the values of
 the row still sum to what the path adds. A gradient cannot credit the fact
 that a value is missing; a removal method, such as permutation or leave one
 covariate out, can. The differentiable passes of TabPFN, TabICL, TabFM, LimiX
-and Kumo read a missing value; that of Causilo 1.0 does not yet, and Causilo
-1.5 has none.
+and Kumo read a missing value; that of Causilo does not yet.
 TabPFN v3.5 fills a missing value with its column's mean before it ranks the
 column, so many missing values tie many context rows at the mean. The default
 baseline is near that mean, and there the smoothed ranks depart most from the
@@ -266,9 +265,9 @@ and `explanation.sum_error` their difference from the sum, which shows whether
 
 The context takes no gradient in either method, so every backend encodes the
 context once, without autograd, and the graph of a pass holds the points of
-the rows explained alone: TabPFN, TabICL and Kumo through upstream's cache of
-attention keys and values, TabFM through upstream's prefill and decode, and
-LimiX through lazy's own cache of its layers. `kv_cache=False` turns this off.
+the rows explained alone: TabPFN, TabICL, Kumo and Causilo through upstream's
+cache of attention keys and values, TabFM through upstream's prefill and
+decode, and LimiX through lazy's own cache of its layers. `kv_cache=False` turns this off.
 On a 16 GB GPU, one row's `method="gradient"` through a `Tabularizer` of
 images and text then TabPFN v3.5 peaks at 4.3 GiB of GPU memory against 250
 context rows, 7.3 GiB against 1,000 and 10.0 GiB against 3,000; without the
@@ -346,7 +345,9 @@ where $e_k$ are the distinct context values of the column, $m_k$ the number of
 context rows at each, and $n$ the number of context rows. A value outside
 the context's range is held at the midrank of the nearest extreme,
 $r_{\min} = m_1/(2n)$ and $r_{\max} = 1 - m_K/(2n)$ for the lowest and the
-highest distinct values.
+highest distinct values. Causilo 1.5 (`version="v1.5"`) ranks each value of
+its view the same way, but holds none: its rank is 0 below the context's range
+and 1 above it, $r_{\min} = 0$ and $r_{\max} = 1$.
 The rank is a step function of the query: its gradient is zero between the
 context values, and it jumps at each of them. A gradient misses those jumps,
 and so does every step of integrated gradients. On TabPFN v3.5, integrated

@@ -12,7 +12,7 @@ answering from the context it was fitted on.
 It replaces the private lazy names in ``LAZY_SEAMS``, and upstream's
 ``engine_for_fit``, whose engine would read the checkpoint's config.
 :func:`install_random_network` instead keeps upstream's regressor and runs
-it on a small random network of Causilo 1.0's architecture.
+it on a small random network of either release's architecture.
 """
 
 import inspect
@@ -145,12 +145,26 @@ SMALL_CONFIG = {
 }
 """A Causilo 1.0 regression network, small enough for a CPU test."""
 
+SMALL_CONFIG_15 = {
+    "max_classes": 0,
+    "width": 16,
+    "column_depth": 2,
+    "prediction_depth": 1,
+}
+"""A Causilo 1.5 regression network, small enough for a CPU test: two
+column and row stages, so that both kinds of row layer run, and a width
+divisible by its eight row heads.
+"""
 
-def install_random_network(monkeypatch, folder):
-    """Runs upstream's own regressor on a seeded random 1.0 network.
+_N_QUANTILES = 999
+"""The quantiles both releases' regression heads return per row."""
+
+
+def install_random_network(monkeypatch, folder, version="v1.0"):
+    """Runs upstream's own regressor on a seeded random network.
 
     The checkpoint is ``folder``, holding the release's architecture tag and
-    empty weights, which upstream reads only to choose its 1.0 runtime; the
+    empty weights, which upstream reads only to choose its runtime; the
     network the backend loads is built, not read, every parameter drawn
     from a seeded normal scaled by its fan-in, since upstream leaves some
     empty for the checkpoint to fill. The head's bias puts the quantiles at
@@ -160,26 +174,31 @@ def install_random_network(monkeypatch, folder):
     Args:
         monkeypatch: The test's ``monkeypatch`` fixture.
         folder: An empty directory, a :class:`pathlib.Path`.
+        version: The release whose architecture the network has,
+            ``"v1.0"`` (:data:`SMALL_CONFIG`) or ``"v1.5"``
+            (:data:`SMALL_CONFIG_15`).
 
     Returns:
         The networks the backend loaded, a list.
     """
     pytest.importorskip("causilo")
     torch = pytest.importorskip("torch")
-    from causilo.v1_0 import model  # noqa: PLC0415 - optional extra.
+    release = version.removeprefix("v")
 
     weights = folder / "regressor"
     weights.mkdir()
-    (weights / "config.json").write_text('{"architecture": "causilo-v1.0"}')
+    (weights / "config.json").write_text(
+        f'{{"architecture": "causilo-v{release}"}}'
+    )
     (weights / "model.safetensors").write_bytes(b"")
     loaded = []
 
     def load(path, model_version, device, bf16_output):
         del path, bf16_output  # Unused: nothing is read.
-        assert model_version == "1.0"
-        network = model.Model(model.ModelConfig(**SMALL_CONFIG))
+        assert model_version == release
+        network, head = _small_network(release)
         generator = torch.Generator().manual_seed(0)
-        levels = torch.linspace(0.001, 0.999, SMALL_CONFIG["outputs"])
+        levels = torch.linspace(0.001, 0.999, _N_QUANTILES)
         with torch.no_grad():
             for parameter in network.parameters():
                 fan_in = parameter.shape[-1] if parameter.ndim > 1 else 1
@@ -187,7 +206,7 @@ def install_random_network(monkeypatch, folder):
                     torch.randn(parameter.shape, generator=generator)
                     / fan_in**0.5
                 )
-            network.head.output.bias.copy_(3 * torch.special.ndtri(levels))
+            head.output.bias.copy_(3 * torch.special.ndtri(levels))
         loaded.append(network.eval().to(device))
         return loaded[-1]
 
@@ -205,8 +224,30 @@ def install_random_network(monkeypatch, folder):
         monkeypatch,
         LAZY_SEAMS,
         {
-            "lazy.models.causilo._N_QUANTILES": SMALL_CONFIG["outputs"],
+            "lazy.models.causilo._N_QUANTILES": _N_QUANTILES,
             "lazy.models.causilo._load_network": load,
         },
     )
     return loaded
+
+
+def _small_network(release):
+    """A release's small regression network, unfilled, and its head.
+
+    Args:
+        release: ``"1.0"`` or ``"1.5"``.
+
+    Returns:
+        A tuple (network, head): the ``torch.nn.Module`` and its quantile
+        head, whose ``output`` layer gives the quantiles.
+    """
+    if release == "1.0":
+        from causilo.v1_0 import model  # noqa: PLC0415 - optional extra.
+
+        network = model.Model(model.ModelConfig(**SMALL_CONFIG))
+        return network, network.head
+    from causilo.v1_5.nn import model as model15  # noqa: PLC0415
+    from causilo.v1_5.nn import model_config  # noqa: PLC0415
+
+    network = model15.Model(model_config.ModelConfig(**SMALL_CONFIG_15))
+    return network, network.prediction.head

@@ -90,23 +90,39 @@ the CPU. A pickle leaves out each upstream regressor, whose own pickle works
 only with the same package versions and the checkpoint at the same path, and
 the first prediction refits it from the context it keeps, to the same answer.
 
-Causilo 1.0 has a differentiable forward pass, which the gradient methods of
-{func}`lazy.interp.explain` and the reducers' training use, under an explicit
-`transforms`, such as `transforms=("none",)`. LAZY computes upstream's
-standardized view on the graph, in double precision: the standardization,
-the two-pass bounds of four standard deviations and the arcsinh beyond them.
-It standardizes the targets as upstream does, and then runs upstream's
-network, as `predict` runs it. The columns are those that upstream kept at
-the fit: a column constant in the fit's context gets no gradient, even in a
-context that moves, as when a reducer trains. The view equals upstream's to the last bit of float32. On a
-CPU the pass's mean equals that of `predict` within $2\times 10^{-6}$ of the
-targets' standard deviation, the float32 rounding of upstream's key/value
-cache and of its chunks of queries. On an RTX 5080 GPU, under upstream's
-float16 autocast, they agree within $2\times 10^{-3}$ of it when the pass
-puts the context on the graph and `predict` reads it from the cache, and to
-float64 rounding when both read the cache or neither does. The pass does not
-yet read a missing value. Causilo 1.5, and Causilo's
-own recipe (`transforms="auto"`), have no differentiable pass yet.
+Both versions have a differentiable forward pass, which the gradient methods
+of {func}`lazy.interp.explain` and the reducers' training use, under an
+explicit `transforms`, such as `transforms=("none",)`. LAZY computes
+upstream's standardized view on the graph, in double precision: the
+standardization, the two-pass bounds of four standard deviations and the
+arcsinh beyond them. In 1.5 it also orders the columns as upstream does, and
+sorts within each row the columns that are equal in the context. It
+standardizes the targets as upstream does, and then runs upstream's network,
+as `predict` runs it. The columns are those that upstream kept at the fit: a
+column constant in the fit's context gets no gradient, even in a context that
+moves, as when a reducer trains. The view equals upstream's to the last bit
+of float32. On a CPU the pass's mean equals that of `predict` within
+$2\times 10^{-6}$ of the targets' standard deviation in 1.0, the float32
+rounding of upstream's key/value cache and of its chunks of queries, and to
+float64 rounding in 1.5 ($2\times 10^{-16}$ of it with the checkpoint, on 100
+context rows of 3 columns). On an RTX 5080 GPU, under upstream's float16
+autocast, 1.0's agree within $2\times 10^{-3}$ of it when the pass puts the
+context on the graph and `predict` reads it from the cache, and to float64
+rounding when both read the cache or neither does. 1.5's agree within
+$5\times 10^{-3}$ of it in every case, with the checkpoint on 160 context
+rows of 4 columns: there `predict` runs upstream's fused kernels, which run
+only without autograd, and the pass runs their torch equivalents, so they
+round apart in float16.
+
+Causilo 1.5 ranks each value among the context's values of its column inside
+its network, so the gradient methods smooth the ranks of the queries (see
+[Models that rank their inputs](../guide/interpretability.md#models-that-rank-their-inputs)).
+Where two columns are equal in a context row, 1.5's sort of the two is a kink
+of the pass in the context: with the checkpoint, the gradient of the mean in
+such a column was up to 300 times the largest in a column without an equal
+one, of opposite signs in the two columns. The pass does not yet read a
+missing value. Causilo's own recipe (`transforms="auto"`) has no
+differentiable pass yet.
 
 On a CPU, and on an NVIDIA GB10 GPU, our prediction equals that of
 `CausiloRegressor` loading the same checkpoint itself, bit for bit, for both

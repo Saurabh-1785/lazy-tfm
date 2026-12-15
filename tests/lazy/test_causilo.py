@@ -2,12 +2,13 @@
 # Copyright (c) 2025 Biprateep Dey
 """Causilo's differentiable pass: upstream's arithmetic, on the graph.
 
-Most tests run upstream's own code on a small random network of Causilo 1.0's
-architecture, which needs no download; the checkpoint tests run the pinned
-weights.
+Most tests run upstream's own code on a small random network of either
+release's architecture, which needs no download; the checkpoint tests run
+the pinned weights.
 """
 
 import pickle
+import types
 import unittest
 
 import fakes
@@ -20,35 +21,87 @@ from lazy import testing
 from lazy.models import _differentiable
 from lazy.models import causilo
 
+_VERSIONS = ["v1.0", "v1.5"]
+"""Both releases, each of which has a pass."""
+
+
+@pytest.fixture(params=_VERSIONS)
+def version(request):
+    """Each release in turn."""
+    return request.param
+
 
 @pytest.fixture
-def random_network(monkeypatch, tmp_path):
-    """Upstream's own code on a small random 1.0 network; see the fake."""
-    return fake_causilo.install_random_network(monkeypatch, tmp_path)
+def random_network(monkeypatch, tmp_path, version):
+    """Upstream's own code on a small random network; see the fake.
+
+    Returns:
+        A namespace of the release's ``version`` and the ``networks`` the
+        backend loaded, a list.
+    """
+    return types.SimpleNamespace(
+        version=version,
+        networks=fake_causilo.install_random_network(
+            monkeypatch, tmp_path, version
+        ),
+    )
 
 
 def _data(n_rows=80, n_queries=20, seed=0):
-    """A small table, a constant column among its features."""
+    """A small table: a constant column, and two equal in the context only.
+
+    Causilo 1.5 sorts the two equal columns within each query row.
+    """
     rng = np.random.default_rng(seed)
-    X = rng.normal(size=(n_rows + n_queries, 4))
+    X = rng.normal(size=(n_rows + n_queries, 5))
     X[:, 1] = np.exp(X[:, 1])
     X[:, 3] = 2.0
+    X[:n_rows, 4] = X[:n_rows, 0]
     y = X[:, 0] + np.log(X[:, 1]) + 0.3 * rng.normal(size=n_rows + n_queries)
     return X[:n_rows], y[:n_rows], X[n_rows:], y[n_rows:]
 
 
+def _fit(version, n_estimators=1, **params):
+    """A model of the version under an explicit ``transforms``, fitted."""
+    X, y, _, _ = _data()
+    return lazy.CausiloQuantile(
+        **{"transforms": ("none",), **params},
+        n_estimators=n_estimators,
+        version=version,
+        device="cpu",
+        progress=False,
+    ).fit(X, y)
+
+
 def _cases():
-    """Tables for the "none" view: ties, far outliers, and gaps."""
+    """Tables for the views: ties, far outliers, a constant, and gaps."""
     rng = np.random.default_rng(0)
-    X = rng.lognormal(size=(200, 5))
+    X = rng.lognormal(size=(200, 6))
     X[:, 1] = np.round(X[:, 1])
     X[:3, 2] = 80.0
     X[:, 4] = 3.0
+    # Equal columns, which Causilo 1.5 sorts within each query row.
+    X[:, 5] = X[:, 0]
+    X[7, [0, 5]] = 0.0
     gaps = X.copy()
     gaps[rng.random(gaps.shape) < 0.1] = np.nan
     gaps[:, 3] = np.nan
     gaps[5, 3] = 1.0
-    return {"ties and outliers": X, "gaps": gaps, "two rows": X[:2]}
+    return {
+        "ties and outliers": X,
+        "gaps": gaps,
+        "two rows": X[:2],
+        "one row": X[:1],
+    }
+
+
+def _queries():
+    """Queries for :func:`_cases`: a missing row, a far value, signed zeros."""
+    query = np.random.default_rng(1).lognormal(size=(30, 6)) * 3
+    query[0] = np.nan
+    query[1, 0] = 1e3
+    query[2, [0, 5]] = [-0.0, 0.0]
+    return query
 
 
 @pytest.mark.parametrize("name", ["ties and outliers", "gaps", "two rows"])
@@ -57,10 +110,8 @@ def test_the_none_view_is_upstreams_normalizer_to_the_float32_bit(name):
     torch = pytest.importorskip("torch")
     from causilo.v1_0.data import normalization  # noqa: PLC0415
 
-    context = _cases()[name]
-    query = np.random.default_rng(1).lognormal(size=(30, 5)) * 3
-    query[0] = np.nan
-    query[1, 0] = 1e3
+    context = _cases()[name][:, :5]
+    query = _queries()[:, :5]
     fitted = normalization.Normalizer.fit(context, "none")
     views = causilo._none_view(torch.tensor(context), torch.tensor(query))
     for view, table in zip(views, (context, query), strict=True):
@@ -71,7 +122,7 @@ def test_the_none_view_is_upstreams_normalizer_to_the_float32_bit(name):
 
 def test_the_none_view_gives_missing_values_no_gradient_and_others_finite():
     torch = pytest.importorskip("torch")
-    gaps = _cases()["gaps"]
+    gaps = _cases()["gaps"][:, :5]
     context = torch.tensor(gaps, requires_grad=True)
     query = torch.tensor(gaps[:20] * 2, requires_grad=True)
     views = causilo._none_view(context, query)
@@ -82,10 +133,61 @@ def test_the_none_view_gives_missing_values_no_gradient_and_others_finite():
         assert table.grad.abs().sum() > 0
 
 
+def _view_15(context, query):
+    """Causilo 1.5's view of both tables, lazy's and upstream's."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
+    from causilo.v1_5.data import feature_views  # noqa: PLC0415
+
+    columns = columns_lib.CanonicalColumns.fit(
+        context, effective_rows=len(context)
+    )
+    fitted, (view,) = feature_views.FeatureViews.fit_transform(
+        columns.transform(context), view_count=1
+    )
+    (query_view,) = fitted.transform(columns.transform(query))
+    ours = causilo._identity_view(
+        causilo._canonical(torch.tensor(context), columns),
+        causilo._canonical(torch.tensor(query), columns),
+    )
+    return ours, (view, query_view)
+
+
+@pytest.mark.parametrize(
+    "name", ["ties and outliers", "gaps", "two rows", "one row"]
+)
+def test_the_15_view_is_upstreams_to_the_float32_bit(name):
+    ours, upstream = _view_15(_cases()[name], _queries())
+    for view, expected in zip(ours, upstream, strict=True):
+        np.testing.assert_array_equal(view.float().numpy(), expected)
+
+
+@pytest.mark.parametrize("name", ["gaps", "one row"])
+def test_the_15_view_gives_missing_values_no_gradient_and_others_finite(name):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    from causilo.v1_5.data import columns as columns_lib  # noqa: PLC0415
+
+    table = _cases()[name]
+    columns = columns_lib.CanonicalColumns.fit(table, effective_rows=len(table))
+    context = torch.tensor(table, requires_grad=True)
+    query = torch.tensor(_queries(), requires_grad=True)
+    views = causilo._identity_view(
+        causilo._canonical(context, columns), causilo._canonical(query, columns)
+    )
+    sum(view.nan_to_num().sum() for view in views).backward()
+    for tensor in (context, query):
+        assert tensor.grad.isfinite().all()
+        assert (tensor.grad[tensor.isnan()] == 0).all()
+        assert tensor.grad.abs().sum() > 0
+
+
 @pytest.mark.parametrize(
     "params",
     [
         {"n_estimators": 1},
+        {"n_estimators": 1, "kv_cache": False},
         {"n_estimators": 3, "bag_size": 50},
         {"n_estimators": 2, "transforms": ("quantile", "none")},
     ],
@@ -95,15 +197,15 @@ def test_the_pass_matches_predict_on_upstreams_network(random_network, params):
     X, y, X_test, y_test = _data()
     model = lazy.CausiloQuantile(
         **{"transforms": ("none",), **params},
-        version="v1.0",
+        version=random_network.version,
         device="cpu",
         progress=False,
     ).fit(X, y)
     query = torch.tensor(X_test, requires_grad=True)
     context = torch.tensor(X, requires_grad=True)
     density = model._differentiable_density(query, context, y)
-    # The network is float32: upstream's cached context, and its query
-    # chunks, which it sizes by the free memory, round apart from the pass.
+    # The network is float32: 1.0's cached context, and its query chunks,
+    # which it sizes by the free memory, round apart from the pass.
     np.testing.assert_allclose(
         density.mean().detach().numpy(),
         model.predict_distribution(X_test).mean(),
@@ -113,9 +215,11 @@ def test_the_pass_matches_predict_on_upstreams_network(random_network, params):
     density.log_prob(torch.tensor(y_test)).sum().backward()
     for grad in (query.grad, context.grad):
         assert grad.isfinite().all() and grad.abs().sum() > 0
-    # The constant column, which upstream drops, has no gradient.
+    # The constant column, which upstream drops, has no gradient, and the
+    # column equal to another in the context has one.
     assert (query.grad[:, 3] == 0).all() and (context.grad[:, 3] == 0).all()
-    assert all(p.grad is None for p in random_network[0].parameters())
+    assert query.grad[:, 4].abs().sum() > 0
+    assert all(p.grad is None for p in random_network.networks[0].parameters())
 
 
 def test_a_constant_context_reads_upstreams_cache_as_predict_does(
@@ -123,13 +227,7 @@ def test_a_constant_context_reads_upstreams_cache_as_predict_does(
 ):
     torch = pytest.importorskip("torch")
     X, y, X_test, _ = _data()
-    model = lazy.CausiloQuantile(
-        n_estimators=2,
-        transforms=("none",),
-        version="v1.0",
-        device="cpu",
-        progress=False,
-    ).fit(X, y)
+    model = _fit(random_network.version, n_estimators=2)
     with _differentiable.constant_context():
         density = model._differentiable_density(
             torch.tensor(X_test, requires_grad=True), torch.tensor(X), y
@@ -145,13 +243,7 @@ def test_a_constant_context_reads_upstreams_cache_as_predict_does(
 def test_an_unpickled_model_refits_its_regressor_for_the_pass(random_network):
     torch = pytest.importorskip("torch")
     X, y, X_test, _ = _data()
-    model = lazy.CausiloQuantile(
-        n_estimators=1,
-        transforms=("none",),
-        version="v1.0",
-        device="cpu",
-        progress=False,
-    ).fit(X, y)
+    model = _fit(random_network.version)
     expected = model.predict_distribution(X_test).mean()
     restored = pickle.loads(pickle.dumps(model))
     density = restored._differentiable_density(
@@ -162,14 +254,25 @@ def test_an_unpickled_model_refits_its_regressor_for_the_pass(random_network):
     )
 
 
-def test_lazys_gradient_check_passes_on_upstreams_network(random_network):
+@pytest.mark.parametrize(
+    "check",
+    [
+        "the_gradient_pass_matches_predict",
+        "the_gradient_pass_reads_missing_values",
+        "explain_gives_gradients",
+    ],
+)
+def test_lazys_gradient_checks_pass_on_upstreams_network(random_network, check):
     testing.backend_checks(
-        "causilo", version="v1.0", n_estimators=2, device="cpu"
-    )["the_gradient_pass_matches_predict"]()
+        "causilo", version=random_network.version, n_estimators=2, device="cpu"
+    )[check]()
 
 
-def test_causilo_15_has_no_pass_yet(monkeypatch):
+def test_a_version_without_a_pass_is_refused_before_it_runs(monkeypatch):
     torch = pytest.importorskip("torch")
+    monkeypatch.setattr(
+        causilo.CausiloQuantile, "differentiable_versions", ("v1.0",)
+    )
     X, y, X_test, _ = _data()
     model = fakes.Backend("causilo", monkeypatch)(
         version="v1.5", transforms=("none",), outlier_threshold=None
@@ -178,7 +281,10 @@ def test_causilo_15_has_no_pass_yet(monkeypatch):
         model._differentiable_density(torch.tensor(X_test), torch.tensor(X), y)
 
 
-def test_lazys_gradient_checks_skip_causilo_15(monkeypatch):
+def test_lazys_gradient_checks_skip_a_version_without_a_pass(monkeypatch):
+    monkeypatch.setattr(
+        causilo.CausiloQuantile, "differentiable_versions", ("v1.0",)
+    )
     fakes.install("causilo", monkeypatch)
     check = testing.backend_checks(
         "causilo", version="v1.5", n_estimators=2, device="cpu"
@@ -190,13 +296,7 @@ def test_lazys_gradient_checks_skip_causilo_15(monkeypatch):
 def test_the_pass_reads_the_targets_it_is_given(random_network):
     torch = pytest.importorskip("torch")
     X, y, X_test, _ = _data()
-    model = lazy.CausiloQuantile(
-        n_estimators=1,
-        transforms=("none",),
-        version="v1.0",
-        device="cpu",
-        progress=False,
-    ).fit(X, y)
+    model = _fit(random_network.version)
     context, query = torch.tensor(X), torch.tensor(X_test)
     density = model._differentiable_density(query, context, y)
     # Upstream standardizes the targets, so a shift moves every quantile.
@@ -212,6 +312,106 @@ def test_causilos_own_recipe_is_refused_before_the_pass_runs(monkeypatch):
     model = fakes.Backend("causilo", monkeypatch)().fit(X, y)
     with pytest.raises(ValueError, match="transforms"):
         model._differentiable_density(torch.tensor(X_test), torch.tensor(X), y)
+
+
+def _ranks_15(values, context, n_points, whole=True):
+    """Upstream's 1.5 ranks of values in one column, exact and smoothed.
+
+    Args:
+        values: The query values, shape (n_queries,).
+        context: The context values, shape (n_context,).
+        n_points: The points of each path among the queries.
+        whole: Whether upstream ranks the context rows and the queries, as
+            in a whole pass, or the queries alone, as against a cache.
+
+    Returns:
+        A tuple (exact, smoothed) of the queries' ranks, each of shape
+        (n_queries,).
+    """
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    from causilo.v1_5.nn import ecdf  # noqa: PLC0415
+    from causilo.v1_5.nn import embeddings  # noqa: PLC0415
+
+    causilo._install_graph_hooks()
+    cells = torch.tensor(np.concatenate([context, values]), dtype=torch.float32)
+    cells = cells[None, :, None]
+    fitted = ecdf.fit_ecdf_context(cells, len(context))
+    if not whole:
+        cells = cells[:, len(context) :]
+    queries = slice(len(cells[0]) - len(values), None)
+    exact = embeddings.ecdf_ranks(cells, fitted)[0, queries, 0]
+    graph = causilo._GraphPass(len(context), len(values), n_points)
+    with causilo._graph_pass(graph):
+        soft = embeddings.ecdf_ranks(cells, fitted)[0, queries, 0]
+    return exact.numpy(), soft.numpy()
+
+
+def test_15s_smoothed_ranks_are_continuous_and_tend_to_its_exact_ranks():
+    # Three rows tie at the minimum and four at the maximum.
+    context = np.array([0.0, 0, 0, 1, 2, 3, 4, 4, 4, 4])
+    values = np.arange(-2.0, 6.0, 0.001) + 0.0005
+    # 5 distinct values a gap of 1 apart: h = 1/2 at one step.
+    exact, soft = _ranks_15(values, context, 1)
+    # The steepest slope is (4 phi(0) / h) / 10 rows, below 0.33 a unit.
+    assert np.abs(np.diff(soft)).max() < 0.001
+    # Upstream's rank is 0 below the range and 1 above it; three bandwidths
+    # beyond, the smoothed rank is within 4 Phi(-3) / 10 rows of it.
+    far = (values < -1.5) | (values > 5.5)
+    np.testing.assert_array_equal(exact[far], values[far] > 0)
+    np.testing.assert_allclose(soft[far], exact[far], atol=6e-4)
+    # As h goes to 0, it is upstream's everywhere, the extremes included:
+    # paths that stay put over 10**6 points have h = 5 / (2 (10**6 - 1)).
+    values = np.array([-1.0, 0.0, 0.5, 2.5, 4.0, 5.0])
+    exact, soft = _ranks_15(np.tile(values, 10**6), context, 10**6)
+    np.testing.assert_allclose(soft, exact, atol=1e-5)
+
+
+def test_15s_queries_ranked_against_a_cache_get_the_whole_passs_ranks():
+    rng = np.random.default_rng(0)
+    context = np.round(rng.normal(size=50), 1)
+    # Three paths of 4 points, point by point, as explain lays them out.
+    values = (np.linspace(-2, 2, 4)[:, None] * rng.normal(size=3) + 0.3).ravel()
+    exact, whole = _ranks_15(values, context, 4)
+    _, alone = _ranks_15(values, context, 4, whole=False)
+    np.testing.assert_array_equal(alone, whole)
+    assert not np.array_equal(whole, exact)
+
+
+def test_smoothing_changes_15s_query_gradient_and_nothing_outside_it(
+    monkeypatch, tmp_path
+):
+    torch = pytest.importorskip("torch")
+    fake_causilo.install_random_network(monkeypatch, tmp_path, "v1.5")
+    X, y, X_test, y_test = _data()
+    model = _fit("v1.5")
+    expected = model.predict_distribution(X_test).mean()
+
+    def gradient():
+        """The pass's means and the gradient of its log-likelihood."""
+        query = torch.tensor(X_test, requires_grad=True)
+        density = model._differentiable_density(query, torch.tensor(X), y)
+        density.log_prob(torch.tensor(y_test)).sum().backward()
+        return density.mean().detach().numpy(), query.grad.numpy()
+
+    means, exact = gradient()
+    with _differentiable.smoothed_ranks(1):
+        smoothed_means, smoothed = gradient()
+        # Upstream's own predict ranks exactly, whatever the context.
+        np.testing.assert_array_equal(
+            model.predict_distribution(X_test).mean(), expected
+        )
+    assert np.isfinite(smoothed).all()
+    assert not np.allclose(smoothed, exact)
+    # Smoothed ranks stay close to the exact ones.
+    np.testing.assert_allclose(
+        smoothed_means, means, rtol=0, atol=0.1 * y.std()
+    )
+    # Outside the block the ranks are exact again.
+    again_means, again = gradient()
+    np.testing.assert_array_equal(again, exact)
+    np.testing.assert_array_equal(again_means, means)
+    np.testing.assert_allclose(means, expected, rtol=0, atol=1e-6 * y.std())
 
 
 @pytest.mark.checkpoint
@@ -243,3 +443,39 @@ def test_the_pass_matches_predict_on_the_checkpoint(params):
     assert query.grad.isfinite().all() and context.grad.isfinite().all()
     # The shared network collects no gradient for its weights.
     assert all(p.grad is None for p in model._network().parameters())
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("kv_cache", [False, True])
+def test_15s_pass_matches_predict_on_the_checkpoint(kv_cache):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("causilo")
+    X, y, X_test, y_test = _data(n_rows=100)
+    # Three columns, two of them equal in the context.
+    X, X_test = X[:, [0, 1, 4]], X_test[:, [0, 1, 4]]
+    model = lazy.CausiloQuantile(
+        n_estimators=1,
+        version="v1.5",
+        device="cpu",
+        progress=False,
+        kv_cache=kv_cache,
+        transforms=("none",),
+    ).fit(X, y)
+    expected = model.predict_distribution(X_test).mean()
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(query, context, y)
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(), expected, rtol=0, atol=1e-6 * y.std()
+    )
+    density.log_prob(torch.tensor(y_test)).sum().backward()
+    for grad in (query.grad, context.grad):
+        assert grad.isfinite().all() and grad.abs().sum() > 0
+    assert all(p.grad is None for p in model._network().parameters())
+    with _differentiable.constant_context():
+        cached = model._differentiable_density(
+            torch.tensor(X_test), torch.tensor(X), y
+        )
+    np.testing.assert_allclose(
+        cached.mean().numpy(), expected, rtol=0, atol=1e-6 * y.std()
+    )

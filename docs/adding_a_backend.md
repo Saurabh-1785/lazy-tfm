@@ -122,9 +122,9 @@ A backend whose pass covers some of its versions only lists them in
 `NotImplementedError`, and the gradient checks of `lazy.testing` skip it.
 
 A network that ranks each query cell among the context's values of its
-column, as TabPFN v3.5 does, has a zero gradient in the query between those
-values. Its backend lists those versions in `ranking_versions`, and its
-`_forward_group` smooths the query rows' ranks while
+column, as TabPFN v3.5 and Causilo 1.5 do, has a zero gradient in the query
+between those values. Its backend lists those versions in `ranking_versions`,
+and its `_forward_group` smooths the query rows' ranks while
 `_differentiable.rank_smoothing()` returns an `n_points`, adding
 `_differentiable.soft_rank_offsets` to the exact counts. Its query rows
 are then `n_points` blocks of the same rows, one point of each row's path per
