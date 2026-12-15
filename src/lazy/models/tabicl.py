@@ -1000,7 +1000,10 @@ def _refitted(regressor: Any, X: Any) -> Any:
     As upstream's ``fit`` makes it: its encoder of the columns, then the
     generator, each a clone of the regressor's, fitted on ``X`` without a
     gradient and on the fit's targets, which the generator of a regressor
-    only holds. The regressor is left as it is.
+    only holds. Its members are put in the fit's order of the norm methods
+    (:func:`_order_members`), as lazy's fit puts them: upstream's own order
+    changes with the interpreter's string hashing, and the members' features
+    are laid out in it. The regressor is left as it is.
 
     Args:
         regressor: A fitted ``TabICLRegressor``.
@@ -1013,7 +1016,8 @@ def _refitted(regressor: Any, X: Any) -> Any:
     encoded = sklearn_base.clone(regressor.X_encoder_).fit_transform(
         X.detach().cpu().double().numpy()
     )
-    return sklearn_base.clone(generator).fit(encoded, generator.y_)
+    refitted = sklearn_base.clone(generator).fit(encoded, generator.y_)
+    return _order_generator(refitted, list(generator.ensemble_configs_))
 
 
 @contextlib.contextmanager
@@ -1088,7 +1092,25 @@ def _order_members(regressor: Any, norm_methods: list[str]) -> Any:
     Returns:
         The regressor, modified in place.
     """
-    generator = regressor.ensemble_generator_
+    _order_generator(regressor.ensemble_generator_, norm_methods)
+    return regressor
+
+
+def _order_generator(generator: Any, norm_methods: list[str]) -> Any:
+    """Puts a fitted ``EnsembleGenerator``'s members in ``norm_methods`` order.
+
+    :func:`_order_members`, on the generator alone.
+
+    Args:
+        generator: A fitted ``EnsembleGenerator``.
+        norm_methods: The norm methods, in the order to keep.
+
+    Returns:
+        The generator, modified in place.
+
+    Raises:
+        RuntimeError: If it ran a norm method not in ``norm_methods``.
+    """
     configs = generator.ensemble_configs_
     generator.ensemble_configs_ = collections.OrderedDict(
         (method, configs[method])
@@ -1100,7 +1122,7 @@ def _order_members(regressor: Any, norm_methods: list[str]) -> Any:
             f"TabICL ran norm methods {sorted(configs)} it was not given: "
             f"{norm_methods}"
         )
-    return regressor
+    return generator
 
 
 def _extra_seed(seed: int, index: int) -> int:

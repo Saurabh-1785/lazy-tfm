@@ -111,13 +111,26 @@ def test_the_moved_context_check_fails_a_pass_that_keeps_the_fits_steps(
 
 
 def _without_context_moves(monkeypatch):
-    """LimiX's pass as a backend wrote it before ``context_moves``."""
-    forward = lazy.LimiXBarDistribution._forward_group
+    """LimiX's pass as a backend wrote it before ``context_moves``.
 
-    def old(self, handle, X, y, query, group):
+    Both hooks a backend may override: ``_forward_group`` and
+    ``_differentiable_density``.
+    """
+    forward = lazy.LimiXBarDistribution._forward_group
+    density = lazy.LimiXBarDistribution._differentiable_density
+
+    def old_forward(self, handle, X, y, query, group):
         return forward(self, handle, X, y, query, group)
 
-    monkeypatch.setattr(lazy.LimiXBarDistribution, "_forward_group", old)
+    def old_density(self, query, X, y):
+        return density(self, query, X, y)
+
+    monkeypatch.setattr(
+        lazy.LimiXBarDistribution, "_forward_group", old_forward
+    )
+    monkeypatch.setattr(
+        lazy.LimiXBarDistribution, "_differentiable_density", old_density
+    )
 
 
 def test_a_pass_written_before_context_moves_still_serves_a_fixed_context(
@@ -129,6 +142,13 @@ def test_a_pass_written_before_context_moves_still_serves_a_fixed_context(
     checks = testing.backend_checks("limix", **fakes.settings("limix"))
     checks["the_gradient_pass_matches_predict"]()
     checks["explain_gives_gradients"]()
+    X, y, X_test, y_test = testing._data()
+    model = testing._differentiable_fit("limix", fakes.settings("limix"))
+    for method in ("gradient", "integrated_gradients"):
+        values = lazy.interp.explain(
+            model, X_test, y_test, X, y, method=method
+        ).values
+        assert np.isfinite(np.asarray(values)).all()
     with pytest.raises(TypeError, match="context_moves"):
         checks["the_gradient_pass_follows_a_context_that_moves"]()
 

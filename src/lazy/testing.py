@@ -518,9 +518,9 @@ def _check_the_gradient_pass_follows_a_context_that_moves(
     Given a context of other values than the fit's, with
     ``context_moves=True``, as an adaptive reducer gives it, the pass's
     means are those of :meth:`predict_distribution` of the same model
-    fitted on that context, to the tolerance of
-    :func:`_check_the_gradient_pass_matches_predict`: every step that the
-    backend fitted on the fit's context is fitted again on the one passed.
+    fitted on that context, to 1e-5 of the targets' standard deviation:
+    every step that the backend fitted on the fit's context is fitted again
+    on the one passed.
     The context moves nonlinearly, so that a step fitted on it, such as a
     power or a rank, changes.
     """
@@ -533,11 +533,16 @@ def _check_the_gradient_pass_follows_a_context_that_moves(
     density = model._differentiable_density(  # noqa: SLF001
         torch.tensor(X_test), torch.tensor(moved), y, context_moves=True
     )
+    # The pass's float32 arithmetic in torch against predict's: on lazy's
+    # checkpoints on a CPU, at most 2.6e-6 of std(y) here (LimiX), and 1.4e-6
+    # on the fit's own context (TabPFN, the_gradient_pass_matches_predict).
+    # A pass that keeps Causilo 1.5's plan of the fit's columns is 3.9e-4
+    # off, on its own recipe and a random network of 8 members.
     np.testing.assert_allclose(
         density.mean().detach().numpy(),
         refitted.predict_distribution(X_test).mean(),
         rtol=0,
-        atol=1e-4 * y.std(),
+        atol=1e-5 * y.std(),
         err_msg="the pass on a moved context is not the prediction of a fit"
         " on it",
     )

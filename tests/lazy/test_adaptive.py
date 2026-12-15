@@ -248,6 +248,99 @@ def test_a_selection_that_keeps_the_whole_table_passes_it_beside_each_network(
     )
 
 
+def _reads(tab, X, column, part=None):
+    """Whether the Tabularizer's columns move with a column of ``X``.
+
+    With ``part``, with that channel of each item of the column.
+    """
+    if part is None:
+        moved = X.assign(**{column: X[column] * 3.0 + 1.0})
+    else:
+        items = []
+        for item in X[column]:
+            item = item.copy()
+            item[..., part] = item[..., part] * 3.0 + 1.0
+            items.append(item)
+        moved = X.assign(**{column: items})
+    change = (tab.transform(moved) - tab.transform(X)).abs()
+    return bool(change.to_numpy().max() > 1e-9)
+
+
+def _with_a_wider_table(X, y):
+    """``X`` with 3 more numbers, one of them telling of ``y``."""
+    noise = np.random.default_rng(1).normal(size=(len(X), 3))
+    X = X.assign(a=noise[:, 0], b=noise[:, 1] + 0.3 * y, c=noise[:, 2])
+    return X, y
+
+
+_SELECTED_TABLES = {
+    "corr": {"n_columns": 3, "table": "corr"},
+    "corr-budget": {
+        "n_columns": 4,
+        "table": lazy.Source(method="corr", columns=2),
+    },
+}
+
+
+@pytest.mark.parametrize("table", sorted(_SELECTED_TABLES))
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_each_network_reads_every_column_of_a_table_the_default_selects_from(
+    model, data, beaten, architecture, table
+):
+    X, y = _with_a_wider_table(_as_images(data[0]), data[1])
+    settings = _SELECTED_TABLES[table]
+    curve = {"curve": lazy.image.Pixels(size=1, n_channels=6)}
+    fixed = lazy.Tabularizer(curve, **settings).fit(X, y)
+    # The default keeps 2 of the table's 4 columns, raw.
+    assert len(fixed.selected_["table", None]) == 2
+    reducer = encoders.AdaptiveReducer(architecture=architecture, n_steps=2)
+    tab = lazy.make_pipeline(
+        lazy.Tabularizer(curve, reducer=reducer, **settings),
+        sklearn_base.clone(model),
+    ).fit(X, y)[0]
+    assert tab.kept_ == "network"
+    # The network gives as many columns as the default, of each source
+    # for "separate", and reads every column of the table.
+    out = tab.get_feature_names_out()
+    assert len(out) == len(fixed.get_feature_names_out())
+    if architecture == "separate":
+        assert tab.origins_ == fixed.origins_
+    for column in ("number", "a", "b", "c"):
+        assert _reads(tab, X, column), column
+
+
+@pytest.mark.parametrize("columns", [None, 2])
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_each_network_reads_every_column_of_an_item_its_method_selects_from(
+    model, data, beaten, architecture, columns
+):
+    # The table's 4 columns are more than its share, so that the default
+    # of "pca" reduces it, as the network's default does.
+    X, y = _with_a_wider_table(_as_images(data[0]), data[1])
+    budget = {} if columns is None else {"columns": columns}
+    curve = lazy.Source(
+        lazy.image.Pixels(size=1, n_channels=6), method="corr", **budget
+    )
+    settings = {"n_columns": 4}
+    fixed = lazy.Tabularizer({"curve": curve}, **settings).fit(X, y)
+    selected = fixed.selected_["items", "curve"]
+    assert 0 < len(selected) < 6
+    reducer = encoders.AdaptiveReducer(architecture=architecture, n_steps=2)
+    tab = lazy.make_pipeline(
+        lazy.Tabularizer({"curve": curve}, reducer=reducer, **settings),
+        sklearn_base.clone(model),
+    ).fit(X, y)[0]
+    assert tab.kept_ == "network"
+    assert len(tab.get_feature_names_out()) == len(
+        fixed.get_feature_names_out()
+    )
+    if architecture == "separate":
+        assert tab.origins_ == fixed.origins_
+    # The method cuts the default's share; the network reads every channel.
+    for channel in range(6):
+        assert _reads(tab, X, "curve", channel), channel
+
+
 @pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
 def test_a_source_of_weight_0_that_the_default_reads_is_read_by_the_network(
     model, data, beaten, architecture

@@ -9,6 +9,7 @@ model's cache on the network itself, and its pickles reload a network of
 their own, from the pickled path, as soon as they are unpickled.
 """
 
+import collections
 import io
 import pathlib
 import pickle
@@ -430,14 +431,42 @@ def test_the_members_features_are_upstreams_ensemble_view(
     )
 
 
+def _group_upstream_in(monkeypatch, order):
+    """Makes upstream group its members by norm method in ``order``.
+
+    Upstream groups them in the order of a Python ``set`` of the method
+    names, which follows the interpreter's string hashing; this fixes it,
+    so that a test sees each order in any process.
+    """
+    preprocessing = pytest.importorskip("tabicl._sklearn.preprocessing")
+    generate = preprocessing.EnsembleGenerator._generate_ensemble
+
+    def grouped(self):
+        out = generate(self)
+        return tuple(
+            collections.OrderedDict(
+                (method, part[method]) for method in order if method in part
+            )
+            for part in out
+        )
+
+    monkeypatch.setattr(
+        preprocessing.EnsembleGenerator, "_generate_ensemble", grouped
+    )
+
+
+@pytest.mark.parametrize("upstream", [("none", "power"), ("power", "none")])
 @pytest.mark.parametrize("move", ["skews", "constant"])
 def test_a_moved_contexts_features_are_those_of_a_fit_on_it(
-    monkeypatch, data, move
+    monkeypatch, data, move, upstream
 ):
     torch = pytest.importorskip("torch")
     X, y, X_test = data
     X, X_test = _skewed_with_outlier(X), _skewed_with_outlier(X_test)
     backend = fakes.install("tabicl", monkeypatch)
+    # In either order of upstream's grouping, the refit's members are in
+    # the fit's order, as lazy's fit puts them.
+    _group_upstream_in(monkeypatch, upstream)
     params = {"n_estimators": 4, "device": "cpu", "progress": False}
     model = backend(**params).fit(X, y)
     moved = X.copy()

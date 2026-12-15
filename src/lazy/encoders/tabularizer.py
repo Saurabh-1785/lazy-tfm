@@ -441,7 +441,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             :class:`~lazy.encoders.AdaptiveReducer`, which also holds the
             settings of the training and the network's design. An
             adaptive reducer always reduces, to at most ``n_columns``
-            columns.
+            columns. It removes no information before its network sees
+            it: a source's method and budget set the default's cut, and so
+            the network's width, while the network reads every column of
+            every source, and only a table that the default passes whole
+            passes beside it; to leave a column out, drop it from ``X``.
         remainder: What becomes of the columns not in ``columns`` before
             they form the table: ``"passthrough"`` keeps them, ``"drop"``
             drops them, and a transformer transforms them, as in

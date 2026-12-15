@@ -299,7 +299,7 @@ change the API.
   so, a backend whose hook does not take it. `lazy.testing.backend_checks`
   has a check of it, `the_gradient_pass_follows_a_context_that_moves`: the
   pass on a context moved nonlinearly gives the means of `predict` of the
-  model fitted on that context, to 1e-4 of the targets' standard deviation.
+  model fitted on that context, to 1e-5 of the targets' standard deviation.
 - `reducer="mlp"` (`AdaptiveReducer`) is a network that reads every source
   at its full width, the weighted standardized embeddings and table, where
   it started at the principal components and learned a correction to them.
@@ -346,7 +346,11 @@ change the API.
   and keeps the default untrained, with a `default_loss_` of `NaN`. Block
   dropout drops an item's embedding and its block of statistics together,
   as an item that a row lacks has neither, so a table of one column of
-  items drops nothing.
+  items drops nothing. The trained reducer removes no information before
+  its network reads it: a source's method and budget set the default's
+  cut, and so the network's width, while the network reads every column
+  of every source, a table that the default selects from included; the
+  adaptive reducer's guide has a table of each setting's role and a figure.
   A module as `reducer` keeps its contract: it reads the standardized
   sources and the mask, starts as given, is compared with no default, and
   trains by Adam unless `weight_decay` is given. A Tabularizer pickled with

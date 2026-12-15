@@ -94,7 +94,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     reduction: each source cut by its own method, as ``reducer="pca"``
     cuts it with the same :class:`~lazy.encoders.Source` settings, but
     that the sources sharing the budget are reduced even where their
-    columns fit in it, which ``"pca"`` passes unchanged. The Tabularizer
+    columns fit in it, which ``"pca"`` passes unchanged. The network
+    removes no information before it reads it: the default's methods and
+    budgets set its width, not its input, which holds every column of every
+    source but a table that the default passes whole. The Tabularizer
     keeps the network's best step only if its validation loss is lower
     than the default's by more than one standard error of their
     difference over the validation queries, the default fitted again

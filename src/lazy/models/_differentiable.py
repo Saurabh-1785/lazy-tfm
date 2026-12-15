@@ -70,7 +70,12 @@ def check_moving_context(model: Any, label: str) -> None:
 
     Each of its hooks of the pass (``_forward_group``, ``_forward_members``
     and ``_differentiable_density``) must take ``context_moves``, as a
-    backend written before that argument does not.
+    backend written before that argument does not. The check reads the
+    signatures only: a hook that takes ``**kwargs`` is accepted whether or
+    not it reads ``context_moves``, and only :mod:`lazy.testing`'s
+    ``the_gradient_pass_follows_a_context_that_moves`` finds one that
+    ignores it; a wrapper that hides the signature without
+    :func:`functools.wraps` is accepted too, and fails at the first step.
 
     Args:
         model: A fitted backend.
@@ -173,9 +178,12 @@ def density(
         ValueError: If the backend refuses the pass: its fit is not
             differentiable, or it has no differentiable forward pass.
     """
+    # Only when it moves, so that a backend written before the argument
+    # still serves a context that does not.
+    moving = {"context_moves": True} if context_moves else {}
     try:
         return model._differentiable_density(  # noqa: SLF001 - lazy's own backends.
-            query, context, y_context, context_moves=context_moves
+            query, context, y_context, **moving
         )
     except (ValueError, NotImplementedError) as error:
         raise ValueError(f"{label}: {error}") from error

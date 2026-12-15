@@ -41,6 +41,41 @@ fits the later steps again and the model on the trained reducer's columns. A
 Tabularizer fitted on its own, outside a `LazyPipeline`, gives the default
 reduction.
 
+## What the network reads
+
+The trained reducer removes no information before its network sees it, and
+choosing `reducer="mlp"` overrides no other setting: one it cannot honour, a
+column of items passed whole, is refused, not changed. The settings of a {class}`~lazy.Source` (see {doc}`encoders`)
+shape the default reduction, the floor that the network must beat, and so the
+width of the network's output; they do not cut its input:
+
+| Setting | Default reduction | Trained reducer |
+|---|---|---|
+| `method` | how the source is cut to its share | how the floor cuts it; the network reads the whole source |
+| `columns`, a budget | the source's share | the floor's share, and so the network's number of columns for that source |
+| `columns=None`, or `table="keep"` | passes whole, outside the budget | passes whole, beside the network; a table can, a column of items is refused |
+| `weight` | its claim on the budget | its claim on the budget, and its factor in the network's input (0 read as 1) |
+
+A table that the default selects from, with `table="corr"` for example, is
+read by the network whole: the network reads every column of the table, and
+gives in place of the $k$ columns that the floor keeps raw $k$ columns of its
+own. Nothing in the Tabularizer selects columns before the network; to leave a
+column out, drop it from `X`.
+
+```{figure} ../figures/figs/adaptive_reducer.svg
+:class: lazy-figure
+:alt: Two panels over the same four sources. In the first, each source is cut by its own method to its share and the parts are joined; in the second, a network reads the two embeddings and the block of statistics whole and gives the same number of columns, the table passes beside it, and the default of the first panel is the floor it must beat.
+:width: 100%
+
+**Figure 1.** The same sources under the default reduction (a) and the trained
+reducer (b), with `n_columns=8`. The default cuts each source by its method to
+its share: PCA keeps 3 components of each embedding, and `"corr"` 2 of the 12
+statistics, raw. The network reads all 384, 768 and 12 columns and gives 8
+columns of its own (grey), as many as the default. The table, kept whole,
+passes beside both. The default is fitted alongside, and the Tabularizer keeps
+it unless the network beats it on held-out rows.
+```
+
 ## The previous design
 
 Until this release, `reducer="mlp"` started at the principal components and
@@ -248,7 +283,7 @@ the network's columns of the context the steps of the model's package that a
 fit fits on its context, such as the powers of TabICL's `"power"` members or
 Causilo's order of the columns. What is checked is that, for each of lazy's
 backends, the pass on a context moved nonlinearly gives the means of
-`predict` of the model fitted on that context, to 1e-4 of the targets'
+`predict` of the model fitted on that context, to 1e-5 of the targets'
 standard deviation (`lazy.testing`'s
 `the_gradient_pass_follows_a_context_that_moves`), and that the network's best
 loss is what `predict` scores on its columns, to a relative 1e-6 for TabICL's
