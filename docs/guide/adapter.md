@@ -64,16 +64,18 @@ column out, drop it from `X`.
 
 ```{figure} ../figures/figs/adaptive_reducer.svg
 :class: lazy-figure
-:alt: Two panels over the same four sources. In the first, each source is cut by its own method to its share and the parts are joined; in the second, a network reads the two embeddings and the block of statistics whole and gives the same number of columns, the table passes beside it, and the default of the first panel is the floor it must beat.
+:alt: Two panels over the same four sources: two embeddings, a block of statistics and a table of 10 columns. In the first, each source is cut by its own method to its share, the table by a selection of 2 of its columns, and the parts are joined into 8 columns. In the second, a network reads all four sources whole and gives 8 columns, and the default of the first panel is kept instead unless the network beats it on held-out rows.
 :width: 100%
 
 **Figure 1.** The same sources under the default reduction (a) and the trained
-reducer (b), with `n_columns=8`. The default cuts each source by its method to
-its share: PCA keeps 3 components of each embedding, and `"corr"` 2 of the 12
-statistics, raw. The network reads all 384, 768 and 12 columns and gives 8
-columns of its own (grey), as many as the default. The table, kept whole,
-passes beside both. The default is fitted alongside, and the Tabularizer keeps
-it unless the network beats it on held-out rows.
+reducer (b), with `n_columns=8`, `table="corr"` and a block of statistics for
+the image column, `statistics=lazy.Source(method="pca")`. The default cuts each source by its method to its share: PCA keeps 3, 2 and 1
+components of the two embeddings and the block of statistics, and `"corr"`
+selects 2 of the table's 10 columns, raw. The network reads all 384, 768, 12
+and 10 columns, and its output has the floor's width: 8 columns of its own
+(grey). The default is fitted alongside, as the floor, and the Tabularizer
+keeps it unless the network beats it on held-out rows. A source passed whole,
+by `columns=None` or `table="keep"`, goes beside the network instead.
 ```
 
 ## The previous design

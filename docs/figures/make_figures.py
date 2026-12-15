@@ -589,23 +589,24 @@ plt.close(fig)
 #
 # A schematic for docs/guide/adapter.md: the same four sources, two
 # embeddings, a block of statistics and a table, under the default reduction
-# and under a trained reducer. The default cuts each source by its method to
-# its share; the network reads every source whole, gives the default's
-# number of columns, and is kept only if it beats the default on held-out
-# rows. The table, kept whole, passes beside both.
+# and under a trained reducer, with `table="corr"` and the defaults
+# otherwise. The default cuts each source by its method to its share, the
+# table by a selection of 2 of its columns; the network reads every source
+# whole, the table included, gives the default's number of columns, and is
+# kept only if it beats the default on held-out rows.
 
 # %%
 # Each source: its name, its number of columns, its colour and the default's
 # share of it.
 REDUCER_SOURCES = [
     ("notes: embedding", 384, "C0", 3),
-    ("photo: embedding", 768, "C2", 3),
-    ("photo: statistics", 12, "C4", 2),
-    ("table: kept whole", 4, "C1", 4),
+    ("photo: embedding", 768, "C2", 2),
+    ("photo: statistics", 12, "C4", 1),
+    ("table", 10, "C1", 2),
 ]
 REDUCER_ROWS = [3.25, 2.45, 1.65, 0.85]  # Each source's height.
 # The model's columns: each cell's size, and the row's lower left corner.
-CELL_W, CELL_H, OUT_X, OUT_Y = 0.205, 0.42, 7.25, 2.05
+CELL_W, CELL_H, OUT_X, OUT_Y = 0.3, 0.42, 7.25, 2.05
 ARROW = dict(arrowstyle="-|>", color=INK, lw=0.9, shrinkA=0, shrinkB=2)
 
 
@@ -660,7 +661,7 @@ def _sources_column(ax: mpl.axes.Axes) -> None:
 
 
 def _output_row(ax: mpl.axes.Axes, colors: list[str]) -> None:
-    """The model's columns, coloured by what makes them, with brackets."""
+    """The model's columns, coloured by what makes them, with a bracket."""
     for k, color in enumerate(colors):
         ax.add_patch(
             mpl.patches.Rectangle(
@@ -672,33 +673,20 @@ def _output_row(ax: mpl.axes.Axes, colors: list[str]) -> None:
                 edgecolor="w",
             )
         )
-    # Brackets over the reduced columns and the table's.
     label_y = OUT_Y + CELL_H + 0.08
-    for start, stop, text in [
-        (0, 8, r"$\mathtt{n\_columns} = 8$"),
-        (8, 12, "whole"),
-    ]:
-        x0, x1 = OUT_X + start * CELL_W + 0.02, OUT_X + stop * CELL_W - 0.02
-        ax.plot(
-            [x0, x0, x1, x1],
-            [label_y, label_y + 0.08, label_y + 0.08, label_y],
-            c=INK,
-            lw=0.8,
-        )
-        ax.text(
-            (x0 + x1) / 2,
-            label_y + 0.14,
-            text,
-            ha="center",
-            va="bottom",
-            size=SMALL_SIZE,
-        )
+    x0, x1 = OUT_X + 0.02, OUT_X + len(colors) * CELL_W - 0.02
+    ax.plot(
+        [x0, x0, x1, x1],
+        [label_y, label_y + 0.08, label_y + 0.08, label_y],
+        c=INK,
+        lw=0.8,
+    )
     ax.text(
-        OUT_X + 4 * CELL_W,
-        OUT_Y - 0.12,
-        "the model's columns",
+        (x0 + x1) / 2,
+        label_y + 0.14,
+        "the model's columns,\n" r"$\mathtt{n\_columns} = 8$",
         ha="center",
-        va="top",
+        va="bottom",
         size=SMALL_SIZE,
     )
 
@@ -706,7 +694,7 @@ def _output_row(ax: mpl.axes.Axes, colors: list[str]) -> None:
 def _default_panel(ax: mpl.axes.Axes) -> None:
     """Each source cut by its own method to its share, then joined."""
     ax.set_title("(a) The default reduction", loc="left")
-    cuts = ["PCA: 3 of 384", "PCA: 3 of 768", "corr: 2 of 12", "passes whole"]
+    cuts = ["PCA: 3 of 384", "PCA: 2 of 768", "PCA: 1 of 12", "corr: 2 of 10"]
     for cut, y in zip(cuts, REDUCER_ROWS, strict=True):
         ax.annotate("", xy=(3.55, y), xytext=(2.7, y), arrowprops=ARROW)
         _box(ax, (3.6, y - 0.22), (1.9, 0.44), cut)
@@ -723,16 +711,16 @@ def _default_panel(ax: mpl.axes.Axes) -> None:
 
 
 def _trained_panel(ax: mpl.axes.Axes) -> None:
-    """One network over every source, whole, and the table beside it."""
+    """One network over every source, whole, and the floor it must beat."""
     ax.set_title("(b) The trained reducer", loc="left")
-    top, bottom = REDUCER_ROWS[0] + 0.3, REDUCER_ROWS[2] - 0.3
+    top, bottom = REDUCER_ROWS[0] + 0.3, REDUCER_ROWS[3] - 0.3
     _box(
         ax,
         (3.6, bottom),
         (1.9, top - bottom),
         "network,\ntrained through\nthe frozen\nmodel's loss",
     )
-    for y in REDUCER_ROWS[:3]:
+    for y in REDUCER_ROWS:
         ax.annotate("", xy=(3.55, y), xytext=(2.7, y), arrowprops=ARROW)
     ax.annotate(
         "",
@@ -740,29 +728,29 @@ def _trained_panel(ax: mpl.axes.Axes) -> None:
         xytext=(5.55, (top + bottom) / 2),
         arrowprops=ARROW,
     )
-    # The table that the default keeps whole goes beside the network.
-    ax.annotate(
-        "",
-        xy=(OUT_X + 10.5 * CELL_W, OUT_Y - 0.05),
-        xytext=(2.7, REDUCER_ROWS[3]),
-        arrowprops=dict(ARROW, connectionstyle="angle,angleA=0,angleB=90"),
-    )
-    ax.text(
-        4.55,
-        REDUCER_ROWS[3] + 0.06,
-        "beside the network",
-        ha="center",
-        va="bottom",
-        size=SMALL_SIZE,
-    )
-    _output_row(ax, ["0.6"] * 8 + ["C1"] * 4)
+    _output_row(ax, ["0.6"] * 8)
+    # The floor, which the Tabularizer keeps unless the network beats it.
+    middle = OUT_X + 4 * CELL_W
     _box(
         ax,
-        (6.55, 3.1),
-        (3.4, 0.85),
-        "the floor: the default (a), kept\nunless the network beats it\non "
-        "held-out rows",
+        (OUT_X, 0.55),
+        (8 * CELL_W, 0.5),
+        "the floor: the default (a)",
         dashed=True,
+    )
+    ax.annotate(
+        "",
+        xy=(middle, OUT_Y - 0.03),
+        xytext=(middle, 1.08),
+        arrowprops=dict(ARROW, ls="--"),
+    )
+    ax.text(
+        middle - 0.12,
+        1.55,
+        "kept instead unless\nthe network beats it\non held-out rows",
+        ha="right",
+        va="center",
+        size=SMALL_SIZE,
     )
 
 
