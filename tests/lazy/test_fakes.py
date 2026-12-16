@@ -24,6 +24,7 @@ import lazy
 
 STAND_INS = {
     "causilo.CausiloRegressor": fake_causilo.Regressor,
+    "causilo.CausiloClassifier": fake_causilo.Classifier,
     "tabpfn.TabPFNRegressor": fake_tabpfn.Regressor,
     "tabpfn.inference.InferenceEngine": fake_tabpfn.Executor,
     "tabicl.TabICLRegressor": fake_tabicl.Regressor,

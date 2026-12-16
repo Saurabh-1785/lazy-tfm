@@ -53,7 +53,10 @@ import types
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
+from scipy import special
+from sklearn import preprocessing
 
 from lazy import _typing
 from lazy import _warnings
@@ -171,6 +174,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             ``"auto"`` is off under any ``transforms``, as None is.
         progress: A progress bar over the query rows.
         verbose: Print log messages to stdout.
+        task: ``"auto"``, ``"regression"`` or ``"classification"``; the
+            classification head takes up to 10 classes.
+        class_shuffle: Whether each member sees a balanced class
+            permutation (``False`` gives identity permutations).
 
     Attributes:
         grid_: The resolved default output grid.
@@ -346,21 +353,31 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             "attribution": "Built with StableAI LimiX",
         }
         network = self._network()
-        self.borders_ = np.asarray(
-            network._reg_borders.detach().cpu().numpy(),  # noqa: SLF001 - no public accessor upstream.
-            dtype=np.float64,
-        )
-        self.n_buckets_ = int(self.borders_.size - 1)
+        if not self._classifies():
+            self.borders_ = np.asarray(
+                network._reg_borders.detach().cpu().numpy(),  # noqa: SLF001 - no public accessor upstream.
+                dtype=np.float64,
+            )
+            self.n_buckets_ = int(self.borders_.size - 1)
 
     def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         del X, y  # Unused: only the reason for no caches is reset.
         self._uncached_reason = None
+
+    @_ensemble.own_precision()
+    def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
+        self._uncached_reason = None
+        super()._fit_classes(X, y)
+        if self.n_classes_ > 1:
+            self._after_fit()
 
     def _after_fit(self) -> None:
         tokens: dict[int, str] = {}
         for group, handle in zip(
             self.member_groups_, self.handles_, strict=True
         ):
+            if not handle["members"]:
+                continue
             for member, entry in zip(
                 group.members, handle["members"], strict=True
             ):
@@ -373,6 +390,59 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             self._cache_members()
         self._warn_if_uncached()
 
+    def _group_member_specs(
+        self, group: _members.MemberGroup
+    ) -> tuple[tuple[str, ...], list[tuple[int, int]]]:
+        """The pipeline tokens and seeds for each member in ``group``."""
+        recipe = _limix_preprocess.auto_tokens(self._n_members())
+        tokens = group.native_transforms or tuple(
+            recipe[member.index] for member in group.members
+        )
+        seeds = _limix_preprocess.member_seeds(group.seed, group.n_members)
+        return tokens, list(seeds)
+
+    def _fit_class_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.IntArray,
+        group: _members.MemberGroup,
+    ) -> Any:
+        present = np.unique(y)
+        if present.size == 1:
+            return {"members": [], "constant_class": int(present[0])}
+        _, local_y = np.unique(y, return_inverse=True)
+        scaler, scaled_X = _fit_cls_scaler(X)
+        tokens, seeds = self._group_member_specs(group)
+        permutations = _class_permutations(
+            group.n_members,
+            len(present),
+            group.seed,
+            shuffle=self.class_shuffle,
+        )
+        members = []
+        for token, member_seed, permutation in zip(
+            tokens, seeds, permutations, strict=True
+        ):
+            pipeline = _limix_preprocess.MemberPipeline(
+                token, member_seed, shuffle=group.feature_shuffle
+            ).fit(scaled_X)
+            member = _limix_stream.Member(
+                pipeline.transform(scaled_X),
+                permutation[local_y].astype(np.float32),
+                seed=group.seed,
+                task="classification",
+            )
+            members.append(
+                {
+                    "pipeline": pipeline,
+                    "member": member,
+                    "cache": None,
+                    "use_cache": False,
+                    "permutation": permutation,
+                }
+            )
+        return {"members": members, "present": present, "scaler": scaler}
+
     def _fit_group(
         self,
         X: _typing.FloatArray,
@@ -381,11 +451,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     ) -> Any:
         mean, std = _standardisation(y)
         _bucket_edges(self.borders_, mean, std)  # Fails early if they merge.
-        recipe = _limix_preprocess.auto_tokens(self._n_members())
-        tokens = group.native_transforms or tuple(
-            recipe[member.index] for member in group.members
-        )
-        seeds = _limix_preprocess.member_seeds(group.seed, group.n_members)
+        tokens, seeds = self._group_member_specs(group)
         members = []
         for token, member_seed in zip(tokens, seeds, strict=True):
             pipeline = _limix_preprocess.MemberPipeline(
@@ -403,6 +469,28 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                 }
             )
         return {"members": members, "mean": mean, "std": std}
+
+    def _predict_class_group(
+        self, handle: Any, X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        full = np.full((len(X), self.n_classes_), -np.inf)
+        if "constant_class" in handle:
+            full[:, handle["constant_class"]] = 0.0
+            return full
+        present = handle["present"]
+        scaled_X = _apply_cls_scaler(handle["scaler"], X)
+        temperature = self._temperature()
+        member_log_probs = []
+        for entry in handle["members"]:
+            logits = self._member_logits(entry, scaled_X)[:, : len(present)]
+            scaled = logits.astype(np.float64) / temperature
+            reordered = scaled[..., entry["permutation"]]
+            member_log_probs.append(special.log_softmax(reordered, axis=-1))
+        pooled = special.logsumexp(member_log_probs, axis=0) - np.log(
+            len(member_log_probs)
+        )
+        full[:, present] = pooled
+        return full
 
     def _predict_group(
         self, handle: Any, X: _typing.FloatArray
@@ -599,6 +687,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         entries = []
         for handle in self.handles_:
             entries.extend(handle["members"])
+        if not entries:
+            return
         dtype = _cache_dtype(network, mixed_precision=self.mixed_precision_)
         needed = sum(
             _limix_stream.cache_bytes(
@@ -653,6 +743,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         entries = []
         for handle in self.handles_:
             entries.extend(handle["members"])
+        if not entries:
+            return
         uncached = sum(not entry["use_cache"] for entry in entries)
         if self._uncached_reason is None or not uncached:
             return
@@ -670,25 +762,30 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             _ensemble.PerformanceWarning,
         )
 
-    def _member_probabilities(
+    def _member_logits(
         self, entry: dict[str, Any], X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        """One member's bucket probabilities for some query rows."""
+        """One member's raw logits for some query rows."""
         network = self._network()
         member = entry["member"]
         queries = entry["pipeline"].transform(X)
         if self.kv_cache_ and entry["use_cache"]:
-            logits = _limix_stream.decode(
+            return _limix_stream.decode(
                 network,
                 member,
                 entry["cache"],
                 queries,
                 mixed_precision=self.mixed_precision_,
             )
-        else:
-            logits = _limix_stream.forward(
-                network, member, queries, mixed_precision=self.mixed_precision_
-            )
+        return _limix_stream.forward(
+            network, member, queries, mixed_precision=self.mixed_precision_
+        )
+
+    def _member_probabilities(
+        self, entry: dict[str, Any], X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        """One member's bucket probabilities for some query rows."""
+        logits = self._member_logits(entry, X)
         return _bucket_head.softmax(
             logits.astype(np.float64), self._temperature()
         )
@@ -720,6 +817,31 @@ def _unpickle(
     if fitted:
         _limix_source.load()
     return cls.__new__(cls)
+
+
+def _class_permutations(
+    n_members: int, n_classes: int, seed: int, *, shuffle: bool
+) -> list[_typing.IntArray]:
+    """Permutations mapping local class indices to network slots per member.
+
+    Follows upstream ``LimiXPredictor._predict_cls`` balanced sampling when
+    ``shuffle`` is true, and returns the identity order otherwise.
+    """
+    if not shuffle:
+        return [np.arange(n_classes, dtype=np.intp) for _ in range(n_members)]
+    rng = np.random.default_rng(seed)
+    shufflings = np.argsort(rng.random((n_members * 3, n_classes)), axis=1)
+    unique = np.unique(shufflings, axis=0)
+    balance_count = n_members // len(unique)
+    permutations: list[_typing.IntArray] = []
+    for row in unique:
+        permutations.extend([row] * balance_count)
+    remainder = n_members % len(unique)
+    if remainder > 0:
+        permutations.extend(
+            unique[i] for i in rng.choice(len(unique), size=remainder)
+        )
+    return permutations
 
 
 def _standardisation(y: _typing.FloatArray) -> tuple[float, float]:
@@ -778,6 +900,41 @@ def _cache_dtype(network: Any, *, mixed_precision: bool) -> Any:
 def _release_device_memory(network: Any) -> None:
     """Returns the memory PyTorch holds unused on the network's GPU."""
     _device.release_memory(next(network.parameters()).device)
+
+
+def _fit_cls_scaler(
+    X: _typing.FloatArray,
+) -> tuple[tuple[Any, npt.NDArray[np.bool_]], _typing.FloatArray]:
+    """Fits upstream's classification ``MinMaxScaler`` on non-empty columns."""
+    return _cls_scaled(None, X)
+
+
+def _apply_cls_scaler(
+    state: tuple[Any, npt.NDArray[np.bool_]], X: _typing.FloatArray
+) -> _typing.FloatArray:
+    """Applies the fitted classification ``MinMaxScaler`` and casts float32."""
+    return _cls_scaled(state, X)[1]
+
+
+def _cls_scaled(
+    state: tuple[Any, npt.NDArray[np.bool_]] | None, X: _typing.FloatArray
+) -> tuple[tuple[Any, npt.NDArray[np.bool_]], _typing.FloatArray]:
+    """Fits (``state is None``) or applies classification ``MinMaxScaler``."""
+    values = np.asarray(X, dtype=np.float64)
+    if state is None:
+        finite_col = ~np.isnan(values).all(axis=0)
+        scaler = preprocessing.MinMaxScaler() if finite_col.any() else None
+        transform = scaler.fit_transform if scaler is not None else None
+    else:
+        scaler, finite_col = state
+        transform = scaler.transform if scaler is not None else None
+    if finite_col.all() and transform is not None:
+        scaled = transform(values)
+    else:
+        scaled = np.full(values.shape, np.nan, dtype=np.float64)
+        if transform is not None:
+            scaled[:, finite_col] = transform(values[:, finite_col])
+    return (scaler, finite_col), np.asarray(scaled, dtype=np.float32)
 
 
 def _free_device_memory(network: Any) -> int | None:

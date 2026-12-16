@@ -1,18 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""CausiloRegressor without a network, with upstream's signatures.
+"""CausiloRegressor and CausiloClassifier without a network.
 
-The stand-in regressor takes upstream's constructor arguments, bound to its
-signature, so this fake needs the causilo package. Like upstream's, it runs
+The stand-in estimators take upstream's constructor arguments, bound to its
+signatures, so this fake needs the causilo package. Like upstream's, each runs
 on the engine that ``causilo.estimators.engine_for_fit`` gives it, whose
 network the backend sets before the fit, and records its members in the
-engine's fitted state; it returns its raw quantiles in the target's units,
-answering from the context it was fitted on.
-
-It replaces the private lazy names in ``LAZY_SEAMS``, and upstream's
-``engine_for_fit``, whose engine would read the checkpoint's config.
-:func:`install_random_network` instead keeps upstream's regressor and runs
-it on a small random network of either release's architecture.
+engine's fitted state.
 """
 
 import inspect
@@ -42,32 +36,47 @@ class Network:
     """Stands in for upstream's network, which keeps no context."""
 
 
-class Regressor:
-    """Stands in for ``causilo.CausiloRegressor``."""
+class _BaseFakeEstimator:
+    """Shared fake setup for ``CausiloRegressor`` and ``CausiloClassifier``."""
 
     upstream = None
-    """Upstream's ``CausiloRegressor``, set by :func:`install`."""
-
     recorder = None
-    """Set by :func:`install`."""
 
     def __init__(self, **kwargs):
         inspect.signature(self.upstream).bind(**kwargs)
-        # Upstream stores its arguments as attributes of the same names.
         self.__dict__.update(kwargs)
 
-    def fit(self, X, y, sample_count=None):
-        assert sample_count is None
+    def _fit_state(self, X, y, *, codec=None, classes=None):
         assert isinstance(self._engine.model, Network), "no shared network"
         features = _numeric(X)
         self.recorder.add(
             self.random_state, rows=fakes.row_ids(features), y=np.array(y)
         )
         members = tuple(range(self.n_estimators))
-        self._engine.state = types.SimpleNamespace(
-            dataset=types.SimpleNamespace(members=members)
+        ensemble = (
+            None
+            if classes is None
+            else types.SimpleNamespace(
+                class_permutations=np.broadcast_to(
+                    np.arange(min(len(classes), 10)),
+                    (self.n_estimators, min(len(classes), 10)),
+                ).copy()
+            )
         )
+        dataset = types.SimpleNamespace(
+            members=members, ensemble=ensemble, codec=codec
+        )
+        self._engine.state = types.SimpleNamespace(dataset=dataset, codec=codec)
         self.context_ = features
+        return features
+
+
+class Regressor(_BaseFakeEstimator):
+    """Stands in for ``causilo.CausiloRegressor``."""
+
+    def fit(self, X, y, sample_count=None):
+        assert sample_count is None
+        self._fit_state(X, y)
         self.offset_ = float(np.mean(y))
         self.scale_ = float(np.std(y)) or 1.0
         return self
@@ -76,6 +85,37 @@ class Regressor:
         assert output_type == "raw" and quantiles is None
         signal = fakes.response(_numeric(X), self.context_)
         return (signal[:, None] + SPREAD) * self.scale_ + self.offset_
+
+
+class Classifier(_BaseFakeEstimator):
+    """Stands in for ``causilo.CausiloClassifier``."""
+
+    def fit(self, X, y, sample_count=None):
+        assert sample_count is None
+        y_arr = np.asarray(y)
+        self.classes_, codes = np.unique(y_arr, return_inverse=True)
+        codec = True if len(self.classes_) > 10 else None
+        features = self._fit_state(X, y, codec=codec, classes=self.classes_)
+        self.means_ = np.array(
+            [
+                fakes.response(features[codes == k], features).mean()
+                for k in range(len(self.classes_))
+            ]
+        )
+        return self
+
+    def predict_logits(self, X):
+        if len(self.classes_) > 10:
+            raise NotImplementedError("ECOC logits are not supported")
+        signal = fakes.response(_numeric(X), self.context_)
+        return -4.0 * (signal[:, None] - self.means_) ** 2
+
+    def predict_proba(self, X):
+        signal = fakes.response(_numeric(X), self.context_)
+        logits = -4.0 * (signal[:, None] - self.means_) ** 2
+        logits -= logits.max(axis=-1, keepdims=True)
+        exp = np.exp(logits)
+        return exp / exp.sum(axis=-1, keepdims=True)
 
 
 def _numeric(X):
@@ -97,8 +137,8 @@ def install(monkeypatch, recorder):
     upstream = pytest.importorskip("causilo")
     real_engine_for_fit = upstream.estimators.engine_for_fit
 
-    def load(path, model_version, device, bf16_output):
-        del path, model_version, bf16_output  # Unused: nothing is read.
+    def load(path, model_version, device, bf16_output, *, task="regression"):
+        del path, model_version, bf16_output, task  # Unused: nothing is read.
         recorder.loads.append(device)
         return Network()
 
@@ -123,7 +163,10 @@ def install(monkeypatch, recorder):
     monkeypatch.setattr(upstream.estimators, "engine_for_fit", engine_for_fit)
     monkeypatch.setattr(Regressor, "upstream", upstream.CausiloRegressor)
     monkeypatch.setattr(Regressor, "recorder", recorder)
+    monkeypatch.setattr(Classifier, "upstream", upstream.CausiloClassifier)
+    monkeypatch.setattr(Classifier, "recorder", recorder)
     monkeypatch.setattr(upstream, "CausiloRegressor", Regressor)
+    monkeypatch.setattr(upstream, "CausiloClassifier", Classifier)
     return causilo.CausiloQuantile
 
 
@@ -193,8 +236,8 @@ def install_random_network(monkeypatch, folder, version="v1.0"):
     (weights / "model.safetensors").write_bytes(b"")
     loaded = []
 
-    def load(path, model_version, device, bf16_output):
-        del path, bf16_output  # Unused: nothing is read.
+    def load(path, model_version, device, bf16_output, *, task="regression"):
+        del path, bf16_output, task  # Unused: nothing is read.
         assert model_version == release
         network, head = _small_network(release)
         generator = torch.Generator().manual_seed(0)

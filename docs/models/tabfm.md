@@ -30,6 +30,18 @@ on Hugging Face, under the TabFM Non-Commercial License v1.0. For more than
 a few thousand query rows, run `lazy setup` to install TabFM's repository
 build (see {doc}`../installation`).
 
+## Classification
+
+`LazyModel("tabfm")` classifies directly through upstream's `TabFMClassifier`
+head on the same `classification` checkpoint already pinned for regression, so no
+second checkpoint downloads (`v1.0` and `v1.1`). Both versions natively classify
+up to 10 classes (targets with more raise `ValueError` before any weights load).
+Members share upstream's `class_shift=True` cyclic shifts (`class_shuffle=False`
+turns them off), average logits across members, and divide by
+`softmax_temperature` (0.9 by default) before the softmax. With `kv_cache=True`
+(the default), TabFM streams through LAZY's classification KV cache instead of
+recomputing context attention on every batch.
+
 ## Defaults
 
 The table lists the creators' defaults in their `TabFMClassifier`, the part of

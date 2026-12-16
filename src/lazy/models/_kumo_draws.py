@@ -3,9 +3,9 @@
 """The random steps of sdm's recipes, drawn the same on every device.
 
 The preprocessing recipe of Kumo Tabular is made of the steps of NVIDIA's
-``sdm`` package. Its ``FlipSign`` and ``ShuffleColumns`` draw each member's
-sign flips and column permutations on the data's device, and a CUDA
-generator gives another stream than a CPU one for the same seed
+``sdm`` package. Its ``FlipSign``, ``ShuffleColumns``, ``ShuffleCategories``
+and ECOC codebook draw each member's random choices on the data's device, and
+a CUDA generator gives another stream than a CPU one for the same seed
 (NVIDIA/structured-data-models#1339). The subclasses here, of the same
 names, run upstream's own draw on a table with no rows on the generator's
 device, a CPU one in :mod:`lazy.models.kumo`, and move the drawn buffers to
@@ -24,7 +24,7 @@ from collections.abc import Callable
 import functools
 from typing import Any
 
-_STEPS = ("FlipSign", "ShuffleColumns")
+_STEPS = ("FlipSign", "ShuffleColumns", "ShuffleCategories", "ECOC")
 
 
 def __getattr__(name: str) -> type:
@@ -38,6 +38,7 @@ def __getattr__(name: str) -> type:
 def _steps() -> dict[str, type]:
     """Upstream's random steps, subclassed to draw on the generator."""
     from sdm import processing  # noqa: PLC0415 - sdm is an optional extra.
+    from sdm.models.base import ecoc  # noqa: PLC0415 - optional extra.
 
     class FlipSign(processing.FlipSign):
         """Upstream's ``FlipSign``, drawn on the generator's device."""
@@ -59,9 +60,37 @@ def _steps() -> dict[str, type]:
                 self, super()._fit_ensemble, ensemble_table, generator
             )
 
+    class ShuffleCategories(processing.ShuffleCategories):
+        """Upstream's ``ShuffleCategories``, drawn on generator's device."""
+
+        def _fit_ensemble(
+            self, ensemble_table: Any, *, generator: Any = None
+        ) -> None:
+            _fit_on_generator(
+                self, super()._fit_ensemble, ensemble_table, generator
+            )
+
+    class ECOC(ecoc.ECOC):
+        """Upstream's ``ECOC``, drawing codebooks on generator's device."""
+
+        def _draw_codebook(
+            self,
+            num_classes: int,
+            device: Any,
+            generator: Any,
+        ) -> Any:
+            draw_device = device if generator is None else generator.device
+            return (
+                super()
+                ._draw_codebook(num_classes, draw_device, generator)
+                .to(device)
+            )
+
     steps: dict[str, type] = {
         "FlipSign": FlipSign,
         "ShuffleColumns": ShuffleColumns,
+        "ShuffleCategories": ShuffleCategories,
+        "ECOC": ECOC,
     }
     for name, step in steps.items():
         # Pickle finds a class by its module and qualified name.

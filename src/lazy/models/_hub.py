@@ -446,9 +446,11 @@ class Checkpoint:
 
         Beside the snapshots in the repository's cache entry
         (``<entry>/snapshots/<revision>``), so deleting the model from the
-        cache takes it too.
+        cache takes it too. Separate classifier snapshots of the same
+        repository carry a suffix so their completion markers never collide.
         """
-        return path.parent.parent / "lazy-complete" / path.name
+        suffix = "-classifier" if self.task == "classification" else ""
+        return path.parent.parent / "lazy-complete" / f"{path.name}{suffix}"
 
     def _marker_text(self) -> str:
         """What a marker holds: the patterns the snapshot was fetched with."""
@@ -521,12 +523,17 @@ _KUMO_LICENSE = (
     "https://huggingface.co/nvidia/Kumo-Tabular."
 )
 
-# The files of a Causilo repository that hold its regressor; the classifier
-# beside it is not fetched.
+# The files of a Causilo repository that hold its regressor and its classifier;
+# each snapshot entry fetches one head's weights beside LICENSE.
 _CAUSILO_FILES = (
     "LICENSE",
     "regressor/config.json",
     "regressor/model.safetensors",
+)
+_CAUSILO_CLASSIFIER_FILES = (
+    "LICENSE",
+    "classifier/config.json",
+    "classifier/model.safetensors",
 )
 
 CHECKPOINTS: dict[str, Checkpoint] = {
@@ -557,6 +564,33 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="optional",
             cpu="yes",
         ),
+        # Causilo 1.0's classifier: its own directory in the same snapshot
+        # (classifier/model.safetensors sha256
+        # 2fe50487b33ef6b4ed65d1dab1e48888b86f9ed604317a4b596fea4dd462b7f6).
+        Checkpoint(
+            backend="causilo",
+            version="v1.0",
+            repo_id="nums-ai/causilo",
+            package="causilo",
+            commercial_use=False,
+            allow_patterns=_CAUSILO_CLASSIFIER_FILES,
+            revision="94f2bd91db0737d4da59f347910662905ecb5a09",
+            license_note=(
+                "Causilo 1.0 weights are released by Nums AI under the "
+                "Causilo License v1.0, which allows only research, testing "
+                "and evaluation: commercial or production use of the model "
+                "or its outputs needs a separate license. Read it at "
+                "https://huggingface.co/nums-ai/causilo before use."
+            ),
+            size_note="~140 MB.",
+            display_name="Causilo 1.0",
+            parameters=36_075_834,
+            size_bytes=144_393_474,
+            license_name="Causilo License v1.0, non-commercial",
+            gpu="optional",
+            cpu="yes",
+            task="classification",
+        ),
         Checkpoint(
             backend="causilo",
             version="v1.5",
@@ -580,6 +614,33 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="recommended",
             cpu="≤1,000 rows",
         ),
+        # Causilo 1.5's classifier: its own directory in the same snapshot
+        # (classifier/model.safetensors sha256
+        # b378d856b0d4cf894426b5d2023db186c44b5e0d1b9261046ccb1f433bc99bf2).
+        Checkpoint(
+            backend="causilo",
+            version="v1.5",
+            repo_id="nums-ai/causilo-1.5",
+            package="causilo",
+            commercial_use=False,
+            allow_patterns=_CAUSILO_CLASSIFIER_FILES,
+            revision="4ca2275bae85014a19422e8c18fcf8f24c5c14e1",
+            license_note=(
+                "Causilo 1.5 weights are released by Nums AI under the Nums "
+                "AI Model License, which allows only research, testing and "
+                "evaluation: commercial or production use of the model or "
+                "its outputs needs a separate license. Read it at "
+                "https://huggingface.co/nums-ai/causilo-1.5 before use."
+            ),
+            size_note="~1.1 GB.",
+            display_name="Causilo 1.5",
+            parameters=275_037_982,
+            size_bytes=1_100_280_303,
+            license_name="Nums AI Model License, non-commercial",
+            gpu="recommended",
+            cpu="≤1,000 rows",
+            task="classification",
+        ),
         # Kumo Tabular's three sizes live in one repository, tagged v1.0.1 at
         # this commit; each has a classifier and a regressor.
         Checkpoint(
@@ -599,6 +660,26 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="recommended",
             cpu="no",
         ),
+        # Kumo Large classifier (sha256
+        # cc21484316949641cc3d65a7bb6c36cdea854cc569435755ff23b850018ec613).
+        Checkpoint(
+            backend="kumo",
+            version="v1-large",
+            repo_id="nvidia/Kumo-Tabular",
+            package="structured-data-models",
+            commercial_use=True,
+            filename="large/classifier.pt",
+            revision="3c3e10bbdb590ace29e7026847f92db3c603096d",
+            license_note=_KUMO_LICENSE,
+            size_note="~850 MB. Pretrained on tables of up to 60,000 rows.",
+            display_name="Kumo Tabular Large",
+            parameters=213_668_602,
+            size_bytes=854_850_034,
+            license_name="OpenMDW-1.1",
+            gpu="recommended",
+            cpu="no",
+            task="classification",
+        ),
         Checkpoint(
             backend="kumo",
             version="v1-medium",
@@ -616,6 +697,26 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="recommended",
             cpu="no",
         ),
+        # Kumo Medium classifier (sha256
+        # 70d6aee8fd13416300afead71a5145a40edb790952e2417d87f27b3f7e57793d).
+        Checkpoint(
+            backend="kumo",
+            version="v1-medium",
+            repo_id="nvidia/Kumo-Tabular",
+            package="structured-data-models",
+            commercial_use=True,
+            filename="medium/classifier.pt",
+            revision="3c3e10bbdb590ace29e7026847f92db3c603096d",
+            license_note=_KUMO_LICENSE,
+            size_note="~250 MB. Pretrained on tables of up to 60,000 rows.",
+            display_name="Kumo Tabular Medium",
+            parameters=61_485_626,
+            size_bytes=246_117_940,
+            license_name="OpenMDW-1.1",
+            gpu="recommended",
+            cpu="no",
+            task="classification",
+        ),
         Checkpoint(
             backend="kumo",
             version="v1-small",
@@ -632,6 +733,26 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="OpenMDW-1.1",
             gpu="optional",
             cpu="yes",
+        ),
+        # Kumo Small classifier (sha256
+        # 1ff91f484e19021aaf7d9eff6cc07e6d95a60b4aaad73e83e2ab2c3bfd2b617).
+        Checkpoint(
+            backend="kumo",
+            version="v1-small",
+            repo_id="nvidia/Kumo-Tabular",
+            package="structured-data-models",
+            commercial_use=True,
+            filename="small/classifier.pt",
+            revision="3c3e10bbdb590ace29e7026847f92db3c603096d",
+            license_note=_KUMO_LICENSE,
+            size_note="~110 MB. Pretrained on tables of up to 60,000 rows.",
+            display_name="Kumo Tabular Small",
+            parameters=27_458_378,
+            size_bytes=109_936_978,
+            license_name="OpenMDW-1.1",
+            gpu="optional",
+            cpu="yes",
+            task="classification",
         ),
         Checkpoint(
             backend="tabfm",
@@ -658,6 +779,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Google, non-commercial",
             gpu="yes",
             cpu="no",
+            task="both",
         ),
         Checkpoint(
             backend="tabfm",
@@ -684,6 +806,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Google, non-commercial",
             gpu="yes",
             cpu="no",
+            task="both",
         ),
         Checkpoint(
             backend="limix",
@@ -708,6 +831,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="StableAI LimiX, non-commercial",
             gpu="yes",
             cpu="no",
+            task="both",
         ),
         Checkpoint(
             backend="tabicl",
@@ -1350,10 +1474,13 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
 
     Examples:
         >>> sorted(CHECKPOINTS)  # doctest: +NORMALIZE_WHITESPACE
-        ['causilo:v1.0', 'causilo:v1.5', 'kumo:v1-large', 'kumo:v1-medium',
-         'kumo:v1-small', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2',
-         'tabicl:v2:classifier', 'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6',
-         'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
+        ['causilo:v1.0', 'causilo:v1.0:classifier', 'causilo:v1.5',
+         'causilo:v1.5:classifier', 'kumo:v1-large',
+         'kumo:v1-large:classifier', 'kumo:v1-medium',
+         'kumo:v1-medium:classifier', 'kumo:v1-small',
+         'kumo:v1-small:classifier', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1',
+         'tabicl:v2', 'tabicl:v2:classifier', 'tabpfn:v2', 'tabpfn:v2.5',
+         'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)
