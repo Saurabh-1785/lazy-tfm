@@ -201,7 +201,8 @@ def _parse(
         # Galactic objects have no redshift: true_z == 0.
         meta = meta[meta[TARGET] > 0]
     kept = meta["object_id"].to_numpy()
-    points = points[points["object_id"].isin(kept)]
+    if kept.size < ids.size:
+        points = points[points["object_id"].isin(kept)]
     row = np.searchsorted(kept, points["object_id"].to_numpy())
     band = points["passband"].to_numpy()
     order = np.lexsort((points["mjd"].to_numpy(), band, row))

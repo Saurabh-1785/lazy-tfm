@@ -254,6 +254,16 @@ true fluxes `tflux_*`, `ddf_bool`, `target`, `libid_cadence` and `object_id`.
 The times of the fluxes, their errors and their detection flags are left out
 too. The dataset has no train/test split of its own.
 
+The two files total 306 MB. The first load downloads them and parses them,
+which takes about 10 seconds; it caches the parsed table, 89 MB, beside them,
+and later loads read it in under a second. The data are licensed CC BY 4.0. If
+you use them, cite the PLAsTiCC team et al. 2018, *The Photometric LSST
+Astronomical Time-series Classification Challenge (PLAsTiCC): Data set*,
+arXiv:1810.00001, and Kessler et al. 2019, *Models and Simulations for the
+Photometric LSST Astronomical Time Series Classification Challenge
+(PLAsTiCC)*, PASP 131, 094501. Hložek et al. 2023, ApJS 267, 25, report the
+challenge's results.
+
 ### The raw light curves
 
 `load_dataset("plasticc_ddf", raw=True)` returns everything the two files
@@ -287,7 +297,9 @@ benchmark must not read as features:
 | `tflux_u` to `tflux_y` | float64 | Truth: a true flux in each band; 0 but for the galactic classes and AGN (88) |
 
 Four columns per band of `ugrizy` follow, 24 in all, each cell a 1-D array
-of the band's points in order of time:
+of the band's points in order of time. They are grouped by field, then by band:
+`mjd_u` to `mjd_y`, then `flux_u` to `flux_y`, `flux_err_u` to `flux_err_y`
+and `detected_bool_u` to `detected_bool_y`.
 
 | Column | Type | What it holds |
 |---|---|---|
@@ -300,16 +312,6 @@ The extragalactic rows hold the default table's features, fluxes and
 targets exactly. The first raw load parses both files, which takes about 13
 seconds, and caches the parsed table, 280 MB, beside them; later loads read it
 in about a second.
-
-The two files total 306 MB. The first load downloads them and parses them,
-which takes about 10 seconds; it caches the parsed table, 89 MB, beside them,
-and later loads read it in under a second. The data are licensed CC BY 4.0. If
-you use them, cite the PLAsTiCC team et al. 2018, *The Photometric LSST
-Astronomical Time-series Classification Challenge (PLAsTiCC): Data set*,
-arXiv:1810.00001, and Kessler et al. 2019, *Models and Simulations for the
-Photometric LSST Astronomical Time Series Classification Challenge
-(PLAsTiCC)*, PASP 131, 094501. Hložek et al. 2023, ApJS 267, 25, report the
-challenge's results.
 
 ## The chirp
 
