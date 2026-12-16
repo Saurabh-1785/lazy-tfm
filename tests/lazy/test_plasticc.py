@@ -29,6 +29,7 @@ HEADER = (
 # Objects 7 and 30 are extragalactic, 13 galactic, and 99 outside the
 # Deep Drilling Fields, so not in the file of light curves.
 TRUE_Z = {30: 1.25, 13: 0.0, 7: 0.5, 99: 0.8}
+TRUE_TARGET = {30: 90, 13: 65, 7: 42, 99: 15}
 COLUMNS = [
     "hostgal_photoz",
     "hostgal_photoz_err",
@@ -48,7 +49,8 @@ def _light_curves():
     """Points of objects 7, 13 and 30, bands interleaved, times shuffled.
 
     Each flux is ``1000 * object_id + 100 * passband + mjd - 60000``, so it
-    names the object, the band and the time it belongs to.
+    names the object, the band and the time it belongs to. Each error is
+    ``1 + (mjd - 60000) / 10``, and a point is detected at an odd ``mjd``.
     """
     rng = np.random.default_rng(0)
     lines = ["object_id,mjd,passband,flux,flux_err,detected_bool"]
@@ -58,7 +60,11 @@ def _light_curves():
         passband = rng.integers(0, 6, n * 6)
         for t, band in zip(mjd, passband, strict=True):
             flux = 1000 * object_id + 100 * band + t - 60000
-            lines.append(f"{object_id},{t:.4f},{band},{flux},1.0,0")
+            error = 1 + (t - 60000) / 10
+            detected = int(t) % 2
+            lines.append(
+                f"{object_id},{t:.4f},{band},{flux},{error},{detected}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -77,7 +83,7 @@ def _metadata():
             "41.112",
             " 0.019",
             " 0",
-            " 42",
+            f"{TRUE_TARGET[object_id]:>3}",
             "1",
             f"{z:5.3f}",
             *["1.0"] * 5,  # true_distmod to true_av
@@ -191,3 +197,70 @@ def test_a_cache_that_fails_to_write_leaves_no_file_behind(zenodo, monkeypatch):
     home = datasets.data_home()
     assert not [p for p in home.iterdir() if p.name.startswith(".")]
     assert not list(home.glob("plasticc_ddf-*"))
+
+
+RAW_TABLE = [
+    "object_id",
+    *(column for column in HEADER.split(",")[1:] if column != "true_z"),
+]
+"""The columns of numbers of ``raw=True``: every column of the metadata."""
+
+
+def test_raw_gives_every_object_its_class_and_every_column(zenodo):
+    dataset = datasets.load_dataset("plasticc_ddf", raw=True)
+    X = dataset.X
+    series = []
+    for field in ("mjd", "flux", "flux_err", "detected_bool"):
+        series.extend(f"{field}_{band}" for band in "ugrizy")
+    assert list(X.columns) == [*RAW_TABLE, *series]
+    for column in RAW_TABLE:
+        integer = column in {
+            "object_id",
+            "ddf_bool",
+            "target",
+            "true_target",
+            "true_submodel",
+            "libid_cadence",
+        }
+        assert X[column].dtype == (np.int64 if integer else np.float64)
+    # The galactic object 13 is there, with no redshift.
+    np.testing.assert_array_equal(X["object_id"], [7, 13, 30])
+    np.testing.assert_array_equal(X["true_target"], [42, 65, 90])
+    np.testing.assert_array_equal(dataset.y, [0.5, np.nan, 1.25])
+    np.testing.assert_array_equal(X["hostgal_photoz"], [0.51, 0.01, 1.26])
+    assert dataset.modalities == {column: "time" for column in COLUMNS[5:]}
+    with pytest.raises(TypeError, match="raw must be True or False"):
+        datasets.load_dataset("plasticc_ddf", raw=1)
+
+
+def test_raw_light_curves_keep_each_points_time_error_and_flag(zenodo):
+    X = datasets.load_dataset("plasticc_ddf", raw=True).X
+    for object_id, (_, row) in zip((7, 13, 30), X.iterrows(), strict=True):
+        n_points = 0
+        for band, letter in enumerate("ugrizy"):
+            mjd = row[f"mjd_{letter}"]
+            assert mjd.dtype == np.float64 and mjd.ndim == 1
+            assert (np.diff(mjd) > 0).all()
+            np.testing.assert_array_equal(
+                row[f"flux_{letter}"],
+                1000 * object_id + 100 * band + mjd - 60000,
+            )
+            np.testing.assert_array_equal(
+                row[f"flux_err_{letter}"], 1 + (mjd - 60000) / 10
+            )
+            detected = row[f"detected_bool_{letter}"]
+            assert detected.dtype == np.bool_
+            np.testing.assert_array_equal(detected, mjd % 2 == 1)
+            n_points += mjd.size
+        assert n_points == 6 * (4 + object_id % 5)
+
+
+def test_raw_rows_of_extragalactic_objects_are_the_default_rows(zenodo):
+    default = datasets.load_dataset("plasticc_ddf")
+    raw = datasets.load_dataset("plasticc_ddf", raw=True)
+    assert len(zenodo) == 2  # Both tables parse the same two files.
+    extragalactic = raw.X[np.isfinite(raw.y)].reset_index(drop=True)
+    np.testing.assert_array_equal(raw.y[np.isfinite(raw.y)], default.y)
+    for column in COLUMNS:
+        for a, b in zip(extragalactic[column], default.X[column], strict=True):
+            np.testing.assert_array_equal(a, b)

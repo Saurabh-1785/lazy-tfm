@@ -9,6 +9,16 @@ change the API.
 
 ### Added
 
+- `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
+  files hold, for all 32,926 objects of the Deep Drilling Fields, the 227
+  galactic ones included: `object_id`, every column of the metadata, the
+  class `true_target` and the other truth columns among them, and for each
+  band the times, fluxes, flux errors and detection flags of its points, as
+  `mjd_<band>`, `flux_<band>`, `flux_err_<band>` and `detected_bool_<band>`.
+  The target `true_z` is `NaN` for a galactic object. The first raw load
+  parses the files again and caches a second table, 280 MB; the default
+  table is unchanged
+  ([#688](https://github.com/biprateep/lazy-tfm/issues/688)).
 - `Tabularizer` takes `table="keep"`, which reduces only the columns of items
   and passes the table unchanged: the embeddings alone share the `n_columns`
   columns, and the table's columns follow them as `remainder` gives them,
@@ -309,6 +319,20 @@ change the API.
   that no one context is every member's. The default seeding gives every
   member's reducer the same `random_state`
   ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
+- An item that is entirely missing is a missing item, as `None` is, for
+  every encoder: an array, list or tuple of any shape that is empty or has no
+  finite value, such as a time series or an image of `NaN`. It gets a row of
+  `NaN`, augmentations pass it unchanged, an image encoder's `fit` skips it,
+  and an attribution gives its values nothing. `lazy.time.Statistics`,
+  `Spectrum` and `Pretrained` raised an error for the whole column for such
+  a series, and the image encoders for such an image. An item is read as
+  `np.asarray(item, dtype=float)` reads it, so a list of `None` or `pd.NA`,
+  a pandas Series or a nullable float array of missing values is one too;
+  a masked array is read without its mask. An item with some finite values
+  follows its encoder's rules as before: an image with some `NaN` is still
+  refused, and an item of the wrong shape still raises. A string, even an
+  empty one, is a text
+  ([#689](https://github.com/biprateep/lazy-tfm/issues/689)).
 - The `Tabularizer`'s defaults are now `table="corr"` and
   `statistics=True`: the table's own columns are selected, raw, by their
   association with the targets' ranks, in place of being reduced by

@@ -763,6 +763,30 @@ def _series(items):
 
 
 @pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
+def test_a_series_of_nan_is_explained_as_a_missing_item(backend, series):
+    X_context, y_context, X, y = series
+    model = _three_items(backend).fit(X_context, y_context)
+    explanations = []
+    for gone in (None, np.full(8, np.nan)):
+        curves = [gone, *X["curve"].iloc[1:]]
+        explanations.append(
+            interp.explain(
+                model,
+                X.assign(curve=curves),
+                y,
+                X_context,
+                y_context,
+                method="gradient",
+            )
+        )
+    missing, nan = explanations
+    # The series' values get no attribution: it stops at the embedding.
+    assert "tabularizer['curve']" in [b.step for b in nan.barriers]
+    assert nan.barriers == missing.barriers
+    np.testing.assert_array_equal(nan.values, missing.values)
+
+
+@pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
 @pytest.mark.parametrize("n_columns", [None, 4])
 def test_integrated_gradients_start_at_every_stage_and_sum_to_the_gain(
     backend, series, n_columns

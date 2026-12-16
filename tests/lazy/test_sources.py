@@ -1563,7 +1563,7 @@ def test_a_block_beside_no_n_channels_takes_the_first_images(first, bands):
     # An encoder without n_channels, as a network's, leaves it to the
     # first image that is not missing.
     beside = lazy.text.Hashing()
-    items = [None, np.nan, first, np.zeros((4, 4, 3))]
+    items = [None, np.full((4, 4, 5), np.nan), first, np.zeros((4, 4, 3))]
     block = lazy.image.Statistics()._as_block_beside(beside, items)
     assert block.n_channels == bands
     assert (
