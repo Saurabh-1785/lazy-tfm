@@ -23,8 +23,9 @@ A missing item gets a row of `NaN`, which the models read as missing features.
 An item is missing if it is `None`, `NaN` or `pd.NA`, or an array, list or
 tuple of any shape that is empty or has no finite value, such as a time series
 or an image of `NaN`. An item with some finite values follows its encoder's
-rules: a series reads its gaps, and an image with a `NaN` pixel is refused. A
-string, even an empty one, is a text.
+rules: a series reads its gaps ({class}`lazy.encoders.Network` fills them
+by interpolation), and an image with a `NaN` pixel is refused. A string, even
+an empty one, is a text.
 
 An encoder that scales an item by the item's own statistics gives that scale
 as columns of its own, so that the model still reads what the scaling
@@ -50,12 +51,14 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model` |
 | `"time_statistics"` | {class}`lazy.time.Statistics` | 13 |
 | `"time_spectrum"` | {class}`lazy.time.Spectrum` | `n_octaves + 3` (11) |
-| `"image_statistics"` | {class}`lazy.image.Statistics` | `8 * n_channels` (24) |
-| `"image_pixels"` | {class}`lazy.image.Pixels` | `size**2 * n_channels` (192) |
+| `"image_statistics"` | {class}`lazy.image.Statistics` | `8 * n_channels` (24 for RGB) |
+| `"image_pixels"` | {class}`lazy.image.Pixels` | `size**2 * n_channels` (192 for RGB) |
 | `"text_statistics"` | {class}`lazy.text.Statistics` | 8 |
 | `"text_hashing"` | {class}`lazy.text.Hashing` | `n_features + 1` (129) |
 
-The count in parentheses is that of the default parameters. The models read
+The count in parentheses is that of the default parameters. An image whose
+bands are not read as RGB multiplies the network's columns by its number of
+bands ([Images that are not RGB](#images-that-are-not-rgb)). The models read
 at most a few hundred features well ({doc}`limits`), so keep the total small.
 
 ## Pretrained encoders
@@ -237,8 +240,8 @@ $$
 and the network reads $255\,u$. This is the stretch that studies of galaxy
 images with general networks use, with the softening $s = 20$
 (`stretch_softening`) and the bounds at the 1st and 99th percentiles
-(`stretch_percentiles=(1, 99)`). A network reads one band (grey) or three.
-`stretch` sets where the percentiles are taken, and so what the stretch keeps:
+(`stretch_percentiles=(1, 99)`). `stretch` sets where the percentiles are
+taken, and so what the stretch keeps:
 
 | `stretch` | Bounds $a$, $b$ | The network reads | Columns appended by default |
 | --------- | --------------- | ----------------- | --------------------------- |
@@ -249,8 +252,9 @@ The appended columns keep what the stretch removes. A Tabularizer that
 reduces them with the embedding may keep little of them: on mango_mass,
 #669 found a separate source of statistics much better (see
 [A block of statistics](#a-block-of-statistics)). They are statistics of
-each band of the image before the stretch, one column per band of RGB; a grey
-image's band is repeated. `append` chooses them, in order, from:
+each band of the image before the stretch, one column per band; a grey
+image's band is repeated as RGB's three. `append` chooses them, in order,
+from:
 
 - `"low"` and `"high"`: the bounds $a$ and $b$. With `"item"`, an image twice
   as bright has twice the bounds, and a redder one a higher ratio of the red
@@ -265,7 +269,8 @@ image's band is repeated. `append` chooses them, in order, from:
 
 An 8-bit image is not stretched: its bounds are 0 and 255, and nothing is
 clipped. With `"context"`, `fit` reads every image and holds its pixels in
-memory, and the images that are not 8-bit must all be grey or all RGB. After
+memory, and the images that are not 8-bit must all have one number of
+bands. After
 `fit`, `bounds_` holds the bounds and `clipped_` the fraction of each band's
 flux in those images that the stretch saturates. Several single-band columns
 of one object, each with an encoder of its own, keep the ratios between them
@@ -276,6 +281,39 @@ scale per column with `"context"`.
 encoder = lazy.image.Pretrained(stretch="context", stretch_percentiles=(1, 99.9))
 encoder.fit(images).clipped_  # the fraction of each band's flux saturated
 ```
+
+### Images that are not RGB
+
+The networks read RGB, and `bands` sets how an image's bands reach them:
+
+| `bands` | An image of 3 bands | An image of any other number |
+| ------- | ------------------- | ---------------------------- |
+| `"auto"` (default) | read as RGB | each band embedded alone, with a warning |
+| `"each"` | each band embedded alone | each band embedded alone |
+| `"rgb"` | read as RGB | refused |
+
+A band embedded alone is a grey image, which the network reads as RGB of
+that band repeated. The embeddings of an image's bands are joined in band
+order, so a cutout of 4 bands gives 4 times the network's columns, named
+`band0_0`, `band0_1`, ... `band3_<width - 1>`, and its appended statistics
+one column per band. A grey image, of one band, is so read as RGB of its
+band. Each band is stretched on its own, as above, and has its own
+gradient: an attribution of a band's embedding reaches that band alone.
+
+Under `"auto"`, `transform` warns once per call when some images are not
+read as RGB, and names `bands`: setting it, to either value, silences the
+warning. lazy never chooses which bands become red, green and blue. To read
+a cutout of 5 bands as colour, build a 3-band image from the bands you
+choose, in the order red, green, blue, and pass `bands="rgb"` to refuse any
+other.
+
+```python
+encoder = lazy.image.Pretrained(bands="each")  # griz: 4 embeddings per image
+```
+
+Every image of a column gives one number of columns: images of one band and
+of 3 read as RGB give the network's width, and may share a column; any other
+number must be that of the first image that `fit` gets.
 
 ### How a network reads an image
 
@@ -898,15 +936,18 @@ Groups of the names, or of `origins_`, separate them (see
 
 The default block of a column of images reads as many channels as the
 column's encoder, if it has `n_channels`, or else as the first image that
-is not missing has: 1 for an array of two dimensions or an image file of
-one band, and 3 for an image file of more bands, which reads as RGB.
+is not missing has: 1 for an array of two dimensions or a grey image file,
+the length of the last axis for an array of three, and 3 for any other
+image file, which reads as RGB.
 
 Beside a block, {class}`lazy.image.Pretrained` with `append=None` (its
 default) keeps none of its appended statistics in the embedding. What the
 stretch removes and {class}`lazy.image.Statistics` does not hold joins the
 block, first: the bounds under `stretch="item"`, named `stretch_low0` to
-`stretch_low2` and `stretch_high0` to `stretch_high2`, and the fraction
-clipped under `"context"`, `stretch_clipped0` to `stretch_clipped2`. The
+`stretch_low2` and `stretch_high0` to `stretch_high2` for RGB, and the
+fraction clipped under `"context"`, `stretch_clipped0` to
+`stretch_clipped2`, one column per band of an image whose bands are
+embedded alone. The
 mean and the standard deviation are the block's own. The embedding then
 holds the network's columns alone. An `append` given is kept in the
 embedding, and the encoder used alone appends as above.
@@ -1104,10 +1145,16 @@ An image is an array of shape (height, width) or (height, width, channels),
 the path of an image file, or a Pillow image. An array keeps its values and
 may have any number of channels. A file is read as 8-bit values with 1 (grey),
 3 (RGB) or 4 (RGBA) channels, except a file of one channel of more than 8
-bits, such as a 16-bit or floating-point TIFF, which keeps its values and needs
-`n_channels=1`. Every image of a column has `n_channels`
-channels (3 by default), and every pixel is finite, except in an image with no
-finite pixel, which is a missing item.
+bits, such as a 16-bit or floating-point TIFF, which keeps its values and is
+read with one channel. Every image of a column has `n_channels` channels, and
+every pixel is finite, except in an image with no finite pixel, which is a
+missing item. By default, `n_channels=None`, each image is read with its own
+channels, as {class}`lazy.image.Pretrained` reads it: an 8-bit file or
+Pillow image as RGB, grey included, a file of one channel of more than 8
+bits as one channel, and an array as it is, 1 channel for two dimensions and
+the length of the last axis for three. `fit` takes the number of the first
+image that is not missing, and an image of another number is refused. Set
+`n_channels` to read every file in one mode, such as `n_channels=1` for grey.
 
 {class}`lazy.image.Statistics` gives 8 columns per channel: the mean, the
 standard deviation, the minimum, the three quartiles and the maximum of the
@@ -1158,6 +1205,20 @@ lazy.Tabularizer({"cutout": encoder})
   bands, such as five bands of fluxes, with no stretch and no resizing.
   `preprocess` maps a batch to the module's input, and `output` picks the
   embedding from its output; the class's reference gives their defaults.
+- **Gaps.** A value of a series that is not finite is a gap. With
+  `missing="interpolate"`, the default, the module reads the series with
+  each gap filled linearly between the nearest finite values before and after
+  it in its channel, and with an end held at the nearest finite value, as
+  {func}`numpy.interp` fills it. Training and the gradient read the same
+  filled series: a filled value is a fixed linear function of its finite
+  neighbours, so its attribution goes to them. A series of which a channel
+  has no finite value, such as a light curve with no observation in one
+  passband, has nothing to fill that channel from: it is a missing item,
+  with a row of `NaN`, which `fit` and training pass over, and `transform`
+  warns once of how many it found. `missing="refuse"` raises an error at
+  any gap instead. An image must have finite pixels, whatever `missing`
+  says, since a fill along one axis would depend on the image's
+  orientation.
 - **Gradients.** If `preprocess`, the module and `output` are written in
   torch, a gradient reaches the pixels or the values of a series, and
   {func}`lazy.interp.explain` attributes them. Otherwise the encoder is a

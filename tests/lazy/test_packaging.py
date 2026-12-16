@@ -29,6 +29,7 @@ OTHER_PACKAGES = frozenset(
         "qp-prob",
         "safetensors",
         "torch",
+        "torchvision",
     }
 )
 """The packages of the extras that compute no prediction, left without a cap.
