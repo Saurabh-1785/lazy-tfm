@@ -18,6 +18,7 @@ from fakes import encoders as fake_encoders
 import numpy as np
 import pandas as pd
 import pytest
+import tiny_classifiers
 
 import lazy
 from lazy import _multabench
@@ -232,3 +233,168 @@ def test_a_file_of_other_columns_is_refused_before_anything_runs(
     with pytest.raises(ValueError, match="write the results to a new file"):
         _run(benchmark, out)
     assert out.read_text() == "dataset,crps,nll\n"
+
+
+# -- classes ---------------------------------------------------------------
+
+# The columns that a row of classes fills, and those of a regression.
+CLASS_SCORES = (
+    "log_loss",
+    "brier",
+    "accuracy",
+    "balanced_accuracy",
+    "ece",
+    "n_classes",
+)
+REGRESSION_SCORES = ("crps", "cde_loss", "nll", "rmse")
+
+
+def _classes_table(name, data_home, images):
+    """90 rows of two numbers and a text, with three unbalanced classes."""
+    del name, data_home, images  # The table is the same for every name.
+    rng = np.random.default_rng(1)
+    n = 90
+    X = pd.DataFrame(
+        {
+            "a": rng.normal(size=n),
+            "b": rng.normal(size=n),
+            "notes": [" ".join(rng.choice(["x", "y"], 3)) for _ in range(n)],
+        }
+    )
+    # 60, 24 and 6 rows.
+    y = np.repeat(np.array(["common", "middling", "rare"]), [60, 24, 6])
+    return X, rng.permutation(y), {"notes": "text"}
+
+
+def test_a_table_of_classes_gets_class_scores_on_stratified_folds(
+    benchmark, monkeypatch, tmp_path
+):
+    tiny_classifiers.install_tabicl(monkeypatch, tmp_path)
+    monkeypatch.setattr(benchmark, "_load", _classes_table)
+    out = tmp_path / "results.csv"
+    benchmark.main(
+        [
+            *("--out", str(out), "--datasets", "tiny", "--models", "tabicl"),
+            *("--folds", "0", "1"),
+            *("--arms", "tabular", "classical"),
+            *("--param", "tabicl.n_estimators=2"),
+            *("--param", "tabicl.device=cpu"),
+            *("--param", "tabicl.progress=false"),
+            *("--n-train", "45"),
+        ]
+    )
+    rows = pd.read_csv(out)
+    assert list(rows.columns) == list(benchmark.COLUMNS)
+    assert rows["error"].isna().all(), rows["error"].dropna().tolist()
+    assert rows["task"].eq("classification").all()
+    assert np.isfinite(rows[list(CLASS_SCORES)].to_numpy()).all()
+    assert rows["n_classes"].eq(3).all()
+    assert rows[[*REGRESSION_SCORES, "rps"]].isna().all().all()
+    assert ((rows["accuracy"] >= 0) & (rows["accuracy"] <= 1)).all()
+    (run,) = json.loads(out.with_name(out.name + ".manifest.json").read_text())[
+        "runs"
+    ]
+    assert run["datasets"]["tiny"]["task"] == "classification"
+    # Each class keeps its share of every fold's rows, to within one.
+    _, y, _ = _classes_table(None, None, None)
+    args = benchmark._parser().parse_args(
+        ["--out", "x", "--folds", "0", "1", "2", "--n-train", "45"]
+    )
+    for train, test in benchmark._folds(y, args).values():
+        assert len(train) == 45
+        for rows_ in (train, test):
+            counts = pd.Series(y[rows_]).value_counts()
+            expected = pd.Series({"common": 60, "middling": 24, "rare": 6})
+            share = expected * len(rows_) / 90
+            assert (abs(counts - share) <= 1).all(), counts
+
+
+def test_a_regression_keeps_its_rows_and_scores_under_the_new_columns(
+    benchmark, tmp_path
+):
+    """The old columns come first, in order, and the new ones are empty.
+
+    All but ``task``; the folds are MulTaBench's, unstratified.
+    """
+    rows, runs = _run(benchmark, tmp_path / "results.csv", "--arms", "tabular")
+    old, new = benchmark.COLUMNS[:33], benchmark.COLUMNS[33:]
+    assert old[-1] == "error" and new[0] == "task"
+    assert list(rows.columns) == [*old, *new]
+    assert rows["task"].eq("regression").all()
+    assert rows[[name for name in new if name != "task"]].isna().all().all()
+    assert np.isfinite(rows[list(REGRESSION_SCORES)].to_numpy()).all()
+    y = _table(None, None, None)[1]
+    args = benchmark._parser().parse_args(["--out", "x"])
+    ((train, test),) = benchmark._folds(y, args).values()
+    expected = _multabench.split(len(y), 0, "10k")
+    np.testing.assert_array_equal(train, expected[0])
+    np.testing.assert_array_equal(test, expected[1])
+    assert runs[0]["datasets"]["tiny"]["task"] == "regression"
+
+
+def test_a_class_cut_keeps_every_class_even_one_of_a_single_row():
+    common = _load_common()
+    labels = np.array(["a"] * 50 + ["b"] * 9 + ["c"])
+    rows = np.arange(100, 160)
+    for seed in range(20):
+        kept = common.draw_classes(rows, labels, 30, seed)
+        assert len(kept) == 30 and np.all(np.diff(kept) > 0)
+        counts = pd.Series(labels[kept - 100]).value_counts()
+        # One row each first, then the shares by largest remainder.
+        assert (counts["a"], counts["b"], counts["c"]) == (25, 4, 1)
+    # Another seed draws other rows of each class.
+    assert not np.array_equal(
+        common.draw_classes(rows, labels, 30, 4),
+        common.draw_classes(rows, labels, 30, 3),
+    )
+    np.testing.assert_array_equal(
+        common.draw_classes(rows, labels, None, 3), rows
+    )
+
+
+# The classes of PLAsTiCC's DDF objects ("plasticc_ddf_classes"), by size.
+PLASTICC_CLASSES = {
+    "42": 15986,
+    "90": 12640,
+    "62": 2194,
+    "52": 807,
+    "88": 363,
+    "67": 362,
+    "92": 142,
+    "993": 142,
+    "95": 98,
+    "15": 68,
+    "65": 61,
+    "992": 31,
+    "991": 9,
+    "6": 6,
+    "53": 6,
+    "994": 6,
+    "16": 3,
+    "64": 2,
+}
+
+
+def test_every_class_survives_a_small_training_cut_of_every_fold(benchmark):
+    """PLAsTiCC's rarest classes, of 2 to 9 objects, in every fold's rows."""
+    rng = np.random.default_rng(0)
+    y = rng.permutation(
+        np.repeat(list(PLASTICC_CLASSES), list(PLASTICC_CLASSES.values()))
+    )
+    args = benchmark._parser().parse_args(
+        ["--out", "x", "--folds", *map(str, range(6)), "--n-train", "1000"]
+    )
+    for fold, (train, test) in benchmark._folds(y, args).items():
+        assert len(train) == 1000
+        assert set(y[train]) == set(PLASTICC_CLASSES), fold
+        assert len(test) == 5000
+
+
+def _load_common():
+    """The benchmarks' shared module."""
+    spec = importlib.util.spec_from_file_location(
+        "benchmark_common", BENCHMARKS / "_common.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module

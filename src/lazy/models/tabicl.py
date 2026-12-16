@@ -34,12 +34,20 @@ Compared with :class:`lazy.models.tabfm.TabFMHistogram`, this backbone is far
 smaller (a ~100 MB checkpoint rather than ~6.6 GB) and much faster, at the cost
 of a density whose resolution is set by the spacing of the quantiles rather
 than by the data.
+
+A target of classes runs TabICL's own classifier (``TabICLClassifier``), from
+a checkpoint of its own beside the regressor's, on the same members: each
+member also shifts the classes (``class_shuffle``), its logits are averaged
+over the members and the softmax is taken at a temperature of 0.9, as
+upstream's ``predict_proba`` does. The network takes ten classes; beyond
+them it runs upstream's hierarchy of classifiers, which has no key/value
+cache, so ``kv_cache`` is then off.
 """
 
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 import contextlib
 import contextvars
 import dataclasses
@@ -59,6 +67,7 @@ from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
+from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
 from lazy.models import _progress
@@ -66,9 +75,11 @@ from lazy.models import _quantile_head
 from lazy.models import _weights
 
 __all__ = [
+    "AUTO_CLASS_SHUFFLE_METHOD",
     "AUTO_FEAT_SHUFFLE_METHOD",
     "AUTO_NORM_METHODS",
     "AUTO_OUTLIER_THRESHOLD",
+    "AUTO_SOFTMAX_TEMPERATURE",
     "NATIVE_PAD",
     "NATIVE_QUANTILE_BINS",
     "TabICLQuantile",
@@ -187,6 +198,26 @@ _HOST_COLUMN_CONFIG: dict[str, Any] = {
 """Upstream's column-stage settings on a GPU: embeddings that leave it go to
 ordinary host memory."""
 
+AUTO_CLASS_SHUFFLE_METHOD = "shift"
+"""How members permute the classes when ``class_shuffle=True``."""
+
+AUTO_SOFTMAX_TEMPERATURE = 0.9
+"""The classifier's softmax temperature under ``softmax_temperature="auto"``."""
+
+_CLASS_RECIPES: dict[str, dict[str, Any]] = {
+    "v2": {
+        "class_shuffle_method": AUTO_CLASS_SHUFFLE_METHOD,
+        "softmax_temperature": AUTO_SOFTMAX_TEMPERATURE,
+        # The members' logits are averaged, then the softmax taken.
+        "average_logits": True,
+        # Above the network's ten classes, upstream's hierarchy.
+        "support_many_classes": True,
+    },
+}
+"""The classifier's own settings beyond the regressor's recipe, by version:
+the values TabICLClassifier 2.2.1 defaults to, each passed explicitly.
+"""
+
 _RECIPES: dict[str, dict[str, Any]] = {
     "v2": {
         "norm_methods": AUTO_NORM_METHODS,
@@ -257,9 +288,11 @@ class TabICLQuantile(
             rows alone, but the batch shape can change the kernels: on a
             CPU, a one-row chunk differs by a few parts in a million of the
             quantiles' spread.
-        softmax_temperature: Only ``"auto"``: TabICL's quantile head has no
-            softmax for a temperature to divide, so any other value raises
-            ValueError. Recorded in ``provenance_`` as None.
+        softmax_temperature: Only ``"auto"`` for a regression: TabICL's
+            quantile head has no softmax for a temperature to divide, so any
+            other value raises ValueError, and ``provenance_`` records None.
+            A classifier divides its averaged logits by it; ``"auto"`` is
+            upstream's 0.9.
         mixed_precision: On CUDA, TabICL's float16 autocast for every
             context size (``use_amp=True``; upstream's own ``"auto"`` would
             turn it on only from 1,024 context rows or 60 features).
@@ -272,6 +305,9 @@ class TabICLQuantile(
             unchanged.
         progress: A progress bar over the query rows.
         verbose: Print log messages to stdout.
+        task: ``"auto"``, ``"regression"`` or ``"classification"``.
+        class_shuffle: TabICL's shifts of the classes per member
+            (``class_shuffle_method="shift"``; ``"none"`` when False).
 
     Attributes:
         grid_: The resolved default output grid.
@@ -281,8 +317,8 @@ class TabICLQuantile(
             three bins that ``ContextEnsembleEstimator`` gives it.
         checkpoint_: The pinned checkpoint file, a :class:`pathlib.Path`.
         provenance_: Which weights, code and ensemble answered, as a dict.
-        regressor_: The fitted ``tabicl.TabICLRegressor``, when one serves
-            the whole ensemble.
+        regressor_: The fitted ``tabicl.TabICLRegressor``, or for classes the
+            ``tabicl.TabICLClassifier``, when one serves the whole ensemble.
         handles_: Per member group, the fitted regressors that run it, with
             the members each stands for (also in ``provenance_``).
         n_quantiles_: How many quantiles the backbone returns per row.
@@ -325,6 +361,9 @@ class TabICLQuantile(
     kv_cache_rtol = 1e-4
     cpu_friendly = True
     recipes = _RECIPES
+    # Beyond 10 classes, TabICL's classifier runs a hierarchy of them.
+    max_classes = dict.fromkeys(_RECIPES, 10)
+    many_classes = dict.fromkeys(_RECIPES, "hierarchical")
     outlier_threshold_key = "outlier_threshold"
 
     def __init__(  # noqa: D107 - arguments documented on the class.
@@ -347,6 +386,8 @@ class TabICLQuantile(
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -365,17 +406,85 @@ class TabICLQuantile(
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     def _after_fit(self) -> None:
-        # The base class keeps the one group's handle; regressor_ is the
-        # TabICLRegressor itself, when one serves the whole ensemble.
-        handle = self.__dict__.pop("regressor_", None)
-        if handle is not None and len(handle.regressors) == 1:
-            self.regressor_ = handle.regressors[0]
+        self._expose_regressor()
         # Every regressor runs on the one shared network, whose head fixes
         # how many quantiles a row gets.
         network = self.handles_[0].regressors[0].model_
         self.n_quantiles_ = int(network.num_quantiles)
+
+    def _expose_regressor(self) -> None:
+        """Sets ``regressor_`` to upstream's estimator, when one serves all.
+
+        The base class keeps the one group's handle there.
+        """
+        handle = self.__dict__.pop("regressor_", None)
+        if handle is not None and len(handle.regressors) == 1:
+            self.regressor_ = handle.regressors[0]
+
+    def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
+        super()._fit_classes(X, y)
+        self._expose_regressor()
+
+    def _checkpoint_spec(self) -> _hub.Checkpoint:
+        # The classifier's weights are a file of their own.
+        if self._classifies():
+            return _hub.get_checkpoint(
+                self.backend or "", f"{self.version}:classifier"
+            )
+        return super()._checkpoint_spec()
+
+    def _has_softmax(self) -> bool:
+        return self._classifies()
+
+    def _auto_softmax_temperature(self) -> float | None:
+        if self._classifies():
+            return float(_CLASS_RECIPES[self.version]["softmax_temperature"])
+        return super()._auto_softmax_temperature()
+
+    def _class_shuffle_method(self) -> str:
+        """Upstream's ``class_shuffle_method``; ``"none"`` for a regression."""
+        if not (self._classifies() and self.class_shuffle):
+            return "none"
+        return str(_CLASS_RECIPES[self.version]["class_shuffle_method"])
+
+    def _fit_class_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.IntArray,
+        group: _members.MemberGroup,
+    ) -> _RegressorGroup:
+        if np.unique(y).size > self.max_classes[self.version]:
+            # Upstream's hierarchy of classifiers refuses a key/value cache.
+            self.kv_cache_ = False
+        return self._fit_members(X, y, group)
+
+    def _predict_class_group(
+        self, handle: _RegressorGroup, X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        # Each classifier's logits are its members' average; the group's,
+        # the average of those by the members each stands for, as upstream
+        # averages all its members' before the softmax.
+        total = sum(handle.weights)
+        pooled: Any = 0.0
+        for classifier, weight in zip(
+            handle.regressors, handle.weights, strict=True
+        ):
+            self._attach_network(classifier)
+            with (
+                _lending(classifier),
+                self._planned_prediction(classifier, len(X)),
+            ):
+                logits = _averaged_logits(classifier, X)
+            pooled = pooled + (weight / total) * logits
+        logits = np.full((len(X), self.n_classes_), -np.inf)
+        # A bag that lacks a class has no column for it.
+        present = np.asarray(handle.regressors[0].classes_, dtype=np.intp)
+        logits[:, present] = pooled / self._temperature()
+        return logits
 
     def _fit_group(
         self,
@@ -394,7 +503,7 @@ class TabICLQuantile(
     def _fit_members(
         self,
         X: _typing.FloatArray,
-        y: _typing.FloatArray,
+        y: _typing.FloatArray | _typing.IntArray,
         group: _members.MemberGroup,
     ) -> _RegressorGroup:
         """Regressors that together run exactly the group's members.
@@ -409,10 +518,14 @@ class TabICLQuantile(
         same member, so each norm method runs once and is weighted by the
         members it stands for.
 
+        A classifier's members also differ by their shift of the classes,
+        so with class shuffles on they are all distinct members.
+
         Args:
             X: The group's prepared context features, float64, shape
                 ``(n_rows, n_features)``.
-            y: Their standardized targets, float32, shape ``(n_rows,)``.
+            y: Their standardized targets, float32, or their classes' codes,
+                shape ``(n_rows,)``.
             group: The members to run.
 
         Returns:
@@ -435,6 +548,7 @@ class TabICLQuantile(
             )
         )
         shuffle = AUTO_FEAT_SHUFFLE_METHOD if group.feature_shuffle else "none"
+        varied = shuffle != "none" or self._class_shuffle_method() != "none"
         n_members = group.n_members
         planned = collections.Counter(
             methods[i % len(methods)] for i in range(n_members)
@@ -452,7 +566,7 @@ class TabICLQuantile(
                 earlier=[regressor for regressor, _ in fitted],
             )
 
-        if shuffle != "none" or n_members <= len(methods):
+        if varied or n_members <= len(methods):
             first = fit(n_members, methods, group.seed)
             fitted.append((first, _members_run(first)))
             if fitted[0][1].total() < n_members and _n_shuffles(first) == 1:
@@ -490,21 +604,34 @@ class TabICLQuantile(
         shuffle: str,
         seed: int,
     ) -> Any:
-        """A ``TabICLRegressor`` with every argument set here.
+        """A ``TabICLRegressor``, or ``TabICLClassifier``, set here in full.
 
         Nothing is left to upstream's defaults: the uniform parameters drive
         what they mean, and the rest of the recipe is pinned
         (:data:`AUTO_NORM_METHODS`, :data:`AUTO_FEAT_SHUFFLE_METHOD`,
-        :data:`AUTO_OUTLIER_THRESHOLD`, :data:`_PINNED_REGRESSOR_ARGS`).
+        :data:`AUTO_OUTLIER_THRESHOLD`, :data:`_PINNED_REGRESSOR_ARGS`, and
+        for classes :data:`_CLASS_RECIPES`).
         """
         tabicl = self._import_backend()
         threshold = self.outlier_threshold_
-        return tabicl.TabICLRegressor(
+        estimator = tabicl.TabICLRegressor
+        cache = self.kv_cache
+        task: dict[str, Any] = {}
+        if self._classifies():
+            estimator = tabicl.TabICLClassifier
+            # Off above ten classes (_fit_class_group).
+            cache = self.kv_cache_
+            task = {
+                **_CLASS_RECIPES[self.version],
+                "class_shuffle_method": self._class_shuffle_method(),
+                "softmax_temperature": self._temperature(),
+            }
+        return estimator(
             n_estimators=n_estimators,
             norm_methods=norm_methods,
             feat_shuffle_method=shuffle,
             outlier_threshold=_CLIP_OFF if threshold is None else threshold,
-            kv_cache=self.kv_cache,
+            kv_cache=cache,
             # The pinned checkpoint is handed over by path, never left to
             # TabICL's own default, which upstream is free to bump: this way
             # `CHECKPOINTS` is the authority on which weights answer.
@@ -516,12 +643,13 @@ class TabICLQuantile(
             use_amp=self.mixed_precision_,
             random_state=seed,
             **_PINNED_REGRESSOR_ARGS,
+            **task,
         )
 
     def _fit_regressor(
         self,
         X: _typing.FloatArray,
-        y: _typing.FloatArray,
+        y: _typing.FloatArray | _typing.IntArray,
         members: tuple[int, list[str], str, int],
         *,
         earlier: list[Any],
@@ -530,7 +658,7 @@ class TabICLQuantile(
 
         Args:
             X: The group's prepared context features.
-            y: Their standardized targets.
+            y: Their standardized targets, or class codes.
             members: Upstream's ``n_estimators``, norm methods, feature
                 shuffle method and seed, as a tuple.
             earlier: The group's regressors fitted before it, whose caches,
@@ -859,6 +987,7 @@ class TabICLQuantile(
         group: _members.MemberGroup,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchQuantiles:
         del group  # Unused: the handle holds the group's regressors.
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
@@ -876,12 +1005,21 @@ class TabICLQuantile(
         scale32 = np.float32(y_scaler.scale_[0])
         mean32 = np.float32(y_scaler.mean_[0])
         cached = self._caches_context(X)
-        answers = []
-        for regressor in handle.regressors:
+        answers, weights = [], []
+        for regressor, (runs, weight) in zip(
+            handle.regressors, _runs(handle, members), strict=True
+        ):
+            if not weight:
+                continue
             self._attach_network(regressor)
-            members = _members_features(
+            features = _members_features(
                 regressor, X, query, moves=context_moves
-            ).to(self.device_)
+            )
+            if runs is not None:
+                # A run that serves several of the members runs once.
+                ran, inverse = np.unique(runs, return_inverse=True)
+                features = features[ran]
+            features = features.to(self.device_)
             with _lending(regressor):
                 # Both forwards keep the queries' graph. Mixed precision
                 # autocasts as upstream's predict does.
@@ -893,18 +1031,23 @@ class TabICLQuantile(
                     enabled=self.mixed_precision_,
                 ):
                     out = model.quantile_dist(
-                        _cached_forward(model, members, y_train)
+                        _cached_forward(model, features, y_train)
                         if cached
-                        else _training_forward(model, members, y_train)
+                        else _training_forward(model, features, y_train)
                     ).quantiles
+            if runs is not None:
+                out = out[torch.as_tensor(inverse, device=out.device)]
             # On the CPU for float64, which an Apple GPU lacks.
             answers.append(
                 (out.float() * scale32 + mean32).mean(0).cpu().double()
             )
+            weights.append(weight)
         return _differentiable.TorchQuantiles(
             quantile_levels(self.n_quantiles_),
             _pooled(
-                answers, dataclasses.replace(handle, offset=offset, scale=scale)
+                answers,
+                dataclasses.replace(handle, offset=offset, scale=scale),
+                weights,
             ),
         )
 
@@ -922,6 +1065,15 @@ class TabICLQuantile(
 
     def _recipe(self) -> dict[str, Any]:
         threshold = self.outlier_threshold_
+        classes = {}
+        if self._classifies():
+            classes = {
+                **_CLASS_RECIPES[self.version],
+                "class_shuffle_method": self._class_shuffle_method(),
+                "softmax_temperature": self._temperature(),
+                "hierarchical": self.n_classes_
+                > self.max_classes[self.version],
+            }
         return {
             **super()._recipe(),
             # What upstream was asked for, and the members each regressor of
@@ -930,6 +1082,7 @@ class TabICLQuantile(
                 "outlier_threshold": threshold,
                 "use_amp": self.mixed_precision_,
                 "use_fa3": _PINNED_REGRESSOR_ARGS["use_fa3"],
+                **classes,
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }
@@ -1642,7 +1795,11 @@ def _standardized(
     return ((y - offset) / scale).astype(np.float32), offset, scale
 
 
-def _pooled(answers: list[Any], handle: _RegressorGroup) -> Any:
+def _pooled(
+    answers: list[Any],
+    handle: _RegressorGroup,
+    weights: Sequence[int] | None = None,
+) -> Any:
     """The group's regressors' quantiles, averaged, in the target's units.
 
     Upstream averages its members' quantiles; across regressors, each
@@ -1653,14 +1810,17 @@ def _pooled(answers: list[Any], handle: _RegressorGroup) -> Any:
             numpy arrays or torch tensors, shape (n_queries, n_quantiles).
         handle: The group, with each regressor's member count and the
             target's offset and scale.
+        weights: The members each answer stands for, or None for each
+            regressor's (``handle.weights``).
 
     Returns:
         The pooled quantiles, of the type of ``answers``.
     """
-    total = sum(handle.weights)
+    weights = handle.weights if weights is None else weights
+    total = sum(weights)
     pooled = sum(
         (weight / total) * answer
-        for answer, weight in zip(answers, handle.weights, strict=True)
+        for answer, weight in zip(answers, weights, strict=True)
     )
     return pooled * handle.scale + handle.offset
 
@@ -1753,6 +1913,45 @@ def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
     finally:
         for part, manager in zip(parts, managers, strict=True):
             part.inference_mgr = manager
+
+
+def _runs(
+    handle: _RegressorGroup, members: Sequence[int] | None
+) -> list[tuple[list[int] | None, int]]:
+    """Each regressor's runs that serve some of the group's members.
+
+    The regressors stand for the group's members in turn, each for as many
+    as its weight; a regressor may run fewer members than it stands for
+    (:func:`lazy.models._differentiable.member_runs`).
+
+    Args:
+        handle: The group.
+        members: The positions in the group of the members to run, in
+            increasing order, or None for every member.
+
+    Returns:
+        For each regressor, a tuple (runs, count): the positions of its
+        runs in upstream's order (:func:`_members_features`), one per member
+        it serves, or None for every run; and the members it serves.
+    """
+    if members is None:
+        return [(None, weight) for weight in handle.weights]
+    runs: list[tuple[list[int] | None, int]] = []
+    start = 0
+    for regressor, weight in zip(
+        handle.regressors, handle.weights, strict=True
+    ):
+        own = [m - start for m in members if start <= m < start + weight]
+        runs.append(
+            (
+                _differentiable.member_runs(
+                    own, _members_run(regressor).total(), weight
+                ),
+                len(own),
+            )
+        )
+        start += weight
+    return runs
 
 
 def _members_features(regressor: Any, X: Any, query: Any, moves: bool) -> Any:
@@ -1849,7 +2048,9 @@ def _release_network_cache(regressor: Any) -> None:
     after its model is gone. Upstream's managers keep the page-locked
     staging buffers of their last offload to host memory on the network
     too, and PyTorch keeps freed page-locked memory cached
-    (:func:`lazy.models._device.release_host_memory`).
+    (:func:`lazy.models._device.release_host_memory`). Past ten classes,
+    upstream's hierarchy leaves its tree of classifiers, which holds the
+    context's row representations, on the ICL module as ``root``.
     """
     network = getattr(regressor, "model_", None)
     if network is None:
@@ -1858,6 +2059,7 @@ def _release_network_cache(regressor: Any) -> None:
     if clear is not None:
         clear()
     for module in network.modules():
+        module.__dict__.pop("root", None)
         manager = getattr(module, "inference_mgr", None)
         pool = getattr(manager, "_buffer_pool", None)
         if pool is not None:
@@ -1874,11 +2076,21 @@ def _members_run(regressor: Any) -> collections.Counter[str]:
 
 
 def _n_shuffles(regressor: Any) -> int:
-    """How many distinct column orders a fitted regressor's members see."""
+    """How many distinct column orders a fitted regressor's members see.
+
+    A classifier's members count as distinct by their order of the classes
+    too.
+    """
     configs = regressor.ensemble_generator_.ensemble_configs_
-    orders: set[tuple[int, ...]] = set()
+    orders: set[tuple[tuple[int, ...], tuple[int, ...] | None]] = set()
     for members in configs.values():
-        orders.update(tuple(int(i) for i in shuffle) for shuffle, _ in members)
+        orders.update(
+            (
+                tuple(int(i) for i in shuffle),
+                None if classes is None else tuple(int(c) for c in classes),
+            )
+            for shuffle, classes in members
+        )
     return len(orders)
 
 
@@ -1924,12 +2136,61 @@ def _order_generator(generator: Any, norm_methods: list[str]) -> Any:
         for method in norm_methods
         if method in configs
     )
+    # A classifier undoes its members' class shifts in the order of these,
+    # which must stay that of the members.
+    shifts = getattr(generator, "class_shuffles_", None)
+    if shifts is not None:
+        generator.class_shuffles_ = collections.OrderedDict(
+            (method, shifts[method]) for method in generator.ensemble_configs_
+        )
     if set(generator.ensemble_configs_) != set(configs):
         raise RuntimeError(
             f"TabICL ran norm methods {sorted(configs)} it was not given: "
             f"{norm_methods}"
         )
     return generator
+
+
+def _averaged_logits(
+    classifier: Any, X: _typing.FloatArray
+) -> _typing.FloatArray:
+    """A fitted classifier's members' averaged logits, before the softmax.
+
+    Upstream's ``predict_proba`` runs its members, undoes their class
+    shifts and averages their logits, then takes the softmax through its
+    ``softmax``; this runs it with that one step replaced, on this
+    classifier alone, to keep the logits.
+
+    Args:
+        classifier: A fitted ``TabICLClassifier`` with ``average_logits``,
+            holding its network.
+        X: Prepared query features, shape (n_queries, n_features).
+
+    Returns:
+        The logits, float64, shape (n_queries, n_classes), a column per
+        class of the classifier's context, in the order of its
+        ``classes_``.
+
+    Raises:
+        RuntimeError: If upstream took no softmax of averaged logits.
+    """
+    found: list[Any] = []
+
+    def keep(logits: Any, axis: int = -1, temperature: float = 1.0) -> Any:
+        del axis, temperature  # Unused: lazy takes the softmax.
+        found.append(logits)
+        return np.ones_like(logits)
+
+    classifier.softmax = keep
+    try:
+        classifier.predict_proba(X)
+    finally:
+        del classifier.softmax
+    if len(found) != 1:
+        raise RuntimeError(
+            "TabICL's predict_proba took no softmax of averaged logits"
+        )
+    return np.asarray(found[0], dtype=np.float64)
 
 
 def _extra_seed(seed: int, index: int) -> int:

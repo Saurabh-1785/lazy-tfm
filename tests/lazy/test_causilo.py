@@ -836,6 +836,35 @@ def test_15s_untrimmed_own_recipe_pass_gives_predicts_every_quantile(
     )
 
 
+@pytest.mark.parametrize("version", ["v1.5"])
+@pytest.mark.parametrize("members", [[0, 2, 5], [1, 2, 4, 6]])
+def test_15s_pass_of_some_members_trims_as_upstream_trims_as_many(
+    random_network, members
+):
+    # Upstream drops one member at each end of each level for every four:
+    # two of 8, none of 3 and one of 4.
+    torch = pytest.importorskip("torch")
+    X, y, X_test, _ = _data()
+    model = lazy.CausiloQuantile(
+        n_estimators=8, version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    args = (torch.tensor(X_test), torch.tensor(X), y)
+    singles = np.array(
+        [
+            model._differentiable_density(*args, members=[m]).locs.numpy()
+            for m in members
+        ]
+    )
+    cut = len(members) // 4
+    kept = np.sort(singles, axis=0)[cut : len(members) - cut]
+    np.testing.assert_allclose(
+        model._differentiable_density(*args, members=members).locs.numpy(),
+        kept.mean(axis=0),
+        rtol=0,
+        atol=1e-12 * y.std(),
+    )
+
+
 def test_the_own_recipe_follows_a_context_that_moves(random_network):
     torch = pytest.importorskip("torch")
     X, y, X_test, _ = _gaps()

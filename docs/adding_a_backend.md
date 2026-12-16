@@ -102,7 +102,22 @@ When it is true, every step that the backend's package fitted on the fit's
 context is fitted again on the context passed, as a fit on it would fit it:
 `lazy.testing`'s `the_gradient_pass_follows_a_context_that_moves` checks that
 the pass on a context moved nonlinearly gives the means of `predict` of the
-model fitted on it. TabPFN's builds on upstream's `differentiable_input`;
+model fitted on it. It also takes a keyword `members`, the positions in the
+group of the members to run, passed only when some but not all of the
+group's members run, as at an adaptive reducer's training step
+(`members_per_step`); the pass then runs those members alone and combines
+them as it combines the group's, each member counted once. An adaptive
+reducer refuses, before it fits anything, a backend whose hook does not take
+it, if some group holds more than one member, unless
+`members_per_step=None`. A member keeps its own randomness, such as its
+column order or its seed: `lazy.models._differentiable.member_runs` maps
+members to the runs of a package that runs fewer members than the group
+serves. `lazy.testing`'s `the_gradient_pass_runs_the_members_it_is_given`
+checks that two single members of a group give different passes, and,
+unless the backend sets `members_pool_as_groups = False` (TabFM, whose
+members average their logits), that the pass of both is the two combined as
+`member_combination` combines groups. TabPFN's builds on upstream's
+`differentiable_input`;
 TabICL's writes upstream's preprocessing in torch, fitting upstream's encoder
 and ensemble generator again on a context that moves, and runs its network's
 training forward, which gives the inference forward's quantiles; LimiX-2's refits
@@ -314,6 +329,28 @@ command line: it prints a line saying what it did, skips a backend whose extra
 is not installed, and returns whether the backend is complete (TabFM installs
 its repository build, and LimiX downloads its source).
 
+## Classes
+
+A backend classifies once it implements `_fit_class_group` and
+`_predict_class_group`, the class counterparts of `_fit_group` and
+`_predict_group` (see {doc}`guide/classification`). The first gets the
+group's prepared context and its classes as codes in `[0, n_classes_)`, and
+returns a handle; the second returns each query's log-probability of each
+class, shape `(n_queries, n_classes_)`, `-inf` for a class its context
+lacked. The shared layer reads the labels, stratifies the bags by class, and
+averages the groups' probabilities by their members' weights. `class_shuffle`
+asks the model to present the classes in its own order to each member, as
+its classifier does.
+
+Each version the backend classifies with is listed in the class attribute
+`max_classes`, mapped to the number of classes its model takes; a version
+whose package goes further lists in `many_classes` how, `"hierarchical"` or
+`"ecoc"`. A target with more classes than a version takes, and no way
+past, fails before any weights load. A backend without the two hooks
+refuses classes with `NotImplementedError`, also before loading;
+{mod}`lazy.testing` checks both, and that a context of one class loads no
+weights.
+
 ## A skeleton
 
 The module below is a starting point for a model called MyModel, whose
@@ -383,6 +420,8 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -401,6 +440,8 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     def _fit_group(
         self,

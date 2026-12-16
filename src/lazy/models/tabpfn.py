@@ -32,6 +32,15 @@ decides what runs. A column is categorical only when lazy marks it so
 (``categorical_features``), never by upstream's guess (a column with fewer
 than four distinct values), and TabPFN encodes it as the recipe says.
 
+A target of classes runs TabPFN's own classifier (``TabPFNClassifier``) on
+the same network: from v3.5 on, one checkpoint holds both heads. It runs the
+version's recipe with the classifier's own settings (:data:`_CLASS_RECIPES`):
+each member also permutes the classes (``class_shuffle``), and the members'
+softmaxes are averaged, as upstream's ``average_before_softmax=False`` does.
+Upstream's balancing of the classes stays off. The versions before v3.5 have
+classifiers of their own, which lazy does not pin yet, so they refuse a target
+of classes before anything loads.
+
 ``bag_size`` runs one regressor per member, fitted on that member's bag
 alone. TabPFN's own row subsampling (``SUBSAMPLE_SAMPLES``) would fit each
 member's preprocessing on its rows but standardize the target, and place the
@@ -42,7 +51,7 @@ it on the bag, as every other model does, and only the bag meets the limits.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import contextvars
 import copy
@@ -59,6 +68,7 @@ import types
 from typing import Any
 
 import numpy as np
+from scipy import special
 
 from lazy import _compat
 from lazy import _typing
@@ -242,12 +252,29 @@ column with more distinct values than ``MAX_UNIQUE_FOR_CATEGORICAL_FEATURES``
 # The fast variant is the same recipe on a smaller checkpoint.
 _RECIPES["v3.5-fast"] = _RECIPES["v3.5"]
 
+_CLASS_RECIPES: dict[str, dict[str, Any]] = {
+    "v3.5": {
+        "CLASS_SHIFT_METHOD": "shuffle",
+        "MAX_NUMBER_OF_CLASSES": 160,
+        "USE_SKLEARN_16_DECIMAL_PRECISION": False,
+    },
+}
+"""The ``InferenceConfig`` fields a classifier adds to its version's recipe,
+as the checkpoint stores them for its classification head: the members'
+permutation of the classes, the most classes the head takes, and no rounding
+of the probabilities. A version classifies once its classifier's recipe is
+here; the other fields of its recipe are the regressor's, which the v3.5
+checkpoints store alike for both heads.
+"""
+_CLASS_RECIPES["v3.5-fast"] = _CLASS_RECIPES["v3.5"]
+
 
 def _upstream_settings(
     version: str,
     group: _members.MemberGroup,
     outlier_threshold: float | None,
     n_estimators: int,
+    class_shuffle: bool | None = None,
 ) -> dict[str, Any]:
     """The ``inference_config`` a member group hands TabPFN, as plain data.
 
@@ -257,12 +284,16 @@ def _upstream_settings(
     bagged member under the recipe runs the one preprocessor and target
     transform upstream gives that member of the whole ensemble
     (:func:`_recipe_slot`), so the bagged ensemble keeps the recipe's mix.
+    A classifier adds its version's :data:`_CLASS_RECIPES`, and hands its
+    members the preprocessors alone, having no target transform.
 
     Args:
         version: The TabPFN version.
         group: The member group.
         outlier_threshold: The resolved ``outlier_threshold``, or None.
         n_estimators: The size of the whole ensemble.
+        class_shuffle: For a classifier, whether its members permute the
+            classes; None for a regressor.
 
     Returns:
         ``InferenceConfig`` field names to values, the preprocessors as
@@ -299,8 +330,16 @@ def _upstream_settings(
         settings["POLYNOMIAL_FEATURES"] = "no"
         settings["REGRESSION_Y_PREPROCESS_TRANSFORMS"] = (None,)
     elif group.rows is not None:
+        targets = settings["REGRESSION_Y_PREPROCESS_TRANSFORMS"]
         preprocessor, target = _recipe_slot(
-            settings, group.members[0].index, n_estimators
+            {
+                **settings,
+                "REGRESSION_Y_PREPROCESS_TRANSFORMS": (
+                    targets if class_shuffle is None else (None,)
+                ),
+            },
+            group.members[0].index,
+            n_estimators,
         )
         settings["PREPROCESS_TRANSFORMS"] = (preprocessor,)
         settings["REGRESSION_Y_PREPROCESS_TRANSFORMS"] = (target,)
@@ -313,6 +352,10 @@ def _upstream_settings(
     if not group.feature_shuffle:
         settings["FEATURE_SHIFT_METHOD"] = None
     settings["SUBSAMPLE_SAMPLES"] = None
+    if class_shuffle is not None:
+        settings.update(_CLASS_RECIPES[version])
+        if not class_shuffle:
+            settings["CLASS_SHIFT_METHOD"] = None
     return settings
 
 
@@ -446,6 +489,10 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             not depend on its chunk, to float rounding on a CPU.
         progress: A progress bar over the query rows.
         verbose: Print log messages to stdout.
+        task: ``"auto"``, ``"regression"`` or ``"classification"``; only
+            v3.5 and v3.5-fast classify, up to 160 classes.
+        class_shuffle: TabPFN's permutation of the classes per member
+            (``CLASS_SHIFT_METHOD="shuffle"``; None when False).
 
     Attributes:
         grid_: The resolved default output grid.
@@ -454,8 +501,8 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             of every member's buckets.
         checkpoint_: The pinned checkpoint file, a :class:`pathlib.Path`.
         provenance_: Which weights, code and ensemble answered, as a dict.
-        regressor_: The fitted ``tabpfn.TabPFNRegressor``, when one serves
-            the whole ensemble.
+        regressor_: The fitted ``tabpfn.TabPFNRegressor``, or for classes the
+            ``tabpfn.TabPFNClassifier``, when one serves the whole ensemble.
         handles_: Every fitted regressor, one per member group.
         borders_: The first member group's bucket borders in the target's
             units, shape (``n_buckets_`` + 1,); fixed at fit by its context
@@ -500,6 +547,18 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
     # differed by 3.1e-5 relatively, 1.7e-5 of the peak.
     kv_cache_rtol = 1e-4
     recipes = _RECIPES
+    # The classes each classifier takes: 160 by the v3.5 checkpoints' own
+    # metadata, 10 by upstream's inference config for v2 and v2.5. v2.6's
+    # and v3's are read from their classifier checkpoints once they are
+    # pinned; until then they are taken as 10, and marked unconfirmed.
+    max_classes = {
+        **dict.fromkeys(_RECIPES, 10),
+        **{
+            version: recipe["MAX_NUMBER_OF_CLASSES"]
+            for version, recipe in _CLASS_RECIPES.items()
+        },
+    }
+    unconfirmed_classes = frozenset({"v2.6", "v3"})
     softmax_temperature_key = "SOFTMAX_TEMPERATURE"
     outlier_threshold_key = "OUTLIER_REMOVAL_STD"
 
@@ -524,6 +583,8 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         ignore_pretraining_limits: bool = False,
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -543,6 +604,8 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.ignore_pretraining_limits = ignore_pretraining_limits
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     @classmethod
     def clear_upstream_caches(cls) -> None:
@@ -615,49 +678,116 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         # auto_scale_n_estimators acts only on n_estimators="auto", and
         # n_jobs does nothing; both are deprecated upstream.
         tabpfn = self._import_backend()
-        regressor = tabpfn.TabPFNRegressor(
-            n_estimators=group.n_members,
-            model_path=self._model_specs(tabpfn),
-            device=self.device_,
-            random_state=group.seed,
-            categorical_features_indices=(
+        regressor = self._fitted(
+            tabpfn.TabPFNRegressor(**self._upstream_arguments(tabpfn, group)),
+            X,
+            y,
+        )
+        if group.index == 0:
+            self.borders_ = _bucket_borders(regressor)
+            self.n_buckets_ = int(self.borders_.size - 1)
+        return regressor
+
+    def _upstream_arguments(
+        self, tabpfn: types.ModuleType, group: _members.MemberGroup
+    ) -> dict[str, Any]:
+        """The arguments a group's ``TabPFNRegressor`` is handed, in full.
+
+        A ``TabPFNClassifier`` takes them too, with its own
+        ``inference_config`` (:meth:`_inference_config`) and one argument
+        more, ``balance_probabilities``.
+        """
+        return {
+            "n_estimators": group.n_members,
+            "model_path": self._model_specs(tabpfn),
+            "device": self.device_,
+            "random_state": group.seed,
+            "categorical_features_indices": (
                 np.flatnonzero(self._categorical_columns(group)).tolist()
                 or None
             ),
-            group_col=None,
-            softmax_temperature=self._temperature(),
-            average_before_softmax=False,
-            tuning_config=None,
-            ignore_pretraining_limits=self.ignore_pretraining_limits,
-            show_progress_bar=False,
-            inference_precision=self._inference_precision(),
-            inference_config=self._inference_config(group),
-            presets=None,
-            memory_saving_mode="auto",
-            enable_torch_compile=False,
-            keep_cache_on_device=True,
-            kv_cache_on_host=None,
-            n_preprocessing_jobs=1,
-            n_jobs=None,
-            auto_scale_n_estimators=True,
-            differentiable_input=False,
-            eval_metric=None,
+            "group_col": None,
+            "softmax_temperature": self._temperature(),
+            "average_before_softmax": False,
+            "tuning_config": None,
+            "ignore_pretraining_limits": self.ignore_pretraining_limits,
+            "show_progress_bar": False,
+            "inference_precision": self._inference_precision(),
+            "inference_config": self._inference_config(group),
+            "presets": None,
+            "memory_saving_mode": "auto",
+            "enable_torch_compile": False,
+            "keep_cache_on_device": True,
+            "kv_cache_on_host": None,
+            "n_preprocessing_jobs": 1,
+            "n_jobs": None,
+            "auto_scale_n_estimators": True,
+            "differentiable_input": False,
+            "eval_metric": None,
             **_cache_options(self.kv_cache),
-        )
+        }
+
+    def _fitted(self, estimator: Any, X: Any, y: Any) -> Any:
+        """Fits upstream's estimator, naming bagging as a way past its limit.
+
+        Args:
+            estimator: A ``TabPFNRegressor`` or ``TabPFNClassifier``.
+            X: The group's prepared context features.
+            y: Their targets, or their classes' codes.
+
+        Returns:
+            The fitted estimator.
+        """
         try:
-            regressor.fit(X, y)
+            estimator.fit(X, y)
         except (ValueError, RuntimeError) as error:
-            remedied = _with_bagging_remedy(error, regressor, len(X), self)
+            remedied = _with_bagging_remedy(error, estimator, len(X), self)
             if remedied is error:
                 raise
             raise remedied from error
         # Upstream reads model_path only at fit, so a saved regressor names
         # the checkpoint, as one given the path does, not the spec's copies.
-        regressor.model_path = path_for_tabpfn(self.checkpoint_)
-        if group.index == 0:
-            self.borders_ = _bucket_borders(regressor)
-            self.n_buckets_ = int(self.borders_.size - 1)
-        return regressor
+        estimator.model_path = path_for_tabpfn(self.checkpoint_)
+        return estimator
+
+    def _has_class_head(self) -> bool:
+        # Only the versions whose classifier lazy pins classify.
+        return self.version in _CLASS_RECIPES
+
+    def _fit_class_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.IntArray,
+        group: _members.MemberGroup,
+    ) -> Any:
+        tabpfn = self._import_backend()
+        return self._fitted(
+            tabpfn.TabPFNClassifier(
+                **self._upstream_arguments(tabpfn, group),
+                # Upstream's own correction for imbalanced classes: off.
+                balance_probabilities=False,
+            ),
+            X,
+            y,
+        )
+
+    def _predict_class_group(
+        self, handle: Any, X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        # Each member's logits, the classes' permutation undone, then the
+        # log of the mean of their softmaxes at the temperature, in float64,
+        # as upstream's average_before_softmax=False takes it in float32.
+        members = np.asarray(handle.predict_raw_logits(X), dtype=np.float64)
+        log_probabilities = special.log_softmax(
+            members / self._temperature(), axis=-1
+        )
+        pooled = special.logsumexp(log_probabilities, axis=0) - np.log(
+            len(members)
+        )
+        logits = np.full((len(X), self.n_classes_), -np.inf)
+        # A bag that lacks a class has no column for it.
+        logits[:, np.asarray(handle.classes_, dtype=np.intp)] = pooled
+        return logits
 
     def _model_specs(self, tabpfn: types.ModuleType) -> Any:
         """The shared network, as the model spec of one upstream regressor.
@@ -740,7 +870,11 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         import tabpfn.preprocessing.configs  # noqa: PLC0415 - optional extra.
 
         settings = _upstream_settings(
-            self.version, group, self.outlier_threshold_, self._n_members()
+            self.version,
+            group,
+            self.outlier_threshold_,
+            self._n_members(),
+            self._class_shuffle(),
         )
         settings["PREPROCESS_TRANSFORMS"] = [
             tabpfn.preprocessing.configs.PreprocessorConfig(**fields)
@@ -748,12 +882,22 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         ]
         return settings
 
+    def _class_shuffle(self) -> bool | None:
+        """``class_shuffle`` for a classifier, None for a regressor."""
+        if self._classifies():
+            return self.class_shuffle
+        return None
+
     def _recipe(self) -> dict[str, Any]:
         # What each group handed upstream; a bagged member's rows follow
         # from random_state.
         upstream = [
             _upstream_settings(
-                self.version, group, self.outlier_threshold_, self._n_members()
+                self.version,
+                group,
+                self.outlier_threshold_,
+                self._n_members(),
+                self._class_shuffle(),
             )
             for group in self.member_groups_
         ]
@@ -854,6 +998,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         group: _members.MemberGroup,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchHistogram:
         # Upstream's differentiable path z-normalizes the features where a
         # plain fit's "none" leaves them, which its network reads alike. It
@@ -892,14 +1037,14 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                 "fit_mode": "fit_preprocessors",
             }
         )
-        members = _differentiable_members(handle.ensemble_configs_)
+        configs = _differentiable_members(handle.ensemble_configs_)
         initialize = regressor._initialize_for_differentiable_input  # noqa: SLF001 - upstream's.
 
         def with_members(X: Any, rng: Any) -> tuple[list[Any], Any]:
             """Upstream's set-up, with the plain fit's members."""
             _, X = initialize(X=X, rng=rng)
-            regressor.n_estimators_ = len(members)
-            return members, X
+            regressor.n_estimators_ = len(configs)
+            return configs, X
 
         regressor._initialize_for_differentiable_input = with_members  # noqa: SLF001 - upstream's.
         device = torch.device(self.device_)
@@ -910,6 +1055,18 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                 (y - mean) / std, dtype=torch.float32, device=device
             ),
         )
+        if members is not None:
+            # Upstream seeds each member's preprocessing by its place among
+            # the members, so every member is fitted, on the context alone,
+            # and only those to run are kept.
+            engine = regressor.executor_
+            engine.ensemble_members = [
+                engine.ensemble_members[run]
+                for run in _differentiable.member_runs(
+                    members, len(engine.ensemble_members), group.n_members
+                )
+            ]
+            regressor.n_estimators_ = len(engine.ensemble_members)
         _differentiable.frozen(*regressor.models_)
         n_points = _differentiable.rank_smoothing()
         smoothing = (

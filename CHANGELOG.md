@@ -23,6 +23,108 @@ change the API.
   above its edge and the edge; a budget that the floor alone leaves short
   does not warn. With it off, the output is unchanged
   ([#696](https://github.com/biprateep/lazy-tfm/issues/696)).
+- `image.Pretrained` reads an image of any number of bands. An image of 3
+  bands is read as RGB, as before; an image of any other number, such as a
+  cutout of 4 or 5 bands of fluxes, has each band embedded alone, as a grey
+  image, and its embeddings joined in band order: `n_bands` times the
+  network's columns, named `band0_0` onwards, and one column per band for
+  each appended statistic. A grey image, of one band, is so read as before,
+  to the bit. `bands="auto"`, the default, does this and warns, once per
+  call of `transform`, of the images not read as RGB; `bands="each"` embeds
+  every band alone, 3 included, and `bands="rgb"` refuses an image of any
+  other number than 3. Each band embedded alone has its own gradient. Every
+  image of a column gives one number of columns. `bands` enters the
+  cache's key but at `"auto"`, so the caches filed before stay valid, and an
+  `image.Pretrained` pickled before `bands` existed loads with `"auto"`.
+  Beside a Tabularizer's block of statistics, the columns that join the
+  block are one per band
+  ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
+- `encoders.Network` takes `missing`. With `"interpolate"`, the default, a
+  value of a series that is not finite is a gap that the module reads filled
+  linearly between the nearest finite values before and after it in its
+  channel, an end holding the nearest finite value, as `numpy.interp` fills
+  it; `fit`, a trainer such as `Supervised`, and the gradient read the
+  filled series, and a filled value's attribution goes to its finite
+  neighbours. At `"interpolate"`, a series of which a channel has no finite
+  value, such as a light curve with no observation in one passband, is a
+  missing item, with a row of `NaN`, since nothing fills that channel;
+  `fit` and its training pass over it, and `transform` warns once of how
+  many it found. `"refuse"` raises the error that every gap raised before.
+  An image must still have finite pixels. `missing` enters the cache's key
+  but at `"interpolate"`, and a `Network` pickled before `missing` existed
+  loads with `"interpolate"`
+  ([#700](https://github.com/biprateep/lazy-tfm/issues/700)).
+- The `encoders` extra installs torchvision (`>=0.24.1`, built for torch
+  2.9.1), which transformers' image networks import. A torchvision built
+  for another torch, which transformers reported only as `Could not import
+  module 'CLIPVisionModelWithProjection'`, now makes `image.Pretrained`
+  raise an `ImportError` that names the installed torchvision and torch
+  and says to install the torchvision built for that torch; the
+  installation page lists the pairs
+  ([#698](https://github.com/biprateep/lazy-tfm/issues/698)).
+- Native classification, its shared layer
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)). Every model
+  takes `task="auto"`, which reads a target of strings, bytes, a pandas
+  categorical or an `object` array of labels as classes (an ordered
+  categorical as ordinal classes) and leaves numbers as numbers, warning
+  when integers have at most 20 values in at least 20 times as many rows,
+  and when strings or bytes all parse as finite numbers, which stay a
+  regression on those numbers, as before;
+  `"regression"` and `"classification"` decide. A classifier stores
+  `classes_`, `n_classes_`, `ordered_` and `task_`; `predict` returns
+  labels, `predict_proba` each class's probability in the order of
+  `classes_`, `predict_log_proba` their logarithms, `predict_distribution` a
+  `lazy.distributions.CategoricalDistribution` (mode, entropy, sampling
+  from an explicit generator, credible sets, and for ordinal classes the
+  CDF, quantiles and the randomized PIT), `predict_set(X, coverage)` each
+  row's credible set, and `score` minus the class CDE loss (the Brier score
+  less 1), whose `unseen="floor"` scores a label the context lacked as a
+  class of probability 0. `lazy.LazyClassifier` is `LazyModel` with
+  `task="classification"`, a scikit-learn classifier before it is fitted,
+  so that `cross_val_score` splits it in stratified folds. `lazy.metrics`
+  adds `class_cde_loss`, `brier_score`, `log_loss`,
+  `ranked_probability_score`, `accuracy`, `balanced_accuracy`,
+  `expected_calibration_error`, `per_object_class_scores` and
+  `summarize_classes`, and `evaluate` and `density_scorer` score a
+  classifier with them. Bags (`bag_size`) are stratified by class, a
+  context of one class answers it with probability 1 and loads no weights,
+  and every backend lists the classes each version takes in `max_classes`
+  (TabPFN v3.5 160, the others 10) and its way past them in `many_classes`,
+  so that a target with more fails before any weights load, naming the
+  backends that take as many. `class_shuffle=True`, a new uniform
+  parameter, lets each member permute the classes as the model's own
+  classifier does. Until a backend's own classifier is added (see the
+  next entry for the first), it raises `NotImplementedError` before
+  loading on a target of classes, and regresses on a boolean one as
+  before (see Changed).
+  `lazy.testing` checks the class contract, and a `Checkpoint` records the
+  `task` its weights serve.
+
+- TabICL and TabPFN v3.5 classify
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)), each through
+  its upstream classifier at upstream's recipe, so that `predict_proba`
+  matches upstream's with the same members, seed and rows. TabICL v2
+  averages its members' logits and takes a softmax at temperature 0.9
+  (`softmax_temperature` sets it), shifts the classes cyclically per member,
+  and past ten classes predicts with upstream's hierarchy, without the
+  key/value cache; it loads the classifier's own checkpoint,
+  `tabicl:v2:classifier` (BSD-3-Clause, 110 MB), which `lazy download
+  tabicl` now fetches beside the regressor's and `lazy models` lists as
+  `v2:classifier`. TabPFN v3.5 and v3.5-fast
+  classify with the network they regress with, through its head of 160
+  classes, averaging their members' probabilities and permuting the classes
+  per member; their checkpoints now record `task="both"`. TabPFN v2 to v3
+  still refuse classes before loading, and the error names the versions
+  that classify. `load_dataset("plasticc_ddf_classes")`
+  is PLAsTiCC's 32,926 Deep Drilling Field objects, galactic ones too, with
+  their class, `true_target`, one of 18, as a label, and the default
+  table's columns; it reads the table of `raw=True`. The encoder benchmark
+  scores a dataset of classes with the log loss, the Brier score, the
+  accuracy, the balanced accuracy, the ECE, the RPS of ordered classes and
+  the number of classes, in new columns after the others with a `task`
+  column, on stratified folds and cuts; a regression's rows are as before,
+  with `task` set to `regression`.
+
 - `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
   files hold, for all 32,926 objects of the Deep Drilling Fields, the 227
   galactic ones included: `object_id`, every column of the metadata, the
@@ -33,6 +135,7 @@ change the API.
   parses the files again and caches a second table, 280 MB; the default
   table is unchanged
   ([#688](https://github.com/biprateep/lazy-tfm/issues/688)).
+
 - `Tabularizer` takes `table="keep"`, which reduces only the columns of items
   and passes the table unchanged: the embeddings alone share the `n_columns`
   columns, and the table's columns follow them as `remainder` gives them,
@@ -318,6 +421,85 @@ change the API.
 
 ### Changed
 
+- Each training step of an adaptive reducer (`reducer="mlp"` or a module)
+  now runs one member of the model's ensemble, drawn at random from the
+  generator of `random_state`, in place of every member:
+  `AdaptiveReducer(members_per_step=1)`, the new default. A step's memory
+  and time then grow with its members, not with the ensemble's, and a step
+  lowers the loss of that member's density, not of the ensemble's. The
+  validation loss, and so the best step and the comparison with the
+  default, still reads every member. `members_per_step=None` runs every
+  member at each step and gives the former training, to the bit, as does a
+  model of one member or a value of at least the model's members. This
+  changes the trained network, and so the output, of every adaptive reducer
+  of a model of more than one member that leaves `members_per_step` unset.
+  An `AdaptiveReducer` pickled before this change runs every member; a
+  Tabularizer whose `reducer` is `"mlp"` or a module builds its
+  `AdaptiveReducer` at fit, so it trains with one member per step,
+  pickled or not. A backend's
+  differentiable pass takes `members`, the members to run, and runs only
+  those; the reducer refuses, before it fits anything, a backend whose pass
+  does not take it and has a group of more than one member, with an error
+  that names `members_per_step=None`
+  ([#570](https://github.com/biprateep/lazy-tfm/issues/570)).
+- `image.Statistics` and `image.Pixels` default to `n_channels=None`, which
+  reads each image with its own channels, as `image.Pretrained` reads it:
+  an 8-bit file or Pillow image as RGB, grey included, as the former
+  default of 3 read it, a file of one channel of more than 8 bits as one
+  channel, and an array as it is, 1 channel for two dimensions and the
+  length of the last axis for three. `fit` sets `n_channels_` from the first
+  image that is not missing. A grey array or an array of 4 or more
+  channels, which the former default refused, is now read; an array that
+  looks like (channels, height, width) is still refused, and an image of
+  another number of channels than the first raises an error that says how
+  to set `n_channels`
+  ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
+- `image.Pretrained` no longer refuses an image of 2, 4 or more bands, other
+  than an 8-bit array of 4, which is RGBA (see Added), and warns of a grey
+  image at `bands="auto"`, whose embedding is unchanged. An array that looks
+  like (bands, height, width) is refused, and an 8-bit RGBA array loses its
+  alpha before an augmentation too, so that one that makes it float, such
+  as `Rescale`, does not make the alpha a band. Its forward takes a tensor
+  whose bands give the columns of the images `fit` got: at `"auto"`, a
+  tensor of one band and one of 3 give the same columns, so either is taken
+  when `fit` got either
+  ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
+- `encoders.Network` of series reads a series with gaps, by default by
+  interpolation, where it raised an error; `missing="refuse"` keeps the
+  error ([#700](https://github.com/biprateep/lazy-tfm/issues/700)).
+- A boolean target warns with a `FutureWarning`: it is, or will be, read
+  as two classes. TabICL and TabPFN v3.5 and v3.5-fast, TabPFN's default,
+  classify, so they read it as two classes now, where they ran a
+  regression on 0 and 1 before; the other backends, and TabPFN's older
+  versions, still run that regression, unchanged, until they classify.
+  Pass `task="regression"` to keep the regression without the warning
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
+- A backend's constructor takes two more uniform parameters, `task` and
+  `class_shuffle`, so a backend in a package of its own must add them to
+  register ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
+- A backend that classifies declares the classes each of its versions
+  takes in `max_classes`, so a subclass, in a package of its own, that
+  adds versions to TabICL or TabPFN must declare `max_classes` for each of
+  them to register ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
+- A pandas categorical target is classes, even when its categories are
+  numbers; before, it was a regression on those numbers. Pass
+  `task="regression"`, or cast the target to float, to keep the regression
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
+- `lazy.interp.explain` and `explain_context`, on a pipeline whose
+  `Tabularizer` kept a trained adaptive network, take a different context
+  for the methods that keep the fitted pipeline: the gradient methods and
+  `exact=False` need the rows of `Tabularizer.context_rows_`, on which the
+  model is now fitted, and refuse the whole context, with an error that
+  names those rows. The methods that refit the pipeline still take the
+  whole context, and now fit the steps after the trained reducer and the
+  model on the rows that its new network leaves, at a stage
+  (`at="tabularizer"`) too. At a stage of an ensemble whose members'
+  reducers have other `random_state`s, and so leave other rows, the rest
+  is fitted on the rows that every member leaves, with a warning that gives
+  their share; the error of a method that keeps such a fitted ensemble says
+  that no one context is every member's. The default seeding gives every
+  member's reducer the same `random_state`
+  ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
 - An item that is entirely missing is a missing item, as `None` is, for
   every encoder: an array, list or tuple of any shape that is empty or has no
   finite value, such as a time series or an image of `NaN`. It gets a row of
@@ -623,6 +805,35 @@ change the API.
 
 ### Fixed
 
+- The adaptive reducer no longer fits the columns of its context rows to
+  their own targets. Each step drew its training queries and its support
+  rows from the same rows, so every support row was a training query in
+  other steps, and the model learned to trust columns fitted to its own
+  context's targets; the validation and the final model read those rows
+  as their context too. The rows are now split once into support rows,
+  training queries and validation queries, apart for the whole training:
+  `query_fraction` is the share of the rows that are training queries, of
+  which each step draws `query_size`, never support rows, and
+  `support_size` caps the draw of each step from the support rows, and the
+  support that the validation reads. The validation queries are split in
+  two halves: one chooses the network's best step, which `history_`'s
+  validation loss is of, and the other decides whether it beats the
+  default, which `default_loss_` is of. The network's model reads the
+  support rows there, and the default's the support rows and a draw of the
+  training queries, as many as keep the ratio of their contexts when
+  deployed, `n / (n - n_queries)`, also when `support_size` caps the
+  support; the draw has its own generator, spawned from `random_state`. A
+  network kept after a step of training has its model read every row but
+  the training queries as its context, which the new
+  `Tabularizer.context_rows_` lists; a kept default's reads every row, as
+  before, and so does a network kept at step 0, which read no target. Under
+  the NLL, a step draws only training queries whose target is inside the
+  model's buckets where any are, so that a few far targets no longer make
+  every step's loss infinite. A trained reducer's outputs change for the
+  same inputs and seed, and a context needs at least 4 validation queries
+  for `network="mlp"`, 2 of which decide, and 1 for a module; a pipeline
+  pickled before `context_rows_` existed has none, and its model read every
+  row ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
 - TabICL returns the page-locked host memory of its copies between the GPU
   and the host after each fit and prediction, and clears the staging buffers
   upstream keeps on the shared network, so a second model no longer starts

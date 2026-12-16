@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""PLAsTiCC's Deep Drilling Field objects: light curves and their redshifts.
+"""PLAsTiCC's Deep Drilling Field objects: light curves, redshifts, classes.
 
 The Photometric LSST Astronomical Time-Series Classification Challenge
 (PLAsTiCC; The PLAsTiCC team et al. 2018, arXiv:1810.00001) simulated three
@@ -10,7 +10,8 @@ curves holds exactly the objects of the Deep Drilling Fields (DDF), the
 fields LSST revisits most often. :func:`load` keeps the extragalactic ones,
 with the host galaxy's photo-z and one series of fluxes per band, or with
 ``raw`` every object, every column of the metadata and every field of the
-light curves. :func:`lazy.datasets.load_dataset` downloads the files; this
+light curves, or with ``classes`` every object with the same features and
+its class. :func:`lazy.datasets.load_dataset` downloads the files; this
 module holds what is PLAsTiCC's own.
 """
 
@@ -21,12 +22,20 @@ import pathlib
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 
 from lazy import _home
-from lazy import _typing
 
-__all__ = ["RECORD", "SHA256", "SIZES", "TARGET", "URL", "load"]
+__all__ = [
+    "CLASS_TARGET",
+    "RECORD",
+    "SHA256",
+    "SIZES",
+    "TARGET",
+    "URL",
+    "load",
+]
 
 RECORD = 2539456
 """The Zenodo record of PLAsTiCC's unblinded data."""
@@ -49,6 +58,8 @@ SHA256 = {
 
 TARGET = "true_z"
 """The target: the simulated redshift."""
+CLASS_TARGET = "true_target"
+"""The class target: the code of the model each object was simulated from."""
 _FEATURES = ("hostgal_photoz", "hostgal_photoz_err", "mwebv", "ra", "decl")
 _BANDS = "ugrizy"  # Passbands 0 to 5.
 _FLUX = tuple(f"flux_{band}" for band in _BANDS)
@@ -103,11 +114,12 @@ def load(
     fetch: Callable[[str], pathlib.Path],
     *,
     raw: bool = False,
-) -> tuple[pd.DataFrame, _typing.FloatArray, dict[str, str]]:
+    classes: bool = False,
+) -> tuple[pd.DataFrame, npt.NDArray[Any], dict[str, str]]:
     """Loads the DDF objects, parsing the files once.
 
     The parsed table is cached in ``folder``, one file for each value of
-    ``raw``, and later loads read it alone.
+    ``raw``, and later loads read it alone; ``classes`` reads the raw one.
 
     Args:
         folder: The directory of the cache.
@@ -115,6 +127,8 @@ def load(
             downloading it if needed.
         raw: Whether to load every object and every column of the files,
             rather than the extragalactic objects' features.
+        classes: Whether to load every object with the features of the
+            default table and its class as the target; not with ``raw``.
 
     Returns:
         A tuple (X, y, modalities), one row per object in order of
@@ -129,13 +143,17 @@ def load(
         points in order of time, float64 but the flags, which are bool.
         The target y is ``true_z``, shape (n_rows,), as float64, ``NaN``
         for a galactic object. The modalities map the flux columns to
-        ``"time"``.
+        ``"time"``. With ``classes``, X is the default table's columns for
+        every object, and y is ``true_target``, PLAsTiCC's code of each
+        object's class, as strings.
 
     Raises:
         TypeError: If ``raw`` is not a bool.
     """
     if not isinstance(raw, bool):
         raise TypeError(f"raw must be True or False: {raw=}")
+    if classes:
+        return _load_classes(folder, fetch)
     path = folder / (_RAW_CACHE if raw else _CACHE)
     if not path.exists():
         _write(path, _parse(fetch(_LIGHT_CURVES), fetch(_METADATA), raw))
@@ -157,6 +175,28 @@ def load(
             X[f"{field}_{letter}"] = pd.Series(
                 parts[band :: len(_BANDS)], dtype=object
             )
+    return X, y, dict.fromkeys(_FLUX, "time")
+
+
+def _load_classes(
+    folder: pathlib.Path, fetch: Callable[[str], pathlib.Path]
+) -> tuple[pd.DataFrame, npt.NDArray[np.str_], dict[str, str]]:
+    """Every object, with the default table's features, and its class.
+
+    Reads the raw table, parsing it once, as :func:`load` with ``raw``.
+
+    Returns:
+        The tuple of :func:`load` with ``classes``.
+    """
+    path = folder / _RAW_CACHE
+    if not path.exists():
+        _write(path, _parse(fetch(_LIGHT_CURVES), fetch(_METADATA), True))
+    with np.load(path) as saved:
+        X = pd.DataFrame({column: saved[column] for column in _FEATURES})
+        y = saved[CLASS_TARGET].astype(str)
+        flux = np.split(saved["flux"], np.cumsum(saved["counts"])[:-1])
+    for band, column in enumerate(_FLUX):
+        X[column] = pd.Series(flux[band :: len(_BANDS)], dtype=object)
     return X, y, dict.fromkeys(_FLUX, "time")
 
 

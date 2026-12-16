@@ -45,21 +45,45 @@ BORDERS = np.linspace(-3.0, 3.0, 11)
 """The network's bucket borders, in standardized units of the target."""
 
 
+MEMBER_PLACE = 0.2
+"""How far the fake network weights a column by its place, at most.
+
+The network reads column ``j`` of ``n`` times ``1 + MEMBER_PLACE (2 j /
+(n - 1) - 1)``, so that members whose pipelines order the columns otherwise
+differ; a single column keeps its weight of 1.
+"""
+
+
 class Pipeline:
-    """Stands in for a LimiX preprocessing pipeline: the identity."""
+    """Stands in for a LimiX preprocessing pipeline.
+
+    It orders the columns by a permutation drawn from the member's seeds,
+    as upstream's members shuffle their columns by their seeds, so that
+    members differ; a value is never changed, so ``fakes.row_ids`` still
+    names a row.
+    """
 
     def __init__(self, token, seeds, *, shuffle):
         self.token, self.seeds, self.shuffle = token, seeds, shuffle
 
     def fit(self, context):
         self.n_features_out_ = context.shape[1]
+        rng = np.random.default_rng(list(self.seeds))
+        self.order_ = rng.permutation(context.shape[1])
         return self
 
     def transform(self, features):
-        return features
+        return np.asarray(features)[:, self.order_]
 
     def forward(self, context, query):
-        return context, query
+        return context[:, self.order_], query[:, self.order_]
+
+
+def _place(n_features):
+    """The fake network's weight of each column, by its place."""
+    if n_features < 2:
+        return np.ones(n_features)
+    return 1.0 + MEMBER_PLACE * np.linspace(-1.0, 1.0, n_features)
 
 
 class Member(_limix_stream.Member):
@@ -103,7 +127,10 @@ class Network:
 def _logits(network, member, queries, **kwargs):
     """A member's fake logits, the same with a cache or without."""
     del kwargs  # Unused: the cache and the precision change nothing.
-    signal = fakes.response(queries, member.x)
+    place = _place(np.shape(queries)[1])
+    signal = fakes.response(
+        np.asarray(queries) * place, np.asarray(member.x) * place
+    )
     return fakes.bucket_logits(signal, network._reg_borders.values.size - 1)
 
 
@@ -116,6 +143,8 @@ def _logits_graph(network, x_context, y, x_query, *, seed, mixed_precision):
     del y, seed, mixed_precision  # Unused, as in _logits.
     import torch  # noqa: PLC0415 - optional extra.
 
+    place = torch.as_tensor(_place(x_query.shape[1]), dtype=x_query.dtype)
+    x_context, x_query = x_context * place, x_query * place
     present = ~x_context.isnan()
     centre = torch.where(present, x_context, 0.0).sum() / present.sum()
     deviation = torch.where(present, x_context, centre) - centre

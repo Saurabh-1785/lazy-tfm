@@ -36,6 +36,24 @@ other, so keep it out of the environment. If both were installed, run
 The backends run on PyTorch, which the extras pull in. The default PyTorch
 wheel from PyPI suits most Linux machines with an NVIDIA GPU. However, make sure to check the compatibility of the PyTorch version with your system before installing.
 
+The `encoders` extra installs torchvision too, which transformers' image
+networks import. Each torchvision release is built for one torch release:
+
+| torch | torchvision |
+| ----- | ----------- |
+| 2.9.1 | 0.24.1 |
+| 2.10 | 0.25 |
+| 2.14 | 0.29 |
+
+A torchvision built for another torch cannot load its C++ operators, and
+`lazy.image.Pretrained` then raises an `ImportError` that names both
+versions. Install the two as a pair: if you install torch from another
+index, such as PyTorch's own for a CUDA version, install torchvision from
+it in the same command. torchvision 0.29.1 and 0.29.2 declare
+`torch>=2.14.0` rather than one release, so an installer may pair them
+with a later torch; until a torchvision is published for that torch,
+requiring `torch<2.15` in your own environment keeps the pair.
+
 Every model chooses its device when it is fitted (`device="auto"` selects
 CUDA if it is available, then an Apple silicon GPU (`"mps"`), and the CPU
 otherwise), and passing `device="cuda"` explicitly on a machine without CUDA
@@ -95,6 +113,13 @@ with status 2, and downloads nothing, when a name or version is unknown:
 lazy models
 lazy download tabpfn:v2.5 tabicl
 ```
+
+TabICL classifies with weights of their own, pinned as the checkpoint
+`tabicl:v2:classifier`, which `lazy models` lists after `tabicl`'s `v2`.
+`lazy download tabicl` fetches them beside the regressor's, so a compute node
+with no network can fit TabICL on classes as well as on numbers; in Python,
+call {func}`lazy.download_checkpoint` with that key as well. TabPFN v3.5
+classifies with the same checkpoint it regresses with.
 
 ## Installation from source
 

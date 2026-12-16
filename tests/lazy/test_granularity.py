@@ -93,6 +93,13 @@ def _features_at(at):
     return dict.fromkeys(SOURCES, "column")
 
 
+def _context_of(model, films):
+    """``films`` with the context rows that a trained reducer's model reads."""
+    X_context, y_context, X, y = films
+    rows = model[0].context_rows_
+    return X_context.iloc[rows], np.asarray(y_context)[rows], X, y
+
+
 def _explain(model, films, method, **options):
     """``method`` on ``films``; permutation fits ``model`` first.
 
@@ -650,6 +657,7 @@ class TestGradients:
             backend(), reducer=reducer, table="reduce", statistics=False
         ).fit(*films[:2])
         assert model[0].kept_ == "network" and not model[0].mixes_columns
+        films = _context_of(model, films)
         options = {"n_permutations": 2} if method == "shapley" else {}
         for at in ("tabularizer", "tabularizer[*]"):
             explanation = _explain(model, films, method, at=at, **options)
@@ -767,6 +775,7 @@ class TestGradients:
         reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
         model = _pipeline(backend(), n_columns=4, reducer=reducer)
         model.fit(*films[:2])
+        films = _context_of(model, films)
         options = {"n_permutations": 2} if method == "shapley" else {}
         explanation = _explain(
             model, films, method, at="tabularizer", **options
@@ -838,6 +847,7 @@ class TestGradients:
         reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
         model = _pipeline(backend(), reducer=reducer, **budget)
         model.fit(*films[:2])
+        films = _context_of(model, films)
         options = {"n_permutations": 2} if method == "shapley" else {}
         explanation = _explain(
             model, films, method, at="tabularizer", **options

@@ -51,7 +51,7 @@ network is told which columns they are, and embeds them as categories.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 import contextlib
 import copy
 import dataclasses
@@ -302,6 +302,9 @@ class KumoQuantile(
     kv_cache_rtol = 1e-3
     cpu_friendly_versions = ("v1-small",)
     recipes = _RECIPES
+    # Beyond 10 classes, Kumo's classifier runs error-correcting codes.
+    max_classes = dict.fromkeys(_RECIPES, 10)
+    many_classes = dict.fromkeys(_RECIPES, "ecoc")
     outlier_threshold_key = "outlier_threshold"
 
     def __init__(  # noqa: D107 - arguments documented on the class.
@@ -324,6 +327,8 @@ class KumoQuantile(
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -342,6 +347,8 @@ class KumoQuantile(
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     def _import_backend(self) -> types.ModuleType:
         # Another package installs as sdm too, so the import alone proves
@@ -522,10 +529,11 @@ class KumoQuantile(
         group: _members.MemberGroup,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> list[_differentiable.TorchQuantiles]:
         # Unused: the handle holds the group's recipe, which is fitted again
         # on X, moved or not.
-        del group, context_moves
+        del context_moves
         from sdm.processing import execution  # noqa: PLC0415 - optional.
         import torch  # noqa: PLC0415 - torch comes with the extra.
         from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
@@ -593,17 +601,28 @@ class KumoQuantile(
                     generator,
                 )
 
+        runs = _differentiable.member_runs(
+            members, len(contexts), group.n_members
+        )
         # The backward pass runs each member again, from its features on,
         # rather than keep every member's activations until it runs.
         outs = [
             checkpoint.checkpoint(run, k, X, query, use_reentrant=False)
-            for k in range(len(contexts))
+            for k in runs
         ]
+        # Upstream inverts each member's target by its position, so a member
+        # that does not run is held by a constant, whose answer is dropped.
+        ran = dict(zip(runs, outs, strict=True))
+        held = outs[0].replace_blocks(numerical=outs[0].numerical.detach())
         # Upstream inverts the target and sorts the quantiles without
         # autocast, as its predict does.
         quantiles = recipe.transform_output(
-            list(recipe.inverse_transform_target(outs))
-        ).numerical
+            list(
+                recipe.inverse_transform_target(
+                    [ran.get(k, held) for k in range(len(contexts))]
+                )
+            )
+        ).numerical[runs]
         if quantiles.shape[-1] != self.n_quantiles_:
             raise RuntimeError(
                 f"{self.display_name} returned {quantiles.shape[-1]} "

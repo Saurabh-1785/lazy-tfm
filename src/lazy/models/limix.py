@@ -44,7 +44,7 @@ see :data:`lazy.CHECKPOINTS`.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 from importlib import util
@@ -218,6 +218,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     native_feature_shuffle = True
     recommended_max_context = 20_000
     recipes = _RECIPES
+    max_classes = dict.fromkeys(_RECIPES, 10)
     # LimiXPredictor's default, the value LimiX-2 was released with.
     softmax_temperature_key = "softmax_temperature"
     # No outlier_threshold_key: LimiX-2 clips nothing. LimiXPredictor stores
@@ -247,6 +248,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -265,6 +268,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     # -- the per-backend interface -------------------------------------------
 
@@ -418,6 +423,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         group: _members.MemberGroup,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchHistogram:
         """The group's members, on the graph; see the base class.
 
@@ -431,7 +437,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         """
         # Unused: each member's pipeline holds its recipe, and is fitted
         # again on X, moved or not.
-        del group, context_moves
+        del context_moves
         mean, std = _standardisation(y)
         edges = _bucket_edges(self.borders_, mean, std)
         target = (y - mean) / std
@@ -446,8 +452,12 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         cached = self._caches_context(X) and _limix_stream.cache_supported(
             network
         )
+        entries = handle["members"]
         log_probabilities = []
-        for entry in handle["members"]:
+        for run in _differentiable.member_runs(
+            members, len(entries), group.n_members
+        ):
+            entry = entries[run]
             fitted = entry["pipeline"]
             pipeline = _limix_preprocess.MemberPipeline(
                 fitted.token, fitted.seeds, shuffle=fitted.shuffle

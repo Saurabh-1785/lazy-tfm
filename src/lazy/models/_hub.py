@@ -33,6 +33,7 @@ from collections.abc import Sequence
 import dataclasses
 from importlib import metadata
 import pathlib
+from typing import Literal
 
 from lazy import _warnings
 
@@ -174,6 +175,11 @@ class Checkpoint:
             (``"lazy-mymodel 1.0"``), or the module of a class passed to
             :func:`lazy.models.register`. Set by the registry; None for
             lazy's own.
+        task: Which heads the weights hold: ``"regression"``,
+            ``"classification"``, or ``"both"`` for one file that serves
+            either. A classifier of its own is filed under
+            ``"<backend>:<version>:classifier"``, so that it never takes
+            the key of its regressor.
 
     The six fields from ``display_name`` to ``cpu`` write the
     documentation's table of the models (docs/models/index.md), so they
@@ -199,16 +205,21 @@ class Checkpoint:
     page: str = ""
     extra: str = ""
     plugin: str | None = None
+    task: Literal["regression", "classification", "both"] = "regression"
 
     @property
     def key(self) -> str:
         """The ``"<backend>:<version>"`` key this checkpoint is filed under.
 
+        A checkpoint that holds only a classifier is filed under
+        ``"<backend>:<version>:classifier"``.
+
         Examples:
             >>> get_checkpoint("tabpfn").key
             'tabpfn:v3.5'
         """
-        return f"{self.backend}:{self.version}"
+        suffix = ":classifier" if self.task == "classification" else ""
+        return f"{self.backend}:{self.version}{suffix}"
 
     def download(self, *, local_files_only: bool = False) -> pathlib.Path:
         """Fetches (or locates) the weights and returns the path they live at.
@@ -718,6 +729,30 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="optional",
             cpu="yes",
         ),
+        # TabICL's classifier: a file of its own beside the regressor, at the
+        # same revision (sha256 bdc7dbd5e4ff21f8f0456fcf90c6b7cd
+        # f72dbea960f2d05b19bec19f9b3d4ed0).
+        Checkpoint(
+            backend="tabicl",
+            version="v2",
+            repo_id="jingang/TabICL",
+            package="tabicl",
+            commercial_use=True,
+            filename="tabicl-classifier-v2-20260212.ckpt",
+            revision="4dcd344ece2c00be9e831fdd35bed57b5ad83e19",
+            license_note=(
+                "TabICL is released under BSD-3-Clause; see "
+                "https://huggingface.co/jingang/TabICL."
+            ),
+            size_note="~110 MB. Ten classes natively, more by a hierarchy.",
+            display_name="TabICLv2",
+            parameters=27_552_258,
+            size_bytes=110_368_038,
+            license_name="BSD-3-Clause",
+            gpu="optional",
+            cpu="yes",
+            task="classification",
+        ),
         # The TabPFN family. Every filename below names "the default" of its
         # release, which is a moving name -- the repository is free to replace
         # the file a later release calls that -- so the revision is what
@@ -830,6 +865,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="recommended",
             cpu="no",
+            task="both",
         ),
         Checkpoint(
             backend="tabpfn",
@@ -853,6 +889,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="optional",
             cpu="≤5,000 rows",
+            task="both",
         ),
     )
 }
@@ -1280,7 +1317,9 @@ def list_versions(name: str) -> list[str]:
     """
     checkpoints, _ = tables(name)
     return sorted(
-        spec.version for spec in checkpoints.values() if spec.backend == name
+        spec.version
+        for spec in checkpoints.values()
+        if spec.backend == name and spec.task != "classification"
     )
 
 
@@ -1313,8 +1352,8 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
         >>> sorted(CHECKPOINTS)  # doctest: +NORMALIZE_WHITESPACE
         ['causilo:v1.0', 'causilo:v1.5', 'kumo:v1-large', 'kumo:v1-medium',
          'kumo:v1-small', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2',
-         'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5',
-         'tabpfn:v3.5-fast']
+         'tabicl:v2:classifier', 'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6',
+         'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)

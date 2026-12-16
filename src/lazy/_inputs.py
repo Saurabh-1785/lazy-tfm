@@ -35,7 +35,8 @@ Typical usage example:
 
 from collections.abc import Sequence
 import numbers
-from typing import Any
+from typing import Any, Literal, NamedTuple, TypeAlias
+import warnings
 
 import numpy as np
 import numpy.typing as npt
@@ -48,9 +49,19 @@ from lazy import _typing
 from lazy import _warnings
 
 __all__ = [
+    "CLASS_LIKE_FRACTION",
+    "CLASS_LIKE_VALUES",
+    "TASKS",
+    "ClassTarget",
+    "Task",
+    "are_classes",
     "as_target",
     "categorical_mask",
     "check_target",
+    "class_values",
+    "encode_classes",
+    "is_boolean",
+    "resolve_task",
     "fit_categories",
     "noise",
     "numeric_frame",
@@ -368,6 +379,292 @@ def check_target(
     if not np.isfinite(values).all():
         raise ValueError(f"{name} contains non-finite values")
     return values
+
+
+Task: TypeAlias = Literal["auto", "regression", "classification"]
+"""The values of a model's ``task`` parameter."""
+
+TASKS: tuple[str, ...] = ("auto", "regression", "classification")
+"""The accepted values of ``task``."""
+
+_MISSING_CLASSES = (
+    "y contains missing classes (None or NaN); every row needs a label"
+)
+
+CLASS_LIKE_VALUES = 20
+"""The most distinct values an integer target may have to look like classes.
+
+Under ``task="auto"`` such a target stays a regression, with a warning, when
+it has at most this many distinct values and at most
+:data:`CLASS_LIKE_FRACTION` of its rows.
+"""
+
+CLASS_LIKE_FRACTION = 0.05
+"""The largest share of the rows an integer target's distinct values may be
+to look like classes; see :data:`CLASS_LIKE_VALUES`.
+"""
+
+# What pandas infers of objects that are numbers.
+_NUMBERS = ("integer", "floating", "mixed-integer-float", "decimal", "empty")
+
+
+class ClassTarget(NamedTuple):
+    """A target read as classes, by :func:`encode_classes`.
+
+    Attributes:
+        codes: Each row's class, an integer in [0, n_classes), shape
+            (n_rows,).
+        classes: The labels, in the order of their codes, shape
+            (n_classes,): sorted, or in category order for a pandas
+            categorical. Only labels that occur are kept.
+        ordered: Whether the target is a pandas categorical with ordered
+            categories, an ordinal target.
+    """
+
+    codes: _typing.IntArray
+    classes: npt.NDArray[Any]
+    ordered: bool
+
+
+def are_classes(y: Any) -> bool:
+    """Whether targets are classes: labels that are not numbers.
+
+    One rule serves ``fit`` under ``task="auto"`` and the Tabularizer's
+    ``"corr"`` selection.
+
+    Args:
+        y: The targets given to ``fit``, not ``None``.
+
+    Returns:
+        Whether they are booleans, strings or bytes, a pandas categorical,
+        or objects that pandas does not infer as numbers. Integers are
+        numbers.
+    """
+    dtype = _target_dtype(y)
+    if not isinstance(dtype, np.dtype):
+        return (
+            isinstance(dtype, pd.CategoricalDtype)
+            or pd.api.types.is_bool_dtype(dtype)
+            or pd.api.types.is_string_dtype(dtype)
+        )
+    if dtype.kind == "O":
+        inferred = pd.api.types.infer_dtype(
+            np.asarray(y, dtype=object).ravel(), skipna=True
+        )
+        return inferred not in _NUMBERS
+    # Booleans, strings and bytes.
+    return dtype.kind in "bSU"
+
+
+def resolve_task(
+    task: object, y: Any, *, takes_task: bool = True
+) -> Literal["regression", "classification"]:
+    """The task a fit runs: ``task``, or under ``"auto"`` what ``y`` holds.
+
+    Under ``"auto"``, targets are classes exactly when :func:`are_classes`
+    says so, except labels that all parse as finite numbers (strings or
+    bytes such as ``"1.5"``), which stay a regression, with a
+    :class:`~lazy.LazyWarning`; a pandas categorical is classes, numbers
+    or not. A boolean target is two classes, and the model decides
+    whether it can read them as such (:func:`is_boolean`). An integer
+    target stays a regression, with a :class:`~lazy.LazyWarning` when it
+    looks like classes: at most :data:`CLASS_LIKE_VALUES` distinct values,
+    which are at most :data:`CLASS_LIKE_FRACTION` of its rows.
+
+    Args:
+        task: The model's ``task`` parameter, one of :data:`TASKS`.
+        y: The targets given to ``fit``.
+        takes_task: Whether the model has a ``task`` parameter, which the
+            warnings then advise; without one, they advise a cast of ``y``.
+
+    Returns:
+        ``"regression"`` or ``"classification"``.
+
+    Raises:
+        ValueError: If ``task`` is not one of :data:`TASKS`.
+    """
+    if not (isinstance(task, str) and task in TASKS):
+        raise ValueError(f"task must be one of {TASKS}: {task=}")
+    if task != "auto":
+        return "classification" if task == "classification" else "regression"
+    if y is None:
+        return "regression"  # check_target names the missing target.
+    dtype = _target_dtype(y)
+    if are_classes(y):
+        if (
+            isinstance(dtype, pd.CategoricalDtype)
+            or is_boolean(y)
+            or not _all_numbers(y)
+        ):
+            return "classification"
+        advice = (
+            "Pass task='classification' to read them as labels, or "
+            "task='regression' to silence this warning."
+            if takes_task
+            else "Cast y to float to silence this warning."
+        )
+        _warnings.warn(
+            "y holds text that all parses as numbers, so it is read as a "
+            f"regression target on those numbers. {advice}",
+            _warnings.LazyWarning,
+        )
+        return "regression"
+    if pd.api.types.is_integer_dtype(dtype):
+        values = np.asarray(y)
+        n_values = np.unique(values[~pd.isna(values)]).size
+        if (
+            n_values <= CLASS_LIKE_VALUES
+            and n_values <= CLASS_LIKE_FRACTION * values.size
+        ):
+            advice = (
+                "Pass task='classification', or use lazy.LazyClassifier, to "
+                "read it as classes, or task='regression' to silence this "
+                "warning."
+                if takes_task
+                else "Cast y to float to silence this warning."
+            )
+            _warnings.warn(
+                f"y holds integers with only {n_values} distinct values in "
+                f"{values.size} rows, so it may be classes; it is read as a "
+                f"regression target. {advice}",
+                _warnings.LazyWarning,
+            )
+    return "regression"
+
+
+def _all_numbers(y: Any) -> bool:
+    """Whether every target parses as a finite number, as a regression's do."""
+    with warnings.catch_warnings():
+        # A column vector's warning comes from the fit that reads it.
+        warnings.simplefilter("ignore", exceptions.DataConversionWarning)
+        try:
+            values = as_target(y)
+        except (TypeError, ValueError):
+            return False
+    return bool(np.isfinite(values).all())
+
+
+def is_boolean(y: Any) -> bool:
+    """Whether a target holds booleans: a bool dtype, or bools as objects.
+
+    Args:
+        y: The targets given to ``fit``.
+
+    Returns:
+        True for booleans, missing values aside.
+    """
+    if y is None:
+        return False
+    dtype = _target_dtype(y)
+    if pd.api.types.is_bool_dtype(dtype):
+        return True
+    return (
+        isinstance(dtype, np.dtype)
+        and dtype.kind == "O"
+        and pd.api.types.infer_dtype(
+            np.asarray(y, dtype=object).ravel(), skipna=True
+        )
+        == "boolean"
+    )
+
+
+def class_values(
+    y: Any, n_rows: int | None = None, *, warn: bool = True
+) -> Any:
+    """Class labels as one flat array, or a pandas categorical.
+
+    Args:
+        y: Labels, shape (n_rows,) or (n_rows, 1): an array, list, pandas
+            Series, categorical or one-column DataFrame, or a masked array.
+        n_rows: The number of feature rows they label, or None not to check.
+        warn: Whether a column vector, shape (n_rows, 1), warns as it does
+            for a regression target.
+
+    Returns:
+        A pandas Categorical for a categorical, else a 1-D NumPy array of
+        the labels, a masked entry as None.
+
+    Raises:
+        ValueError: If ``y`` is not 1-D, or is not ``n_rows`` long.
+    """
+    if isinstance(y, pd.DataFrame) and y.shape[1] == 1:
+        y = y.iloc[:, 0]
+    if isinstance(y, pd.Series) and isinstance(y.dtype, pd.CategoricalDtype):
+        y = y.array
+    if not isinstance(y, pd.Categorical):
+        data, mask = _unmask(y)
+        y = data if mask is None else _masked(data, mask)
+        if isinstance(y, pd.Series | pd.Index):
+            y = y.to_numpy()
+        if y.ndim == 2 and y.shape[1] == 1:
+            if warn:
+                _warnings.warn(_COLUMN_VECTOR, exceptions.DataConversionWarning)
+            y = y.ravel()
+        if y.ndim != 1:
+            raise ValueError(f"y must have one class per row; shape {y.shape}")
+    if n_rows is not None and len(y) != n_rows:
+        raise ValueError(f"X has {n_rows} rows but y has {len(y)} values")
+    return y
+
+
+def encode_classes(y: Any, n_rows: int, *, warn: bool = True) -> ClassTarget:
+    """Reads targets as classes, each row's as an integer code.
+
+    The codes follow the labels' sorted order, as scikit-learn's do, or
+    the categories' order for a pandas categorical. Labels of several
+    types (strings and numbers in one object array, say) sort by the name
+    of their type first.
+
+    Args:
+        y: The labels, shape (n_rows,), in any form :func:`class_values`
+            accepts.
+        n_rows: The number of feature rows.
+        warn: Whether a column vector warns, as in :func:`class_values`.
+
+    Returns:
+        The codes, the labels that occur and whether they are ordered.
+
+    Raises:
+        ValueError: If there are not ``n_rows`` labels, or one is missing.
+    """
+    values = class_values(y, n_rows, warn=warn)
+    if isinstance(values, pd.Categorical):
+        if (values.codes < 0).any():
+            raise ValueError(_MISSING_CLASSES)
+        present = np.unique(values.codes)
+        labels = np.asarray(values.categories)[present]
+        codes = np.searchsorted(present, values.codes).astype(np.intp)
+        return ClassTarget(codes, labels, bool(values.ordered))
+    codes, uniques = pd.factorize(values)
+    if (codes < 0).any():
+        raise ValueError(_MISSING_CLASSES)
+    first = np.asarray(values)[_first_rows(codes, len(uniques))]
+    order = np.array(
+        sorted(
+            range(first.size), key=lambda i: (type(first[i]).__name__, first[i])
+        ),
+        dtype=np.intp,
+    )
+    rank = np.empty(order.size, dtype=np.intp)
+    rank[order] = np.arange(order.size)
+    return ClassTarget(rank[codes], first[order], False)
+
+
+def _first_rows(codes: _typing.IntArray, n_classes: int) -> _typing.IntArray:
+    """The first row of each code, shape (n_classes,)."""
+    first = np.full(n_classes, codes.size, dtype=np.intp)
+    np.minimum.at(first, codes, np.arange(codes.size))
+    return first
+
+
+def _target_dtype(y: Any) -> Any:
+    """The type of a target's values: numpy's, or a pandas extension type."""
+    if isinstance(y, pd.DataFrame) and y.shape[1] == 1:
+        y = y.iloc[:, 0]
+    dtype = getattr(y, "dtype", None)
+    if isinstance(dtype, np.dtype | pd.api.extensions.ExtensionDtype):
+        return dtype
+    return np.asarray(y).dtype
 
 
 def check_levels(levels: npt.ArrayLike, *, name: str) -> _typing.FloatArray:

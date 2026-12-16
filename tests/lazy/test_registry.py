@@ -331,6 +331,9 @@ def _plugin(name="mymodel", versions=("v2",), default="v2"):
             ),
             "default_version": default,
             "recipes": {v: lazy.TabICLQuantile.recipes["v2"] for v in versions},
+            # TabICL classifies, so a class of it declares its limits.
+            "max_classes": dict.fromkeys(versions, 10),
+            "many_classes": dict.fromkeys(versions, "hierarchical"),
         },
     )
 

@@ -37,9 +37,15 @@ search reaches them as `tabularizer__reducer__architecture`.
 A scikit-learn step is fitted before the model and never sees it. So the
 training is part of {meth}`LazyPipeline.fit <lazy.pipeline.LazyPipeline.fit>`:
 it fits every step but the model, trains the reducer through the model, then
-fits the later steps again and the model on the trained reducer's columns. A
-Tabularizer fitted on its own, outside a `LazyPipeline`, gives the default
-reduction.
+fits the later steps again and the model on the trained reducer's columns. If
+the network is kept after a step of training, the model's context is every row
+but the training queries, whose columns the network was fitted to (see
+"Training" below); `model[0].context_rows_` holds the positions of the rows it
+reads. A method of {func}`~lazy.interp.explain` that uses the fitted pipeline,
+a gradient method or one with `exact=False`, takes those rows as its context;
+one that refits the pipeline, `"shapley"` or `"loco"` by default, takes the
+whole context, which its refit splits again. A Tabularizer fitted on its own,
+outside a `LazyPipeline`, gives the default reduction.
 
 ## What the network reads
 
@@ -125,8 +131,9 @@ The default that the network is compared with is fitted again, on the rows
 that are not validation queries (see "Training" below), so that a method that
 reads the targets, `"pls"` or `"corr"`, reads none of theirs: the comparison is
 out of sample for both. The later steps of the pipeline are fitted again on
-its columns of those rows, and the model on its columns of the support rows;
-the model then predicts the validation queries as `predict` would, so a column
+its columns of those rows, and the model on its columns of the support rows and
+a draw of the training queries (see "Training" below); the model then predicts the validation queries that decide whether the network
+is kept as `predict` would, so a column
 that the default selects raw reaches it as it is, a category too. This refit
 costs one fit of the reduction, on fewer rows than the first, and one fit and
 prediction of the model. If the default cannot be fitted again on those
@@ -209,11 +216,16 @@ unless `weight_decay` is given, and the one given is left as it is. A
 
 ## Training
 
-`fit` sets aside the validation queries $V$ (`validation_fraction` of the
-rows), with `random_state`. Training is episodic, as a network is trained in
-mini-batches: each step draws its own training queries $Q$ (`query_size`, 256
-by default), and its support rows $S$ are the other rows (at most
-`support_size`, no cap by default). The loss of a step is the mean negative
+`fit` splits the rows once, with `random_state`, into three parts apart: the
+validation queries (`validation_fraction` of the rows), the training queries
+(`query_fraction` of them) and the support rows (the rest). Training is
+episodic, as a network is trained in mini-batches: each step draws its own
+training queries $Q$ from the training queries (`query_size`, 256 by default)
+and its support rows $S$ from the support rows (at most `support_size`, no cap
+by default). A training query is never a support row. The network fits a
+training query's columns to its target, so, were it also a support row, the
+model would learn to trust such columns, which a new row's are not. The loss of
+a step is the mean negative
 log-likelihood (NLL) of its training queries under the model given its support
 rows, both mapped by the network $g_\theta$:
 
@@ -232,6 +244,20 @@ as TabICL, and the NLL otherwise. A quantile model's density is 0 beyond one
 quantile spacing past its outermost quantiles, so a query there has an infinite
 NLL, and in an episode of a few hundred queries one usually is: no step would
 update. The CRPS of such a query is finite.
+
+The model is an ensemble of $n$ members, and its density combines theirs, as
+`predict` combines them. Each step runs $k$ of them (`members_per_step`, 1 by
+default), drawn anew at each step without replacement from the generator of
+`random_state`, and $p$ in $L_Q$ is then the density of an ensemble of those
+$k$ members alone, combined in the same way. With $k = 1$, a step lowers the
+loss of one member's density, not of the ensemble's, so in expectation over
+the draws it lowers the members' mean loss. For the NLL of an average of
+probabilities, and the CRPS of an average of quantiles, the ensemble's loss is
+at most the members' mean loss, by convexity. The memory and time of a step
+grow with $k$, not with $n$. The validation loss, and so the best step and the
+comparison with the default below, reads every member, as `predict` does.
+`members_per_step=None` runs every member at each step.
+
 Each step reads the network's support columns as constants, so the gradient
 reaches $\theta$ through the queries' columns alone, and each step draws other
 queries. The model reads its support once without autograd: every backend
@@ -241,14 +267,14 @@ and lazy's own for LimiX), then reads the queries against it, to float
 rounding. The graph
 of a step then holds its $|Q|$ queries, and the cache costs about what a
 prediction on the same context does. With TabICL on 3,000 support rows of the
-Letterboxd table, a reducer's training peaks at 2.0 GiB of GPU memory, against
-10.8 GiB when the support is on the graph. `kv_cache=False` turns the cache
+Letterboxd table, a reducer's training through every member peaks at 2.0 GiB
+of GPU memory, against 10.8 GiB when the support is on the graph. `kv_cache=False` turns the cache
 off.
 
-Each size is capped by the rows: $|Q|$ by `query_fraction` of them, and $|S|$
-by the rest of those that are not validation queries; `None` sets no other
-cap. Under the NLL, the training queries are, where enough are, rows whose
-target is inside the buckets of the model fitted for the training. A step whose
+Each size is capped by its part's rows, and `None` sets no other cap. Under the
+NLL, a step's training queries are, where any are, rows whose target is
+inside the buckets of the model fitted for the training, at most as many as
+there are. A step whose
 loss is still infinite, since each support moves the buckets a little, makes no
 update. Under the CRPS, every row's loss is finite, and no row is preferred.
 The gradient of $L_Q$ passes through the forward of each step between the
@@ -266,23 +292,37 @@ dropped item's own columns are `NaN` during training, as at prediction, for a
 model whose differentiable pass reads a missing value as its `predict` does
 (TabPFN, TabICL, TabFM, LimiX and Kumo). For another model they are 0 during
 training, their mean, and `NaN` at prediction. The validation loss drops
-nothing. It reads one support of $|S|$ rows, the first episode's, on which the
-model is fitted for the training.
+nothing. It reads one draw of $|S|$ support rows, the same at each validation,
+on which the model is fitted for the training.
+
+The validation queries are split in two halves: $V_1$, which chooses the
+network's best step, and $V_2$, which decides whether the network beats the
+default. So a context needs at least 4 validation queries, 2 in $V_2$, for
+`"mlp"`, and `fit` refuses a smaller one; a module, which has no floor, needs
+1. The best step is the lowest of many validations on $V_1$, so its loss
+there is lower than on new rows; on $V_2$, which chose nothing, it is not.
 
 Validation runs at each step from 0 through `validate_first` (20 by default),
 then at each multiple of `validate_every` (10 by default), and at the last
 step. The network's best step is the validated step with the lowest
-validation loss $L_V(\theta_t)$, step 0 included. Training stops early after
-`patience` validations in a row (3 by default) without a lower $L_V$ than the
-best so far, but not before step `validate_first`, so `n_steps` is a cap. With
+validation loss $L_V(\theta_t)$ on $V_1$, step 0 included. Training stops
+early after `patience` validations in a row (3 by default) without a lower
+$L_V$ than the best so far, but not before step `validate_first`, so `n_steps` is a cap. With
 the defaults, a training whose $L_V$ never falls below step 0's stops at step
 20, and a training whose $L_V$ is lowest at one of its first 20 steps has that
 step as its best. If the best step is the last of `n_steps`, $L_V$ was still
 falling, and `fit` warns that the training may not have converged.
 
-The default reduction's loss on the same validation queries, $L_V^0$, given
-the same support rows, both mapped by the default fitted again without the
-validation queries, is the floor. It is the loss of the model's predicted
+The default reduction's loss on $V_2$, $L_V^0$, is the floor. The network's
+model reads the support rows $S$, and the default's $S$ and a draw of
+$\mathrm{round}(|S|\,m / (n - m))$ of the $m$ training queries, all mapped by
+the default fitted again without the validation queries. Deployed, a kept
+default's model reads all $n$ rows and a kept network's all but the training
+queries, so the default's context is $n / (n - m)$ times the network's, 1.25 with the
+defaults; the draw keeps that ratio when `support_size` caps $S$ far below the
+other rows, where every training query would give the default several times
+the network's context. The draw has a generator of its own, spawned from
+`random_state`, so it leaves the training's draws as they are. It is the loss of the model's predicted
 distributions, the NLL or the CRPS on the model's grid, as for the network;
 the model's differentiable pass gives the network's densities, and `predict`
 the default's. The pass is told that its context moves, and fits again on
@@ -295,31 +335,37 @@ standard deviation (`lazy.testing`'s
 `the_gradient_pass_follows_a_context_that_moves`), and that the network's best
 loss is what `predict` scores on its columns, to a relative 1e-6 for TabICL's
 fake and Causilo's two versions on a random network, and to 1e-5 on TabICL's
-checkpoint. A backend whose pass cannot be told that its context moves is
-refused. Let $d_v$ be the network's loss of validation query $v$, at its
-best step, less the default's. The Tabularizer keeps the network if
+checkpoint. For Causilo 1.5 that is on the columns that the pass read, which
+`transform` gives to 1e-12: Causilo 1.5 orders the columns by the bytes of
+their first values, so a change in the last bit of one can reorder them and
+move the prediction by far more. A backend whose pass cannot be told that its context moves is
+refused. Let $d_v$ be the network's loss of validation query $v \in V_2$, at
+its best step, less the default's. The Tabularizer keeps the network if
 
 $$
-\bar d + \frac{s_d}{\sqrt{|V|}} < 0,
+\bar d + \frac{s_d}{\sqrt{|V_2|}} < 0,
 $$
 
 where $\bar d$ is the mean of the $d_v$ and $s_d$ their standard deviation:
 the network must be better by more than one standard error of the difference.
-The best step is the lowest of many validated steps, so its loss on the
-validation queries is lower than its loss on new rows. The margin lowers the
-chance of keeping a network for that alone, but it is not calibrated for it:
-one standard error is no test of the minimum over many validations. If a loss
-is infinite, the network is kept if its mean loss is lower. With fewer than 2
-validation queries there is no standard error, and the default is kept.
-Otherwise the default is kept, so with `reducer="mlp"` the reducer is never
-worse than the default on the validation queries, up to that margin. `history_` holds $L_Q$
-at each step run and $L_V$ where it ran (`NaN` elsewhere), in the columns
-`train_nll` and `validation_nll`, or `train_crps` and `validation_crps`;
-`best_step_` the network's best step; `kept_` whether the Tabularizer kept
-the network (`"network"`) or the default (`"default"`); and `default_loss_`
-$L_V^0$. `LazyPipeline.provenance_`
-records `kept_` under `"trained"`, by the step's name. A module has no floor:
-its best step is kept, and step 0 is the module as given.
+If a loss is infinite, the network is kept if its mean loss is lower.
+Otherwise the default is kept, so with `reducer="mlp"` the reducer is
+never worse than the default on $V_2$, up to that margin. `history_` holds
+$L_Q$ at each step run and $L_V$ on $V_1$ where it ran (`NaN` elsewhere), in
+the columns `train_nll` and `validation_nll`, or `train_crps` and
+`validation_crps`; `best_step_` the network's best step; `kept_` whether the
+Tabularizer kept the network (`"network"`) or the default (`"default"`);
+`default_loss_` $L_V^0$, on $V_2$; and `context_rows_` the rows of the
+model's context. `LazyPipeline.provenance_` records `kept_` under
+`"trained"`, by the step's name. A module has no floor: its best step is
+kept, step 0 is the module as given, and all of $V$ chooses its step.
+
+A kept network's model reads, as its context, the support rows and the
+validation queries, whose columns the network was never fitted to, and not the
+training queries; a kept default's reads every row, as does a network kept at
+step 0, which read no target. With the defaults, a trained network's model
+reads 80% of the rows. A pipeline fitted before `context_rows_` existed has
+none, and its model read every row.
 
 ## Cost and limits
 
@@ -327,17 +373,20 @@ its best step is kept, and step 0 is the module as given.
   autograd graph, against the support rows, which TabPFN encodes once without
   one; a validated step also runs it on the validation queries, without a
   graph. With the previous design, TabPFN v3.5-fast on 10,000 rows, 120
-  columns and 2 members in float32, the training peaked at 9.3 GB on an
+  columns and 2 members in float32, every member run at each step, the
+  training peaked at 9.3 GB on an
   NVIDIA RTX 5080, about the 9.1 GB of fitting and predicting on the same
   rows, at about 7 s a step.
   Another backend holds the graph of the support rows too, which grows with
-  them, the columns and the members; lower `support_size` then, as one lowers
-  a batch size. `fit` also fits the model twice: on
+  them, the columns and the step's members; lower `support_size` then, as one
+  lowers a batch size. The graph of a step holds the activations of its
+  `members_per_step` members; a validated step runs every member, without a
+  graph. `fit` also fits the model twice: on
   the support rows, for the forward pass, mapped by the network at step 0
-  (by the module as given, for a module), and on the whole context, mapped
+  (by the module as given, for a module), and on the context rows, mapped
   by the reduction kept. For `"mlp"`, it fits the default again, the later
-  steps and the model once more, and predicts the validation queries, for
-  the default's loss. Given parameters, as metadata routing passes them, it
+  steps and the model once more, and predicts the validation queries of
+  $V_2$, for the default's loss. Given parameters, as metadata routing passes them, it
   also fits the model with them on the whole context before the training.
 - The items are encoded once, and the network trains on their embeddings, in
   float64 on the CPU. The model's pass runs on the model's device.

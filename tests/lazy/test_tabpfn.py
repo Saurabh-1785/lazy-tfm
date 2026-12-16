@@ -209,9 +209,7 @@ def test_the_oldest_recipes_are_what_upstream_ships_for_them(version):
 _NOT_PINNED = {
     "APPEND_GROUP_AGGREGATES": "acts only with group_col, which lazy sets None",
     "AVERAGE_BEFORE_SOFTMAX": "lazy passes average_before_softmax=False",
-    "CLASS_SHIFT_METHOD": "acts on classification only",
     "MAX_CPU_SAMPLES": "a size limit that raises; changes no prediction",
-    "MAX_NUMBER_OF_CLASSES": "acts on classification only",
     "MAX_NUMBER_OF_FEATURES": "a size limit that warns; changes no prediction",
     "MAX_NUMBER_OF_SAMPLES": "a size limit that warns; changes no prediction",
     "MIN_CARDINALITY_FOR_TEXT": "lazy gives numeric columns, no text",
@@ -224,7 +222,6 @@ _NOT_PINNED = {
     "TEXT_N_COMPONENTS": "acts only with TRANSFORM_TEXT",
     "TRANSFORM_DATES": "lazy gives numeric columns, no dates",
     "TRANSFORM_TEXT": "lazy gives numeric columns, no text",
-    "USE_SKLEARN_16_DECIMAL_PRECISION": "classification output only",
     "_CLASSIFICATION_DEFAULT_OUTLIER_REMOVAL_STD": "acts on classification",
     "_REGRESSION_DEFAULT_OUTLIER_REMOVAL_STD": (
         "OUTLIER_REMOVAL_STD is pinned, so no default resolves"
@@ -233,14 +230,17 @@ _NOT_PINNED = {
 """``InferenceConfig`` fields lazy leaves to upstream, each with its reason.
 
 A field of the installed tabpfn that is neither pinned nor here fails the
-test below: decide whether it changes a regression prediction, then pin it
-in ``_RECIPES`` or add it here with the reason.
+test below: decide whether it changes a prediction, then pin it in
+``_RECIPES`` (or a classifier's in ``_CLASS_RECIPES``) or add it here with
+the reason.
 """
 
 
 def test_every_upstream_setting_is_pinned_or_named_as_left_to_upstream():
     inference_config = pytest.importorskip("tabpfn.inference_config")
-    handed = set().union(*tabpfn._RECIPES.values())
+    handed = set().union(
+        *tabpfn._RECIPES.values(), *tabpfn._CLASS_RECIPES.values()
+    )
     for version in VERSIONS:
         for group in (_group(), _group("none")):
             handed |= set(_settings(version, group, None))
@@ -812,6 +812,44 @@ def _density_and_reference(model, X, y, X_test, y_test):
     )
     reference = np.diag(model.predict_distribution(X_test).pdf(y_test))
     return log_density, reference, query, context
+
+
+@pytest.mark.checkpoint
+def test_a_pass_of_one_member_is_that_member_of_the_whole_on_the_checkpoint():
+    # Upstream seeds each member's preprocessing by its place among the
+    # members, so a pass that handed upstream one member would run the
+    # first member's preprocessing whichever member it named.
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(150, 4))
+    y = X[:, 0] + np.sin(X[:, 1]) + 0.1 * rng.normal(size=150)
+    model = lazy.TabPFNBarDistribution(
+        n_estimators=4,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X[:120], y[:120])
+    args = (torch.tensor(X[120:]), torch.tensor(X[:120]), y[:120])
+    singles = np.array(
+        [
+            model._differentiable_density(*args, members=[m])
+            .log_prob(y[120:])
+            .detach()
+            .numpy()
+            for m in range(4)
+        ]
+    )
+    whole = model._differentiable_density(*args).log_prob(y[120:])
+    assert not np.allclose(singles[0], singles[1])
+    # Upstream runs the members of a pass together, so the network rounds
+    # them in float32 otherwise than one at a time.
+    np.testing.assert_allclose(
+        np.logaddexp.reduce(singles, axis=0) - np.log(4),
+        whole.detach().numpy(),
+        rtol=0,
+        atol=1e-4,
+    )
 
 
 @pytest.mark.parametrize(
