@@ -2541,8 +2541,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         # A pickle from before a uniform parameter existed gets its default.
         for name, default in UNIFORM_DEFAULTS.items():
             state.setdefault(name, default)
-        state.setdefault("_ecoc_codebook_", None)
-        state.setdefault("_ecoc_slots_", None)
+        if "handles_" in state:
+            state.setdefault("_ecoc_codebook_", None)
+            state.setdefault("_ecoc_slots_", None)
         super().__setstate__(state)
         if "handles_" in state:
             self._caches_pending = True

@@ -162,6 +162,29 @@ change the API.
   `"bcts"` or `"vector"`, `adapt` via MLLS EM
   [#300](https://github.com/biprateep/lazy-tfm/issues/300), and LAC/APS
   split-conformal sets).
+- Opt-in `class_extension="ecoc"` and the differentiable classification pass
+  across LAZY ([#695](https://github.com/biprateep/lazy-tfm/issues/695)):
+  - Every classifying backend accepts `class_extension="auto"|"ecoc"`; `"ecoc"`
+    runs LAZY's shared base-`M` error-correcting output codes past
+    `max_classes` (overriding upstream extensions when requested, recorded in
+    `provenance_["lazy_ecoc"]`, and supporting `bag_size`, `class_prior`, and
+    `predict_proba`).
+  - `_forward_class_group` implemented across all six backends (`TabFM`,
+    `TabPFN v3.5`, `TabICL v2`, `Causilo`, `Kumo`, `LimiX-2`) returning
+    `TorchCategorical` (with `.ordered`, `.mixture`, `.rps`, `.reweighted`, and
+    `-inf`-safe normalization when bagged/shuffled members lack a class).
+    TabICL hierarchical classification (`> 10` classes), Causilo upstream ECOC
+    (`> 10` classes), and `class_extension="ecoc"` (`> max_classes`) still
+    raise `NotImplementedError` (`#695`) on gradient passes.
+  - Graph-preserving linear and geometric class pooling in `lazy._paths` and
+    outer `LazyModel` class delegation in `differentiable.density`;
+    `"gradient"`, `"integrated_gradients"`, and
+    `explain_context(method="gradient")` enabled for classifiers in
+    `lazy.interp`; `LazyPipeline` `trains_through_model` and
+    `AdaptiveReducer`/`Tabularizer` classifier training with stratified
+    splits/episodes and `"log_loss"` / `"brier"` / ordinal `"rps"` objectives
+    (`"auto"` resolves to `"log_loss"`); and direct class-target support with
+    stratified holdouts in `encoders.Network` and `encoders.Supervised`.
 
 - `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
   files hold, for all 32,926 objects of the Deep Drilling Fields, the 227

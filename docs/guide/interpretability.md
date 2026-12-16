@@ -84,10 +84,15 @@ For classifiers, `metric` takes names from {data}`lazy.interp.CLASS_METRICS`
 (`"cde_loss"`, `"brier"`, `"log_loss"`, and `"rps"` for ordered classes) or
 predicted probabilities from {data}`lazy.interp.CLASS_PREDICTIONS`
 (`"p_true"`, or `"p:<label>"` for a single class). Removal methods
-(`"shapley"`, `"loco"`, `"permutation"`), {func}`~lazy.interp.buildup`, and
-{func}`~lazy.interp.explain_context` with `"loo"` all support classifiers;
-gradient methods raise `NotImplementedError` until the differentiable class
-pass arrives.
+(`"shapley"`, `"loco"`, `"permutation"`), {func}`~lazy.interp.buildup`,
+{func}`~lazy.interp.explain_context` (`"loo"` and `"gradient"`), and the
+gradient methods (`"gradient"`, `"integrated_gradients"`) all support
+classifiers across all six classifying backends, `LazyClassifier`,
+`LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and `LazyPipeline`.
+Multi-class extensions without a differentiable class pass (TabICL
+hierarchical past 10 classes, Causilo upstream ECOC past 10 classes, and
+`class_extension="ecoc"` past `max_classes`) raise `NotImplementedError` (see
+{doc}`classification`).
 
 `explanation.importance()` averages the attributions over the explained rows,
 one column per metric. `signed=False` averages their absolute values instead,

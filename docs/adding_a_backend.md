@@ -342,14 +342,20 @@ averages the groups' probabilities by their members' weights. `class_shuffle`
 asks the model to present the classes in its own order to each member, as
 its classifier does.
 
-Each version the backend classifies with is listed in the class attribute
+Every version the backend classifies with is listed in the class attribute
 `max_classes`, mapped to the number of classes its model takes; a version
 whose package goes further lists in `many_classes` how, `"hierarchical"` or
-`"ecoc"`. A target with more classes than a version takes, and no way
-past, fails before any weights load. A backend without the two hooks
-refuses classes with `NotImplementedError`, also before loading;
-{mod}`lazy.testing` checks both, and that a context of one class loads no
-weights.
+`"ecoc"`. A target with more classes than a version takes refuses before any
+weights load unless `many_classes` covers it or the caller passes
+`class_extension="ecoc"` to run LAZY's shared base-`M` ECOC reduction. A
+backend
+without the two class hooks refuses classes with `NotImplementedError`, also
+before loading. Implementing `_forward_class_group` to return a
+{class}`~lazy.models._differentiable.TorchCategorical` enables gradient
+attributions and adaptive reducer training for classifiers; {mod}`lazy.testing`
+checks class predictions and gradients via
+`the_class_gradient_pass_matches_predict`, and verifies that a single-class
+context loads no weights.
 
 ## A skeleton
 

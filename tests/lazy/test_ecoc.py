@@ -2,11 +2,14 @@
 # Copyright (c) 2025 Biprateep Dey
 """Tests for shared opt-in ECOC (``class_extension='ecoc'``)."""
 
+import copy
 import math
 import pickle
 
 import numpy as np
 import pytest
+from sklearn import exceptions as sklearn_exceptions
+from sklearn.utils import validation as sklearn_validation
 import standins
 import tiny_classifiers
 
@@ -279,3 +282,12 @@ def test_kumo_and_causilo_ecoc_override_upstream_ecoc(monkeypatch, tmp_path):
 
 def test_testing_checks_pass_on_ecoc_mode(standin_backends):
     testing.backend_checks("tabpfn", n_estimators=2)["class_api"]()
+
+
+def test_deepcopy_unfitted_estimator_keeps_ecoc_state_absent():
+    model = standins.HistogramStandIn()
+    copied = copy.deepcopy(model)
+    assert "_ecoc_codebook_" not in vars(copied)
+    assert "_ecoc_slots_" not in vars(copied)
+    with pytest.raises(sklearn_exceptions.NotFittedError):
+        sklearn_validation.check_is_fitted(copied)

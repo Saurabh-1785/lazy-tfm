@@ -1366,7 +1366,10 @@ to each encoder's `fit`; augmentations do not get them. {class}`lazy.encoders.Su
 lazy provides: a temporary linear head predicts the bin of each target, among
 `n_bins` bins of equal count, and is dropped after training. AdamW trains the
 module and the head together, and early stopping on a held-out share of the
-context keeps the best weights.
+context keeps the best weights. When `fit` receives class targets (strings,
+booleans, pandas categoricals, or targets from a pipeline ending in a
+classifier), `Supervised` classifies those classes directly instead of binning,
+with a stratified validation split.
 
 ```python
 encoder = lazy.encoders.Network(

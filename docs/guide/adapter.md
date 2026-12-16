@@ -243,7 +243,11 @@ The default, `"auto"`, takes the CRPS for a model that predicts quantiles, such
 as TabICL, and the NLL otherwise. A quantile model's density is 0 beyond one
 quantile spacing past its outermost quantiles, so a query there has an infinite
 NLL, and in an episode of a few hundred queries one usually is: no step would
-update. The CRPS of such a query is finite.
+update. The CRPS of such a query is finite. For classifiers, `objective`
+accepts `"log_loss"`, `"brier"`, and ordinal `"rps"`, with `"auto"` resolving
+to `"log_loss"`; splits and episodes are stratified by class while keeping at
+least one support row per class, and validation and default comparisons score
+the classifier's probabilities (including any `class_prior`).
 
 The model is an ensemble of $n$ members, and its density combines theirs, as
 `predict` combines them. Each step runs $k$ of them (`members_per_step`, 1 by
