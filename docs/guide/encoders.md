@@ -774,7 +774,7 @@ and `"corr"` kept 11 of the 13 columns of photometry
 `noise_floor=True`, off by default, cuts each embedding's components at an
 edge that the Marchenko-Pastur law sets for white noise of its width and
 rows. It is a heuristic for sharing the budget of a small context, not a
-test against noise (see [What the edge is](#what-the-edge-is) below).
+test against noise (see *What the edge is* below).
 
 For $m_k$ independent columns over $n_k$ rows, the eigenvalues of their
 sample correlation matrix fill, as both grow, the Marchenko-Pastur interval,
