@@ -18,13 +18,16 @@ from sklearn import compose
 from sklearn import exceptions
 from sklearn import preprocessing
 import standins
+import tiny_classifiers
 
 import lazy
+from lazy import _inputs
 from lazy import _stages
 from lazy import encoders
 from lazy import interp
 from lazy.encoders import _adaptive
 from lazy.encoders import tabularizer
+from lazy.models import registry
 
 torch = pytest.importorskip("torch")
 
@@ -2502,3 +2505,214 @@ def test_a_pickle_of_the_former_residual_network_transforms_as_it_did(data):
     # The reducer gets the settings added since, at their defaults.
     assert old.reducer.architecture == "separate"
     assert old.reducer.weight_decay is None
+
+
+def test_classifier_objectives_and_stratified_split():
+    cls_nominal = standins.SoftKNNStandIn(n_estimators=1)
+    cls_nominal.task_ = "classification"
+    cls_nominal.ordered_ = False
+    assert encoders.AdaptiveReducer().objective_for(cls_nominal) == "log_loss"
+    assert (
+        encoders.AdaptiveReducer(objective="brier").objective_for(cls_nominal)
+        == "brier"
+    )
+    with pytest.raises(ValueError, match="needs ordered classes"):
+        encoders.AdaptiveReducer(objective="rps").objective_for(cls_nominal)
+    with pytest.raises(ValueError, match="for regression"):
+        encoders.AdaptiveReducer(objective="nll").objective_for(cls_nominal)
+
+    cls_ordered = standins.SoftKNNStandIn(n_estimators=1)
+    cls_ordered.task_ = "classification"
+    cls_ordered.ordered_ = True
+    assert (
+        encoders.AdaptiveReducer(objective="rps").objective_for(cls_ordered)
+        == "rps"
+    )
+
+    reg = standins.HistogramStandIn(n_estimators=1)
+    reg.task_ = "regression"
+    reg.native_output = "quantiles"
+    with pytest.raises(ValueError, match="for classifiers"):
+        encoders.AdaptiveReducer(objective="log_loss").objective_for(reg)
+
+    # Stratified split keeps every class in support, including singletons.
+    codes = np.array([0] * 30 + [1] * 29 + [2])
+    reducer = encoders.AdaptiveReducer(
+        validation_fraction=0.2, query_fraction=0.2
+    )
+    support, queries, choosing, deciding = reducer.split(
+        len(codes), np.random.default_rng(7), stratify=codes
+    )
+    assert set(np.unique(codes[support])) == {0, 1, 2}
+    singleton = int(np.flatnonzero(codes == 2)[0])
+    assert singleton in support
+    assert singleton not in queries
+    assert singleton not in choosing
+    assert singleton not in deciding
+    all_parts = np.concatenate([support, queries, choosing, deciding])
+    assert len(all_parts) == len(np.unique(all_parts)) == len(codes)
+
+    with pytest.raises(ValueError, match="at least one support row per class"):
+        encoders.AdaptiveReducer(support_size=2).split(
+            len(codes), np.random.default_rng(0), stratify=codes
+        )
+
+
+@pytest.mark.parametrize(
+    ("objective", "ordered"),
+    [("log_loss", False), ("brier", False), ("rps", True)],
+)
+def test_classifier_validation_and_default_loss_oracles(
+    monkeypatch, data, objective, ordered
+):
+    monkeypatch.setitem(registry.ESTIMATORS, "tabpfn", standins.SoftKNNStandIn)
+    X_raw, cont_y = _as_images(data[0]), data[1]
+    bins = np.quantile(cont_y, [1 / 3, 2 / 3])
+    labels = np.array(["lo", "mid", "hi"])[np.searchsorted(bins, cont_y)]
+    y_cls = (
+        pd.Categorical(labels, categories=["lo", "mid", "hi"], ordered=ordered)
+        if ordered
+        else labels
+    )
+    model = lazy.LazyClassifier(
+        "tabpfn",
+        n_estimators=2,
+        class_prior={"lo": 0.6, "mid": 0.25, "hi": 0.15},
+        progress=False,
+    )
+    # Force kept = "network" for validation loss oracle, then kept = "default".
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    reducer = encoders.AdaptiveReducer(
+        n_steps=0, objective=objective, random_state=3
+    )
+    fitted = _pipeline(model, **reducer.get_params()).fit(X_raw, y_cls)
+    history = fitted[0].history_
+    assert list(history.columns) == [
+        f"train_{objective}",
+        f"validation_{objective}",
+    ]
+    stratify = _inputs.encode_classes(y_cls, len(y_cls)).codes
+    support, queries, choosing, deciding = reducer.split(
+        len(y_cls),
+        np.random.default_rng(reducer.random_state),
+        stratify=stratify,
+    )
+    cols = fitted[0].transform(X_raw)
+    alone = sklearn_base.clone(model).fit(cols.iloc[support], y_cls[support])
+    oracle_val = _adaptive.scored(
+        alone.predict_distribution(cols.iloc[choosing]),
+        y_cls[choosing],
+        objective,
+        None,
+    ).mean()
+    np.testing.assert_allclose(history.iloc[0, 1], oracle_val, rtol=1e-10)
+
+    fitting = np.setdiff1d(np.arange(len(y_cls)), [*choosing, *deciding])
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=3,
+        reducer=reducer,
+        table="reduce",
+        statistics=False,
+    )
+    apart = sklearn_base.clone(tab).fit(X_raw.iloc[fitting], y_cls[fitting])
+    default_cols = apart.transform(X_raw)
+    reads = _adaptive.default_context(
+        support, queries, len(y_cls), reducer.random_state
+    )
+    scorer = sklearn_base.clone(model).fit(
+        default_cols.iloc[reads], y_cls[reads]
+    )
+    oracle_default = _adaptive.scored(
+        scorer.predict_distribution(default_cols.iloc[deciding]),
+        y_cls[deciding],
+        objective,
+        None,
+    ).mean()
+    np.testing.assert_allclose(
+        fitted[0].default_loss_, oracle_default, rtol=1e-10
+    )
+
+
+def test_classifier_network_beats_default_and_handles_integer_and_module(
+    monkeypatch,
+):
+    rng = np.random.default_rng(11)
+    n = 240
+    curves = rng.normal(size=(n, 10))
+    direction = rng.normal(size=10)
+    proj = curves @ (direction / np.linalg.norm(direction))
+    y_int = np.where(proj > 0.45, 2, np.where(proj < -0.45, 0, 1))
+    X = pd.DataFrame(
+        {
+            "curve": [c.reshape(1, 1, 10) for c in curves],
+            "noise": rng.normal(size=n),
+        }
+    )
+    monkeypatch.setitem(registry.ESTIMATORS, "tabpfn", standins.SoftKNNStandIn)
+    clf = lazy.LazyClassifier("tabpfn", n_estimators=2, progress=False)
+    piped = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=10)},
+            n_columns=3,
+            reducer=encoders.AdaptiveReducer(
+                hidden=8,
+                n_steps=25,
+                learning_rate=5e-2,
+                validate_first=25,
+                patience=None,
+                architecture="joint",
+                random_state=2,
+            ),
+            table="reduce",
+            statistics=False,
+        ),
+        clf,
+    ).fit(X, y_int)
+    tab = fitted_tab = piped[0]
+    assert fitted_tab.kept_ == "network"
+    assert fitted_tab.best_step_ > 0
+    assert fitted_tab.history_["validation_log_loss"].iloc[tab.best_step_] < (
+        fitted_tab.default_loss_
+    )
+    assert piped[-1].n_context_ == len(tab.context_rows_)
+    assert piped.predict_proba(X.iloc[:5]).shape == (5, 3)
+
+    # Custom torch.nn.Module reducer.
+    net = torch.nn.Linear(12, 2)
+    mod_pipe = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=10)},
+            n_columns=2,
+            reducer=encoders.AdaptiveReducer(
+                network=net, n_steps=4, validate_first=4, random_state=0
+            ),
+            table="reduce",
+            statistics=False,
+        ),
+        standins.SoftKNNStandIn(
+            n_estimators=2, task="classification", progress=False
+        ),
+    ).fit(X[:80], y_int[:80])
+    assert mod_pipe[0].kept_ == "network"
+
+
+def test_classifier_adaptive_reducer_smoke_on_tiny_tabicl(
+    data, monkeypatch, tmp_path
+):
+    tiny_classifiers.install_tabicl(monkeypatch, tmp_path)
+    X_raw, cont_y = _as_images(data[0].iloc[:50]), data[1][:50]
+    y_int = (cont_y > np.median(cont_y)).astype(int)
+    piped = _pipeline(
+        lazy.LazyClassifier(
+            "tabicl", n_estimators=2, device="cpu", progress=False
+        ),
+        n_steps=2,
+        validate_first=2,
+        random_state=0,
+    ).fit(X_raw, y_int)
+    assert list(piped[0].history_.columns) == [
+        "train_log_loss",
+        "validation_log_loss",
+    ]
+    assert np.isfinite(piped[0].history_["validation_log_loss"]).all()

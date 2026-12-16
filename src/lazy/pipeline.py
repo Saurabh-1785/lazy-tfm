@@ -160,13 +160,18 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         if not trained:
             y = _aligned_targets(self.steps, X, y)
             return super().fit(X, y, **params)
-        if _resolves_to_classes(self.steps[-1][1], y):
-            raise NotImplementedError(
-                "training a step through a classifier needs the "
-                f"differentiable class pass ({base._ISSUE})"  # noqa: SLF001 - package-internal issue link.
+        classifies = _resolves_to_classes(self.steps[-1][1], y)
+        if classifies:
+            encoded = _inputs.encode_classes(y, len(X))
+            targets: Any = pd.Categorical.from_codes(
+                encoded.codes,
+                categories=pd.Index(encoded.classes),
+                ordered=encoded.ordered,
             )
-        # As the model checks it, before any training.
-        targets = _inputs.check_target(y, len(X))
+            fit_y: Any = targets
+        else:
+            targets = _inputs.check_target(y, len(X))
+            fit_y = y
         model = self.steps[-1]
         try:
             if not params:
@@ -174,7 +179,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 # routed to it needs it in place.
                 self.steps[-1] = (model[0], "passthrough")
             try:
-                super().fit(X, y, **params)
+                super().fit(X, fit_y, **params)
             finally:
                 self.steps[-1] = model
             # The rows that the model reads as its context.

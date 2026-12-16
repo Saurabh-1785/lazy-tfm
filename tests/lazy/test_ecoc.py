@@ -11,6 +11,7 @@ import standins
 import tiny_classifiers
 
 import lazy
+from lazy import testing
 from lazy.models import _ecoc
 from lazy.models import causilo
 from lazy.models import kumo
@@ -277,4 +278,4 @@ def test_kumo_and_causilo_ecoc_override_upstream_ecoc(monkeypatch, tmp_path):
 
 
 def test_testing_checks_pass_on_ecoc_mode(standin_backends):
-    lazy.testing.backend_checks("tabpfn", n_estimators=2)["class_api"]()
+    testing.backend_checks("tabpfn", n_estimators=2)["class_api"]()

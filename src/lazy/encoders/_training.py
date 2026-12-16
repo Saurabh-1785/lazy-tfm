@@ -20,8 +20,10 @@ import numbers
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 from sklearn.utils import validation
 
+from lazy import _inputs
 from lazy import _typing
 from lazy.encoders import _network
 
@@ -146,14 +148,25 @@ class Supervised:
                 " this module has none"
             )
         rng = np.random.default_rng(random_state)
-        labels = _labels(y, self.n_bins)
-        n_labels = int(labels.max()) + 1
-        order = rng.permutation(len(items))
-        n_held = int(round(self.validation_fraction * len(items)))
-        if n_held == len(items):
-            n_held = 0
-        held = _Groups(items, labels, order[:n_held], weight)
-        fitted = _Groups(items, labels, order[n_held:], weight)
+        if _inputs.are_classes(y):
+            encoded = _inputs.encode_classes(y, len(items), warn=False)
+            labels = encoded.codes.astype(np.int64)
+            n_labels = int(encoded.classes.size)
+            held_rows, fit_rows = _stratified_holdout(
+                labels, self.validation_fraction, rng
+            )
+            n_held = len(held_rows)
+            held = _Groups(items, labels, held_rows, weight)
+            fitted = _Groups(items, labels, fit_rows, weight)
+        else:
+            labels = _labels(y, self.n_bins)
+            n_labels = int(labels.max()) + 1
+            order = rng.permutation(len(items))
+            n_held = int(round(self.validation_fraction * len(items)))
+            if n_held == len(items):
+                n_held = 0
+            held = _Groups(items, labels, order[:n_held], weight)
+            fitted = _Groups(items, labels, order[n_held:], weight)
         head = torch.nn.Linear(network.width, n_labels)
         with torch.no_grad():
             head.weight.copy_(
@@ -260,6 +273,47 @@ class _Groups:
                 else:
                     batch = stack[part]
                 yield batch, target[part.to(target.device)]
+
+
+def _stratified_holdout(
+    labels: npt.NDArray[np.int64],
+    fraction: float,
+    rng: np.random.Generator,
+) -> tuple[_typing.IntArray, _typing.IntArray]:
+    """Stratified train/validation split keeping every class in fit_rows."""
+    n = len(labels)
+    n_held = int(round(fraction * n))
+    if n_held <= 0 or n_held == n:
+        return np.empty(0, dtype=np.intp), rng.permutation(n).astype(np.intp)
+    unique = np.unique(labels)
+    buckets = [
+        rng.permutation(np.flatnonzero(labels == code)).tolist()
+        for code in unique
+    ]
+    eligible = np.array([max(0, len(b) - 1) for b in buckets], dtype=np.intp)
+    total_eligible = int(eligible.sum())
+    if total_eligible == 0:
+        return np.empty(0, dtype=np.intp), rng.permutation(n).astype(np.intp)
+    take_total = min(n_held, total_eligible)
+    exact = take_total * eligible / total_eligible
+    takes = np.floor(exact).astype(np.intp)
+    remainder = take_total - int(takes.sum())
+    if remainder:
+        frac = np.where(takes < eligible, exact - takes, -1.0)
+        tie_break = rng.random(len(buckets))
+        order = np.lexsort((tie_break, -frac))
+        for idx in order[:remainder]:
+            takes[idx] += 1
+    held: list[int] = []
+    fit: list[int] = []
+    for bucket, take in zip(buckets, takes, strict=True):
+        k = int(take)
+        held.extend(bucket[:k])
+        fit.extend(bucket[k:])
+    return (
+        rng.permutation(np.asarray(held, dtype=np.intp)).astype(np.intp),
+        rng.permutation(np.asarray(fit, dtype=np.intp)).astype(np.intp),
+    )
 
 
 def _labels(y: _typing.FloatArray, n_bins: int) -> Any:

@@ -22,6 +22,7 @@ import hashlib
 from typing import Any, ClassVar
 
 import numpy as np
+import pandas as pd
 
 from lazy import _inputs
 from lazy import _steps
@@ -388,8 +389,23 @@ class Network(_base.BaseEncoder):
         """
         items = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
         kept = np.array([not self._skipped(item) for item in items])
-        targets = None if y is None else _inputs.as_target(y)
-        if targets is not None:
+        targets: Any
+        if y is None:
+            targets = None
+        elif _inputs.are_classes(y):
+            values = _inputs.class_values(y)
+            if len(values) != len(items):
+                raise ValueError(
+                    f"a Network with train got {len(values)} targets for"
+                    f" {len(items)} items"
+                )
+            if isinstance(values, pd.Categorical):
+                kept &= values.codes >= 0
+            else:
+                kept &= ~pd.isna(np.asarray(values, dtype=object))
+            targets = values
+        else:
+            targets = _inputs.as_target(y)
             if len(targets) != len(items):
                 raise ValueError(
                     f"a Network with train got {len(targets)} targets for"

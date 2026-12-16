@@ -32,6 +32,7 @@ import numpy as np
 import numpy.typing as npt
 
 from lazy import _arrays
+from lazy import _inputs
 from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
@@ -239,15 +240,38 @@ def density(
         ValueError: If the backend refuses the pass: its fit is not
             differentiable, or it has no differentiable forward pass.
     """
+    from lazy.models import lazy_model  # noqa: PLC0415 - avoids a cycle.
+
+    outer = model if isinstance(model, lazy_model.LazyModel) else None
+    target = outer.estimator_ if outer is not None else model
     # Each only when set, so that a backend written before the argument
     # still serves a pass without it.
     options: dict[str, Any] = {"context_moves": True} if context_moves else {}
     if members is not None:
         options["members"] = members
     try:
-        return model._differentiable_density(  # noqa: SLF001 - lazy's own backends.
+        if (
+            outer is not None
+            and getattr(outer, "task_", None) == "classification"
+        ):
+            y_context = _inputs.label_codes(
+                y_context, outer.classes_, n_rows=len(context), warn=False
+            )
+        dist = target._differentiable_density(  # noqa: SLF001 - lazy's own backends.
             query, context, y_context, **options
         )
+        if outer is not None and isinstance(dist, TorchCategorical):
+            if outer.ordered_ != dist.ordered:
+                dist = TorchCategorical(
+                    dist.log_probabilities, ordered=outer.ordered_
+                )
+            prior_weights = getattr(outer, "class_prior_weights_", None)
+            if (
+                prior_weights is not None
+                and getattr(target, "class_prior_weights_", None) is None
+            ):
+                dist = dist.reweighted(prior_weights)
+        return dist
     except (ValueError, NotImplementedError) as error:
         raise ValueError(f"{label}: {error}") from error
 

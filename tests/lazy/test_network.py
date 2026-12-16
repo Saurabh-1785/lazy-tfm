@@ -8,10 +8,12 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
+import standins
 
 import lazy
 from lazy import _steps
 from lazy.encoders import _network
+from lazy.models import registry
 
 torch = pytest.importorskip("torch")
 
@@ -696,3 +698,95 @@ def test_a_trained_network_is_cached_by_its_trained_weights(tmp_path):
     ).fit(images)
     assert trained._cache_identity() != plain._cache_identity()
     assert not np.allclose(trained.transform(images), plain.transform(images))
+
+
+def test_network_train_handles_class_targets_and_skips_missing():
+    images = _cutouts(n=6)
+    seen = {}
+
+    def record(network, items, y, random_state):
+        seen["y"] = y
+        seen["random_state"] = random_state
+
+    net = lazy.encoders.Network(_cnn(), device="cpu", train=record)
+
+    y_cat = pd.Categorical(["a", "b", None, "a", "b", "c"], ordered=True)
+    net.fit(images, y_cat)
+    assert isinstance(seen["y"], pd.Categorical)
+    assert list(seen["y"]) == ["a", "b", "a", "b", "c"]
+    assert seen["y"].ordered is True
+
+    y_bool = np.array([True, False, True, False, True, False])
+    net.fit(images, y_bool)
+    assert seen["y"].dtype == np.bool_
+
+    with pytest.raises(ValueError, match="got 4 targets for 6 items"):
+        net.fit(images, np.array(["a", "b", "c", "a"]))
+    with pytest.raises(ValueError, match="two items at least"):
+        net.fit(images, pd.Categorical(["a", None, None, None, None, None]))
+
+
+def _bright_classes(n, seed):
+    rng = np.random.default_rng(seed)
+    images = rng.normal(size=(n, 8, 8, 2))
+    shift = rng.choice([-2.5, 0.0, 2.5], size=n)
+    images[..., 0] += shift[:, None, None]
+    labels = np.where(shift > 1.0, "hi", np.where(shift < -1.0, "lo", "mid"))
+    return list(images), labels
+
+
+def test_supervised_training_on_class_targets_and_imbalanced_holdout():
+    images, y_cls = _bright_classes(150, seed=0)
+    tests, y_test = _bright_classes(90, seed=1)
+    y_test_codes = np.searchsorted(["hi", "lo", "mid"], y_test).astype(float)
+    module = _cnn(bands=2, width=4, seed=2)
+    with torch.no_grad():
+        module[0].weight[:, 0] = 0.0
+    before = lazy.encoders.Network(module, device="cpu").fit(images)
+    trainer = lazy.encoders.Supervised(epochs=20, batch_size=32)
+    after = lazy.encoders.Network(
+        module, device="cpu", train=trainer, random_state=0
+    ).fit(images, y_cls)
+    assert _linear_fit(before.transform(tests), y_test_codes) < 0.2
+    assert _linear_fit(after.transform(tests), y_test_codes) > 0.7
+
+    after_again = lazy.encoders.Network(
+        module, device="cpu", train=trainer, random_state=0
+    ).fit(images, y_cls)
+    np.testing.assert_array_equal(
+        after.transform(tests), after_again.transform(tests)
+    )
+
+    # Singleton class in imbalanced labels stays out of validation safely.
+    y_singleton = y_cls[:25].copy()
+    y_singleton[y_singleton == "lo"] = "mid"
+    y_singleton[0] = "lo"
+    singleton_net = lazy.encoders.Network(
+        _cnn(bands=2, width=4, seed=3),
+        device="cpu",
+        train=lazy.encoders.Supervised(epochs=2, batch_size=8),
+        random_state=0,
+    ).fit(images[:25], y_singleton)
+    assert np.isfinite(singleton_net.transform(images[:5])).all()
+
+
+def test_supervised_tabularizer_pipeline_with_integer_lazy_classifier(
+    monkeypatch,
+):
+    monkeypatch.setitem(registry.ESTIMATORS, "tabpfn", standins.SoftKNNStandIn)
+    images, y_str = _bright_classes(60, seed=4)
+    y_int = np.searchsorted(["hi", "lo", "mid"], y_str)
+    table = pd.DataFrame({"cutout": images})
+    encoder = lazy.encoders.Network(
+        _cnn(bands=2, width=4, seed=1),
+        device="cpu",
+        train=lazy.encoders.Supervised(epochs=6, batch_size=16),
+    )
+    piped = lazy.make_pipeline(
+        lazy.Tabularizer({"cutout": encoder}, n_columns=None, random_state=0),
+        lazy.LazyClassifier("tabpfn", n_estimators=2, progress=False),
+    ).fit(table, y_int)
+    np.testing.assert_array_equal(piped[-1].classes_, [0, 1, 2])
+    probs = piped.predict_proba(table.iloc[:8])
+    assert probs.shape == (8, 3)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)

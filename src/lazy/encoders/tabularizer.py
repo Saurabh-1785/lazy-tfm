@@ -42,7 +42,6 @@ from lazy import _inputs as inputs_lib
 from lazy import _steps
 from lazy import _typing
 from lazy import _warnings
-from lazy import metrics
 from lazy.encoders import _adaptive
 from lazy.encoders import _base
 from lazy.encoders import registry
@@ -2648,7 +2647,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         reducer = self._settings()
         if reducer is None:
             raise ValueError(f"reducer={self.reducer!r} trains nothing")
-        y = np.asarray(y, dtype=np.float64)
+        stratify: _typing.IntArray | None = None
+        if inputs_lib.are_classes(y) or (
+            hasattr(model, "_requested_task")
+            and model._requested_task() == "classification"  # noqa: SLF001 - package-internal contract.
+        ):
+            encoded = inputs_lib.encode_classes(y, len(X), warn=False)
+            stratify = encoded.codes
+            y = pd.Categorical.from_codes(
+                encoded.codes,
+                categories=pd.Index(encoded.classes),
+                ordered=encoded.ordered,
+            )
+        else:
+            y = np.asarray(y, dtype=np.float64)
         context = self.__dict__.pop("_context", None)
         if isinstance(self._map, _Passthrough):
             # Every source passes, so there is nothing to train.
@@ -2691,7 +2703,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             *self._moments(),
         )
         rng = np.random.default_rng(reducer.random_state)
-        parts = reducer.split(len(y), rng)
+        parts = reducer.split(len(y), rng, stratify=stratify)
         generator = torch.Generator().manual_seed(int(rng.integers(2**31 - 1)))
         # The column of items of each source: an embedding and its block
         # of statistics are dropped together, as an item that predict
@@ -2769,14 +2781,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         floor = None
         try:
             fitted = sklearn_base.clone(model).fit(start[support], y[support])
-            # The model's buckets, which the output grid need not span.
-            buckets = fitted.native_grid
             backend = differentiable.backend(fitted, label)
+            classifies = getattr(fitted, "task_", None) == "classification"
+            # The model's buckets, which the output grid need not span.
+            buckets = None if classifies else fitted.native_grid
+            grid = None if classifies else fitted.grid
             differentiable.check_moving_context(backend, label)
             differentiable.check_member_choice(
                 backend, label, reducer.members_per_step
             )
-            objective = reducer.objective_for(backend)
+            objective = reducer.objective_for(fitted)
             if default is not None:
                 floor = self._floor(
                     X,
@@ -2785,7 +2799,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     parts,
                     later,
                     model,
-                    (objective, fitted.grid),
+                    (objective, grid),
                     reducer.random_state,
                 )
             # A default with no loss to beat is kept, and nothing trains.
@@ -2794,22 +2808,24 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             if untrained:
                 found, self.best_step_ = None, 0
             else:
+                if buckets is None or objective == "crps":
+                    askable: _typing.BoolArray | None = None
+                else:
+                    askable = (y >= buckets.y_min) & (y <= buckets.y_max)
                 found, history, self.best_step_ = _adaptive.train(
                     reducer,
                     weights,
                     features,
                     y,
                     parts,
-                    backend,
+                    fitted,
                     training.snapshot,
                     rng,
                     # Under the CRPS, a target outside the buckets has a
                     # finite loss and a gradient, so no row is preferred.
-                    None
-                    if objective == "crps"
-                    else (y >= buckets.y_min) & (y <= buckets.y_max),
+                    askable,
                     objective,
-                    fitted.grid,
+                    grid,
                     bool(np.isnan(fill)),
                     floor,
                 )
@@ -2829,7 +2845,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.history_ = pd.DataFrame(
             history, columns=[f"train_{objective}", f"validation_{objective}"]
         ).rename_axis("step")
-        name = metrics._METRICS[objective].label  # noqa: SLF001 - the score's prose name.
+        name = _adaptive.objective_label(objective)
         validation = self.history_[f"validation_{objective}"]
         ran = reducer.n_steps and not untrained
         if ran and not np.isfinite(validation).any():
@@ -2838,6 +2854,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 " which the support rows' targets set; another random_state"
                 " splits the rows differently"
                 if objective == "nll"
+                else "a validation query predicted zero probability or the"
+                " network's columns were not finite"
+                if objective == "log_loss"
                 else "the network's columns were not finite"
             )
             kept_as = (
@@ -2869,7 +2888,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self,
         X: Any,
         context: tuple[list[_typing.FloatArray], _typing.FloatArray, Any],
-        y: _typing.FloatArray,
+        y: Any,
         parts: tuple[
             _typing.IntArray,
             _typing.IntArray,

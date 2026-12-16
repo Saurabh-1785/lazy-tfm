@@ -6,6 +6,7 @@ import inspect
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 import sklearn
 from sklearn import base as sklearn_base
@@ -15,6 +16,8 @@ from sklearn import preprocessing
 import standins
 
 import lazy
+from lazy import encoders
+from lazy.models import registry
 
 GRID = lazy.Grid.linear(-6.0, 6.0, 40, normalization="trapezoid")
 
@@ -252,9 +255,15 @@ def test_a_classifier_pipeline_aligns_integer_targets_for_tabularizer_corr(
     assert piped.predict_proba(X.iloc[:5]).shape == (5, 3)
 
 
-def test_a_trained_step_through_a_classifier_refuses_clearly(regression):
+def test_a_trained_step_through_a_classifier_trains_and_sets_context_rows(
+    regression, monkeypatch
+):
     X, _ = regression
-    y_cls = np.array(["a", "b", "c"] * (len(X) // 3))
+    y_str = np.array(["a", "b", "c"] * (len(X) // 3))
+    y_ord = pd.Categorical(y_str, categories=["c", "b", "a"], ordered=True)
+    y_int = np.array([0, 1, 2] * (len(X) // 3))
+    monkeypatch.setitem(registry.ESTIMATORS, "tabpfn", standins.SoftKNNStandIn)
+    seen = {}
 
     class _TrainedStep(
         sklearn_base.TransformerMixin, sklearn_base.BaseEstimator
@@ -264,14 +273,47 @@ def test_a_trained_step_through_a_classifier_refuses_clearly(regression):
         def fit(self, X, y=None):
             return self
 
+        def _fit_through(self, X, y, later, model):
+            seen["y"] = y
+            self.context_rows_ = np.arange(0, len(X), 2)
+            return X
+
         def transform(self, X):
             return X
 
-    piped = lazy.make_pipeline(
-        _TrainedStep(), standins.HistogramStandIn(n_estimators=1)
+    for targets, model in (
+        (y_str, standins.SoftKNNStandIn(n_estimators=1, progress=False)),
+        (y_ord, standins.SoftKNNStandIn(n_estimators=1, progress=False)),
+        (y_int, lazy.LazyClassifier("tabpfn", n_estimators=1, progress=False)),
+    ):
+        piped = lazy.make_pipeline(_TrainedStep(), model).fit(X, targets)
+        assert isinstance(seen["y"], pd.Categorical)
+        assert piped.steps[-1][1].n_context_ == len(X) // 2
+        if targets is y_ord:
+            assert piped.steps[-1][1].ordered_ is True
+            assert list(piped.steps[-1][1].classes_) == ["c", "b", "a"]
+        probs = piped.predict_proba(X[:5])
+        assert probs.shape == (5, 3)
+        np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+
+    pytest.importorskip("torch")
+    curves = [np.concatenate([X[i], X[i]]) for i in range(len(X))]
+    frame = pd.DataFrame({"curve": curves, "x0": X[:, 0]})
+    tab_pipe = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+            n_columns=2,
+            reducer=encoders.AdaptiveReducer(
+                n_steps=2, validate_first=2, random_state=0
+            ),
+            table="reduce",
+            statistics=False,
+        ),
+        lazy.LazyClassifier("tabpfn", n_estimators=2, progress=False),
     )
-    with pytest.raises(NotImplementedError, match="differentiable class pass"):
-        piped.fit(X, y_cls)
+    frame_img = frame.assign(curve=[c.reshape(1, 1, 6) for c in frame["curve"]])
+    fitted = tab_pipe.fit(frame_img, y_int)
+    assert fitted.predict_proba(frame_img.iloc[:4]).shape == (4, 3)
 
 
 def test_predict_pit_forwards_without_random_state_for_custom_estimators(
