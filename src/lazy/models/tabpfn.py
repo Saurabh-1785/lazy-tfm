@@ -51,7 +51,7 @@ it on the bag, as every other model does, and only the bag meets the limits.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import contextvars
 import copy
@@ -998,6 +998,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         group: _members.MemberGroup,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchHistogram:
         # Upstream's differentiable path z-normalizes the features where a
         # plain fit's "none" leaves them, which its network reads alike. It
@@ -1036,14 +1037,14 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                 "fit_mode": "fit_preprocessors",
             }
         )
-        members = _differentiable_members(handle.ensemble_configs_)
+        configs = _differentiable_members(handle.ensemble_configs_)
         initialize = regressor._initialize_for_differentiable_input  # noqa: SLF001 - upstream's.
 
         def with_members(X: Any, rng: Any) -> tuple[list[Any], Any]:
             """Upstream's set-up, with the plain fit's members."""
             _, X = initialize(X=X, rng=rng)
-            regressor.n_estimators_ = len(members)
-            return members, X
+            regressor.n_estimators_ = len(configs)
+            return configs, X
 
         regressor._initialize_for_differentiable_input = with_members  # noqa: SLF001 - upstream's.
         device = torch.device(self.device_)
@@ -1054,6 +1055,18 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                 (y - mean) / std, dtype=torch.float32, device=device
             ),
         )
+        if members is not None:
+            # Upstream seeds each member's preprocessing by its place among
+            # the members, so every member is fitted, on the context alone,
+            # and only those to run are kept.
+            engine = regressor.executor_
+            engine.ensemble_members = [
+                engine.ensemble_members[run]
+                for run in _differentiable.member_runs(
+                    members, len(engine.ensemble_members), group.n_members
+                )
+            ]
+            regressor.n_estimators_ = len(engine.ensemble_members)
         _differentiable.frozen(*regressor.models_)
         n_points = _differentiable.rank_smoothing()
         smoothing = (

@@ -47,7 +47,7 @@ cache, so ``kv_cache`` is then off.
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 import contextlib
 import contextvars
 import dataclasses
@@ -987,6 +987,7 @@ class TabICLQuantile(
         group: _members.MemberGroup,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchQuantiles:
         del group  # Unused: the handle holds the group's regressors.
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
@@ -1004,12 +1005,21 @@ class TabICLQuantile(
         scale32 = np.float32(y_scaler.scale_[0])
         mean32 = np.float32(y_scaler.mean_[0])
         cached = self._caches_context(X)
-        answers = []
-        for regressor in handle.regressors:
+        answers, weights = [], []
+        for regressor, (runs, weight) in zip(
+            handle.regressors, _runs(handle, members), strict=True
+        ):
+            if not weight:
+                continue
             self._attach_network(regressor)
-            members = _members_features(
+            features = _members_features(
                 regressor, X, query, moves=context_moves
-            ).to(self.device_)
+            )
+            if runs is not None:
+                # A run that serves several of the members runs once.
+                ran, inverse = np.unique(runs, return_inverse=True)
+                features = features[ran]
+            features = features.to(self.device_)
             with _lending(regressor):
                 # Both forwards keep the queries' graph. Mixed precision
                 # autocasts as upstream's predict does.
@@ -1021,18 +1031,23 @@ class TabICLQuantile(
                     enabled=self.mixed_precision_,
                 ):
                     out = model.quantile_dist(
-                        _cached_forward(model, members, y_train)
+                        _cached_forward(model, features, y_train)
                         if cached
-                        else _training_forward(model, members, y_train)
+                        else _training_forward(model, features, y_train)
                     ).quantiles
+            if runs is not None:
+                out = out[torch.as_tensor(inverse, device=out.device)]
             # On the CPU for float64, which an Apple GPU lacks.
             answers.append(
                 (out.float() * scale32 + mean32).mean(0).cpu().double()
             )
+            weights.append(weight)
         return _differentiable.TorchQuantiles(
             quantile_levels(self.n_quantiles_),
             _pooled(
-                answers, dataclasses.replace(handle, offset=offset, scale=scale)
+                answers,
+                dataclasses.replace(handle, offset=offset, scale=scale),
+                weights,
             ),
         )
 
@@ -1780,7 +1795,11 @@ def _standardized(
     return ((y - offset) / scale).astype(np.float32), offset, scale
 
 
-def _pooled(answers: list[Any], handle: _RegressorGroup) -> Any:
+def _pooled(
+    answers: list[Any],
+    handle: _RegressorGroup,
+    weights: Sequence[int] | None = None,
+) -> Any:
     """The group's regressors' quantiles, averaged, in the target's units.
 
     Upstream averages its members' quantiles; across regressors, each
@@ -1791,14 +1810,17 @@ def _pooled(answers: list[Any], handle: _RegressorGroup) -> Any:
             numpy arrays or torch tensors, shape (n_queries, n_quantiles).
         handle: The group, with each regressor's member count and the
             target's offset and scale.
+        weights: The members each answer stands for, or None for each
+            regressor's (``handle.weights``).
 
     Returns:
         The pooled quantiles, of the type of ``answers``.
     """
-    total = sum(handle.weights)
+    weights = handle.weights if weights is None else weights
+    total = sum(weights)
     pooled = sum(
         (weight / total) * answer
-        for answer, weight in zip(answers, handle.weights, strict=True)
+        for answer, weight in zip(answers, weights, strict=True)
     )
     return pooled * handle.scale + handle.offset
 
@@ -1891,6 +1913,45 @@ def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
     finally:
         for part, manager in zip(parts, managers, strict=True):
             part.inference_mgr = manager
+
+
+def _runs(
+    handle: _RegressorGroup, members: Sequence[int] | None
+) -> list[tuple[list[int] | None, int]]:
+    """Each regressor's runs that serve some of the group's members.
+
+    The regressors stand for the group's members in turn, each for as many
+    as its weight; a regressor may run fewer members than it stands for
+    (:func:`lazy.models._differentiable.member_runs`).
+
+    Args:
+        handle: The group.
+        members: The positions in the group of the members to run, in
+            increasing order, or None for every member.
+
+    Returns:
+        For each regressor, a tuple (runs, count): the positions of its
+        runs in upstream's order (:func:`_members_features`), one per member
+        it serves, or None for every run; and the members it serves.
+    """
+    if members is None:
+        return [(None, weight) for weight in handle.weights]
+    runs: list[tuple[list[int] | None, int]] = []
+    start = 0
+    for regressor, weight in zip(
+        handle.regressors, handle.weights, strict=True
+    ):
+        own = [m - start for m in members if start <= m < start + weight]
+        runs.append(
+            (
+                _differentiable.member_runs(
+                    own, _members_run(regressor).total(), weight
+                ),
+                len(own),
+            )
+        )
+        start += weight
+    return runs
 
 
 def _members_features(regressor: Any, X: Any, query: Any, moves: bool) -> Any:

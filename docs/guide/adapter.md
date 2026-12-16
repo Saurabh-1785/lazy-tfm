@@ -244,6 +244,20 @@ as TabICL, and the NLL otherwise. A quantile model's density is 0 beyond one
 quantile spacing past its outermost quantiles, so a query there has an infinite
 NLL, and in an episode of a few hundred queries one usually is: no step would
 update. The CRPS of such a query is finite.
+
+The model is an ensemble of $n$ members, and its density combines theirs, as
+`predict` combines them. Each step runs $k$ of them (`members_per_step`, 1 by
+default), drawn anew at each step without replacement from the generator of
+`random_state`, and $p$ in $L_Q$ is then the density of an ensemble of those
+$k$ members alone, combined in the same way. With $k = 1$, a step lowers the
+loss of one member's density, not of the ensemble's, so in expectation over
+the draws it lowers the members' mean loss. For the NLL of an average of
+probabilities, and the CRPS of an average of quantiles, the ensemble's loss is
+at most the members' mean loss, by convexity. The memory and time of a step
+grow with $k$, not with $n$. The validation loss, and so the best step and the
+comparison with the default below, reads every member, as `predict` does.
+`members_per_step=None` runs every member at each step.
+
 Each step reads the network's support columns as constants, so the gradient
 reaches $\theta$ through the queries' columns alone, and each step draws other
 queries. The model reads its support once without autograd: every backend
@@ -253,8 +267,8 @@ and lazy's own for LimiX), then reads the queries against it, to float
 rounding. The graph
 of a step then holds its $|Q|$ queries, and the cache costs about what a
 prediction on the same context does. With TabICL on 3,000 support rows of the
-Letterboxd table, a reducer's training peaks at 2.0 GiB of GPU memory, against
-10.8 GiB when the support is on the graph. `kv_cache=False` turns the cache
+Letterboxd table, a reducer's training through every member peaks at 2.0 GiB
+of GPU memory, against 10.8 GiB when the support is on the graph. `kv_cache=False` turns the cache
 off.
 
 Each size is capped by its part's rows, and `None` sets no other cap. Under the
@@ -359,12 +373,15 @@ none, and its model read every row.
   autograd graph, against the support rows, which TabPFN encodes once without
   one; a validated step also runs it on the validation queries, without a
   graph. With the previous design, TabPFN v3.5-fast on 10,000 rows, 120
-  columns and 2 members in float32, the training peaked at 9.3 GB on an
+  columns and 2 members in float32, every member run at each step, the
+  training peaked at 9.3 GB on an
   NVIDIA RTX 5080, about the 9.1 GB of fitting and predicting on the same
   rows, at about 7 s a step.
   Another backend holds the graph of the support rows too, which grows with
-  them, the columns and the members; lower `support_size` then, as one lowers
-  a batch size. `fit` also fits the model twice: on
+  them, the columns and the step's members; lower `support_size` then, as one
+  lowers a batch size. The graph of a step holds the activations of its
+  `members_per_step` members; a validated step runs every member, without a
+  graph. `fit` also fits the model twice: on
   the support rows, for the forward pass, mapped by the network at step 0
   (by the module as given, for a module), and on the context rows, mapped
   by the reduction kept. For `"mlp"`, it fits the default again, the later

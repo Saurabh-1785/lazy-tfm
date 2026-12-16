@@ -41,6 +41,16 @@ N_BUCKETS = 10
 RANK_WEIGHT = 0.5
 """How far the mean rank of a query's values moves a v3.5 network's answer."""
 
+MEMBER_TILT = 0.2
+"""How far apart the first and last member's probabilities tilt, below 1.
+
+Member ``i`` of ``n`` multiplies the ensemble's probability of each bucket
+by ``1 + t_i (c - mu)``, where ``c`` is the bucket's centre, ``mu`` the
+mean centre, and ``t_i`` runs evenly from ``-MEMBER_TILT / 2`` to
+``MEMBER_TILT / 2``: the members differ, their mean of probabilities is the
+ensemble's, and each stays positive and sums to 1.
+"""
+
 
 def _ranks(network, queries, context):
     """The rank term of a network's answer for each query.
@@ -80,10 +90,15 @@ def _ranks(network, queries, context):
 
 
 class Executor:
-    """Stands in for upstream's inference engine, which holds the network."""
+    """Stands in for upstream's inference engine, which holds the network.
 
-    def __init__(self, models):
+    Its ``ensemble_members`` are the members that :meth:`Regressor.forward`
+    runs, one per config, as upstream's engine holds them.
+    """
+
+    def __init__(self, models, members=()):
         self.models = models
+        self.ensemble_members = list(members)
 
     def _set_models(self, models):
         """Hands the engine its networks, as upstream's unpickling does."""
@@ -201,6 +216,7 @@ class Regressor:
         self.ensemble_configs_, _ = self._initialize_for_differentiable_input(
             X=X, rng=None
         )
+        self.executor_ = Executor(self.models_, self.ensemble_configs_)
         self.context_ = X
         return self
 
@@ -231,7 +247,20 @@ class Regressor:
         signal = signal + _ranks(self.models_[0], X, context)
         centres = torch.linspace(-1.0, 1.0, N_BUCKETS, dtype=X.dtype)
         logits = -4.0 * (centres - signal[:, None]) ** 2
-        members = [logits] * self.kwargs["n_estimators"]
+        # Upstream's members differ by their place among the fit's members,
+        # which seeds each one's preprocessing; so do the fake's.
+        probabilities = logits.softmax(dim=-1)
+        tilt = centres - (probabilities * centres).sum(dim=-1, keepdim=True)
+        n_members = len(self.ensemble_configs_)
+        members = []
+        for config in self.executor_.ensemble_members:
+            place = next(
+                i for i, c in enumerate(self.ensemble_configs_) if c is config
+            )
+            step = MEMBER_TILT * (place / max(n_members - 1, 1) - 0.5)
+            if n_members == 1:
+                step = 0.0
+            members.append((probabilities * (1.0 + step * tilt)).log())
         borders = self.znorm_space_bardist_.borders.numpy()
         return None, members, [borders] * len(members)
 

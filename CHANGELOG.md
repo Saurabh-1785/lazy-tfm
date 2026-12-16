@@ -407,6 +407,27 @@ change the API.
 
 ### Changed
 
+- Each training step of an adaptive reducer (`reducer="mlp"` or a module)
+  now runs one member of the model's ensemble, drawn at random from the
+  generator of `random_state`, in place of every member:
+  `AdaptiveReducer(members_per_step=1)`, the new default. A step's memory
+  and time then grow with its members, not with the ensemble's, and a step
+  lowers the loss of that member's density, not of the ensemble's. The
+  validation loss, and so the best step and the comparison with the
+  default, still reads every member. `members_per_step=None` runs every
+  member at each step and gives the former training, to the bit, as does a
+  model of one member or a value of at least the model's members. This
+  changes the trained network, and so the output, of every adaptive reducer
+  of a model of more than one member that leaves `members_per_step` unset.
+  An `AdaptiveReducer` pickled before this change runs every member; a
+  Tabularizer whose `reducer` is `"mlp"` or a module builds its
+  `AdaptiveReducer` at fit, so it trains with one member per step,
+  pickled or not. A backend's
+  differentiable pass takes `members`, the members to run, and runs only
+  those; the reducer refuses, before it fits anything, a backend whose pass
+  does not take it and has a group of more than one member, with an error
+  that names `members_per_step=None`
+  ([#570](https://github.com/biprateep/lazy-tfm/issues/570)).
 - `image.Statistics` and `image.Pixels` default to `n_channels=None`, which
   reads each image with its own channels, as `image.Pretrained` reads it:
   an 8-bit file or Pillow image as RGB, grey included, as the former

@@ -59,7 +59,7 @@ prediction runs as upstream's. The pass reads a missing value as
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 import contextlib
 import contextvars
 import dataclasses
@@ -378,6 +378,7 @@ class CausiloQuantile(
         group: _members.MemberGroup,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchQuantiles:
         """The group's members, on the graph; see the base class.
 
@@ -391,9 +392,9 @@ class CausiloQuantile(
         back into the target's units. For a context that moves, upstream's
         plan of the columns (the columns it retains, their order and ties,
         and each member's signs on them) is fitted again on it
-        (:func:`_refitted_dataset`), as a fit on it would fit it.
+        (:func:`_refitted_dataset`), as a fit on it would fit it. Some of
+        the members (``members``) combine as upstream combines as many.
         """
-        del group  # Unused: the regressor holds the members' plan.
         import torch  # noqa: PLC0415 - torch comes with the extra.
 
         # Upstream's own target scaling, of the targets the pass is given.
@@ -413,20 +414,38 @@ class CausiloQuantile(
                 if context_moves
                 else _dataset(handle.regressor)
             )
+            # 1.0 flips no target and trims no member: a plain mean.
+            plan = getattr(dataset, "ensemble", None)
+            runs, ran = None, None
+            if members is not None:
+                n_runs = (
+                    len(dataset.members_by_normalization())
+                    if plan is None
+                    else len(plan.target_signs)
+                )
+                runs = _differentiable.member_runs(
+                    members, n_runs, group.n_members
+                )
+                # A run that serves several of the members runs once.
+                ran, inverse = np.unique(runs, return_inverse=True)
             out = forward(
                 network,
                 dataset,
                 (X, query, targets),
                 cached=self._caches_context(X),
                 n_points=n_points if self._ranks_queries() else None,
+                runs=None if ran is None else ran.tolist(),
             )
-        # 1.0 flips no target and trims no member: a plain mean.
-        plan = getattr(dataset, "ensemble", None)
-        quantiles = _combined(
-            out,
-            np.ones(len(out)) if plan is None else plan.target_signs,
-            0 if plan is None else plan.trim_count,
-        ) * float(scaler.scale_[0]) + float(scaler.mean_[0])
+            if ran is not None:
+                out = out[torch.as_tensor(inverse, device=out.device)]
+        signs, trim = np.ones(len(out)), 0
+        if plan is not None:
+            signs, trim = plan.target_signs, plan.trim_count
+            if runs is not None:
+                signs, trim = np.asarray(signs)[runs], _trim(len(runs))
+        quantiles = _combined(out, signs, trim) * float(
+            scaler.scale_[0]
+        ) + float(scaler.mean_[0])
         return _differentiable.TorchQuantiles(
             _quantile_head.quantile_levels(self.n_quantiles_), quantiles
         )
@@ -652,6 +671,20 @@ def _combined(members: Any, signs: Any, trim: int) -> Any:
     return quantiles.cpu().double().mean(dim=0)
 
 
+def _trim(n_members: int) -> int:
+    """The members Causilo 1.5 drops at each end of an ensemble's levels.
+
+    Args:
+        n_members: The ensemble's members.
+
+    Returns:
+        Upstream's count for a regression of that many members.
+    """
+    from causilo.v1_5.data import ensemble  # noqa: PLC0415 - optional.
+
+    return int(ensemble.regression_trim(n_members))
+
+
 def _forward_v1_0(
     network: Any,
     dataset: Any,
@@ -659,6 +692,7 @@ def _forward_v1_0(
     *,
     cached: bool,
     n_points: int | None,
+    runs: Sequence[int] | None = None,
 ) -> Any:
     """Causilo 1.0's members on the graph: their views and its network.
 
@@ -685,11 +719,13 @@ def _forward_v1_0(
         cached: Whether to encode the context once, without autograd.
         n_points: Unused: 1.0's network ranks no cell, and its Gaussian
             ranks of a query interpolate linearly (:func:`_rank_view`).
+        runs: The positions of the members to run, in upstream's order,
+            or None for every member.
 
     Returns:
         Each member's raw quantiles, unsorted, a float32 tensor of shape
         (n_members, n_queries, n_quantiles), the members in upstream's
-        order.
+        order, or those at ``runs``.
     """
     del n_points  # Unused: see above.
     from causilo.v1_0.execution import runner  # noqa: PLC0415
@@ -709,6 +745,8 @@ def _forward_v1_0(
         ).items()
     }
     plan = dataset.members_by_normalization()
+    if runs is not None:
+        plan = [plan[run] for run in runs]
     members = torch.stack(
         [
             views[member.normalization][
@@ -753,6 +791,7 @@ def _forward_v1_5(
     *,
     cached: bool,
     n_points: int | None,
+    runs: Sequence[int] | None = None,
 ) -> Any:
     """Causilo 1.5's members on the graph: their views and its network.
 
@@ -781,11 +820,13 @@ def _forward_v1_5(
         cached: Whether to encode the context once, without autograd.
         n_points: The ``n_points`` of the rank smoothing, or None for
             exact ranks.
+        runs: The positions of the members to run, in the plan's order,
+            or None for every member.
 
     Returns:
         Each member's raw quantiles, unsorted, a float32 tensor of shape
         (n_members, n_queries, n_quantiles), the members in the plan's
-        order.
+        order, or those at ``runs``.
     """
     from causilo.v1_5.execution import runner  # noqa: PLC0415
     import torch  # noqa: PLC0415 - torch comes with the extra.
@@ -802,15 +843,24 @@ def _forward_v1_5(
             dataset.view_count,
         )
     ]
-    signs = torch.as_tensor(plan.feature_signs, device=targets.device)
+    feature_views, feature_signs, target_signs = (
+        plan.feature_views,
+        plan.feature_signs,
+        plan.target_signs,
+    )
+    if runs is not None:
+        feature_views = [feature_views[run] for run in runs]
+        feature_signs = np.asarray(feature_signs)[runs]
+        target_signs = np.asarray(target_signs)[runs]
+    signs = torch.as_tensor(feature_signs, device=targets.device)
     members = torch.stack(
         [
             views[view] * sign
-            for view, sign in zip(plan.feature_views, signs, strict=True)
+            for view, sign in zip(feature_views, signs, strict=True)
         ]
     )
     targets = targets * torch.as_tensor(
-        plan.target_signs, device=targets.device
+        target_signs, device=targets.device
     ).unsqueeze(1)
     model = runner.ModelRunner(network, targets.device)
     graph = _GraphPass(len(X), len(query), n_points)

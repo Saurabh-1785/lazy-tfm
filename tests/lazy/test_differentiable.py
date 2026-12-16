@@ -6,12 +6,16 @@ Each backend's own pass is tested beside it (``test_tabpfn.py``); here are
 the base class's checks and the torch densities.
 """
 
+import functools
+import itertools
 import types
 
 import fakes
+from fakes import causilo as fake_causilo
 import numpy as np
 import pytest
 from scipy import optimize
+from scipy import special
 from scipy import stats
 import standins
 
@@ -20,6 +24,7 @@ from lazy import grid as grid_lib
 from lazy import metrics
 from lazy.models import _differentiable
 from lazy.models import _transforms
+from lazy.models import registry
 
 torch = pytest.importorskip("torch")
 
@@ -666,3 +671,290 @@ def test_a_loaded_network_keeps_no_gradient_on_its_weights():
         assert _differentiable.frozen_on_load(loaded) is loaded
     for module in (network, *members, pipeline.model):
         assert not any(p.requires_grad for p in module.parameters())
+
+
+_BACKENDS = ("tabpfn", "tabicl", "limix", "kumo", "causilo", "tabfm")
+
+_MIXTURE_ATOL = {"tabpfn": 1e-6, "limix": 1e-12, "tabfm": 1e-12}
+"""How closely a mixture of single members' log-densities is the pass of
+them together: TabPFN's members' log-probabilities are float32, upstream's
+and its fake's alike, about 6e-8 of each, and their mean then rounds
+otherwise than each alone's."""
+
+
+def _backend(name, monkeypatch, tmp_path):
+    """A backend's class on its fake, called with its fake's settings.
+
+    Causilo's pass runs upstream's own code, on a small random network of
+    Causilo 1.5.
+    """
+    if name != "causilo":
+        return fakes.Backend(name, monkeypatch)
+    fake_causilo.install_random_network(monkeypatch, tmp_path, "v1.5")
+    return functools.partial(
+        registry.ESTIMATORS["causilo"],
+        version="v1.5",
+        device="cpu",
+        progress=False,
+    )
+
+
+def _two_groups(name, monkeypatch, tmp_path, transforms=("quantile", "none")):
+    """A backend of 4 members in two groups, and a pass's arguments.
+
+    Members 0 and 2 read a quantile transform that lazy applies, and members
+    1 and 3 the backend's "none", so that the groups' members differ.
+
+    Returns:
+        A tuple (model, args, y): the fitted model, the pass's query,
+        context and context targets, and the queries' targets.
+    """
+    rng = np.random.default_rng(1)
+    X = rng.lognormal(size=(60, 3))
+    y = X[:, 0] + 0.1 * rng.normal(size=60)
+    model = _backend(name, monkeypatch, tmp_path)(
+        n_estimators=4, transforms=transforms, outlier_threshold=None
+    ).fit(X[:40], y[:40])
+    args = (torch.tensor(X[40:]), torch.tensor(X[:40]), y[:40])
+    return model, args, torch.tensor(y[40:])
+
+
+def _values(density, y):
+    """What a pass gives: its quantiles, or its log-density at ``y``."""
+    if hasattr(density, "locs"):
+        return density.locs.detach().numpy()
+    return density.log_prob(y).detach().numpy()
+
+
+@pytest.mark.parametrize("name", _BACKENDS)
+def test_a_pass_that_names_every_member_is_the_pass_of_every_member(
+    name, monkeypatch, tmp_path
+):
+    model, args, y = _two_groups(name, monkeypatch, tmp_path)
+    every = model._differentiable_density(*args)
+    named = model._differentiable_density(*args, members=[3, 0, 1, 2])
+    np.testing.assert_array_equal(_values(named, y), _values(every, y))
+
+
+@pytest.mark.parametrize(
+    ("name", "members"),
+    # One member of each group; and two of one group, but for TabFM, which
+    # averages a group's members' logits, not their densities.
+    [(name, [0, 1]) for name in _BACKENDS]
+    + [(name, [0, 1, 3]) for name in _BACKENDS if name != "tabfm"],
+)
+def test_a_pass_of_some_members_is_the_ensemble_of_those_members(
+    name, members, monkeypatch, tmp_path
+):
+    model, args, y = _two_groups(name, monkeypatch, tmp_path)
+    some = _values(model._differentiable_density(*args, members=members), y)
+    singles = np.array(
+        [
+            _values(model._differentiable_density(*args, members=[m]), y)
+            for m in members
+        ]
+    )
+    # The groups' members differ, so the test tells them apart.
+    assert not np.allclose(singles[0], singles[1])
+    if model.member_combination == "mixture":
+        expected = np.logaddexp.reduce(singles, axis=0) - np.log(len(members))
+        np.testing.assert_allclose(
+            some, expected, rtol=0, atol=_MIXTURE_ATOL[name]
+        )
+        return
+    if model.member_combination == "quantile_trimmed_average":
+        cut = int(model._member_trim_fraction() * len(members))
+        singles = np.sort(singles, axis=0)[cut : len(members) - cut]
+    # TabICL averages a group's members in float32, as upstream does.
+    np.testing.assert_allclose(
+        some,
+        singles.mean(axis=0),
+        rtol=0,
+        atol=1e-6 * np.abs(singles).max(),
+    )
+
+
+@pytest.mark.parametrize(
+    "members", [[], [0, 99], [-1], [0, 0], [0.5], [True], [np.int64(4)]]
+)
+def test_a_pass_refuses_members_that_are_not_distinct_indices(
+    members, monkeypatch, tmp_path
+):
+    model, args, _ = _two_groups("limix", monkeypatch, tmp_path)
+    with pytest.raises(ValueError, match="distinct indices"):
+        model._differentiable_density(*args, members=members)
+
+
+def test_a_pass_takes_numpys_integers_as_members(monkeypatch, tmp_path):
+    model, args, y = _two_groups("limix", monkeypatch, tmp_path)
+    np.testing.assert_array_equal(
+        _values(model._differentiable_density(*args, members=[0, 2]), y),
+        _values(
+            model._differentiable_density(*args, members=np.array([0, 2])), y
+        ),
+    )
+
+
+def _one_group(name, monkeypatch, tmp_path):
+    """A backend of 4 members in one group, and a pass's arguments.
+
+    On the backend's own recipe and 4 columns, where every backend runs 4
+    members of its package that differ: on fewer columns, TabICL plans
+    fewer orders of the columns than members, and under "none" Causilo
+    runs one member for all.
+
+    Returns:
+        A tuple (model, args, y), as :func:`_two_groups`.
+    """
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(60, 4))
+    y = X[:, 0] + np.sin(X[:, 1]) + 0.1 * rng.normal(size=60)
+    model = _backend(name, monkeypatch, tmp_path)(
+        n_estimators=4, transforms="auto", outlier_threshold=None
+    ).fit(X[:40], y[:40])
+    assert [group.n_members for group in model.member_groups_] == [4]
+    args = (torch.tensor(X[40:]), torch.tensor(X[:40]), y[:40])
+    return model, args, torch.tensor(y[40:])
+
+
+def _histogram(density):
+    """The histogram of a pass of one group, which may come as a mixture."""
+    if isinstance(density, _differentiable.TorchMixture):
+        (density,) = density.parts
+    return density
+
+
+@pytest.mark.parametrize("name", _BACKENDS)
+def test_each_member_of_a_group_gives_a_pass_of_its_own(
+    name, monkeypatch, tmp_path
+):
+    # A pass handed some members of a group runs those, and not the
+    # group's first ones nor every one.
+    model, args, y = _one_group(name, monkeypatch, tmp_path)
+    singles = [
+        _values(model._differentiable_density(*args, members=[m]), y)
+        for m in range(4)
+    ]
+    for first, second in itertools.combinations(singles, 2):
+        assert not np.allclose(first, second)
+
+
+def _logit_average(model, singles):
+    """TabFM's pass of members together, from their single passes.
+
+    A member's density is a coarse level's softmax times a fine level's,
+    each of its logits; members together average each level's logits. A
+    member's log-masses give each level's log-softmax, which is its logits
+    less a constant, so each level's mean of them is the mean logits less a
+    constant, which a softmax drops.
+
+    Args:
+        model: The fitted TabFM, of one dither.
+        singles: Each member's pass, a ``TorchHistogram``.
+
+    Returns:
+        The log-masses of the members together, shape (n_queries,
+        n_buckets).
+    """
+    assert model.n_dither == 1
+    _, _, fine = model._edges(model.y_context_, model._shifts()[0])
+    bounds = np.cumsum([0, *(edges.size - 1 for edges in fine)])
+    blocks = list(zip(bounds[:-1], bounds[1:], strict=True))
+    masses = [
+        _histogram(single).log_masses.detach().numpy() for single in singles
+    ]
+    coarse = [
+        np.stack(
+            [special.logsumexp(m[:, a:b], axis=1) for a, b in blocks], axis=1
+        )
+        for m in masses
+    ]
+
+    def log_softmax(logits):
+        return logits - special.logsumexp(logits, axis=1, keepdims=True)
+
+    levels = log_softmax(np.mean(coarse, axis=0))
+    return np.concatenate(
+        [
+            log_softmax(
+                np.mean(
+                    [m[:, a:b] - c[:, [j]] for m, c in zip(masses, coarse)],
+                    axis=0,
+                )
+            )
+            + levels[:, [j]]
+            for j, (a, b) in enumerate(blocks)
+        ],
+        axis=1,
+    )
+
+
+@pytest.mark.parametrize("name", _BACKENDS)
+def test_a_pass_of_two_members_of_a_group_is_their_ensemble(
+    name, monkeypatch, tmp_path
+):
+    model, args, y = _one_group(name, monkeypatch, tmp_path)
+    pair = model._differentiable_density(*args, members=[1, 3])
+    singles = [
+        model._differentiable_density(*args, members=[m]) for m in (1, 3)
+    ]
+    if name == "tabfm":
+        # TabFM's members average their logits, level by level.
+        np.testing.assert_allclose(
+            _histogram(pair).log_masses.detach().numpy(),
+            _logit_average(model, singles),
+            rtol=0,
+            atol=1e-6,
+        )
+    elif model.member_combination == "mixture":
+        expected = np.logaddexp(
+            *(
+                _histogram(single).log_masses.detach().numpy()
+                for single in singles
+            )
+        ) - np.log(2)
+        np.testing.assert_allclose(
+            _histogram(pair).log_masses.detach().numpy(),
+            expected,
+            rtol=0,
+            atol=_MIXTURE_ATOL[name],
+        )
+    else:
+        # Two members trim none (Causilo's k // 4, and Kumo's fraction of
+        # 2); TabICL averages its members in float32, as upstream does.
+        locs = np.array([single.locs.detach().numpy() for single in singles])
+        np.testing.assert_allclose(
+            pair.locs.detach().numpy(),
+            locs.mean(axis=0),
+            rtol=0,
+            atol=1e-6 * np.abs(locs).max(),
+        )
+
+
+@pytest.mark.parametrize("name", ["tabpfn", "limix", "kumo", "tabfm"])
+def test_the_graph_of_a_pass_grows_by_one_members_share_per_member(
+    name, monkeypatch, tmp_path
+):
+    # The bytes that autograd saves for the backward pass, of one group of
+    # 4 members. TabICL's fake network saves too little per member to show
+    # it, and Causilo's pass recomputes each member's activations in the
+    # backward pass.
+    model, (query, *rest), y = _two_groups(
+        name, monkeypatch, tmp_path, transforms=("none",)
+    )
+    saved = []
+
+    def pack(tensor):
+        """Counts a tensor that autograd saves, and saves it."""
+        saved[-1] += tensor.numel() * tensor.element_size()
+        return tensor
+
+    for k in range(1, 5):
+        saved.append(0)
+        query = query.detach().requires_grad_()
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            model._differentiable_density(
+                query, *rest, members=list(range(k))
+            ).log_prob(y).sum()
+    growth = np.diff(saved)
+    assert growth[0] > 0 and (growth == growth[0]).all()

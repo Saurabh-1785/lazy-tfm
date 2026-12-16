@@ -814,6 +814,44 @@ def _density_and_reference(model, X, y, X_test, y_test):
     return log_density, reference, query, context
 
 
+@pytest.mark.checkpoint
+def test_a_pass_of_one_member_is_that_member_of_the_whole_on_the_checkpoint():
+    # Upstream seeds each member's preprocessing by its place among the
+    # members, so a pass that handed upstream one member would run the
+    # first member's preprocessing whichever member it named.
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(150, 4))
+    y = X[:, 0] + np.sin(X[:, 1]) + 0.1 * rng.normal(size=150)
+    model = lazy.TabPFNBarDistribution(
+        n_estimators=4,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X[:120], y[:120])
+    args = (torch.tensor(X[120:]), torch.tensor(X[:120]), y[:120])
+    singles = np.array(
+        [
+            model._differentiable_density(*args, members=[m])
+            .log_prob(y[120:])
+            .detach()
+            .numpy()
+            for m in range(4)
+        ]
+    )
+    whole = model._differentiable_density(*args).log_prob(y[120:])
+    assert not np.allclose(singles[0], singles[1])
+    # Upstream runs the members of a pass together, so the network rounds
+    # them in float32 otherwise than one at a time.
+    np.testing.assert_allclose(
+        np.logaddexp.reduce(singles, axis=0) - np.log(4),
+        whole.detach().numpy(),
+        rtol=0,
+        atol=1e-4,
+    )
+
+
 @pytest.mark.parametrize(
     "params",
     [{}, {"bag_size": 30, "n_estimators": 3}, {"max_features": 2}],

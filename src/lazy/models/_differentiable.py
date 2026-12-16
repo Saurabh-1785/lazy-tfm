@@ -18,7 +18,7 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import contextlib
 import contextvars
 import dataclasses
@@ -84,6 +84,68 @@ def check_moving_context(model: Any, label: str) -> None:
     Raises:
         ValueError: If a hook takes no ``context_moves``.
     """
+    hook = _hook_without(model, "context_moves")
+    if hook is not None:
+        raise ValueError(
+            f"{label} moves the context of the model's differentiable pass,"
+            f" and {type(model).__name__}.{hook} takes no context_moves: give"
+            " it a keyword context_moves=False, and when it is true fit"
+            " again on the context passed every step fitted on the fit's"
+            " context, as a fit on it would"
+        )
+
+
+def check_member_choice(
+    model: Any, label: str, members_per_step: int | None
+) -> None:
+    """Refuses a backend whose pass cannot run some of its members alone.
+
+    A pass of ``members_per_step`` members, fewer than the model's, hands
+    a group of more than one member ``members`` when it runs some of them,
+    so each hook of the pass must then take it, as a backend written before
+    that argument does not. A model whose groups each hold one member, or
+    that runs every member, is never handed it. The check reads the
+    signatures only, as :func:`check_moving_context` does.
+
+    Args:
+        model: A fitted backend.
+        label: What runs some of the members, for the error.
+        members_per_step: The members each pass runs, or None for every
+            member.
+
+    Raises:
+        ValueError: If a hook takes no ``members`` that some pass would
+            hand it.
+    """
+    groups = getattr(model, "member_groups_", None) or ()
+    if (
+        members_per_step is None
+        or members_per_step >= sum(group.n_members for group in groups)
+        or all(group.n_members < 2 for group in groups)
+    ):
+        return
+    hook = _hook_without(model, "members")
+    if hook is not None:
+        raise ValueError(
+            f"{label} runs some of the model's members at each step, and"
+            f" {type(model).__name__}.{hook} takes no members: give it a"
+            " keyword members=None, and when it is given run only those"
+            " members of the group; or set members_per_step=None"
+        )
+
+
+def _hook_without(model: Any, keyword: str) -> str | None:
+    """The first hook of a backend's pass that cannot take a keyword.
+
+    Args:
+        model: A fitted backend.
+        keyword: The keyword's name.
+
+    Returns:
+        The hook's name, of ``_forward_group``, ``_forward_members`` and
+        ``_differentiable_density``, or None if each that the backend has
+        takes the keyword or ``**kwargs``.
+    """
     for hook in (
         "_forward_group",
         "_forward_members",
@@ -93,19 +155,13 @@ def check_moving_context(model: Any, label: str) -> None:
         if method is None:
             continue
         parameters = inspect.signature(method).parameters.values()
-        if any(
-            parameter.name == "context_moves"
+        if not any(
+            parameter.name == keyword
             or parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in parameters
         ):
-            continue
-        raise ValueError(
-            f"{label} moves the context of the model's differentiable pass,"
-            f" and {type(model).__name__}.{hook} takes no context_moves: give"
-            " it a keyword context_moves=False, and when it is true fit"
-            " again on the context passed every step fitted on the fit's"
-            " context, as a fit on it would"
-        )
+            return hook
+    return None
 
 
 def reads_missing(model: Any) -> bool:
@@ -158,6 +214,7 @@ def density(
     y_context: Any,
     *,
     context_moves: bool = False,
+    members: Sequence[int] | None = None,
 ) -> Any:
     """A backend's differentiable densities, with its refusals labelled.
 
@@ -170,6 +227,8 @@ def density(
         y_context: Their targets, shape (n_context,).
         context_moves: Whether ``context`` holds other values than the
             fit's, as when a network that makes its columns is trained.
+        members: The indices in the ensemble of the members to run, or
+            None for every member.
 
     Returns:
         What the backend's ``_differentiable_density`` returns.
@@ -178,12 +237,14 @@ def density(
         ValueError: If the backend refuses the pass: its fit is not
             differentiable, or it has no differentiable forward pass.
     """
-    # Only when it moves, so that a backend written before the argument
-    # still serves a context that does not.
-    moving = {"context_moves": True} if context_moves else {}
+    # Each only when set, so that a backend written before the argument
+    # still serves a pass without it.
+    options: dict[str, Any] = {"context_moves": True} if context_moves else {}
+    if members is not None:
+        options["members"] = members
     try:
         return model._differentiable_density(  # noqa: SLF001 - lazy's own backends.
-            query, context, y_context, **moving
+            query, context, y_context, **options
         )
     except (ValueError, NotImplementedError) as error:
         raise ValueError(f"{label}: {error}") from error
@@ -688,15 +749,17 @@ def ensemble_views(
 
 
 def ensemble_members(
-    views: dict[str, Any], generator: Any, members: slice = slice(None)
+    views: dict[str, Any],
+    generator: Any,
+    members: slice | Sequence[int] = slice(None),
 ) -> Any:
     """The members' features, each its method's view in its column order.
 
     Args:
         views: Each norm method's view (:func:`ensemble_views`).
         generator: The fitted ``EnsembleGenerator``.
-        members: Which members, in upstream's order: each norm method's
-            members in turn.
+        members: Which members, in upstream's order (each norm method's
+            members in turn): a slice, or their positions in that order.
 
     Returns:
         The members' features, float32, of shape (n_members, n_rows +
@@ -707,9 +770,49 @@ def ensemble_members(
     flat = []
     for method, configs in generator.ensemble_configs_.items():
         flat += [(method, config[0]) for config in configs]
+    chosen = (
+        flat[members]
+        if isinstance(members, slice)
+        else [flat[member] for member in members]
+    )
     return torch.stack(
-        [views[method][:, shuffle] for method, shuffle in flat[members]]
+        [views[method][:, shuffle] for method, shuffle in chosen]
     ).float()
+
+
+def member_runs(
+    members: Sequence[int] | None, n_runs: int, n_members: int
+) -> list[int]:
+    """The runs of a model's package that serve some members of a group.
+
+    A package may run fewer members than the group serves, when the
+    members would be alike: each run then stands for ``n_members /
+    n_runs`` members in a row. A member is served by its run, so two
+    members of one run give that run twice, and the group's combination
+    counts each member once, as it does when every member runs.
+
+    Where ``n_runs`` does not divide ``n_members``, some runs serve one
+    member more than others, as Causilo 1.5's 8 runs do 10 members: a
+    member drawn at random then falls on such a run more often than the
+    pass of every member, which weights each run alike, reads it (2/10
+    against 1/8). No weight undoes it, since a pass of one member is that
+    member's run whatever its weight; only a draw of the runs themselves
+    would. The validation that keeps a step reads every member.
+
+    Args:
+        members: The positions in the group of the members to run, in
+            increasing order, as a hook of the pass (``_forward_group``)
+            gets them, or None for every member.
+        n_runs: The runs the package makes for the whole group.
+        n_members: The members of the group.
+
+    Returns:
+        The run of each member, in the members' order; every run, in
+        order, for None.
+    """
+    if members is None:
+        return list(range(n_runs))
+    return [member * n_runs // n_members for member in members]
 
 
 # The n_points of the rank smoothing of the passes run in this context, or
