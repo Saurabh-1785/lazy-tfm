@@ -435,7 +435,7 @@ class BaseDensityRegressor(
                 _calibration.check_class_prior_spec(prior)
                 self.class_prior_weights_ = (
                     None
-                    if prior == "context"
+                    if _calibration.is_context_prior(prior)
                     else _calibration.prior_weights(
                         context_prior, prior, self.classes_
                     )

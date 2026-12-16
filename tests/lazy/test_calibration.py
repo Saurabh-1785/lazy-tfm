@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
 from sklearn import linear_model
+from sklearn import naive_bayes
 from sklearn import preprocessing
 import standins
 
@@ -545,3 +546,110 @@ def test_class_prior_across_backends_wrapper_ensemble_and_pipeline(
         standins.HistogramStandIn(class_prior="invalid").fit(
             X_tr, X_tr["signal"].to_numpy()
         )
+
+
+def test_calibration_edge_cases_and_weighted_conformal_under_label_shift(
+    standin_backends,
+):
+    # 0-row inputs raise ValueError in logit calibrators and conformal_scores.
+    empty_probs = np.empty((0, 3), dtype=np.float64)
+    empty_y = np.empty(0, dtype=int)
+    with pytest.raises(ValueError, match="non-empty"):
+        calibration.temperature_scale(empty_probs, empty_y)
+    with pytest.raises(ValueError, match="non-empty"):
+        calibration.vector_scale(empty_probs, empty_y)
+    with pytest.raises(ValueError, match="non-empty"):
+        calibration.conformal_scores(empty_probs, empty_y)
+
+    # Naive Bayes classifiers (class_prior=None default) wrap cleanly.
+    X_tr, y_tr = _make_gaussian_classes(31, 150, np.array([0.6, 0.25, 0.15]))
+    X_cal, y_cal = _make_gaussian_classes(32, 180, np.array([0.6, 0.25, 0.15]))
+    X_te, y_te = _make_gaussian_classes(33, 60, np.array([0.6, 0.25, 0.15]))
+    nb_cal = (
+        lazy.CalibratedClassifier(naive_bayes.GaussianNB())
+        .fit(X_tr, y_tr)
+        .calibrate(X_cal, y_cal)
+    )
+    assert nb_cal.predict_proba(X_te).shape == (len(X_te), 3)
+
+    # from_fitted(sklearn_clf).set_params(class_prior=...).calibrate(...) works
+    # without context_prior_, and BCTS calibration uses cal_source_prior_.
+    sk_fitted = naive_bayes.GaussianNB().fit(X_tr, y_tr)
+    wrapped_nb = calibration.CalibratedClassifier.from_fitted(
+        sk_fitted, method="bcts"
+    )
+    wrapped_nb.set_params(class_prior="uniform").calibrate(X_cal, y_cal)
+    assert wrapped_nb.predict_proba(X_te).shape == (len(X_te), 3)
+
+    # Shifted calibration holdout uses cal_source_prior_ for class_prior.
+    X_shifted_cal, y_shifted_cal = _make_gaussian_classes(
+        34, 180, np.array([0.2, 0.5, 0.3])
+    )
+    cal_sh = (
+        lazy.CalibratedClassifier(
+            standins.HistogramStandIn(n_estimators=2, progress=False),
+            method="bcts",
+            class_prior="uniform",
+        )
+        .fit(X_tr, y_tr)
+        .calibrate(X_shifted_cal, y_shifted_cal)
+    )
+    floored = np.maximum(cal_sh.cal_source_prior_, metrics.NLL_DENSITY_FLOOR)
+    floored /= floored.sum()
+    expected_w = calibration.prior_weights(floored, "uniform")
+    np.testing.assert_allclose(
+        cal_sh.class_prior_weights_, expected_w, atol=1e-12
+    )
+
+    # pd.Series class_prior works cleanly everywhere (no ambiguous truth error).
+    series_prior = pd.Series([0.5, 0.3, 0.2])
+    m_series = standins.HistogramStandIn(
+        n_estimators=2, progress=False, class_prior=series_prior
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(
+        m_series.predict_proba(X_te).sum(axis=1), 1.0, atol=1e-12
+    )
+
+    # Post-fit LazyModel.set_params(class_prior=...) preserves fit provenance.
+    lm = lazy.LazyClassifier(
+        "tabpfn", n_estimators=2, class_prior="context"
+    ).fit(X_tr, y_tr)
+    lm.set_params(class_prior="uniform")
+    assert lm.provenance_["class_prior"] == "context"
+
+    # from_fitted on feature-changing LazyPipeline keeps aligned lengths.
+    X_mm = X_tr.assign(
+        notes=[
+            "alpha beta" if label == "hi" else "gamma delta" for label in y_tr
+        ]
+    )
+    mm_pipe = lazy.make_pipeline(
+        lazy.Tabularizer({"notes": "text_hashing"}, table="corr", n_columns=2),
+        lazy.LazyClassifier("tabpfn", n_estimators=2),
+    ).fit(X_mm, y_tr)
+    mm_cal = calibration.CalibratedClassifier.from_fitted(mm_pipe)
+    assert mm_cal.n_features_in_ == X_mm.shape[1]
+    assert len(mm_cal.is_categorical_) == X_mm.shape[1]
+    assert len(mm_cal.categories_) == X_mm.shape[1]
+
+    # Weighted split-conformal coverage under severe label shift after adapt().
+    src_prior = np.array([0.70, 0.20, 0.10])
+    tgt_prior = np.array([0.10, 0.25, 0.65])
+    X_cal_ls, y_cal_ls = _make_gaussian_classes(41, 400, src_prior)
+    X_tgt_ls, _ = _make_gaussian_classes(42, 600, tgt_prior)
+    X_te_ls, y_te_ls = _make_gaussian_classes(43, 400, tgt_prior)
+    ls_clf = lazy.CalibratedClassifier(
+        naive_bayes.GaussianNB(),
+        method="bcts",
+        conformal="aps",
+        random_state=17,
+    ).fit(X_tr, y_tr)
+    ls_clf.calibrate(X_cal_ls, y_cal_ls)
+    old_scores = ls_clf.conformal_scores_.copy()
+    ls_clf.adapt(X_tgt_ls)
+    assert ls_clf.conformal_weights_ is not None
+    assert not np.allclose(ls_clf.conformal_scores_, old_scores)
+    shifted_sets = ls_clf.predict_set(X_te_ls, coverage=0.90)
+    te_codes = np.array([list(ls_clf.classes_).index(v) for v in y_te_ls])
+    empirical = float(np.mean(shifted_sets[np.arange(len(y_te_ls)), te_codes]))
+    assert empirical >= 0.85

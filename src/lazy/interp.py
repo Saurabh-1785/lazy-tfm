@@ -219,13 +219,16 @@ class Metric:
     """A metric that :func:`explain` attributes.
 
     Attributes:
-        name: Its name, one of :data:`METRICS`.
-        label: What the attributions are of, such as ``"minus CRPS"``.
-        units: The units of the attributions, such as ``"target units"``.
+        name: Its name, one of :data:`METRICS` or :data:`CLASS_METRICS`.
+        label: What the attributions are of, such as ``"minus CRPS"`` or
+            ``"minus log loss"``.
+        units: The units of the attributions, such as ``"target units"`` or
+            ``"probability units"``.
         directed: Whether a positive attribution means that the feature
             improved the metric: ``True`` for a score, whose attributions
             are of minus the score, and ``False`` for a prediction of
-            :data:`PREDICTIONS`, which has no direction.
+            :data:`PREDICTIONS` or :data:`CLASS_PREDICTIONS`, which has no
+            direction.
     """
 
     name: str
@@ -1498,7 +1501,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             (``"from_dtype"``).
         X: The rows to explain, shape (n_rows, n_columns), in any form the
             models take. They should not be rows of the context.
-        y: Their finite true targets, shape (n_rows,).
+        y: Their true targets (finite numbers for regression; class labels
+            for classification), shape (n_rows,).
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``: the one to refit on for ``"shapley"`` and
             ``"loco"``, and the one ``model``'s last step was fitted on for
@@ -1507,12 +1511,14 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             the rows of its ``context_rows_``; a refit takes the whole
             context, and fits the rest on the rows that its own training
             leaves.
-        y_context: Its finite targets, shape (n_context,).
-        metric: What to attribute, one name of :data:`METRICS` or a list
-            of them: a score of :data:`lazy.metrics.DENSITY_SCORES`, as
-            minus the score at each row's true target, so that a positive
-            attribution means that the feature improves the prediction, or
-            a prediction of :data:`PREDICTIONS`, which has no direction.
+        y_context: Its true targets, shape (n_context,).
+        metric: What to attribute, one name of :data:`METRICS` (or
+            :data:`CLASS_METRICS` and :data:`CLASS_PREDICTIONS` for
+            classifiers) or a list of them: a score of
+            :data:`lazy.metrics.DENSITY_SCORES` /
+            :data:`lazy.metrics.CLASS_SCORES`, as minus the score at each
+            row's true target, or a prediction of :data:`PREDICTIONS` /
+            ``"p_true"`` / ``"p:<label>"``, which has no direction.
             ``"cde_loss"``, the default, is the score that ``score``
             reports.
         method: One of :data:`METHODS`, or ``"auto"``: ``"loco"`` when a
@@ -1538,12 +1544,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``{source column: how}``, with ``how`` ``"elements"``,
             ``("elements", patch)``, ``"embedding"``, ``"components"`` or
             ``"column"``, as described above.
-        y_grid: The grid on which the scores are computed, the same for
-            every coalition. ``None`` means the fitted model's grid,
+        y_grid: The grid on which continuous density scores are computed, the
+            same for every coalition. ``None`` means the fitted model's grid,
             ``grid_`` of the model or of a pipeline's last step, and,
             for a model that is not fitted,
             :func:`lazy.base.default_grid` over the targets of the rows and
-            of the context.
+            of the context. Refused on classifiers, which answer on their
+            classes instead of a grid.
         n_permutations: For ``method="shapley"``, which ``"auto"`` never
             is, the even number of permutations
             to sample, in antithetic pairs; ``None`` for exact values up to
@@ -1610,11 +1617,16 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``"permutation"`` or a gradient method, or ``exact`` is
             ``False`` on a pipeline, and ``model`` is not fitted.
     """
+    resolved_method = (
+        ("permutation" if X_context is None and y_context is None else "loco")
+        if method == "auto"
+        else method
+    )
     classifies = _is_classification_run(
         model,
         y,
         y_context,
-        uses_fitted=method in ("permutation", *_GRADIENT_METHODS),
+        uses_fitted=resolved_method in ("permutation", *_GRADIENT_METHODS),
     )
     metric_spec: tuple[str, ...] | tuple[Metric, ...] = (
         _check_class_metric_syntax(metric)
@@ -2204,15 +2216,16 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             clones of it and leaves it as it is.
         X: The rows to explain, shape (n_rows, n_columns), in any form the
             models take. They should not be rows of the context.
-        y: Their finite true targets, shape (n_rows,).
+        y: Their true targets (finite numbers for regression; class labels
+            for classifiers), shape (n_rows,).
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``.
-        y_context: Its finite targets, shape (n_context,).
+        y_context: Its true targets, shape (n_context,).
         metric: What to attribute, as :func:`explain` takes it.
         method: One of :data:`CONTEXT_METHODS`.
-        y_grid: The grid on which the scores are computed; ``None`` for
-            :func:`lazy.base.default_grid` over the targets of the rows and
-            of the context.
+        y_grid: The grid on which continuous density scores are computed;
+            ``None`` for :func:`lazy.base.default_grid` over the targets of
+            the rows and of the context. Must be ``None`` for classifiers.
         baseline: For ``"gradient"``, the finite row from which each context
             row's offset is measured, shape (n_columns,); ``None`` for the
             mean of ``X_context``, or the item of no content that an
@@ -2369,16 +2382,18 @@ class Buildup:
     Attributes:
         features_added: The features each step adds, first to last; empty
             for the first step.
-        grid: The grid of the densities and the scores.
-        densities: The row's predicted density after each step, at the
-            grid's centres, normalized as the grid states, shape
-            (n_steps, n_bins), in inverse target units.
+        grid: The grid of continuous densities and scores, or ``None`` for a
+            classifier.
+        densities: For regression, the row's predicted density after each
+            step on ``grid`` (shape ``(n_steps, n_bins)``); for a
+            classifier, the class probabilities in the order of ``classes``
+            (shape ``(n_steps, n_classes)``).
         metrics: The metrics of ``scores``, as :func:`explain` takes them.
         scores: Each metric of the row's predicted distribution after each
             step, shape (n_metrics, n_steps), in each metric's units: minus
             a score, so that higher is better, as :class:`Explanation`
             gives them.
-        y: The row's true target, in target units.
+        y: The row's true target (float or class label).
         row: The row's position in the ``X`` given.
         exact: Whether each step refitted the whole model (``True``) or
             only the model at the end of a pipeline, behind its fitted
@@ -2395,6 +2410,8 @@ class Buildup:
         order_by: How the features were ordered: ``"population"`` or
             ``"row"``, as :func:`buildup`'s ``order`` names the rankings;
             ``None`` for an order given as a list.
+        classes: Class labels in probability column order, shape
+            ``(n_classes,)``, or ``None`` for regression.
     """
 
     features_added: tuple[tuple[str, ...], ...]
@@ -2529,8 +2546,10 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         at: As :func:`explain` takes it.
         exact: As :func:`explain` takes it for ``"shapley"``.
         y_grid: The grid of the densities and the scores; ``None`` for the
-            fitted model's grid.
-        metric: A name of :data:`METRICS`, or a list of distinct names.
+            fitted model's grid (must be ``None`` for classifiers).
+        metric: A name of :data:`METRICS` (or :data:`CLASS_METRICS` and
+            :data:`CLASS_PREDICTIONS` for classifiers), or a list of
+            distinct names.
         random_state: The seed of the column of noise of the first step.
 
     Returns:

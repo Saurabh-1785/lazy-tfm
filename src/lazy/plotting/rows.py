@@ -248,7 +248,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     if emphasize is not None:
         _inputs.check_row("emphasize", emphasize, n)
     value = _per_row("values", values, n)
-    target = _per_row("targets", targets, n)
+    target, shown_targets, differenced = _target_display(targets, n, emphasize)
     names = [f"row {k}" for k in positions] if labels is None else labels
     if len(names) != n:
         raise ValueError(
@@ -268,23 +268,6 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         if kinds[name] == "image"
     }
 
-    differenced = (
-        target is not None
-        and emphasize is not None
-        and math.isfinite(target[emphasize])
-    )
-    shown_targets = (
-        []
-        if target is None
-        else [
-            f"{_number(one)} ({_signed(one - target[emphasize])})"
-            if differenced and k != emphasize and math.isfinite(one)
-            else _number(one)
-            for k, one in enumerate(target)
-        ]
-    )
-
-    # In bold, as the headers, the reference row and its matches are.
     small, tiny = _ruler("small", "bold"), _ruler("x-small")
     heads = ["row"]
     widths = [_text_cell(["row", *names], small)]
@@ -507,6 +490,35 @@ def _items(X: pd.DataFrame, modalities: Mapping[str, str]) -> list[str]:  # noqa
     items = [name for name in X.columns if name in modalities]
     items.sort(key=lambda name: _figures.ITEMS.index(modalities[name]))
     return items
+
+
+def _target_display(
+    targets: typing.Any, n: int, emphasize: int | None
+) -> tuple[npt.NDArray[typing.Any] | None, list[str], bool]:
+    """Prepares row target arrays and display strings."""
+    if targets is None:
+        return None, [], False
+    raw = np.asarray(targets, dtype=object)
+    if raw.shape != (n,):
+        raise ValueError(
+            f"targets must have one entry per row, {n}: {raw.shape=}"
+        )
+    if _inputs.are_classes(targets) or any(
+        isinstance(one, bool | np.bool_) for one in raw
+    ):
+        return raw, [interp._format_target(one) for one in raw], False  # noqa: SLF001 - package-internal formatter.
+    try:
+        numbers_ = np.asarray(targets, dtype=float)
+    except (TypeError, ValueError):
+        return raw, [interp._format_target(one) for one in raw], False  # noqa: SLF001 - package-internal formatter.
+    differenced = emphasize is not None and math.isfinite(numbers_[emphasize])
+    texts = [
+        f"{_number(one)} ({_signed(one - numbers_[emphasize])})"
+        if differenced and k != emphasize and math.isfinite(one)
+        else _number(one)
+        for k, one in enumerate(numbers_)
+    ]
+    return numbers_, texts, differenced
 
 
 def _per_row(

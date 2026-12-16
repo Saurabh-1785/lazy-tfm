@@ -50,6 +50,7 @@ import pandas as pd
 from scipy import stats
 
 from lazy import _inputs
+from lazy import base as lazy_base
 from lazy import interp
 from lazy.plotting import _figures
 from lazy.plotting import _interp_style
@@ -2269,11 +2270,24 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         else np.asarray(X)[row : row + 1]
     )
     final = explanation.y is not None and _inputs.are_classes(explanation.y)
+    class_metric = any(
+        one.name in ("brier", "log_loss", "rps", "p_true")
+        or one.name.startswith("p:")
+        for one in explanation.metrics
+    )
     end = model
     while hasattr(end, "steps"):
         end = end.steps[-1][1]
+    requested = (
+        end._requested_task() == "classification"  # noqa: SLF001 - package-internal task check.
+        if isinstance(end, lazy_base.BaseDensityRegressor)
+        else False
+    )
     if explanation.grid is None and (
-        final or getattr(end, "task_", None) == "classification"
+        final
+        or class_metric
+        or requested
+        or getattr(end, "task_", None) == "classification"
     ):
         raise TypeError(
             "plot_context_density draws continuous densities on a grid, which "

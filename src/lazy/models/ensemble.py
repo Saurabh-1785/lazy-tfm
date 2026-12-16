@@ -450,8 +450,11 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             if requested == "auto" and "task" in end.get_params(deep=False):
                 end.set_params(task="classification")
             if (
-                self.class_prior != "context"
-                and getattr(end, "class_prior", "context") != "context"
+                not _calibration.is_context_prior(self.class_prior)
+                and isinstance(end, base.BaseDensityRegressor)
+                and not _calibration.is_context_prior(
+                    getattr(end, "class_prior", "context")
+                )
             ):
                 raise ValueError(
                     f"member {name!r} sets class_prior, which conflicts with "

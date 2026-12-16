@@ -276,6 +276,7 @@ def _check_logits_inputs(
     floor: float,
 ) -> tuple[_typing.FloatArray, _typing.IntArray, _typing.FloatArray, float]:
     """Validates inputs for logit-space temperature and vector recalibrators."""
+    _calibration.check_probabilities(probabilities)
     l2_val = _calibration.check_nonnegative_real(l2, name="l2")
     codes, probs = metrics._class_rows(  # noqa: SLF001 - package-internal validator.
         y, probabilities, classes, unseen="raise", floor=floor
@@ -662,6 +663,7 @@ def conformal_scores(
         ValueError: If options, labels, or probabilities are invalid.
     """
     _check_conformal_args(method, randomized)
+    _calibration.check_probabilities(probabilities)
     codes, probs = metrics._class_rows(  # noqa: SLF001 - package-internal validator.
         y, probabilities, classes, unseen="raise", floor=_DEFAULT_FLOOR
     )
@@ -718,9 +720,42 @@ def conformal_threshold(
     return float(np.sort(arr)[rank - 1])
 
 
+def _weighted_conformal_thresholds(
+    scores: _typing.FloatArray,
+    sample_weights: _typing.FloatArray,
+    candidate_weights: _typing.FloatArray,
+    coverage: float,
+) -> _typing.FloatArray:
+    """Per-class weighted split-conformal quantile cutoffs under label shift."""
+    level = _inputs.check_coverage(coverage, name="coverage")
+    arr = np.asarray(scores, dtype=np.float64)
+    w_cal = np.asarray(sample_weights, dtype=np.float64)
+    w_cand = np.asarray(candidate_weights, dtype=np.float64)
+    if arr.ndim != 1 or arr.size == 0 or w_cal.shape != arr.shape:
+        raise ValueError(
+            "scores and sample_weights must be matching 1-D arrays"
+        )
+    order = np.argsort(arr, kind="mergesort")
+    sorted_scores = arr[order]
+    cum_w = np.cumsum(w_cal[order])
+    total_w = float(cum_w[-1])
+    if total_w <= 0.0:
+        return np.where(w_cand > 0.0, float("inf"), float("-inf"))
+    cutoffs = np.empty(w_cand.size, dtype=np.float64)
+    for k, w_k in enumerate(w_cand):
+        need = level * (total_w + float(w_k))
+        if need > total_w:
+            cutoffs[k] = float("inf")
+        else:
+            pos = int(np.searchsorted(cum_w, need, side="left"))
+            pos = min(pos, sorted_scores.size - 1)
+            cutoffs[k] = float(sorted_scores[pos])
+    return cutoffs
+
+
 def conformal_set(
     probabilities: npt.ArrayLike,
-    threshold: float,
+    threshold: float | npt.ArrayLike,
     *,
     method: str = "aps",
     randomized: bool = True,
@@ -738,7 +773,8 @@ def conformal_set(
 
     Args:
         probabilities: Predicted class probabilities, shape ``(n, K)``.
-        threshold: Conformal cutoff from :func:`conformal_threshold`.
+        threshold: Conformal cutoff from :func:`conformal_threshold`, either
+            a scalar float or a per-class array of shape ``(K,)``.
         method: One of :data:`CONFORMAL_METHODS` (``"lac"`` or ``"aps"``).
         randomized: Whether APS randomizes boundary inclusion.
         random_state: Integer seed, ``Generator``, or ``None``.
@@ -755,19 +791,40 @@ def conformal_set(
     _check_conformal_args(method, randomized)
     if not isinstance(allow_empty, bool):
         raise ValueError(f"allow_empty must be a bool: {allow_empty=}")
-    if (
-        isinstance(threshold, bool | np.bool_)
-        or not isinstance(threshold, numbers.Real)
-        or math.isnan(float(threshold))
-    ):
-        raise ValueError(
-            f"threshold must be a non-NaN real number: {threshold=}"
-        )
-    cutoff = float(threshold)
     probs = _calibration.check_probabilities(probabilities)
     n_rows, n_classes = probs.shape
-    if math.isinf(cutoff) and cutoff > 0.0:
-        return np.ones((n_rows, n_classes), dtype=bool)
+    raw_threshold = np.asarray(threshold)
+    cutoff: float | _typing.FloatArray
+    if raw_threshold.ndim == 0:
+        scalar = (
+            threshold.item() if isinstance(threshold, np.ndarray) else threshold
+        )
+        if (
+            isinstance(scalar, bool | np.bool_)
+            or raw_threshold.dtype == bool
+            or not isinstance(scalar, numbers.Real)
+            or np.isnan(float(raw_threshold))
+        ):
+            raise ValueError(
+                f"threshold must be a non-NaN real number: {threshold=}"
+            )
+        cutoff = float(raw_threshold)
+        if math.isinf(cutoff) and cutoff > 0.0:
+            return np.ones((n_rows, n_classes), dtype=bool)
+    elif raw_threshold.ndim == 1 and raw_threshold.size == n_classes:
+        if raw_threshold.dtype == bool:
+            raise ValueError("threshold must contain numbers, not booleans")
+        arr = np.asarray(raw_threshold, dtype=np.float64)
+        if np.isnan(arr).any():
+            raise ValueError("threshold array must not contain NaN")
+        if np.isposinf(arr).all():
+            return np.ones((n_rows, n_classes), dtype=bool)
+        cutoff = arr[np.newaxis, :]
+    else:
+        raise ValueError(
+            "threshold must be a scalar or 1-D array matching "
+            f"{n_classes} classes, got shape {raw_threshold.shape}"
+        )
 
     if method == "lac":
         mask = (1.0 - probs) <= cutoff
@@ -988,8 +1045,9 @@ class CalibratedClassifier(
                 if end_params["task"] == "auto":
                     end.set_params(task="classification")
             if (
-                "class_prior" in end_params
-                and end_params["class_prior"] != "context"
+                isinstance(end, base.BaseDensityRegressor)
+                and "class_prior" in end_params
+                and not _calibration.is_context_prior(end_params["class_prior"])
             ):
                 raise ValueError(
                     "wrapped estimator must keep class_prior='context' so "
@@ -1006,6 +1064,9 @@ class CalibratedClassifier(
         self.estimator_ = inner
         self.calibrator_: TemperatureScaling | VectorScaling | None = None
         self.conformal_scores_: _typing.FloatArray | None = None
+        self.conformal_proba_: _typing.FloatArray | None = None
+        self.conformal_codes_: _typing.IntArray | None = None
+        self.conformal_weights_: _typing.FloatArray | None = None
         self.cal_source_prior_: _typing.FloatArray | None = None
         self.label_shift_: LabelShiftResult | None = None
         self._refresh_provenance()
@@ -1068,7 +1129,12 @@ class CalibratedClassifier(
                 "predict_proba"
             )
         if (
-            getattr(end, "class_prior", "context") != "context"
+            (
+                isinstance(end, base.BaseDensityRegressor)
+                and not _calibration.is_context_prior(
+                    getattr(end, "class_prior", "context")
+                )
+            )
             or getattr(estimator, "class_prior_weights_", None) is not None
             or getattr(end, "class_prior_weights_", None) is not None
         ):
@@ -1104,23 +1170,19 @@ class CalibratedClassifier(
             wrapper.feature_names_in_ = np.asarray(
                 estimator.feature_names_in_, dtype=object
             )
-        wrapper.is_categorical_ = np.asarray(
-            getattr(
-                estimator,
-                "is_categorical_",
-                getattr(
-                    end, "is_categorical_", np.zeros(n_features, dtype=bool)
-                ),
-            ),
-            dtype=bool,
-        )
-        wrapper.categories_ = list(
-            getattr(
-                estimator,
-                "categories_",
-                getattr(end, "categories_", [None] * n_features),
-            )
-        )
+        raw_cat_mask = getattr(estimator, "is_categorical_", None)
+        raw_categories = getattr(estimator, "categories_", None)
+        if (
+            raw_cat_mask is not None
+            and raw_categories is not None
+            and len(raw_cat_mask) == n_features
+            and len(raw_categories) == n_features
+        ):
+            wrapper.is_categorical_ = np.asarray(raw_cat_mask, dtype=bool)
+            wrapper.categories_ = list(raw_categories)
+        else:
+            wrapper.is_categorical_ = np.zeros(n_features, dtype=bool)
+            wrapper.categories_ = [None] * n_features
         recorded_prior = getattr(
             estimator, "context_prior_", getattr(end, "context_prior_", None)
         )
@@ -1129,13 +1191,13 @@ class CalibratedClassifier(
             wrapper.context_prior_ = ctx_prior
             wrapper.class_prior_weights_ = (
                 None
-                if class_prior == "context"
+                if _calibration.is_context_prior(class_prior)
                 else _calibration.prior_weights(
                     ctx_prior, class_prior, wrapper.classes_
                 )
             )
         else:
-            if class_prior != "context":
+            if not _calibration.is_context_prior(class_prior):
                 raise ValueError(
                     f"{type(estimator).__name__} has no recorded "
                     "context_prior_; use class_prior='context' with "
@@ -1145,6 +1207,9 @@ class CalibratedClassifier(
         wrapper.estimator_ = estimator
         wrapper.calibrator_ = None
         wrapper.conformal_scores_ = None
+        wrapper.conformal_proba_ = None
+        wrapper.conformal_codes_ = None
+        wrapper.conformal_weights_ = None
         wrapper.cal_source_prior_ = None
         wrapper.label_shift_ = None
         wrapper.is_fitted_ = True
@@ -1265,32 +1330,47 @@ class CalibratedClassifier(
         cal_source = np.asarray(cal_source / cal_source.sum(), dtype=np.float64)
         self.cal_source_prior_ = cal_source
         self.label_shift_ = None
-        if self.class_prior == "context":
+        self.conformal_weights_ = None
+        if _calibration.is_context_prior(self.class_prior):
             self.class_prior_weights_ = None
         else:
+            if calibrator is None and hasattr(self, "context_prior_"):
+                denom_prior = self.context_prior_
+            else:
+                floored = np.maximum(cal_source, _DEFAULT_FLOOR)
+                denom_prior = np.asarray(
+                    floored / floored.sum(), dtype=np.float64
+                )
             self.class_prior_weights_ = _calibration.prior_weights(
-                self.context_prior_, self.class_prior, self.classes_
+                denom_prior, self.class_prior, self.classes_
             )
 
         if self.conformal is None:
             self.conformal_scores_ = None
+            self.conformal_proba_ = None
+            self.conformal_codes_ = None
         else:
             if X_conformal is not None:
                 conf_frame = self._check_features(X_conformal)
-                conf_proba = self._checked_class_proba(conf_frame)
+                conf_cal_proba = self._calibrated_proba(conf_frame)
                 conf_y = y_conformal
             else:
-                weights = getattr(self, "class_prior_weights_", None)
-                conf_proba = (
-                    cal_proba
-                    if weights is None
-                    else _calibration.reweight_prior(cal_proba, weights)
-                )
+                conf_cal_proba = cal_proba
                 conf_y = y
+            conf_codes, _ = metrics._class_rows(  # noqa: SLF001 - package-internal validator.
+                conf_y, conf_cal_proba, self.classes_, unseen="raise"
+            )
+            self.conformal_proba_ = conf_cal_proba
+            self.conformal_codes_ = conf_codes
+            weights = getattr(self, "class_prior_weights_", None)
+            conf_probs = (
+                conf_cal_proba
+                if (weights is None or self.n_classes_ <= 1)
+                else _calibration.reweight_prior(conf_cal_proba, weights)
+            )
             self.conformal_scores_ = conformal_scores(
-                conf_proba,
-                conf_y,
-                self.classes_,
+                conf_probs,
+                conf_codes,
                 method=self.conformal,
                 randomized=self.randomized,
                 random_state=self._rng_for(0),
@@ -1366,6 +1446,26 @@ class CalibratedClassifier(
         )
         self.label_shift_ = result
         self.class_prior_weights_ = result.weights
+        conf_proba = getattr(self, "conformal_proba_", None)
+        conf_codes = getattr(self, "conformal_codes_", None)
+        if (
+            self.conformal is not None
+            and conf_proba is not None
+            and conf_codes is not None
+        ):
+            self.conformal_weights_ = result.weights
+            adapted_conf = (
+                conf_proba
+                if self.n_classes_ <= 1
+                else _calibration.reweight_prior(conf_proba, result.weights)
+            )
+            self.conformal_scores_ = conformal_scores(
+                adapted_conf,
+                conf_codes,
+                method=self.conformal,
+                randomized=self.randomized,
+                random_state=self._rng_for(0),
+            )
         self._refresh_provenance()
         return self
 
@@ -1399,7 +1499,15 @@ class CalibratedClassifier(
             return super().predict_set(X, coverage=coverage)
         frame = self._check_features(X)
         probs = self._checked_class_proba(frame)
-        cutoff = conformal_threshold(scores, coverage=coverage)
+        conf_weights = getattr(self, "conformal_weights_", None)
+        conf_codes = getattr(self, "conformal_codes_", None)
+        cutoff: float | _typing.FloatArray
+        if conf_weights is not None and conf_codes is not None:
+            cutoff = _weighted_conformal_thresholds(
+                scores, conf_weights[conf_codes], conf_weights, coverage
+            )
+        else:
+            cutoff = conformal_threshold(scores, coverage=coverage)
         return conformal_set(
             probs,
             cutoff,

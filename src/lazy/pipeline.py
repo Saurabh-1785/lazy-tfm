@@ -633,7 +633,7 @@ def _aligned_targets(  # noqa: GS030 - scikit-learn's X, y.
     ):
         return y
     try:
-        n_rows = int(np.shape(X)[0])
+        n_rows = len(X)
         encoded = _inputs.encode_classes(y, n_rows, warn=False)
     except (ValueError, TypeError):
         return y

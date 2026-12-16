@@ -321,3 +321,45 @@ def test_buildup_and_plotting_on_classifiers(class_data, model):
     plt.close(drawn_ctx.figure)
     with pytest.raises(TypeError, match="continuous densities"):
         plotting.plot_context_density(ctx_exp, 0, model=model, X=X.iloc[:4])
+
+    # Classifier row cards and neighbor strips handle string labels.
+    row_fig = plotting.plot_row(shap, 0, model=model, X=X.iloc[:6])
+    assert "(true value" in row_fig.figure.get_suptitle()
+    plt.close(row_fig.figure)
+
+    nbr_fig = plotting.plot_neighbors(
+        ctx_exp, 0, X=X.iloc[:4], X_context=X_context.iloc[:20]
+    )
+    plt.close(nbr_fig.figure)
+
+
+def test_explain_method_auto_and_context_density_integer_targets(class_data):
+    X_context, y_context, X, y = class_data
+    y_ctx_int = np.searchsorted(["hi", "lo", "mid"], y_context)
+    y_int = np.searchsorted(["hi", "lo", "mid"], y)
+    fitted = standins.HistogramStandIn(n_estimators=2, progress=False).fit(
+        X_context, pd.Categorical(y_ctx_int)
+    )
+    auto_exp = interp.explain(fitted, X.iloc[:6], y_int[:6])
+    assert auto_exp.method == "permutation"
+    assert [m.name for m in auto_exp.metrics] == ["cde_loss"]
+
+    ctx_int = interp.explain_context(
+        standins.HistogramStandIn(
+            n_estimators=2, progress=False, task="classification"
+        ),
+        X.iloc[:4],
+        y_int[:4],
+        X_context.iloc[:20],
+        y_ctx_int[:20],
+        metric="log_loss",
+        method="loo",
+        rows=[0, 1],
+    )
+    with pytest.raises(TypeError, match="continuous densities"):
+        plotting.plot_context_density(
+            ctx_int,
+            0,
+            model=standins.HistogramStandIn(n_estimators=2, progress=False),
+            X=X.iloc[:4],
+        )

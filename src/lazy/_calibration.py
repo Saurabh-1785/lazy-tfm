@@ -25,11 +25,17 @@ __all__ = [
     "check_prior_vector",
     "check_probabilities",
     "check_random_state",
+    "is_context_prior",
     "is_real_number",
     "mapping_prior",
     "prior_weights",
     "reweight_prior",
 ]
+
+
+def is_context_prior(prior: Any) -> bool:
+    """Whether ``prior`` selects the unmodified training context prior."""
+    return isinstance(prior, str) and prior == "context"
 
 
 def is_real_number(value: Any) -> bool:

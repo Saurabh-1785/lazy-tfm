@@ -317,7 +317,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     truth = (
         ""
         if explanation.y is None
-        else f" (true value {explanation.y[row]:.3g})"
+        else f" (true value {interp._format_target(explanation.y[row])})"  # noqa: SLF001 - package-internal formatter.
     )
     _figures.suptitle(
         figure,
