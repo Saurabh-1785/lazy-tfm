@@ -13,6 +13,7 @@ tfm
 distributions
 interface
 scikit_learn
+classification
 encoders
 augmentation
 interpretability

@@ -302,6 +302,9 @@ class KumoQuantile(
     kv_cache_rtol = 1e-3
     cpu_friendly_versions = ("v1-small",)
     recipes = _RECIPES
+    # Beyond 10 classes, Kumo's classifier runs error-correcting codes.
+    max_classes = dict.fromkeys(_RECIPES, 10)
+    many_classes = dict.fromkeys(_RECIPES, "ecoc")
     outlier_threshold_key = "outlier_threshold"
 
     def __init__(  # noqa: D107 - arguments documented on the class.
@@ -324,6 +327,8 @@ class KumoQuantile(
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -342,6 +347,8 @@ class KumoQuantile(
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     def _import_backend(self) -> types.ModuleType:
         # Another package installs as sdm too, so the import alone proves
