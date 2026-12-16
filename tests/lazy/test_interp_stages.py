@@ -763,6 +763,30 @@ def _series(items):
 
 
 @pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
+def test_a_series_of_nan_is_explained_as_a_missing_item(backend, series):
+    X_context, y_context, X, y = series
+    model = _three_items(backend).fit(X_context, y_context)
+    explanations = []
+    for gone in (None, np.full(8, np.nan)):
+        curves = [gone, *X["curve"].iloc[1:]]
+        explanations.append(
+            interp.explain(
+                model,
+                X.assign(curve=curves),
+                y,
+                X_context,
+                y_context,
+                method="gradient",
+            )
+        )
+    missing, nan = explanations
+    # The series' values get no attribution: it stops at the embedding.
+    assert "tabularizer['curve']" in [b.step for b in nan.barriers]
+    assert nan.barriers == missing.barriers
+    np.testing.assert_array_equal(nan.values, missing.values)
+
+
+@pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
 @pytest.mark.parametrize("n_columns", [None, 4])
 def test_integrated_gradients_start_at_every_stage_and_sum_to_the_gain(
     backend, series, n_columns
@@ -907,6 +931,59 @@ def test_a_frozen_shapley_run_never_fits_the_tabularizer(
     assert model[0].network_ is network
 
 
+def test_the_whole_context_behind_a_trained_network_is_refused_naming_its_rows(
+    backend, images, beaten
+):
+    X_context, y_context, X, y = images
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    assert model[0].best_step_ > 0
+    # The model was fitted on the rows of context_rows_, not on every row.
+    with pytest.raises(ValueError, match="rows of its context_rows_"):
+        _explain(model, images, method="loco", exact=False)
+
+
+def test_a_network_kept_at_step_0_suggests_no_rows(backend, images, beaten):
+    X_context, y_context, _, _ = images
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=0)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    # The network read no target, so the model read every row.
+    assert model[0].kept_ == "network" and model[0].best_step_ == 0
+    assert len(model[0].context_rows_) == len(y_context)
+    assert interp._rows_remedy(model) == ""
+
+
+@pytest.mark.parametrize("seeds", [(0, 0), (0, 1)])
+def test_an_ensembles_members_of_other_rows_are_told_no_context_is_theirs(
+    backend, images, beaten, seeds
+):
+    X_context, y_context, _, _ = images
+    members = [
+        _tabularized(
+            backend,
+            n_columns=2,
+            reducer=lazy.encoders.AdaptiveReducer(
+                architecture="joint", n_steps=2, random_state=seed
+            ),
+        )
+        for seed in seeds
+    ]
+    model = lazy.LazyEnsembleModel(members).fit(X_context, y_context)
+    rows = [member[0].context_rows_ for member in model.estimators_]
+    assert any(len(one) < len(y_context) for one in rows)
+    remedy = interp._rows_remedy(model)
+    if seeds[0] == seeds[1]:
+        # One split: the members' rows are one context.
+        np.testing.assert_array_equal(*rows)
+        assert "rows of its context_rows_" in remedy
+    else:
+        assert not np.array_equal(*rows)
+        assert "no one X_context is every member's" in remedy
+        assert "same random_state" in remedy
+
+
 def test_a_mixing_reducers_absent_column_goes_in_as_missing(
     backend, images, beaten
 ):
@@ -914,7 +991,10 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(
     reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
     model = _tabularized(backend, n_columns=2, reducer=reducer)
     model.fit(X_context, y_context)
-    explanation = _explain(model, images, method="loco")
+    # The model reads every row but the network's training queries.
+    rows = model[0].context_rows_
+    X_context, y_context = X_context.iloc[rows], np.asarray(y_context)[rows]
+    explanation = _explain(model, (X_context, y_context, X, y), method="loco")
     assert explanation.feature_names == ("number", "cutout")
     tab = model[0]
 
@@ -942,6 +1022,22 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(
         )
 
 
+def test_a_refit_after_a_trained_reducer_takes_the_whole_context(
+    backend, images, beaten
+):
+    X_context, y_context, X, y = images
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    # The refit trains the reducer again on the whole context, and fits
+    # the rest on the rows that its network leaves the model.
+    explanation = _explain(
+        model, images, method="loco", at="tabularizer", exact=True
+    )
+    assert explanation.exact is True
+    assert np.isfinite(explanation.values).all()
+
+
 def test_a_mixing_reducer_finds_its_sources_without_column_names(
     backend, images, beaten
 ):
@@ -957,8 +1053,14 @@ def test_a_mixing_reducer_finds_its_sources_without_column_names(
         reducer=lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2),
     )
     model = lazy.make_pipeline(tab, backend()).fit(X_context, y_context)
+    rows = model[0].context_rows_
     explanation = interp.explain(
-        model, X, y, X_context, y_context, method="loco"
+        model,
+        X,
+        y,
+        X_context.iloc[rows],
+        np.asarray(y_context)[rows],
+        method="loco",
     )
     # Each column, named x0 and x1, is set missing when it is left out.
     assert explanation.exact is False

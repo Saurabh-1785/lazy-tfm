@@ -28,9 +28,14 @@ For a method that refits, each ``Tabularizer`` of the rest reads only the
 columns it is given (``_reading.reading``), so that a coalition can
 leave out a column of items.
 
+A step that trains through the model, such as a ``Tabularizer`` whose
+network is kept, leaves the model some rows of the context alone
+(``context_rows_``); a refit at a later stage fits the rest on those rows,
+and :func:`cut` says which.
+
 Typical usage example:
 
-  rest, X_stage, X_context_stage, described = _stages.cut(
+  rest, X_stage, X_context_stage, described, rows = _stages.cut(
       model, at, X, X_context, y_context, refit=True
   )
 """
@@ -39,6 +44,7 @@ from __future__ import annotations
 
 from collections.abc import Hashable
 import copy
+import functools
 import numbers
 from typing import Any
 
@@ -51,6 +57,8 @@ from sklearn.utils import validation
 from lazy import _granularity
 from lazy import _inputs
 from lazy import _paths
+from lazy import _typing
+from lazy import _warnings
 from lazy import pipeline
 from lazy.encoders import _reading
 from lazy.encoders import tabularizer as tabularizer_lib
@@ -66,7 +74,9 @@ def cut(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any,
     y_context: Any,
     refit: bool,
-) -> tuple[Any, Any, Any, list[_granularity.Described]]:
+) -> tuple[
+    Any, Any, Any, list[_granularity.Described], _typing.IntArray | None
+]:
     """A model cut at a stage, for a removal method.
 
     Args:
@@ -80,10 +90,14 @@ def cut(  # noqa: GS030 - scikit-learn's X, y.
             then cloned and fitted on the context, and the rest is cloned.
 
     Returns:
-        A tuple (rest, X, X_context, described): what predicts from the
-        stage, fitted unless ``refit``; the rows and the context at the
+        A tuple (rest, X, X_context, described, rows): what predicts from
+        the stage, fitted unless ``refit``; the rows and the context at the
         stage, the context ``None`` at a stage other than the input unless
-        ``refit``; and each column of the stage's table, described.
+        ``refit``; each column of the stage's table, described; and the
+        positions of the context's rows that the stage's context holds,
+        sorted, or ``None`` for every row. A refit leaves out the rows that
+        a step up to the stage leaves its model none of, as a trained
+        reducer whose network is kept leaves out its training queries.
 
     Raises:
         sklearn.exceptions.NotFittedError: If the model must be fitted and
@@ -91,10 +105,11 @@ def cut(  # noqa: GS030 - scikit-learn's X, y.
     """
     if isinstance(model, ensemble.LazyEnsembleModel):
         return _cut_members(model, at, X, X_context, y_context, refit)
-    queries, context, described, embedded = _stage(
+    queries, context, described, embedded, rows = _stage(
         model, at, X, X_context, y_context, refit
     )
-    return _rest(model, at, embedded, refit), queries, context, described
+    rest = _rest(model, at, embedded, refit)
+    return rest, queries, context, described, rows
 
 
 def _stage(  # noqa: GS030 - scikit-learn's X, y.
@@ -104,33 +119,41 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any,
     y_context: Any,
     refit: bool,
-) -> tuple[Any, Any, list[_granularity.Described], dict[Hashable, Any]]:
+) -> tuple[
+    Any,
+    Any,
+    list[_granularity.Described],
+    dict[Hashable, Any],
+    _typing.IntArray | None,
+]:
     """The tables of a model that is no ensemble at a stage; see :func:`cut`.
 
     Returns:
-        A tuple (X, X_context, described, embedded): the rows and the
-        context at the stage, each column of its table described, and,
-        at an embedding, the columns of each column of items' embedding
-        in the table (``embedding_names_``), else an empty dict.
+        A tuple (X, X_context, described, embedded, rows): the rows and
+        the context at the stage, each column of its table described; at
+        an embedding, the columns of each column of items' embedding in
+        the table (``embedding_names_``), else an empty dict; and the
+        context's rows that the stage's context holds, as :func:`cut`
+        gives them.
     """
     raw = _paths._columns(X)  # noqa: SLF001 - one naming of the columns.
     if at is None:
         described = [_granularity.Described(c, c, "column") for c in raw]
-        return X, X_context, described, {}
+        return X, X_context, described, {}, None
     if not refit:
         validation.check_is_fitted(model)
     steps, _ = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
     index, columns = _paths.locate(steps, at)
     if columns is None:
-        queries, context, head = _head(
+        queries, context, head, rows = _head(
             model, steps, index + 1, X, X_context, y_context, refit
         )
         described = _granularity.described_as(
             _granularity.describe(head, raw),
             _paths._columns(queries),  # noqa: SLF001 - as above.
         )
-        return queries, context, described, {}
-    queries, context, head = _head(
+        return queries, context, described, {}, rows
+    queries, context, head, rows = _head(
         model, steps, index, X, X_context, y_context, refit
     )
     tab = steps[index][1]
@@ -138,7 +161,9 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
         # The columns' own augmentations and encoders, fitted on the
         # context, which they encode once.
         tab = sklearn_base.clone(tab)
-        context = _reading.fit_embed(tab, columns, context, y_context)
+        context = _reading.fit_embed(
+            tab, columns, context, _rows(y_context, rows)
+        )
     queries = _reading.embed(tab, columns, queries)
     sources, kinds = _granularity.inside_tabularizer(
         tab, _granularity.describe(head, raw), list(queries.columns), False
@@ -150,7 +175,7 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
         )
     ]
     embedded = {column: tab.embedding_names_[column] for column in columns}
-    return queries, context, described, embedded
+    return queries, context, described, embedded, rows
 
 
 def _rest(
@@ -241,13 +266,17 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any,
     y_context: Any,
     refit: bool,
-) -> tuple[Any, Any, Any, list[_granularity.Described]]:
+) -> tuple[
+    Any, Any, Any, list[_granularity.Described], _typing.IntArray | None
+]:
     """An ensemble cut at a stage that its members share; see :func:`cut`.
 
     Each column of the stage's table is described as its member describes
     it, so that the same column of every member is one feature. For a
     refit, the members' tables are made once if no seed reaches them
-    (:func:`_seeds`), since they are then the same.
+    (:func:`_seeds`), since they are then the same, and the joined context
+    holds the rows that every member leaves, with a warning if that is
+    fewer than any member leaves.
     """
     if refit:
         members = [
@@ -265,7 +294,9 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
     else:
         validation.check_is_fitted(model)
         members = list(model.named_estimators_.items())
-    stages: list[tuple[Any, Any, Any, dict[Hashable, Any]]] = []
+    stages: list[
+        tuple[Any, Any, Any, dict[Hashable, Any], _typing.IntArray | None]
+    ] = []
     first = _seeds(members[0][1], at) if refit and at is not None else None
     for _, member in members:
         shared = (
@@ -289,10 +320,10 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
             part[0] is member
             for (_, member), part in zip(members, parts, strict=True)
         ):
-            return model, X, X_context, described
+            return model, X, X_context, described, None
         rests = [part[0] for part in parts]
         rest = sklearn_base.clone(model).set_params(models=rests)
-        return rest, X, X_context, described
+        return rest, X, X_context, described, None
     names = [name for name, _ in members]
     queries = _joined(names, [part[1] for part in parts])
     described = []
@@ -309,10 +340,33 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
         )
     if refit:
         context = _joined(names, [part[2] for part in parts])
+        rows = None
+        if any(stage[4] is not None for stage in stages):
+            every = np.arange(len(y_context))
+            held = [every if stage[4] is None else stage[4] for stage in stages]
+            rows = functools.reduce(np.intersect1d, held)
+            if len(rows) < min(len(own) for own in held):
+                _warnings.warn(
+                    "the members' trained reducers leave their models"
+                    " different rows of the context, so the refit fits the"
+                    " rest on the rows that every member leaves,"
+                    f" {len(rows) / len(y_context):.0%} of them. Give every"
+                    " member's reducer the same random_state, as the"
+                    " default does, for them to leave the same rows",
+                    _warnings.LazyWarning,
+                )
+            # Each member's context, of the rows that every member leaves.
+            context = _joined(
+                names,
+                [
+                    _rows(part[2], np.searchsorted(own, rows))
+                    for part, own in zip(parts, held, strict=True)
+                ],
+            )
         rest = sklearn_base.clone(model).set_params(models=selected)
-        return rest, queries, context, described
+        return rest, queries, context, described, rows
     rest = _pooled(model, names, selected, queries.columns)
-    return rest, queries, None, described
+    return rest, queries, None, described, None
 
 
 def _pooled(
@@ -351,7 +405,7 @@ def _head(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any,
     y_context: Any,
     refit: bool,
-) -> tuple[Any, Any, list[Any]]:
+) -> tuple[Any, Any, list[Any], _typing.IntArray | None]:
     """The rows and the context after a pipeline's first steps.
 
     Args:
@@ -365,22 +419,33 @@ def _head(  # noqa: GS030 - scikit-learn's X, y.
             the fitted steps run and the context is ``None``.
 
     Returns:
-        A tuple (X, X_context, head): the rows and the context after the
-        steps, and the fitted steps.
+        A tuple (X, X_context, head, rows): the rows and the context after
+        the steps, the fitted steps, and the context's rows that the
+        context after them holds, as :func:`cut` gives them.
     """
     head = [step for _, step in steps[:stop]]
     if not refit:
-        return _through(head, X), None, head
+        return _through(head, X), None, head, None
     if any(getattr(step, "trains_through_model", False) for step in head):
-        # Such a step is fitted through the model, by the whole pipeline.
+        # Such a step is fitted through the model, by the whole pipeline,
+        # and leaves the rest the rows that the pipeline's model reads.
         fitted = sklearn_base.clone(model).fit(X_context, y_context)
         head = [step for _, step in _paths._flattened(fitted)[0][:stop]]  # noqa: SLF001 - as cut reads them.
-        return _through(head, X), _through(head, X_context), head
+        rows = pipeline._context_rows(head, np.arange(len(y_context)))  # noqa: SLF001 - the pipeline's own choice of rows.
+        context = _through(head, _rows(X_context, rows))
+        return _through(head, X), context, head, rows
     context = X_context
     head = [sklearn_base.clone(step) for step in head]
     for step in head:
         context = step.fit_transform(context, y_context)
-    return _through(head, X), context, head
+    return _through(head, X), context, head, None
+
+
+def _rows(table: Any, rows: _typing.IntArray | None) -> Any:
+    """Some rows of a table, a frame, an array or targets; all for ``None``."""
+    if rows is None:
+        return table
+    return sklearn_utils._safe_indexing(table, rows)  # noqa: SLF001 - scikit-learn's indexing of a table's rows.
 
 
 def _through(steps: list[Any], table: Any) -> Any:
