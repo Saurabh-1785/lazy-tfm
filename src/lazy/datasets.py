@@ -1750,6 +1750,7 @@ _REGISTRY: dict[str, _Entry] = {
             " Kessler et al. 2019, PASP 131, 094501"
         ),
         zenodo=_plasticc.RECORD,
+        options=frozenset({"raw"}),
     ),
     # The defaults of _make_chirp: 1,000 points, gaps included.
     "chirp": _Entry(
@@ -1948,8 +1949,16 @@ def load_dataset(
     2539456, with the target ``true_z``. Each ``flux_<band>`` column, one
     per band of ``ugrizy``, holds per object a 1-D float64 array of that
     band's fluxes in order of time, which :mod:`lazy.time` encoders read;
-    :attr:`Dataset.modalities` maps them to ``"time"``. The two files
-    (306 MB) are parsed once, and the parsed table is cached beside them.
+    :attr:`Dataset.modalities` maps them to ``"time"``. With
+    ``raw=True``, it is every DDF object, the 227 galactic ones included,
+    with every column of the files: ``object_id``, every column of the
+    metadata but ``true_z`` (the class ``true_target`` among them, and the
+    other truth columns, which give the answer away), and per band
+    ``mjd_<band>``, ``flux_<band>``, ``flux_err_<band>`` and
+    ``detected_bool_<band>``, each cell a 1-D array of that band's points
+    in order of time; ``true_z`` is ``NaN`` for a galactic object. The user
+    guide's page on datasets describes every column. The two files (306
+    MB) are parsed once, and each parsed table is cached beside them.
 
     The other datasets but DC1, PLAsTiCC and the chirp are OpenML datasets
     pinned to their ids, fetched with :func:`sklearn.datasets.fetch_openml`
@@ -1995,7 +2004,9 @@ def load_dataset(
             download the images, default ``True``; without them an image
             column holds the files' names within the dataset). A TabArena or
             OpenML-CTR23 dataset's option: ``fold`` (its split, default 0),
-            with ``split`` only.
+            with ``split`` only. PLAsTiCC's option: ``raw`` (whether to
+            return every object and every column of the files, default
+            ``False``).
 
     Returns:
         A :class:`Dataset`, or with ``return_X_y`` a tuple (X, y) of its
@@ -2013,7 +2024,7 @@ def load_dataset(
             is given without ``split`` or is not one of its values.
         ImportError: If a MulTaBench dataset is asked for without pyarrow.
         TypeError: If ``options`` holds a keyword that the dataset does
-            not take, or ``images`` is not a bool.
+            not take, or ``images`` or ``raw`` is not a bool.
         OSError: If a download fails or does not match its checksum.
 
     Examples:
@@ -2054,6 +2065,7 @@ def load_dataset(
             lambda filename: _checked_file(
                 filename, _plasticc.URL + filename, data_home, name
             ),
+            **options,
         )
         parts = [(X, y)]
     elif entry.data_id is None:

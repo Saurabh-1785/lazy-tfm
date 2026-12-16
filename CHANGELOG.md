@@ -9,6 +9,16 @@ change the API.
 
 ### Added
 
+- `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
+  files hold, for all 32,926 objects of the Deep Drilling Fields, the 227
+  galactic ones included: `object_id`, every column of the metadata, the
+  class `true_target` and the other truth columns among them, and for each
+  band the times, fluxes, flux errors and detection flags of its points, as
+  `mjd_<band>`, `flux_<band>`, `flux_err_<band>` and `detected_bool_<band>`.
+  The target `true_z` is `NaN` for a galactic object. The first raw load
+  parses the files again and caches a second table, 280 MB; the default
+  table is unchanged
+  ([#688](https://github.com/biprateep/lazy-tfm/issues/688)).
 - `Tabularizer` takes `table="keep"`, which reduces only the columns of items
   and passes the table unchanged: the embeddings alone share the `n_columns`
   columns, and the table's columns follow them as `remainder` gives them,
