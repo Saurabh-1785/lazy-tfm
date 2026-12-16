@@ -7,6 +7,7 @@ vote) runs the shared path end to end, and the registered backends are
 checked to refuse a target of classes before any weights load.
 """
 
+import inspect
 import pickle
 import unittest
 import warnings
@@ -440,9 +441,20 @@ def test_the_class_cde_loss_is_the_brier_score_minus_one(scored):
     ],
     ids=["brier", "log_loss", "accuracy", "balanced_accuracy"],
 )
-def test_each_class_score_matches_scikit_learn(scored, ours, theirs):
+def test_each_class_score_matches_scikit_learn(scored, ours, theirs, request):
+    if request.node.callspec.id == "brier" and "labels" not in (
+        inspect.signature(sklearn_metrics.brier_score_loss).parameters
+    ):
+        pytest.skip("scikit-learn's multiclass Brier score needs 1.7 or later")
     y, p, classes = scored
     assert abs(ours(y, p, classes) - theirs(y, p, classes)) <= 1e-10
+
+
+def test_the_brier_score_matches_its_definition(scored):
+    y, p, classes = scored
+    onehot = np.eye(len(classes))[np.searchsorted(classes, y)]
+    expected = np.mean(np.sum((p - onehot) ** 2, axis=1))
+    assert abs(metrics.brier_score(y, p, classes) - expected) <= 1e-10
 
 
 def test_the_ranked_probability_score_matches_its_definition(scored):
