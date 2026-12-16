@@ -650,6 +650,42 @@ def encode_classes(y: Any, n_rows: int, *, warn: bool = True) -> ClassTarget:
     return ClassTarget(rank[codes], first[order], False)
 
 
+def label_codes(
+    y: Any,
+    classes: npt.ArrayLike,
+    *,
+    n_rows: int | None = None,
+    warn: bool = False,
+) -> _typing.IntArray:
+    """Each label's column in ``classes``.
+
+    Args:
+        y: Class labels in any form :func:`class_values` accepts.
+        classes: The known classes in column order, shape (n_classes,).
+        n_rows: The number of rows expected, or None not to check.
+        warn: Whether a column vector warns, as in :func:`class_values`.
+
+    Returns:
+        The integer column index of each label, matching the length of ``y``.
+
+    Raises:
+        ValueError: If ``y`` does not match ``n_rows`` or names a label not
+            in ``classes``.
+    """
+    known = np.asarray(classes, dtype=object)
+    values = class_values(y, n_rows=n_rows, warn=warn)
+    array = np.asarray(values, dtype=object)
+    codes = pd.Index(known, dtype=object).get_indexer(
+        pd.Index(array, dtype=object)
+    )
+    if (codes < 0).any():
+        unknown = list(dict.fromkeys(array[codes < 0]))
+        raise ValueError(
+            f"labels {unknown} are not among the classes {list(known)}"
+        )
+    return codes.astype(np.intp)
+
+
 def _first_rows(codes: _typing.IntArray, n_classes: int) -> _typing.IntArray:
     """The first row of each code, shape (n_classes,)."""
     first = np.full(n_classes, codes.size, dtype=np.intp)

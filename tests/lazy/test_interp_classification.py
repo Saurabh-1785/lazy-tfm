@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 from sklearn import preprocessing
 import standins
+import tiny_classifiers
 
 import lazy
 from lazy import interp
@@ -107,9 +108,7 @@ def test_explain_permutation_and_ordinal_rps(class_data, model):
     assert loco_ord.importance().loc["signal", "rps"] > 0.01
 
 
-def test_explain_and_context_refuse_invalid_class_metrics_and_gradients(
-    class_data, model
-):
+def test_explain_and_context_refuse_invalid_class_metrics(class_data, model):
     X_context, y_context, X, y = class_data
     fitted = model.fit(X_context, y_context)
 
@@ -133,25 +132,6 @@ def test_explain_and_context_refuse_invalid_class_metrics_and_gradients(
             y_grid=np.linspace(0, 1, 10),
         )
 
-    for method in ("gradient", "integrated_gradients"):
-        with pytest.raises(
-            NotImplementedError, match="differentiable class pass"
-        ):
-            interp.explain(
-                fitted,
-                X,
-                y,
-                X_context,
-                y_context,
-                method=method,
-                metric="log_loss",
-            )
-
-    with pytest.raises(NotImplementedError, match="differentiable class pass"):
-        interp.explain_context(
-            fitted, X, y, X_context, y_context, method="gradient"
-        )
-
     reg_y = X_context["signal"].to_numpy()
     reg_test = X["signal"].to_numpy()
     for cls_metric in ("brier", "log_loss", "p_true", "p:hi"):
@@ -165,6 +145,35 @@ def test_explain_and_context_refuse_invalid_class_metrics_and_gradients(
                 metric=cls_metric,
                 method="loco",
             )
+
+
+def test_explain_and_context_refuse_gradients_without_class_pass(
+    class_data, model
+):
+    pytest.importorskip("torch")
+    X_context, y_context, X, y = class_data
+    fitted = model.fit(X_context, y_context)
+
+    for method in ("gradient", "integrated_gradients"):
+        with pytest.raises(
+            ValueError, match="no differentiable classification pass"
+        ):
+            interp.explain(
+                fitted,
+                X,
+                y,
+                X_context,
+                y_context,
+                method=method,
+                metric="log_loss",
+            )
+
+    with pytest.raises(
+        ValueError, match="no differentiable classification pass"
+    ):
+        interp.explain_context(
+            fitted, X, y, X_context, y_context, method="gradient"
+        )
 
 
 def test_explain_handles_integer_lazy_classifier_ensemble_and_pipeline(
@@ -363,3 +372,303 @@ def test_explain_method_auto_and_context_density_integer_targets(class_data):
             model=standins.HistogramStandIn(n_estimators=2, progress=False),
             X=X.iloc[:4],
         )
+
+
+def test_explain_gradient_and_ig_on_classifier_metrics(class_data):
+    pytest.importorskip("torch")
+    X_context, y_context, X, y = class_data
+    model = standins.SoftKNNStandIn(n_estimators=2, progress=False).fit(
+        X_context, y_context
+    )
+    selected = ("cde_loss", "brier", "log_loss", "p_true", "p:hi")
+    baseline = X_context.mean().to_numpy()
+    grad_exp = interp.explain(
+        model,
+        X.iloc[:6],
+        y[:6],
+        X_context,
+        y_context,
+        metric=selected,
+        method="gradient",
+        baseline=baseline,
+    )
+    ig_exp = interp.explain(
+        model,
+        X.iloc[:6],
+        y[:6],
+        X_context,
+        y_context,
+        metric=selected,
+        method="integrated_gradients",
+        baseline=baseline,
+        n_steps=200,
+    )
+    np.testing.assert_allclose(
+        grad_exp.full_values, ig_exp.full_values, atol=1e-12
+    )
+    gain = ig_exp.full_values - ig_exp.base_values
+    np.testing.assert_allclose(
+        ig_exp.values.sum(axis=-1), gain, atol=0.02 * np.abs(gain).max()
+    )
+    np.testing.assert_array_equal(grad_exp.values[..., 2], 0.0)
+    imp = ig_exp.importance()
+    assert (imp[["cde_loss", "brier", "log_loss"]].idxmax() == "signal").all()
+
+    # Finite-difference check on log_loss for row 0 along signal.
+    eps = 1e-6
+    x_plus = X.iloc[:1].copy()
+    x_minus = X.iloc[:1].copy()
+    x_plus.loc[x_plus.index[0], "signal"] += eps
+    x_minus.loc[x_minus.index[0], "signal"] -= eps
+    p_plus = model.predict_proba(x_plus)
+    p_minus = model.predict_proba(x_minus)
+    l_plus = -metrics.per_object_class_scores(
+        y[:1], p_plus, model.classes_, ordered=False
+    )["log_loss"][0]
+    l_minus = -metrics.per_object_class_scores(
+        y[:1], p_minus, model.classes_, ordered=False
+    )["log_loss"][0]
+    expected_signal = (
+        (X.iloc[0]["signal"] - baseline[0]) * (l_plus - l_minus) / (2.0 * eps)
+    )
+    np.testing.assert_allclose(
+        grad_exp.values[2, 0, 0], expected_signal, rtol=1e-5, atol=1e-7
+    )
+
+    # Ordinal RPS through integrated_gradients.
+    cats = ["lo", "mid", "hi"]
+    y_ctx_ord = pd.Categorical(y_context, categories=cats, ordered=True)
+    y_ord = pd.Categorical(y, categories=cats, ordered=True)
+    ord_exp = interp.explain(
+        standins.SoftKNNStandIn(n_estimators=2, progress=False).fit(
+            X_context, y_ctx_ord
+        ),
+        X.iloc[:6],
+        y_ord[:6],
+        X_context,
+        y_ctx_ord,
+        metric="rps",
+        method="integrated_gradients",
+        baseline=baseline,
+        n_steps=200,
+    )
+    ord_gain = ord_exp.full_values - ord_exp.base_values
+    np.testing.assert_allclose(
+        ord_exp.values.sum(axis=-1),
+        ord_gain,
+        atol=0.02 * np.abs(ord_gain).max(),
+    )
+
+    # Wrong context labels trigger _check_class_context refusal.
+    with pytest.raises(ValueError, match="context the model was fitted on"):
+        interp.explain(
+            model,
+            X.iloc[:4],
+            y[:4],
+            X_context,
+            y_context[::-1],
+            metric="log_loss",
+            method="gradient",
+        )
+
+
+def test_explain_gradient_integer_lazy_classifier_and_prior(
+    class_data, monkeypatch
+):
+    pytest.importorskip("torch")
+    X_context, y_context, X, y = class_data
+    y_ctx_int = np.searchsorted(["hi", "lo", "mid"], y_context)
+    y_int = np.searchsorted(["hi", "lo", "mid"], y)
+    monkeypatch.setitem(registry.ESTIMATORS, "tabpfn", standins.SoftKNNStandIn)
+    clf = lazy.LazyClassifier(
+        "tabpfn",
+        n_estimators=2,
+        class_prior=[0.6, 0.25, 0.15],
+        progress=False,
+    ).fit(X_context, y_ctx_int)
+    ig = interp.explain(
+        clf,
+        X.iloc[:6],
+        y_int[:6],
+        X_context,
+        y_ctx_int,
+        metric=("log_loss", "p:0", "p_true"),
+        method="integrated_gradients",
+        n_steps=200,
+    )
+    expected_full = -metrics.per_object_class_scores(
+        y_int[:6], clf.predict_proba(X.iloc[:6]), clf.classes_, ordered=False
+    )["log_loss"]
+    np.testing.assert_allclose(ig.full_values[0], expected_full, atol=1e-12)
+    gain = ig.full_values - ig.base_values
+    np.testing.assert_allclose(
+        ig.values.sum(axis=-1), gain, atol=0.02 * np.abs(gain).max()
+    )
+
+
+@pytest.mark.parametrize("pooling", ["linear", "geometric"])
+def test_explain_gradient_ensemble_and_pipeline(class_data, pooling):
+    pytest.importorskip("torch")
+    X_context, y_context, X, y = class_data
+    pool = lazy.LazyEnsembleModel(
+        [
+            standins.SoftKNNStandIn(
+                n_estimators=2, random_state=0, progress=False
+            ),
+            standins.SoftKNNStandIn(
+                n_estimators=2, random_state=1, progress=False
+            ),
+        ],
+        pooling=pooling,
+        weights=[0.7, 0.3],
+        class_prior={"hi": 0.5, "lo": 0.25, "mid": 0.25},
+    ).fit(X_context, y_context)
+    ig = interp.explain(
+        pool,
+        X.iloc[:6],
+        y[:6],
+        X_context,
+        y_context,
+        metric=("brier", "log_loss", "p:hi"),
+        method="integrated_gradients",
+        n_steps=200,
+    )
+    assert ig.n_members == 2
+    expected_brier = -metrics.per_object_class_scores(
+        y[:6], pool.predict_proba(X.iloc[:6]), pool.classes_, ordered=False
+    )["brier"]
+    np.testing.assert_allclose(ig.full_values[0], expected_brier, atol=1e-12)
+    gain = ig.full_values - ig.base_values
+    np.testing.assert_allclose(
+        ig.values.sum(axis=-1), gain, atol=0.02 * np.abs(gain).max()
+    )
+
+    piped = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        standins.SoftKNNStandIn(n_estimators=2, progress=False),
+    ).fit(X_context, y_context)
+    pipe_ig = interp.explain(
+        piped,
+        X.iloc[:6],
+        y[:6],
+        X_context,
+        y_context,
+        metric="log_loss",
+        method="integrated_gradients",
+        n_steps=200,
+    )
+    pipe_gain = pipe_ig.full_values - pipe_ig.base_values
+    np.testing.assert_allclose(
+        pipe_ig.values.sum(axis=-1),
+        pipe_gain,
+        atol=0.02 * np.abs(pipe_gain).max(),
+    )
+
+
+def test_explain_context_gradient_on_classifiers(class_data):
+    pytest.importorskip("torch")
+    X_context, y_context, X, y = class_data
+    X_ctx = X_context.iloc[:20].copy()
+    y_ctx = y_context[:20].copy()
+    X_q = X.iloc[:4].copy()
+    y_q = y[:4].copy()
+    model = standins.SoftKNNStandIn(n_estimators=2, progress=False).fit(
+        X_ctx, y_ctx
+    )
+    baseline = X_ctx.mean().to_numpy()
+    ctx_exp = interp.explain_context(
+        model,
+        X_q,
+        y_q,
+        X_ctx,
+        y_ctx,
+        metric=("log_loss", "brier", "p_true", "p:hi"),
+        method="gradient",
+        baseline=baseline,
+    )
+    assert ctx_exp.grid is None
+    assert ctx_exp.values.shape == (4, 4, 20)
+    assert np.isfinite(ctx_exp.values).all()
+
+    # Finite-difference check for context row 0 along (x_0 - b).
+    eps = 1e-6
+    delta = X_ctx.iloc[0].to_numpy() - baseline
+    X_plus = X_ctx.copy()
+    X_minus = X_ctx.copy()
+    X_plus.iloc[0] = X_ctx.iloc[0] + eps * delta
+    X_minus.iloc[0] = X_ctx.iloc[0] - eps * delta
+    p_plus = (
+        standins.SoftKNNStandIn(n_estimators=2, progress=False)
+        .fit(X_plus, y_ctx)
+        .predict_proba(X_q[:1])
+    )
+    p_minus = (
+        standins.SoftKNNStandIn(n_estimators=2, progress=False)
+        .fit(X_minus, y_ctx)
+        .predict_proba(X_q[:1])
+    )
+    l_plus = -metrics.per_object_class_scores(
+        y_q[:1], p_plus, model.classes_, ordered=False
+    )["log_loss"][0]
+    l_minus = -metrics.per_object_class_scores(
+        y_q[:1], p_minus, model.classes_, ordered=False
+    )["log_loss"][0]
+    np.testing.assert_allclose(
+        ctx_exp.values[0, 0, 0],
+        (l_plus - l_minus) / (2.0 * eps),
+        rtol=1e-4,
+        atol=1e-7,
+    )
+
+    piped = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        standins.SoftKNNStandIn(n_estimators=2, progress=False),
+    ).fit(X_ctx, y_ctx)
+    pipe_ctx = interp.explain_context(
+        piped,
+        X_q,
+        y_q,
+        X_ctx,
+        y_ctx,
+        metric="log_loss",
+        method="gradient",
+    )
+    assert pipe_ctx.values.shape == (1, 4, 20)
+    assert np.isfinite(pipe_ctx.values).all()
+
+
+def test_explain_gradient_on_tiny_tabicl_classifier(
+    class_data, monkeypatch, tmp_path
+):
+    pytest.importorskip("torch")
+    tiny_classifiers.install_tabicl(monkeypatch, tmp_path)
+    X_context, y_context, X, y = class_data
+    y_ctx_int = np.searchsorted(["hi", "lo", "mid"], y_context[:30])
+    y_int = np.searchsorted(["hi", "lo", "mid"], y[:4])
+    piped = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        lazy.LazyClassifier(
+            "tabicl", n_estimators=2, device="cpu", progress=False
+        ),
+    ).fit(X_context.iloc[:30], y_ctx_int)
+    ig = interp.explain(
+        piped,
+        X.iloc[:4],
+        y_int,
+        X_context.iloc[:30],
+        y_ctx_int,
+        metric="log_loss",
+        method="integrated_gradients",
+        n_steps=4,
+    )
+    assert np.isfinite(ig.values).all()
+    ctx = interp.explain_context(
+        piped,
+        X.iloc[:3],
+        y_int[:3],
+        X_context.iloc[:30],
+        y_ctx_int,
+        metric="log_loss",
+        method="gradient",
+    )
+    assert np.isfinite(ctx.values).all()

@@ -56,6 +56,7 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import math
 import pathlib
 import platform
 import re
@@ -337,6 +338,7 @@ class KumoQuantile(
         task: str = "auto",
         class_shuffle: bool = True,
         class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -358,6 +360,7 @@ class KumoQuantile(
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
 
     def _import_backend(self) -> types.ModuleType:
         # Another package installs as sdm too, so the import alone proves
@@ -546,7 +549,7 @@ class KumoQuantile(
     def _predict_class_group(
         self, handle: _KumoGroup, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self.n_classes_), -np.inf)
+        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if handle.constant_class is not None:
             full[:, handle.constant_class] = 0.0
             return full
@@ -585,6 +588,135 @@ class KumoQuantile(
         return distributions.QuantileDistribution.trimmed_average(
             self._predict_members(handle, X), self._member_trim_fraction()
         )
+
+    def _forward_class_group(
+        self,
+        handle: _KumoGroup,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        del context_moves
+        from sdm.processing import execution  # noqa: PLC0415 - optional.
+        import torch  # noqa: PLC0415 - torch comes with the extra.
+        from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
+
+        full = torch.full(
+            (len(query), self._group_n_classes()),
+            -math.inf,
+            dtype=torch.float64,
+        )
+        present = np.unique(y)
+        if present.size < 2:
+            full[:, int(present[0])] = 0.0
+            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        y_table = self._y_table(np.asarray(y, dtype=np.int64))
+        recipe = execution.RecipeExecution(copy.deepcopy(handle.recipe))
+        generator = self._generator(handle)
+        values = X.detach().cpu().numpy()
+        with torch.no_grad():
+            contexts = recipe.fit_transform(
+                x=self._features(values, None),
+                y=y_table,
+                related_tables=None,
+                num_members=handle.n_members,
+                generator=generator,
+            )
+            queries = recipe.transform(
+                x=self._features(query.detach().cpu().numpy(), None),
+                related_tables=None,
+            )
+        device = "cpu" if self.device_ == "mps" else self.device_
+        X, query = X.to(device).double(), query.to(device).double()
+        network = self._network()
+        _differentiable.frozen(network)
+        cache = None
+        if self._caches_context(X):
+            with _lending(network), self._autocast():
+                self._fit_context(
+                    network,
+                    handle,
+                    self._features(values, None),
+                    y_table,
+                )
+                cache = network._cache  # noqa: SLF001 - upstream's cache.
+
+        runs = _differentiable.member_runs(
+            members, len(contexts), group.n_members
+        )
+        gen_states: dict[int, Any] = {}
+        if cache is None and runs:
+            n_ecoc = (
+                int(present.size)
+                if int(present.size) > network.ecoc.max_classes
+                else 0
+            )
+            last = max(runs)
+            wanted = set(runs)
+            with torch.no_grad():
+                for k in range(last + 1):
+                    if k in wanted:
+                        gen_states[k] = generator.get_state()
+                    if n_ecoc and k < last:
+                        network.ecoc._draw_codebook(  # noqa: SLF001 - sdm ECOC.
+                            n_ecoc, generator.device, generator
+                        )
+
+        def run(k: int, X: Any, query: Any, gen_state: Any) -> Any:
+            """Member ``k``'s raw logits, made from ``X`` and ``query``."""
+            features = _member_features(recipe, k, X, query)
+            context, member_query = (
+                block._replace(
+                    x=block.x.replace_blocks(numerical=table.to(self.device_))
+                )
+                for block, table in zip(
+                    (contexts[k], queries[k]), features, strict=True
+                )
+            )
+            local_gen = None
+            if gen_state is not None:
+                local_gen = torch.Generator(device=generator.device)
+                local_gen.set_state(gen_state)
+            with self._autocast():
+                return _run_member(
+                    network,
+                    context,
+                    member_query,
+                    None if cache is None else cache[k],
+                    None if cache is None else cache["kwargs"],
+                    local_gen,
+                )
+
+        outs = [
+            checkpoint.checkpoint(
+                run, k, X, query, gen_states.get(k), use_reentrant=False
+            )
+            for k in runs
+        ]
+        # Each member's output names its original class columns in shifted
+        # order; reorder by column id to align and average without
+        # inverse_transform_target (which handles regression only).
+        present_cols = np.sort(
+            np.array(
+                [int(column) for column in outs[0].numerical_columns],
+                dtype=np.intp,
+            )
+        )
+        member_scores = []
+        for out in outs:
+            cols = list(out.numerical_columns)
+            order = [cols.index(str(int(col))) for col in present_cols]
+            tensor = out.numerical[..., order].cpu().double()
+            if tensor.ndim == 3:
+                tensor = tensor.squeeze(0)
+            member_scores.append(tensor)
+        scores = torch.stack(member_scores, dim=0).mean(dim=0)
+        full[:, present_cols] = scores
+        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
 
     def _forward_members(
         self,
@@ -823,27 +955,30 @@ class KumoQuantile(
             raise RuntimeError("the group kept no context to record from")
         X, target = handle.context
         if self._classifies():
-            sdm = self._import_backend()
-            import torch  # noqa: PLC0415 - torch comes with the extra.
-
-            present, codes = np.unique(
-                np.asarray(target, dtype=np.int64), return_inverse=True
+            return self._features(X, handle.categorical), self._y_table(
+                np.asarray(target, dtype=np.int64)
             )
-            y_table = sdm.TableTensor(
-                columns={sdm.Stype.categorical: ["y"]},
-                categorical=sdm.CategoricalTensor(
-                    torch.tensor(
-                        codes[:, None], dtype=torch.int64, device=self.device_
-                    ),
-                    categories=[
-                        torch.tensor(
-                            present, dtype=torch.int64, device=self.device_
-                        )
-                    ],
-                ),
-            )
-            return self._features(X, handle.categorical), y_table
         return self._features(X, handle.categorical), self._tensors(target)[0]
+
+    def _y_table(self, y: _typing.IntArray) -> Any:
+        """Class codes packed as Kumo's single-column categorical target."""
+        sdm = self._import_backend()
+        import torch  # noqa: PLC0415 - torch comes with the extra.
+
+        present, codes = np.unique(y, return_inverse=True)
+        return sdm.TableTensor(
+            columns={sdm.Stype.categorical: ["y"]},
+            categorical=sdm.CategoricalTensor(
+                torch.tensor(
+                    codes[:, None], dtype=torch.int64, device=self.device_
+                ),
+                categories=[
+                    torch.tensor(
+                        present, dtype=torch.int64, device=self.device_
+                    )
+                ],
+            ),
+        )
 
     def _generator(self, handle: _KumoGroup) -> Any:
         """The ``torch.Generator`` that draws a group's recipe, seeded."""
@@ -869,7 +1004,12 @@ class KumoQuantile(
 
     def _recipe(self) -> dict[str, Any]:
         extra = (
-            {"ecoc": self.n_classes_ > self.max_classes[self.version]}
+            {
+                "ecoc": (
+                    self.n_classes_ > self.max_classes[self.version]
+                    and not self._uses_lazy_ecoc()
+                )
+            }
             if self._classifies()
             else {}
         )

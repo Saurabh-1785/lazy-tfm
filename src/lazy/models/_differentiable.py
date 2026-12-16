@@ -29,8 +29,10 @@ import operator
 from typing import Any, TypeVar
 
 import numpy as np
+import numpy.typing as npt
 
 from lazy import _arrays
+from lazy import _inputs
 from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
@@ -142,13 +144,14 @@ def _hook_without(model: Any, keyword: str) -> str | None:
         keyword: The keyword's name.
 
     Returns:
-        The hook's name, of ``_forward_group``, ``_forward_members`` and
-        ``_differentiable_density``, or None if each that the backend has
-        takes the keyword or ``**kwargs``.
+        The hook's name, of ``_forward_group``, ``_forward_members``,
+        ``_forward_class_group`` and ``_differentiable_density``, or None
+        if each that the backend has takes the keyword or ``**kwargs``.
     """
     for hook in (
         "_forward_group",
         "_forward_members",
+        "_forward_class_group",
         "_differentiable_density",
     ):
         method = getattr(model, hook, None)
@@ -237,15 +240,38 @@ def density(
         ValueError: If the backend refuses the pass: its fit is not
             differentiable, or it has no differentiable forward pass.
     """
+    from lazy.models import lazy_model  # noqa: PLC0415 - avoids a cycle.
+
+    outer = model if isinstance(model, lazy_model.LazyModel) else None
+    target = outer.estimator_ if outer is not None else model
     # Each only when set, so that a backend written before the argument
     # still serves a pass without it.
     options: dict[str, Any] = {"context_moves": True} if context_moves else {}
     if members is not None:
         options["members"] = members
     try:
-        return model._differentiable_density(  # noqa: SLF001 - lazy's own backends.
+        if (
+            outer is not None
+            and getattr(outer, "task_", None) == "classification"
+        ):
+            y_context = _inputs.label_codes(
+                y_context, outer.classes_, n_rows=len(context), warn=False
+            )
+        dist = target._differentiable_density(  # noqa: SLF001 - lazy's own backends.
             query, context, y_context, **options
         )
+        if outer is not None and isinstance(dist, TorchCategorical):
+            if outer.ordered_ != dist.ordered:
+                dist = TorchCategorical(
+                    dist.log_probabilities, ordered=outer.ordered_
+                )
+            prior_weights = getattr(outer, "class_prior_weights_", None)
+            if (
+                prior_weights is not None
+                and getattr(target, "class_prior_weights_", None) is None
+            ):
+                dist = dist.reweighted(prior_weights)
+        return dist
     except (ValueError, NotImplementedError) as error:
         raise ValueError(f"{label}: {error}") from error
 
@@ -1349,15 +1375,98 @@ class TorchCategorical:
         log_probabilities: Each row's log-probability of each class, up to
             a constant per row (logits are accepted), a torch tensor of
             shape (n_rows, n_classes) that may carry gradients.
+        ordered: Whether the classes carry a natural order, permitting
+            :meth:`rps`.
     """
 
     log_probabilities: Any
+    ordered: bool = False
 
     def _normalized(self) -> Any:
         """The log-probabilities, each row normalized, float64 on the CPU."""
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-        return torch.log_softmax(self.log_probabilities.cpu().double(), dim=1)
+        raw = self.log_probabilities.cpu().double()
+        finite = raw.isfinite()
+        # Keep absent classes (-inf) out of arithmetic so gradients stay finite.
+        safe = torch.where(finite, raw, 0.0)
+        masked = torch.where(finite, safe, -math.inf)
+        peak = masked.max(dim=1, keepdim=True).values
+        peak = torch.where(peak.isfinite(), peak, 0.0)
+        shifted = torch.where(finite, safe - peak, 0.0)
+        summed = torch.where(finite, shifted.exp(), 0.0).sum(
+            dim=1, keepdim=True
+        )
+        log_z = torch.log(
+            torch.where(finite.any(dim=1, keepdim=True), summed, 1.0)
+        )
+        return torch.where(finite, shifted - log_z, -math.inf)
+
+    @classmethod
+    def mixture(
+        cls,
+        parts: Sequence[TorchCategorical],
+        weights: _typing.FloatArray | None = None,
+        *,
+        ordered: bool = False,
+    ) -> TorchCategorical:
+        """Weighted mixture of categorical distributions on the K-simplex.
+
+        Args:
+            parts: Component :class:`TorchCategorical` objects of the same
+                shape.
+            weights: Component weights summing to 1, shape (n_parts,), or
+                None for an equal mixture.
+            ordered: Whether the pooled classes are ordered.
+
+        Returns:
+            The pooled :class:`TorchCategorical` in normalized log-space.
+
+        Raises:
+            ValueError: If ``parts`` is empty or ``weights`` does not match.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        if not parts:
+            raise ValueError("parts must contain at least one distribution")
+        if weights is not None:
+            w = np.asarray(weights, dtype=np.float64)
+            if w.shape != (len(parts),):
+                raise ValueError(
+                    f"weights must have shape ({len(parts)},), got {w.shape}"
+                )
+            if not np.isfinite(w).all() or (w < 0.0).any() or w.sum() <= 0.0:
+                raise ValueError(
+                    "weights must be finite, non-negative and sum to > 0"
+                )
+            keep = [
+                (part, float(weight))
+                for part, weight in zip(parts, w, strict=True)
+                if weight > 0.0
+            ]
+        else:
+            keep = [(part, 1.0 / len(parts)) for part in parts]
+        normalized = [part._normalized() for part, _ in keep]  # noqa: SLF001
+        if len(normalized) == 1:
+            return cls(normalized[0], ordered=ordered)
+        log_weights = torch.as_tensor(
+            np.log(np.array([weight for _, weight in keep], dtype=np.float64))
+        )[:, None, None]
+        terms = torch.stack(normalized) + log_weights
+        finite = terms.isfinite()
+        any_finite = finite.any(dim=0)
+        safe = torch.where(finite, terms, 0.0)
+        peak = (
+            torch.where(finite, safe, -math.inf).max(dim=0, keepdim=True).values
+        )
+        peak = torch.where(any_finite.unsqueeze(0), peak, 0.0)
+        summed = torch.where(finite, (safe - peak).exp(), 0.0).sum(dim=0)
+        safe_log = peak.squeeze(0) + torch.log(
+            torch.where(any_finite, summed, 1.0)
+        )
+        return cls(
+            torch.where(any_finite, safe_log, -math.inf), ordered=ordered
+        )
 
     def _codes(self, codes: Any) -> _typing.IntArray:
         """``codes`` as a numpy array, checked to be one class per row."""
@@ -1395,7 +1504,9 @@ class TorchCategorical:
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
         index = torch.as_tensor(self._codes(codes))
-        return self._normalized().gather(1, index[:, None])[:, 0]
+        rows = self._normalized().gather(1, index[:, None])[:, 0]
+        # Absent class log-probability is -inf; keep its gradient zero.
+        return torch.where(rows.isfinite(), rows, -math.inf)
 
     def brier(self, codes: Any) -> Any:
         """Each row's Brier score, as :func:`lazy.metrics.brier_score`'s.
@@ -1414,7 +1525,79 @@ class TorchCategorical:
             self.probabilities(), self._codes(codes), ["brier"]
         )["brier"]
 
+    def rps(self, codes: Any) -> Any:
+        """Each row's ranked probability score, ordinal classes only.
+
+        Args:
+            codes: One class per row, in [0, n_classes), shape (n_rows,).
+
+        Returns:
+            The RPS values, a float64 torch tensor on the CPU, of shape
+            (n_rows,), on the autograd graph.
+
+        Raises:
+            TypeError: If the classes are nominal rather than ordered.
+            ValueError: If ``codes`` is not one class per row.
+        """
+        if not self.ordered:
+            raise TypeError(
+                "rps needs ordered classes, and these are nominal; "
+                "brier or log_prob works for nominal classes"
+            )
+        return metrics._class_terms(  # noqa: SLF001 - the class scores, for torch too.
+            self.probabilities(), self._codes(codes), ["rps"]
+        )["rps"]
+
+    def reweighted(self, weights: npt.ArrayLike) -> TorchCategorical:
+        """Bayes prior reweighting matching ``_calibration.reweight_prior``.
+
+        Args:
+            weights: Finite non-negative per-class factors summing to > 0,
+                shape (n_classes,).
+
+        Returns:
+            A normalized :class:`TorchCategorical` reweighted by ``weights``.
+
+        Raises:
+            ValueError: If ``weights`` has invalid shape, sign or sum.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        normalized = self._normalized()
+        n_classes = normalized.shape[1]
+        w = np.asarray(weights, dtype=np.float64)
+        if w.ndim != 1 or w.size != n_classes:
+            raise ValueError(
+                f"weights must have shape ({n_classes},), got {w.shape}"
+            )
+        if not np.isfinite(w).all() or (w < 0.0).any():
+            raise ValueError("weights must be finite and non-negative")
+        if float(w.sum()) <= 0.0:
+            raise ValueError("weights must have a positive sum")
+        if n_classes <= 1:
+            return TorchCategorical(normalized, ordered=self.ordered)
+        positive = w > 0.0
+        with np.errstate(divide="ignore"):
+            log_w = np.where(positive, np.log(np.where(positive, w, 1.0)), 0.0)
+        log_w_t = torch.as_tensor(log_w)
+        positive_t = torch.as_tensor(positive)
+        valid = positive_t[None, :] & torch.isfinite(normalized)
+        shifted = torch.where(valid, normalized + log_w_t[None, :], -math.inf)
+        has_mass = torch.isfinite(shifted).any(dim=1, keepdim=True)
+        if not bool(has_mass.all()):
+            fallback = torch.log_softmax(
+                torch.where(positive_t, log_w_t, -math.inf), dim=0
+            ).expand_as(shifted)
+            shifted = torch.where(has_mass, shifted, fallback)
+        return TorchCategorical(
+            TorchCategorical(shifted, ordered=self.ordered)._normalized(),  # noqa: SLF001
+            ordered=self.ordered,
+        )
+
 
 TorchDensity = TorchHistogram | TorchMixture | TorchQuantiles
 """A density on torch's autograd graph, with ``log_prob``, ``on_grid`` and
 ``mean``."""
+
+TorchDistribution = TorchDensity | TorchCategorical
+"""Continuous density or categorical distribution on torch's autograd graph."""

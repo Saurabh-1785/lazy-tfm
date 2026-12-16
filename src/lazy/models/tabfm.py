@@ -536,6 +536,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         task: str = "auto",
         class_shuffle: bool = True,
         class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -563,6 +564,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
 
     # -- the per-backend interface -------------------------------------------
 
@@ -805,7 +807,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
     ) -> _typing.FloatArray:
         y, X_context, group = handle["y"], handle["X"], handle["group"]
         present = np.unique(y)
-        full = np.full((len(X), self.n_classes_), -np.inf)
+        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if present.size < 2:
             full[:, int(present[0])] = 0.0
             return full
@@ -926,6 +928,35 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             return parts[0]
         return _differentiable.TorchMixture(
             parts, np.full(len(parts), 1 / len(parts))
+        )
+
+    def _forward_class_group(
+        self,
+        handle: Any,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        # Unused: the classifier fits again on X and y, moved or not.
+        del handle, context_moves
+        model = self._network()
+        _differentiable.frozen(model)
+        log_probabilities = self._log_class_probabilities(
+            model,
+            group,
+            X,
+            y,
+            self._group_n_classes(),
+            query,
+            group.seed,
+            members,
+        )
+        return _differentiable.TorchCategorical(
+            log_probabilities, ordered=self.ordered_
         )
 
     def _differentiates_own_recipe(self) -> bool:

@@ -1643,11 +1643,6 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         exact=exact,
     )
     if classifies:
-        if method in _GRADIENT_METHODS:
-            raise NotImplementedError(
-                f"method={method!r} for classifiers needs the differentiable "
-                f"class pass ({base._ISSUE})"  # noqa: SLF001 - package-internal issue link.
-            )
         if y_grid is not None:
             raise ValueError(
                 f"a classifier answers on its classes, not on a grid: {y_grid=}"
@@ -2046,13 +2041,14 @@ def _explain(
             y,
             prepared.named,
             prepared.labels,
-            typing.cast(grid_lib.Grid, grid),
+            grid,
             run.baseline,
             n_steps,
             at,
             groups,
             expansions,
             run.attributed,
+            classes=run.classes,
         )
     else:
         described, names, levels, origins, distribution_of = _removal(
@@ -2283,11 +2279,6 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         exact=exact,
     )
     if classifies:
-        if method == "gradient":
-            raise NotImplementedError(
-                "method='gradient' for classifiers needs the differentiable "
-                f"class pass ({base._ISSUE})"  # noqa: SLF001 - package-internal issue link.
-            )
         if y_grid is not None:
             raise ValueError(
                 f"a classifier answers on its classes, not on a grid: {y_grid=}"
@@ -2327,14 +2318,15 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             context,
             context_targets,
             X,
-            y_numeric,
+            checked_y,
             named,
             labels,
-            typing.cast(grid_lib.Grid, grid),
+            grid,
             attributed,
             baseline,
             at,
             bool(through_encoders),
+            classes=classes,
         )
     else:
         chosen = _context_rows(
@@ -3704,9 +3696,29 @@ def _distribution_metrics(
         The metrics, in the order of ``attributed``, each of the
         distribution's array kind and shape (n,).
     """
-    if isinstance(distribution, distributions.CategoricalDistribution):
-        target_classes = distribution.classes if classes is None else classes
-        probabilities = _align_class_probabilities(distribution, target_classes)
+    if isinstance(
+        distribution,
+        (
+            distributions.CategoricalDistribution,
+            differentiable.TorchCategorical,
+        ),
+    ):
+        if isinstance(distribution, differentiable.TorchCategorical):
+            if classes is None:
+                raise ValueError(
+                    "classes is required to score TorchCategorical"
+                )
+            target_classes = classes
+            probabilities: Any = distribution.probabilities()
+            n_rows = probabilities.shape[0]
+        else:
+            target_classes = (
+                distribution.classes if classes is None else classes
+            )
+            probabilities = _align_class_probabilities(
+                distribution, target_classes
+            )
+            n_rows = len(distribution)
         codes = _class_codes(y, target_classes)
         score_names = [metric.name for metric in attributed if metric.directed]
         terms = (
@@ -3715,7 +3727,7 @@ def _distribution_metrics(
             else {}
         )
         out = []
-        rows = np.arange(len(codes))
+        rows = np.arange(n_rows)
         for metric in attributed:
             if metric.directed:
                 out.append(-terms[metric.name])
@@ -4562,18 +4574,20 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     method: str,
     X_context: pd.DataFrame,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
     labels: _Labels,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     baseline: _typing.FloatArray | None,
     n_steps: int,
     at: str | None,
     groups: Mapping[str, Sequence[str]] | None,
     expansions: Mapping[str, Any],
     attributed: tuple[Metric, ...],
+    *,
+    classes: npt.NDArray[Any] | None = None,
 ) -> Explanation:
     """Gradient times input, or integrated gradients, of every metric.
 
@@ -4607,6 +4621,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         groups: Features to treat as one each, or ``None``.
         expansions: The checked ``expand``.
         attributed: The metrics.
+        classes: Canonical ``classes_`` order when explaining a classifier,
+            or ``None``.
 
     Returns:
         The explanation. Its ``base_values`` are the metrics at the
@@ -4690,28 +4706,58 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     full = np.empty((n_metrics, len(y)))
     base = np.empty_like(full)
     distribution = model.predict_distribution(queries)
-    predicted = distribution.mean()
     remedy = _precision_remedy(model) + _rows_remedy(model)
     rounding = _rounding(model)
+    classifies = isinstance(distribution, distributions.CategoricalDistribution)
+    if (
+        classifies
+        and classes is not None
+        and not np.array_equal(classes, distribution.classes)
+    ):
+        raise ValueError(
+            f"{label} needs X_context and y_context to be the context the "
+            f"model was fitted on: classes {list(classes)} != "
+            f"{list(distribution.classes)}{remedy}"
+        )
+    predicted = None if classifies else distribution.mean()
     exact = None
     if ranked:
         # The model's own metrics, which the smoothed ones depart from;
         # its first batch, unsmoothed, checks the pass against predict.
         exact = np.stack(
-            _distribution_metrics(distribution, y, grid, attributed)
+            _distribution_metrics(
+                distribution, y, grid, attributed, classes=classes
+            )
         )
         rows = slice(0, _QUERY_BUDGET)
-        first = _pass_means(
-            path, context, [leaf.queries[rows] for leaf in path.leaves]
-        )
-        _check_context(
-            label,
-            y_context,
-            first,
-            predicted[rows],
-            remedy,
-            rounding,
-        )
+        if classifies:
+            first_probs = _pass_probabilities(
+                path, context, [leaf.queries[rows] for leaf in path.leaves]
+            )
+            _check_class_context(
+                label,
+                distributions.CategoricalDistribution(
+                    probabilities=first_probs,
+                    classes=distribution.classes,
+                    ordered=distribution.ordered,
+                ),
+                distribution[rows],
+                remedy,
+                rounding,
+            )
+        else:
+            first = _pass_means(
+                path, context, [leaf.queries[rows] for leaf in path.leaves]
+            )
+            assert predicted is not None
+            _check_context(
+                label,
+                y_context,
+                first,
+                predicted[rows],
+                remedy,
+                rounding,
+            )
     # Inside torch.no_grad() too, which would build no graph. The context
     # takes no gradient, so a backend may encode it once, without autograd.
     with (
@@ -4742,8 +4788,13 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 [np.zeros_like(h[:, rows]) for h in gradients] if halved else []
             )
             density = path.density(path.table(points), context)
+            targets = (
+                np.tile(np.asarray(y[rows], dtype=object), n_points)
+                if classifies
+                else np.tile(y[rows], n_points)
+            )
             values = _distribution_metrics(
-                density, np.tile(y[rows], n_points), grid, attributed
+                density, targets, grid, attributed, classes=classes
             )
             # The last point, k = m, is the row itself.
             at_points = torch.stack(values).detach().numpy()
@@ -4751,15 +4802,39 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
             full[:, rows] = at_points[:, -1]
             base[:, rows] = at_points[:, 0]
             if exact is None:
-                means = density.mean().detach().numpy()
-                _check_context(
-                    label,
-                    y_context,
-                    means.reshape(n_points, -1)[-1],
-                    predicted[rows],
-                    remedy,
-                    rounding,
-                )
+                if isinstance(density, differentiable.TorchCategorical):
+                    assert isinstance(
+                        distribution, distributions.CategoricalDistribution
+                    )
+                    n_classes = distribution.probabilities.shape[1]
+                    last_probs = (
+                        density.probabilities()
+                        .detach()
+                        .numpy()
+                        .reshape(n_points, -1, n_classes)[-1]
+                    )
+                    _check_class_context(
+                        label,
+                        distributions.CategoricalDistribution(
+                            probabilities=last_probs,
+                            classes=distribution.classes,
+                            ordered=distribution.ordered,
+                        ),
+                        distribution[rows],
+                        remedy,
+                        rounding,
+                    )
+                else:
+                    assert predicted is not None
+                    means = density.mean().detach().numpy()
+                    _check_context(
+                        label,
+                        y_context,
+                        means.reshape(n_points, -1)[-1],
+                        predicted[rows],
+                        remedy,
+                        rounding,
+                    )
             # The backward passes, one per metric, share one forward pass's
             # graph, which the last of them frees.
             for index, value in enumerate(values):
@@ -4885,7 +4960,39 @@ def _pass_means(
 
     with torch.no_grad():
         query = path.table([_paths.tensor(points) for points in leaves])
-        return path.density(query, context).mean().numpy()
+        dist = path.density(query, context)
+        if isinstance(dist, differentiable.TorchCategorical):
+            raise RuntimeError(
+                "expected continuous TorchDensity from regression path pass"
+            )
+        return dist.mean().numpy()
+
+
+def _pass_probabilities(
+    path: _paths.Path,
+    context: Any,
+    leaves: Sequence[npt.NDArray[np.float64]],
+) -> _typing.FloatArray:
+    """The predicted class probabilities of some points, through a path's pass.
+
+    Args:
+        path: The path.
+        context: The context's table, as ``path.table`` gives it.
+        leaves: Each leaf's points, with one row per point.
+
+    Returns:
+        The probabilities, shape (n, n_classes), computed without a graph.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    with torch.no_grad():
+        query = path.table([_paths.tensor(points) for points in leaves])
+        dist = path.density(query, context)
+        if not isinstance(dist, differentiable.TorchCategorical):
+            raise RuntimeError(
+                "expected TorchCategorical from classifying path pass"
+            )
+        return dist.probabilities().numpy()
 
 
 def _warn_of_ties(tables: list[Any], label: str) -> None:
@@ -5151,16 +5258,18 @@ def _by_column(
 def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X_context: pd.DataFrame,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
     labels: _Labels,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
     baseline: _typing.FloatArray | None,
     at: str | None,
     through_encoders: bool,
+    *,
+    classes: npt.NDArray[Any] | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """Gradient times input of every metric in the context's leaves.
 
@@ -5186,6 +5295,8 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             :func:`explain_context`.
         through_encoders: Whether the gradient goes through the encoders
             of a ``Tabularizer`` to the context's items.
+        classes: Canonical ``classes_`` order when explaining a classifier,
+            or ``None``.
 
     Returns:
         A tuple (values, full): each context row's attribution, shape
@@ -5240,9 +5351,21 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     n_context = len(y_context)
     values = np.zeros((len(attributed), len(y), n_context))
     full = np.empty((len(attributed), len(y)))
-    predicted = model.predict_distribution(queries).mean()
+    distribution = model.predict_distribution(queries)
     remedy = _precision_remedy(model) + _rows_remedy(model)
     rounding = _rounding(model)
+    classifies = isinstance(distribution, distributions.CategoricalDistribution)
+    if (
+        classifies
+        and classes is not None
+        and not np.array_equal(classes, distribution.classes)
+    ):
+        raise ValueError(
+            f"{label} needs X_context and y_context to be the context the "
+            f"model was fitted on: classes {list(classes)} != "
+            f"{list(distribution.classes)}{remedy}"
+        )
+    predicted = None if classifies else distribution.mean()
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
         for start in range(0, len(y), _QUERY_BUDGET):
@@ -5252,16 +5375,32 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                     [_paths.tensor(leaf.queries[rows]) for leaf in path.leaves]
                 )
             density = path.density(query, path.table(contexts))
-            _check_context(
-                "method='gradient'",
-                y_context,
-                density.mean().detach().numpy(),
-                predicted[rows],
-                remedy,
-                rounding,
-            )
+            if isinstance(density, differentiable.TorchCategorical):
+                assert isinstance(
+                    distribution, distributions.CategoricalDistribution
+                )
+                got = distributions.CategoricalDistribution(
+                    probabilities=density.probabilities().detach().numpy(),
+                    classes=distribution.classes,
+                    ordered=distribution.ordered,
+                )
+                _check_class_context(
+                    label, got, distribution[rows], remedy, rounding
+                )
+            else:
+                assert predicted is not None
+                _check_context(
+                    label,
+                    y_context,
+                    density.mean().detach().numpy(),
+                    predicted[rows],
+                    remedy,
+                    rounding,
+                )
             at_rows = torch.stack(
-                _distribution_metrics(density, y[rows], grid, attributed)
+                _distribution_metrics(
+                    density, y[rows], grid, attributed, classes=classes
+                )
             )
             full[:, rows] = at_rows.detach().numpy()
             # One backward pass per metric of a row; the last frees the

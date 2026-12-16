@@ -1547,17 +1547,7 @@ class CategoricalDistribution:
         Raises:
             ValueError: If a label is not one of :attr:`classes`.
         """
-        values = _inputs.class_values(labels)
-        codes = _class_index(self.classes).get_indexer(
-            pd.Index(np.asarray(values), dtype=object)
-        )
-        if (codes < 0).any():
-            unknown = list(dict.fromkeys(np.asarray(values)[codes < 0]))
-            raise ValueError(
-                f"labels {unknown} are not among the classes "
-                f"{list(self.classes)}"
-            )
-        return codes.astype(np.intp)
+        return _inputs.label_codes(labels, self.classes, warn=True)
 
     def pmf(self, labels: npt.ArrayLike) -> _typing.FloatArray:
         """Each row's probability of each of ``labels``.

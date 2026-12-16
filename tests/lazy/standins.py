@@ -13,6 +13,7 @@ classes in the first positions a little, so a member's class permutation
 (``class_shuffle``) changes its answer.
 """
 
+import math
 import types
 
 import numpy as np
@@ -20,6 +21,7 @@ import numpy as np
 from lazy import base
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy.models import _differentiable
 from lazy.models import _ensemble
 from lazy.models import _hub
 
@@ -60,6 +62,7 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
         task="auto",
         class_shuffle=True,
         class_prior="context",
+        class_extension="auto",
         n_neighbors=12,
     ):
         self.version = version
@@ -82,6 +85,7 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
         self.n_neighbors = n_neighbors
 
     def _import_backend(self):
@@ -120,31 +124,30 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
     position_bias = 0.2
 
     def _fit_class_group(self, X, y, group):
+        n_classes = self._group_n_classes()
         rng = np.random.default_rng(group.seed)
         members = []
         for member in self._members(X, y, group):
             # The position each class takes in this member, as the model's
             # own class shuffle permutes them.
             positions = (
-                rng.permutation(self.n_classes_)
+                rng.permutation(n_classes)
                 if self.class_shuffle
-                else np.arange(self.n_classes_)
+                else np.arange(n_classes)
             )
             members.append((member, positions))
         return {"members": members}
 
     def _predict_class_group(self, handle, X):
+        n_classes = self._group_n_classes()
         log_probabilities = []
         for member, positions in handle["members"]:
             neighbours = self._neighbours(member, X).astype(np.intp)
             counts = np.stack(
-                [
-                    np.bincount(row, minlength=self.n_classes_)
-                    for row in neighbours
-                ]
+                [np.bincount(row, minlength=n_classes) for row in neighbours]
             )
             # A class absent from the member's rows has no probability.
-            present = np.isin(np.arange(self.n_classes_), member[1])
+            present = np.isin(np.arange(n_classes), member[1])
             with np.errstate(divide="ignore"):
                 logits = np.where(
                     present,
@@ -265,6 +268,114 @@ class TrimmedQuantileStandIn(QuantileStandIn):
     def _predict_group(self, handle, X):
         return distributions.QuantileDistribution.trimmed_average(
             self._predict_members(handle, X), self._member_trim_fraction()
+        )
+
+
+class SoftKNNStandIn(HistogramStandIn):
+    """Soft RBF-attention stand-in with a differentiable class pass."""
+
+    auto_tokens = ("none",)
+    differentiable_missing = True
+    temperature = 1.0
+
+    def _differentiates_own_recipe(self):
+        return True
+
+    def _predict_class_group(self, handle, X):
+        n_classes = self._group_n_classes()
+        log_probabilities = []
+        for member, positions in handle["members"]:
+            context, y_m, columns, token = member
+            c = np.nan_to_num(context)
+            q = np.nan_to_num(X[:, columns])
+            if token == "power":
+                c, q = _power(c), _power(q)
+            dist2 = ((q[:, None, :] - c[None, :, :]) ** 2).sum(-1)
+            attn = -dist2 / float(self.temperature)
+            attn = attn - np.max(attn, axis=1, keepdims=True)
+            exp_attn = np.exp(attn)
+            weights = exp_attn / np.sum(exp_attn, axis=1, keepdims=True)
+            one_hot = (y_m[:, None] == np.arange(n_classes)[None, :]).astype(
+                np.float64
+            )
+            counts = weights @ one_hot
+            present = np.isin(np.arange(n_classes), y_m)
+            with np.errstate(divide="ignore"):
+                logits = np.where(
+                    present,
+                    np.log(counts + 0.05) - self.position_bias * positions,
+                    -np.inf,
+                )
+            log_probabilities.append(
+                logits - np.logaddexp.reduce(logits, axis=1, keepdims=True)
+            )
+        return np.logaddexp.reduce(log_probabilities, axis=0) - np.log(
+            len(log_probabilities)
+        )
+
+    def _forward_class_group(
+        self,
+        handle,
+        X,
+        y,
+        query,
+        group,
+        *,
+        context_moves=False,
+        members=None,
+    ):
+        del context_moves
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        n_classes = self._group_n_classes()
+        indices = range(len(handle["members"])) if members is None else members
+        parts = []
+        for idx in indices:
+            member, positions = handle["members"][idx]
+            _, _, columns, token = member
+            rows = (
+                slice(None)
+                if group.member_rows is None
+                else group.member_rows[idx]
+            )
+            c = torch.nan_to_num(
+                X[rows][:, columns].to(dtype=torch.float64), nan=0.0
+            )
+            q = torch.nan_to_num(
+                query[:, columns].to(dtype=torch.float64), nan=0.0
+            )
+            if token == "power":
+                c = torch.sign(c) * torch.log1p(torch.abs(c))
+                q = torch.sign(q) * torch.log1p(torch.abs(q))
+            dist2 = ((q[:, None, :] - c[None, :, :]) ** 2).sum(-1)
+            weights = torch.softmax(-dist2 / float(self.temperature), dim=1)
+            y_m = y[rows]
+            one_hot = torch.as_tensor(
+                (y_m[:, None] == np.arange(n_classes)[None, :]).astype(
+                    np.float64
+                ),
+                dtype=torch.float64,
+                device=weights.device,
+            )
+            counts = weights @ one_hot
+            present = torch.as_tensor(
+                np.isin(np.arange(n_classes), y_m),
+                dtype=torch.bool,
+                device=weights.device,
+            )
+            bias = torch.as_tensor(
+                self.position_bias * positions,
+                dtype=torch.float64,
+                device=weights.device,
+            )
+            logits = torch.where(
+                present, torch.log(counts + 0.05) - bias, -math.inf
+            )
+            parts.append(
+                _differentiable.TorchCategorical(logits, ordered=self.ordered_)
+            )
+        return _differentiable.TorchCategorical.mixture(
+            parts, ordered=self.ordered_
         )
 
 

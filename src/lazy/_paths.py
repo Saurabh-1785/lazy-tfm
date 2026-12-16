@@ -95,7 +95,7 @@ class Path:
     stage: str | None
     barriers: tuple[_steps.Barrier, ...]
     table: _Table
-    density: Callable[[Any, Any], differentiable.TorchDensity]
+    density: Callable[[Any, Any], differentiable.TorchDistribution]
     ranked: Callable[[Any], list[Any]]
     context: Any = None
 
@@ -104,7 +104,7 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
     X_context: Any,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     *,
     label: str,
     at: str | None = None,
@@ -165,7 +165,7 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         None,
         (),
         lambda tensors: tensors[0][:, order],
-        _pass(backend, label, y_context),
+        _pass(model, label, y_context),
         _ranked(backend),
         None if context_rows else tensor(leaf.context)[:, order],
     )
@@ -372,11 +372,11 @@ def _embeddings(name: str, step: Any) -> dict[str, tuple[Hashable, ...]]:
 
 
 def _pass(
-    backend: Any, label: str, y_context: _typing.FloatArray
-) -> Callable[[Any, Any], differentiable.TorchDensity]:
-    """A backend's differentiable pass, as a function of two tables."""
+    model: Any, label: str, y_context: Any
+) -> Callable[[Any, Any], differentiable.TorchDistribution]:
+    """A model's differentiable pass, as a function of two tables."""
     return functools.partial(
-        differentiable.density, backend, label, y_context=y_context
+        differentiable.density, model, label, y_context=y_context
     )
 
 
@@ -602,7 +602,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
     pipe: pipeline.LazyPipeline,
     X: Any,
     X_context: Any,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     label: str,
     at: str | None,
     items: bool,
@@ -698,7 +698,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
         at,
         tuple(barriers),
         table,
-        _pass(backend, label, y_context),
+        _pass(model, label, y_context),
         _ranked(backend),
         None if context_rows else _without_gradient(after, entered),
     )
@@ -708,7 +708,7 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
     model: ensemble.LazyEnsembleModel,
     X: Any,
     X_context: Any,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     label: str,
     at: str | None,
     items: bool,
@@ -780,13 +780,28 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
             for i, path in enumerate(paths)
         ]
 
+    classifies = getattr(model, "task_", None) == "classification"
+    grid = None if classifies else model.native_grid_
+    ordered = bool(getattr(model, "ordered_", False))
+    prior_weights = (
+        getattr(model, "class_prior_weights_", None) if classifies else None
+    )
+
     def density(query: list[Any], context: list[Any]) -> Any:
         """The members' densities, pooled as the ensemble pools them."""
         parts = [
             path.density(q, c)
             for path, q, c in zip(paths, query, context, strict=True)
         ]
-        return _pool(parts, model.weights_, model.pooling_, model.native_grid_)
+        if classifies:
+            pooled = _pool_classes(
+                parts, model.weights_, model.pooling_, ordered=ordered
+            )
+            if prior_weights is not None:
+                return pooled.reweighted(prior_weights)
+            return pooled
+        assert grid is not None
+        return _pool(parts, model.weights_, model.pooling_, grid)
 
     def ranked(tables: list[Any]) -> list[Any]:
         """The members' tables that a ranking backend reads."""
@@ -880,8 +895,39 @@ def _named_barriers(
     return found
 
 
+def _pool_classes(
+    parts: Sequence[Any],
+    weights: npt.NDArray[np.float64],
+    pooling: str,
+    *,
+    ordered: bool = False,
+) -> differentiable.TorchCategorical:
+    """The members' categorical distributions, pooled on the graph."""
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    categoricals: list[differentiable.TorchCategorical] = []
+    for part in parts:
+        if not isinstance(part, differentiable.TorchCategorical):
+            raise RuntimeError(
+                "a classifying pool expected TorchCategorical from every member"
+            )
+        categoricals.append(part)
+    if pooling == "linear":
+        return differentiable.TorchCategorical.mixture(
+            categoricals, weights, ordered=ordered
+        )
+    n_classes = categoricals[0].log_probabilities.shape[1]
+    floor = ensemble.LOG_FLOOR / n_classes
+    log_terms = [
+        torch.log(torch.clamp(part.probabilities(), min=floor))
+        for part in categoricals
+    ]
+    log_pool = _arrays.weighted_total(weights, log_terms)
+    return differentiable.TorchCategorical(log_pool, ordered=ordered)
+
+
 def _pool(
-    parts: list[differentiable.TorchDensity],
+    parts: Sequence[differentiable.TorchDistribution],
     weights: npt.NDArray[np.float64],
     pooling: str,
     grid: grid_lib.Grid,
@@ -907,10 +953,13 @@ def _pool(
 
     widths = torch.as_tensor(grid.widths)
     floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
-    densities = [
-        part._bin_densities(grid)  # noqa: SLF001 - one implementation.
-        for part in parts
-    ]
+    densities = []
+    for part in parts:
+        if isinstance(part, differentiable.TorchCategorical):
+            raise RuntimeError(
+                "a continuous pool expected TorchDensity from every member"
+            )
+        densities.append(part._bin_densities(grid))  # noqa: SLF001 - one implementation.
     if pooling == "linear":
         total = _arrays.weighted_total(
             weights, [density * widths for density in densities]

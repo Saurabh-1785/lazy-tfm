@@ -37,7 +37,9 @@ import numpy as np
 from sklearn import base as sklearn_base
 from sklearn.utils import validation
 
+from lazy import _inputs
 from lazy import _typing
+from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
 from lazy.models import _differentiable as differentiable
@@ -50,8 +52,30 @@ _SPREAD = math.sqrt(np.finfo(np.float64).eps)
 LABEL = "an adaptive reducer"
 """What the errors of training call the reducer."""
 
-OBJECTIVES = ("auto", "nll", "crps")
+REGRESSION_OBJECTIVES = ("nll", "crps")
+"""The objectives of a regressor (:attr:`AdaptiveReducer.objective`)."""
+
+CLASS_OBJECTIVES = ("log_loss", "brier", "rps")
+"""The objectives of a classifier (:attr:`AdaptiveReducer.objective`)."""
+
+OBJECTIVES = ("auto", *REGRESSION_OBJECTIVES, *CLASS_OBJECTIVES)
 """The values of :attr:`AdaptiveReducer.objective`."""
+
+_OBJECTIVE_LABELS = {
+    "nll": "NLL",
+    "crps": "CRPS",
+    "log_loss": "log loss",
+    "brier": "Brier score",
+    "rps": "RPS",
+}
+
+
+def objective_label(objective: str) -> str:
+    """The prose name of an adaptive reducer objective."""
+    if objective not in _OBJECTIVE_LABELS:
+        raise ValueError(f"unknown objective {objective!r}")
+    return _OBJECTIVE_LABELS[objective]
+
 
 ARCHITECTURES = ("separate", "shared", "joint", "linear")
 """The values of :attr:`AdaptiveReducer.architecture`."""
@@ -399,17 +423,49 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         """The objective that ``"auto"`` resolves to for a backend.
 
         Args:
-            backend: The fitted backend, with ``native_output``.
+            backend: The fitted model or backend, with ``task_``,
+                ``ordered_``, and ``native_output``.
 
         Returns:
-            ``"nll"`` or ``"crps"``.
+            Resolved regression or classification objective name.
+
+        Raises:
+            ValueError: If the configured objective is incompatible with the
+                backend's task or class ordering.
         """
+        estimator = getattr(backend, "estimator_", backend)
+        classifies = getattr(backend, "task_", None) == "classification"
+        if classifies:
+            if self.objective == "auto":
+                return "log_loss"
+            if self.objective in REGRESSION_OBJECTIVES:
+                raise ValueError(
+                    f"objective={self.objective!r} is for regression, not"
+                    f" classifiers; choose from {('auto', *CLASS_OBJECTIVES)}"
+                )
+            if self.objective == "rps" and not getattr(
+                backend, "ordered_", False
+            ):
+                raise ValueError(
+                    "objective='rps' needs ordered classes; choose 'log_loss'"
+                    " or 'brier' for nominal classes"
+                )
+            return str(self.objective)
+        if self.objective in CLASS_OBJECTIVES:
+            raise ValueError(
+                f"objective={self.objective!r} is for classifiers, not"
+                f" regression; choose from {('auto', *REGRESSION_OBJECTIVES)}"
+            )
         if self.objective != "auto":
             return str(self.objective)
-        return "crps" if backend.native_output == "quantiles" else "nll"
+        return "crps" if estimator.native_output == "quantiles" else "nll"
 
     def split(
-        self, n_rows: int, rng: np.random.Generator
+        self,
+        n_rows: int,
+        rng: np.random.Generator,
+        *,
+        stratify: _typing.IntArray | None = None,
     ) -> tuple[
         _typing.IntArray, _typing.IntArray, _typing.IntArray, _typing.IntArray
     ]:
@@ -427,6 +483,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         Args:
             n_rows: The rows of the context.
             rng: The generator that draws the split.
+            stratify: Optional integer class codes of length ``n_rows`` to
+                stratify splits while placing at least one row of every
+                class into ``support``.
 
         Returns:
             A tuple (support, queries, choosing, deciding) of sorted row
@@ -439,9 +498,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             they are odd, or none for a module.
 
         Raises:
-            ValueError: If a part would have no row, or, for ``"mlp"``,
-                fewer than 2 validation queries would decide: with fewer,
-                the network could never be kept.
+            ValueError: If a part would have no row, ``"mlp"`` would have
+                fewer than 2 deciding queries, or ``support`` cannot cover
+                every class in ``stratify``.
         """
         n_held = round(self.validation_fraction * n_rows)
         n_queries = round(self.query_fraction * n_rows)
@@ -462,16 +521,78 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             )
         if self.support_size is not None:
             n_support = min(n_support, self.support_size)
-        order = rng.permutation(n_rows)
-        choosing, deciding, queries, support = np.split(
-            order, np.cumsum([n_held - n_deciding, n_deciding, n_queries])
+        if stratify is None:
+            order = rng.permutation(n_rows)
+            choosing, deciding, queries, support = np.split(
+                order, np.cumsum([n_held - n_deciding, n_deciding, n_queries])
+            )
+            return (
+                np.sort(support[:n_support]),
+                np.sort(queries),
+                np.sort(choosing),
+                np.sort(deciding),
+            )
+        codes = np.asarray(stratify)
+        if codes.shape != (n_rows,):
+            raise ValueError(
+                f"stratify must have shape ({n_rows},), got {codes.shape}"
+            )
+        classes = np.unique(codes)
+        n_classes = int(classes.size)
+        if n_support < n_classes:
+            raise ValueError(
+                "classification training needs at least one support row per "
+                f"class ({n_classes}), got {n_support} support rows"
+            )
+        buckets = [
+            rng.permutation(np.flatnonzero(codes == code)).tolist()
+            for code in classes
+        ]
+        guaranteed = [bucket.pop() for bucket in buckets]
+        deciding = _stratified_take(buckets, n_deciding, rng)
+        choosing = _stratified_take(buckets, n_held - n_deciding, rng)
+        queries = _stratified_take(buckets, n_queries, rng)
+        extra_support = _stratified_take(buckets, n_support - n_classes, rng)
+        support = np.sort(
+            np.concatenate(
+                [np.asarray(guaranteed, dtype=np.intp), extra_support]
+            )
         )
-        return (
-            np.sort(support[:n_support]),
-            np.sort(queries),
-            np.sort(choosing),
-            np.sort(deciding),
-        )
+        return support, queries, choosing, deciding
+
+
+def _stratified_take(
+    buckets: list[list[int]],
+    count: int,
+    rng: np.random.Generator,
+) -> _typing.IntArray:
+    """Draws ``count`` indices proportionally from mutable class buckets."""
+    if count <= 0:
+        return np.empty(0, dtype=np.intp)
+    sizes = np.array([len(bucket) for bucket in buckets], dtype=np.intp)
+    total = int(sizes.sum())
+    if count >= total:
+        raw: list[int] = []
+        for bucket in buckets:
+            raw.extend(bucket)
+            bucket.clear()
+        return np.sort(np.asarray(raw, dtype=np.intp))
+    exact = count * sizes / total
+    takes = np.floor(exact).astype(np.intp)
+    remainder = count - int(takes.sum())
+    if remainder:
+        frac = np.where(takes < sizes, exact - takes, -1.0)
+        tie_break = rng.random(len(buckets))
+        order = np.lexsort((tie_break, -frac))
+        for idx in order[:remainder]:
+            takes[idx] += 1
+    chosen: list[int] = []
+    for idx, take in enumerate(takes):
+        k = int(take)
+        if k > 0:
+            chosen.extend(buckets[idx][:k])
+            del buckets[idx][:k]
+    return np.sort(np.asarray(chosen, dtype=np.intp))
 
 
 def is_module(network: object) -> bool:
@@ -765,9 +886,9 @@ _CHUNK = 256
 
 def scored(
     distribution: Any,
-    y: _typing.FloatArray,
+    y: Any,
     objective: str,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
 ) -> _typing.FloatArray:
     """Each row's loss under a model's prediction, as :func:`train` scores it.
 
@@ -775,15 +896,26 @@ def scored(
         distribution: The predicted distribution of each row, as
             ``predict_distribution`` gives it.
         y: Each row's target, shape (n_rows,).
-        objective: ``"nll"``, minus the log of the density at the row's
-            own target; or ``"crps"``, as :func:`lazy.metrics.crps` gives
-            it, of the densities on ``grid``.
-        grid: The model's grid, on which the CRPS is computed.
+        objective: Regression ``"nll"``/``"crps"`` or classification
+            ``"log_loss"``/``"brier"``/``"rps"``.
+        grid: The model's grid, on which the CRPS is computed, or ``None``.
 
     Returns:
-        The losses, shape (n_rows,); an NLL is ``inf`` where the density
-        is 0.
+        The losses, shape (n_rows,); an NLL or log loss is ``inf`` where the
+        density or class probability is 0.
     """
+    if isinstance(distribution, distributions.CategoricalDistribution):
+        codes = _inputs.label_codes(y, distribution.classes, n_rows=len(y))
+        if objective == "log_loss":
+            p_true = distribution.probabilities[np.arange(len(codes)), codes]
+            with np.errstate(divide="ignore"):
+                return -np.log(p_true)
+        if objective in ("brier", "rps"):
+            return metrics._class_terms(  # noqa: SLF001 - shared class terms.
+                distribution.probabilities, codes, [objective]
+            )[objective]
+        raise ValueError(f"unknown classifier objective {objective!r}")
+    assert grid is not None
     if objective == "crps":
         return metrics.per_object_crps(y, grid, distribution.on_grid(grid))
     density = np.concatenate(
@@ -808,6 +940,8 @@ def _episode(
     n_queries: int,
     rng: np.random.Generator,
     askable: _typing.BoolArray | None = None,
+    *,
+    stratify: _typing.IntArray | None = None,
 ) -> tuple[_typing.IntArray, _typing.IntArray]:
     """Draws a step's support rows and training queries, each from its own.
 
@@ -822,25 +956,64 @@ def _episode(
             (n_rows,): if any of ``queries`` is, only those are drawn, at
             most as many as there are; else ``n_queries`` of the others.
             ``None`` prefers every row.
+        stratify: Optional integer class codes over all context rows.
 
     Returns:
         A tuple (support, queries) of sorted row positions, of
         ``supports`` and ``queries``.
     """
-    support = rng.permutation(supports)[:n_support]
-    order = rng.permutation(queries)
-    if askable is not None and askable[order].any():
-        # Under the NLL, a query outside the buckets has an infinite loss,
-        # which would stop the step's update.
-        order = order[askable[order]]
-    return np.sort(support), np.sort(order[:n_queries])
+    if stratify is None:
+        support = rng.permutation(supports)[:n_support]
+        order = rng.permutation(queries)
+        if askable is not None and askable[order].any():
+            # Under the NLL, a query outside the buckets has an infinite loss,
+            # which would stop the step's update.
+            order = order[askable[order]]
+        return np.sort(support), np.sort(order[:n_queries])
+    support_codes = stratify[supports]
+    support_classes = np.unique(support_codes)
+    if n_support >= len(supports):
+        support = np.sort(supports)
+    elif n_support >= len(support_classes):
+        buckets = [
+            supports[
+                rng.permutation(np.flatnonzero(support_codes == code))
+            ].tolist()
+            for code in support_classes
+        ]
+        guaranteed = [bucket.pop() for bucket in buckets]
+        extra = _stratified_take(buckets, n_support - len(support_classes), rng)
+        support = np.sort(
+            np.concatenate([np.asarray(guaranteed, dtype=np.intp), extra])
+        )
+    else:
+        buckets = [
+            supports[
+                rng.permutation(np.flatnonzero(support_codes == code))
+            ].tolist()
+            for code in support_classes
+        ]
+        support = _stratified_take(buckets, n_support, rng)
+    pool = (
+        queries[askable[queries]]
+        if askable is not None and askable[queries].any()
+        else queries
+    )
+    if n_queries >= len(pool):
+        return support, np.sort(pool)
+    query_codes = stratify[pool]
+    query_buckets = [
+        pool[rng.permutation(np.flatnonzero(query_codes == code))].tolist()
+        for code in np.unique(query_codes)
+    ]
+    return support, _stratified_take(query_buckets, n_queries, rng)
 
 
 def train(  # noqa: GS030 - scikit-learn's y.
     reducer: AdaptiveReducer,
     weights: list[Any],
     features: Callable[[bool, _typing.IntArray], Any],
-    y: _typing.FloatArray,
+    y: Any,
     parts: tuple[
         _typing.IntArray, _typing.IntArray, _typing.IntArray, _typing.IntArray
     ],
@@ -849,7 +1022,7 @@ def train(  # noqa: GS030 - scikit-learn's y.
     rng: np.random.Generator,
     askable: _typing.BoolArray | None,
     objective: str,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     takes_nan: bool,
     floor: _typing.FloatArray | None = None,
 ) -> tuple[Any, list[tuple[float, float]], int]:
@@ -931,11 +1104,19 @@ def train(  # noqa: GS030 - scikit-learn's y.
     sizes = (len(support), min(len(queries), reducer.query_size or len(y)))
     # A backend fitted on a constant target has no members, and refuses the
     # pass with its own error.
-    groups = getattr(backend, "member_groups_", None) or ()
+    inner = getattr(backend, "estimator_", backend)
+    groups = getattr(inner, "member_groups_", None) or ()
     n_members = sum(group.n_members for group in groups)
     per_step = reducer.members_per_step
     if per_step is not None and per_step >= n_members:
         per_step = None
+
+    classifies = getattr(backend, "task_", None) == "classification"
+    codes = (
+        _inputs.label_codes(y, backend.classes_, n_rows=len(y))
+        if classifies
+        else None
+    )
 
     def losses(
         columns: Any,
@@ -960,7 +1141,15 @@ def train(  # noqa: GS030 - scikit-learn's y.
             context_moves=True,
             members=members,
         )
+        if isinstance(density, differentiable.TorchCategorical):
+            assert codes is not None
+            if objective == "log_loss":
+                return -density.log_prob(codes[rows])
+            if objective == "brier":
+                return density.brier(codes[rows])
+            return density.rps(codes[rows])
         if objective == "crps":
+            assert grid is not None
             return density.crps(y[rows], grid)
         return -density.log_prob(y[rows])
 
@@ -985,7 +1174,9 @@ def train(  # noqa: GS030 - scikit-learn's y.
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad(), differentiable.constant_context():
         for step in range(reducer.n_steps + 1):
-            episode = _episode(supports, queries, *sizes, rng, askable)
+            episode = _episode(
+                supports, queries, *sizes, rng, askable, stratify=codes
+            )
             members = (
                 None
                 if per_step is None

@@ -101,9 +101,12 @@ cumulative probabilities.
 
 A context of one class needs no model: every row is that class with
 probability 1, and no weights load. A model takes a limited number of
-classes, which each backend lists, by version, in its `max_classes`; a
-target with more fails before any weights load, with an error that names the
-backends that take as many.
+classes, which each backend lists, by version, in its `max_classes`; by
+default (`class_extension="auto"`), a backend in `many_classes` extends past
+that limit with its upstream method and any other fails before weights load,
+naming backends that take as many. Pass `class_extension="ecoc"` to override
+with LAZY's shared base-`M` error-correcting output codes for any classifying
+backend (`provenance_["lazy_ecoc"]` records `max_classes` and `n_tasks`).
 
 ## Scores
 
@@ -162,9 +165,11 @@ log space and `"linear"` averages them on the class simplex without any
 grid; `"quantile"` is refused (for ordered classes, averaging class CDFs
 equals `"linear"`). `LazyPipeline` preserves classification end-to-end,
 forwarding `random_state` in `predict_pit`, keeping integer targets compatible
-with upstream {class}`~lazy.Tabularizer` feature selection, and refusing
-`reducer` training through a classifier until the differentiable class pass
-arrives.
+with {class}`~lazy.Tabularizer` feature selection, training adaptive reducers
+({class}`~lazy.encoders.AdaptiveReducer`) through classifiers with stratified
+splits and `"log_loss"`, `"brier"`, or ordinal `"rps"` objectives, and
+supporting {class}`~lazy.encoders.Network` trainers such as
+{class}`~lazy.encoders.Supervised` directly on class targets.
 
 ## Prior adjustment, recalibration and conformal sets
 
@@ -197,11 +202,18 @@ and split-conformal prediction sets:
 ## Interpretability for classifiers
 
 {func}`lazy.interp.explain`, {func}`~lazy.interp.buildup`, and
-{func}`~lazy.interp.explain_context` support classifiers across all removal
-and permutation methods (`"shapley"`, `"loco"`, `"permutation"`, and context
-`"loo"`), using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
+{func}`~lazy.interp.explain_context` support classifiers across removal,
+permutation, and gradient methods (`"shapley"`, `"loco"`, `"permutation"`,
+`"gradient"`, `"integrated_gradients"`, and context `"loo"` and `"gradient"`),
+using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
 `"log_loss"`, `"rps"`) or {data}`~lazy.interp.CLASS_PREDICTIONS`
-(`"p_true"`, `"p:<label>"`). Plots of continuous densities on a grid
+(`"p_true"`, `"p:<label>"`). Gradient attributions work across all six
+classifying backends, `LazyClassifier` (including `class_prior`),
+`LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and
+`LazyPipeline`, except for three multi-class extensions that raise
+`NotImplementedError` ([#695](https://github.com/biprateep/lazy-tfm/issues/695)):
+TabICL hierarchical classification (past 10 classes), Causilo upstream ECOC
+(past 10 classes), and LAZY's opt-in `class_extension="ecoc"` past
+`max_classes`. Plots of continuous densities on a grid
 ({func}`~lazy.plotting.plot_buildup`,
-{func}`~lazy.plotting.plot_context_density`) and gradient attributions raise a
-clear error until the differentiable class pass is added.
+{func}`~lazy.plotting.plot_context_density`) still raise `TypeError`.

@@ -41,6 +41,7 @@ from collections.abc import (
     Sequence,
 )
 import contextlib
+import dataclasses
 import functools
 import itertools
 import numbers
@@ -57,6 +58,7 @@ from sklearn.utils import validation
 
 from lazy import _calibration
 from lazy import _compat
+from lazy import _inputs
 from lazy import _typing
 from lazy import _warnings
 from lazy import base
@@ -64,6 +66,7 @@ from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
+from lazy.models import _ecoc
 from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
@@ -73,6 +76,7 @@ from lazy.models import _weights
 
 __all__ = [
     "AUTO",
+    "CLASS_EXTENSIONS",
     "MANY_CLASSES",
     "REQUIRED_PROVENANCE",
     "UNIFORM_DEFAULTS",
@@ -107,6 +111,7 @@ UNIFORM_PARAMS: tuple[str, ...] = (
     "task",
     "class_shuffle",
     "class_prior",
+    "class_extension",
 )
 """The parameters every backend's constructor must take, keyword-only."""
 
@@ -130,10 +135,14 @@ UNIFORM_DEFAULTS: dict[str, Any] = {
     "task": "auto",
     "class_shuffle": True,
     "class_prior": "context",
+    "class_extension": "auto",
 }
 """Every uniform parameter's default, the same on every backend; ``version``
 alone is per backend, because the checkpoints are.
 """
+
+CLASS_EXTENSIONS: tuple[str, ...] = ("auto", "ecoc")
+"""The accepted values of ``class_extension``."""
 
 AUTO = "auto"
 """The ``softmax_temperature`` and ``outlier_threshold`` value that defers to
@@ -500,6 +509,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     task: str
     class_shuffle: bool
     class_prior: Any
+    class_extension: str
     # Set by fit; declared for the type checker only.
     provenance_: dict[str, Any]
 
@@ -831,6 +841,41 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             f"{type(self).__name__} has no differentiable forward pass"
         )
 
+    def _forward_class_group(
+        self,
+        handle: Any,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        """Predicts one group's class distribution on torch's autograd graph.
+
+        Args:
+            handle: What :meth:`_fit_class_group` returned for the group.
+            X: Prepared context features on the graph, shape (n_rows, p).
+            y: Integer class codes in ``[0, n_classes_)``, shape (n_rows,).
+            query: Prepared query features on the graph, shape (n_queries, p).
+            group: The group's member specification.
+            context_moves: Whether ``X`` differs from the context at fit.
+            members: Zero-based positions within ``group`` to run, or None.
+
+        Returns:
+            Log-probabilities or logits over all ``n_classes_`` columns as
+            a :class:`~lazy.models._differentiable.TorchCategorical`, with
+            ``-inf`` in classes absent from the group.
+
+        Raises:
+            NotImplementedError: Unless the backend implements it.
+        """
+        del handle, X, y, query, group, context_moves, members
+        raise NotImplementedError(
+            f"{type(self).__name__} has no differentiable classification pass"
+        )
+
     def _differentiable_density(
         self,
         query: Any,
@@ -839,7 +884,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         *,
         context_moves: bool = False,
         members: Sequence[int] | None = None,
-    ) -> _differentiable.TorchMixture | _differentiable.TorchQuantiles:
+    ) -> _differentiable.TorchDistribution:
         """The model's densities for ``query``, on torch's autograd graph.
 
         Every group runs on ``X`` and ``y`` through
@@ -892,8 +937,18 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         chosen = None if members is None else self._chosen_members(members)
         with own_precision():
             self._restore_caches()
-        y = np.asarray(y, dtype=np.float64)
-        shapes = (tuple(query.shape[1:]), tuple(X.shape), y.shape)
+        classifies = self._classifies()
+        if classifies:
+            targets: Any = _inputs.label_codes(
+                y, self.classes_, n_rows=self.n_context_, warn=False
+            )
+            if np.ndim(y) != 1 and (np.ndim(y) != 2 or np.shape(y)[1] != 1):
+                raise ValueError(
+                    f"y must have one class per row; got shape {np.shape(y)}"
+                )
+        else:
+            targets = np.asarray(y, dtype=np.float64)
+        shapes = (tuple(query.shape[1:]), tuple(X.shape), targets.shape)
         expected = (
             (self.n_features_in_,),
             (self.n_context_, self.n_features_in_),
@@ -915,9 +970,14 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     f"{name} must have no NaN: {type(self).__name__}'s"
                     " differentiable pass has no rule for a missing value"
                 )
-        trimmed = self.member_combination == "quantile_trimmed_average"
+        trimmed = (
+            not classifies
+            and self.member_combination == "quantile_trimmed_average"
+        )
         forward_members: Callable[..., Any] = self._forward_members
-        forward_group: Callable[..., Any] = self._forward_group
+        forward_group: Callable[..., Any] = (
+            self._forward_class_group if classifies else self._forward_group
+        )
         if context_moves:
             # Only then, so that a hook written before the argument still
             # serves a context that does not move.
@@ -925,9 +985,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 forward_members, context_moves=True
             )
             forward_group = functools.partial(forward_group, context_moves=True)
-        # Histograms, or quantiles under "quantile_average"; each member's
-        # quantiles under a trim, which spans every member run, as
-        # predicting.
+        # Histograms, quantiles, or categoricals; each member's quantiles
+        # under a trim, which spans every member run, as predicting.
         parts: list[Any] = []
         # The members each group runs.
         counts = []
@@ -957,7 +1016,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             args = (
                 handle,
                 self._prepare(X[rows], group, fitted, clipper),
-                y[rows],
+                targets[rows],
                 self._prepare(query, group, fitted, clipper),
                 group,
             )
@@ -971,13 +1030,25 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 parts.extend(answers)
             else:
                 parts.append(forward_group(*args, **some))
+        weights = (
+            None if chosen is None else np.array(counts, float) / sum(counts)
+        )
+        if classifies:
+            pool_weights = self._group_weights() if weights is None else weights
+            pooled = _differentiable.TorchCategorical.mixture(
+                parts, pool_weights, ordered=self.ordered_
+            )
+            prior_weights = getattr(self, "class_prior_weights_", None)
+            if prior_weights is not None:
+                return pooled.reweighted(prior_weights)
+            return pooled
         return self._pooled(
             parts,
             _differentiable.TorchQuantiles,
             lambda parts, weights: _differentiable.TorchMixture(
                 tuple(parts), weights
             ),
-            None if chosen is None else np.array(counts, float) / sum(counts),
+            weights,
         )
 
     def _chosen_members(self, members: Sequence[int]) -> set[int]:
@@ -1041,14 +1112,34 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"{self.display_name} {self.version} has no differentiable "
                 f"forward pass; its versions with one: {', '.join(versions)}"
             )
+        if self._classifies():
+            cls_hook = ContextEnsembleEstimator._forward_class_group
+            if type(self)._forward_class_group is cls_hook:  # noqa: SLF001
+                raise NotImplementedError(
+                    f"{type(self).__name__} has no differentiable "
+                    "classification pass"
+                )
+            if self._uses_lazy_ecoc():
+                raise NotImplementedError(
+                    f"{type(self).__name__} has no differentiable pass for "
+                    "LAZY's ECOC classification (class_extension='ecoc') yet "
+                    "(#695)"
+                )
+        if hasattr(self, "constant_target_"):
+            raise ValueError(
+                "a differentiable forward pass needs a target that is not "
+                "constant"
+            )
+        if self._classifies() and self.n_classes_ == 1:
+            raise ValueError(
+                "a differentiable forward pass needs more than one class"
+            )
         none = self.native_transforms.get("none")
         advice = (
             "fit with transforms=('none',) and outlier_threshold=None, on "
             "numeric columns"
         )
-        if hasattr(self, "constant_target_"):
-            problem = "a target that is not constant"
-        elif not self._differentiates_own_recipe() and (
+        if not self._differentiates_own_recipe() and (
             (
                 self.outlier_threshold_ is not None
                 and self.native_outlier_clipping
@@ -1383,9 +1474,21 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 "task": "classification",
                 "n_classes": 1,
                 "class_prior": self.class_prior,
+                "class_extension": self.class_extension,
             }
             return
         self._fit_groups(X, y, fell_back, self._fit_class_group, strata=y)
+        ecoc_codebook = getattr(self, "_ecoc_codebook_", None)
+        ecoc_info = (
+            {
+                "lazy_ecoc": {
+                    "max_classes": int(self.max_classes[self.version]),
+                    "n_tasks": int(len(ecoc_codebook)),
+                }
+            }
+            if ecoc_codebook is not None
+            else {}
+        )
         self.provenance_ = {
             **getattr(self, "provenance_", {}),
             **self._recipe(),
@@ -1393,6 +1496,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             "n_classes": self.n_classes_,
             "class_shuffle": self.class_shuffle,
             "class_prior": self.class_prior,
+            "class_extension": self.class_extension,
+            **ecoc_info,
         }
 
     def _start_fit(self) -> bool:
@@ -1471,6 +1576,16 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         self.transformers_: list[_transforms.ScaffoldTransform | None] = []
         self.clippers_: list[_transforms.SoftClip | None] = []
         self.handles_: list[Any] = []
+        codebook: _typing.IntArray | None = None
+        ecoc_slots: list[list[tuple[str, int]]] | None = None
+        if self._uses_lazy_ecoc():
+            limit = int(self.max_classes[self.version])
+            codebook = _ecoc.draw_codebook(
+                self.n_classes_, limit, self.random_state_
+            )
+            ecoc_slots = []
+        self._ecoc_codebook_ = codebook
+        self._ecoc_slots_ = ecoc_slots
         threshold = self.outlier_threshold_
         scaffold_clip = (
             threshold is not None and not self.native_outlier_clipping
@@ -1506,7 +1621,23 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"fitting group {group.index} ({group.n_members} members) on "
                 f"{len(prepared)} context rows ({self.device_})"
             )
-            self.handles_.append(fit_group(prepared, y[rows], group))
+            if codebook is None:
+                self.handles_.append(fit_group(prepared, y[rows], group))
+                continue
+            slots: list[tuple[str, int]] = []
+            y_codes = y[rows].astype(np.intp, copy=False)
+            for task_index in range(len(codebook)):
+                y_task = _ecoc.encode(codebook, y_codes, task_index)
+                if np.unique(y_task).size < 2:
+                    slots.append(("constant", int(y_task[0])))
+                    continue
+                task_group = dataclasses.replace(
+                    group, seed=_ecoc.task_seed(group.seed, task_index)
+                )
+                self.handles_.append(fit_group(prepared, y_task, task_group))
+                slots.append(("handle", len(self.handles_) - 1))
+            assert ecoc_slots is not None  # Initialized alongside codebook.
+            ecoc_slots.append(slots)
         if len(self.handles_) == 1:
             self.regressor_ = self.handles_[0]
 
@@ -1515,20 +1646,57 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         hook = type(self)._fit_class_group  # noqa: SLF001 - its own hook.
         return hook is not ContextEnsembleEstimator._fit_class_group
 
+    def _uses_lazy_ecoc(self) -> bool:
+        """Whether this classification fit runs LAZY's opt-in ECOC."""
+        if not self._classifies() or self.class_extension != "ecoc":
+            return False
+        limit = self.max_classes.get(self.version)
+        return limit is not None and self.n_classes_ > limit
+
+    def _group_n_classes(self) -> int:
+        """Class count seen by each native group (``limit`` under ECOC)."""
+        if getattr(self, "_ecoc_codebook_", None) is not None:
+            return int(self.max_classes[self.version])
+        return int(self.n_classes_)
+
+    def _iter_group_handles(
+        self,
+    ) -> Iterator[tuple[_members.MemberGroup, Any]]:
+        """Yields ``(group, handle)`` pairs for all native backend handles."""
+        slots = getattr(self, "_ecoc_slots_", None)
+        if slots is None:
+            yield from zip(self.member_groups_, self.handles_, strict=True)
+            return
+        for group, group_slots in zip(self.member_groups_, slots, strict=True):
+            for kind, value in group_slots:
+                if kind == "handle":
+                    yield group, self.handles_[value]
+
+    def _check_class_extension(self) -> None:
+        """Validates ``class_extension`` before class limits or imports."""
+        if not (
+            isinstance(self.class_extension, str)
+            and self.class_extension in CLASS_EXTENSIONS
+        ):
+            raise ValueError(
+                f"class_extension must be one of {CLASS_EXTENSIONS}: "
+                f"{self.class_extension=}"
+            )
+
     def _check_class_limit(self) -> None:
         """Refuses more classes than the model takes, naming who takes them.
 
         Raises:
             ValueError: If ``n_classes_`` exceeds the version's
-                ``max_classes`` and its package has no way past it.
+                ``max_classes`` and neither its package nor
+                ``class_extension="ecoc"`` extends it.
         """
+        self._check_class_extension()
         limit = self.max_classes.get(self.version)
         n_classes = self.n_classes_
-        if (
-            limit is None
-            or n_classes <= limit
-            or self.version in (self.many_classes)
-        ):
+        if limit is None or n_classes <= limit:
+            return
+        if self.class_extension == "ecoc" or self.version in self.many_classes:
             return
         caveat = (
             " (unconfirmed until its classifier checkpoint is pinned)"
@@ -1538,10 +1706,16 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         alternatives = _class_alternatives(
             n_classes, self.backend, self.version
         )
+        ecoc_hint = (
+            " Or pass class_extension='ecoc' to run LAZY's error-correcting "
+            "output codes."
+            if self._has_class_head()
+            else ""
+        )
         raise ValueError(
             f"{self.display_name} {self.version} takes at most {limit} "
             f"classes{caveat}, and this target has {n_classes}. "
-            f"{alternatives}"
+            f"{alternatives}{ecoc_hint}"
         )
 
     def _fit_constant(self, value: float, n_rows: int) -> None:
@@ -1598,6 +1772,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"class_shuffle must be a bool: {self.class_shuffle=}"
             )
         _calibration.check_class_prior_spec(self.class_prior)
+        self._check_class_extension()
         _transforms.parse(self.transforms)
         _members.resolve_count(self.bag_size, 1, "bag_size")
         _members.resolve_count(self.max_features, 1, "max_features")
@@ -2064,6 +2239,25 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             list(self._chunked(X, size, self._predict_class_chunk))
         )
 
+    def _checked_class_logits(
+        self, logits: Any, n_rows: int, n_classes: int
+    ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+        """Checks group logits and returns ``(logits - max, exp(shifted))``."""
+        checked = np.asarray(logits, dtype=np.float64)
+        if checked.shape != (n_rows, n_classes):
+            raise RuntimeError(
+                f"{type(self).__name__}._predict_class_group returned "
+                f"{checked.shape}, expected {(n_rows, n_classes)}"
+            )
+        top = checked.max(axis=1, keepdims=True)
+        if np.isnan(checked).any() or not np.isfinite(top).all():
+            raise RuntimeError(
+                f"{type(self).__name__}._predict_class_group returned NaN"
+                ", +inf, or a row with no finite log-probability"
+            )
+        shifted = checked - top
+        return shifted, np.exp(shifted)
+
     @own_precision()
     def _predict_class_chunk(
         self, features: _typing.FloatArray
@@ -2081,36 +2275,64 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 ``+inf``, or a row of ``-inf``.
         """
         self._restore_caches()
-        combined = np.zeros((len(features), self.n_classes_))
-        for handle, group, fitted, clipper, weight in zip(
-            self.handles_,
+        n_rows = len(features)
+        combined = np.zeros((n_rows, self.n_classes_))
+        codebook = getattr(self, "_ecoc_codebook_", None)
+        slots = getattr(self, "_ecoc_slots_", None)
+        if codebook is None or slots is None:
+            for handle, group, fitted, clipper, weight in zip(
+                self.handles_,
+                self.member_groups_,
+                self.transformers_,
+                self.clippers_,
+                self._group_weights(),
+                strict=True,
+            ):
+                _, probs = self._checked_class_logits(
+                    self._predict_class_group(
+                        handle, self._prepare(features, group, fitted, clipper)
+                    ),
+                    n_rows,
+                    self.n_classes_,
+                )
+                combined += weight * (probs / probs.sum(axis=1, keepdims=True))
+            return combined
+        limit = self._group_n_classes()
+        for group_slots, group, fitted, clipper, weight in zip(
+            slots,
             self.member_groups_,
             self.transformers_,
             self.clippers_,
             self._group_weights(),
             strict=True,
         ):
-            logits = np.asarray(
-                self._predict_class_group(
-                    handle, self._prepare(features, group, fitted, clipper)
-                ),
-                dtype=np.float64,
-            )
-            if logits.shape != combined.shape:
-                raise RuntimeError(
-                    f"{type(self).__name__}._predict_class_group returned "
-                    f"{logits.shape}, expected {combined.shape}"
-                )
-            top = logits.max(axis=1, keepdims=True)
-            if np.isnan(logits).any() or not np.isfinite(top).all():
-                raise RuntimeError(
-                    f"{type(self).__name__}._predict_class_group returned NaN"
-                    ", +inf, or a row with no finite log-probability"
-                )
-            probabilities = np.exp(logits - top)
-            combined += weight * (
-                probabilities / probabilities.sum(axis=1, keepdims=True)
-            )
+            prepared = self._prepare(features, group, fitted, clipper)
+            task_log_probs: list[_typing.FloatArray] = []
+            for kind, value in group_slots:
+                if kind == "constant":
+                    log_probs = np.full((n_rows, limit), -np.inf)
+                    log_probs[:, value] = 0.0
+                else:
+                    shifted, probs = self._checked_class_logits(
+                        self._predict_class_group(
+                            self.handles_[value], prepared
+                        ),
+                        n_rows,
+                        limit,
+                    )
+                    log_probs = shifted - np.log(
+                        probs.sum(axis=1, keepdims=True)
+                    )
+                task_log_probs.append(log_probs)
+            decoded = _ecoc.decode(codebook, limit, task_log_probs)
+            top = decoded.max(axis=1, keepdims=True)
+            finite = np.isfinite(top)
+            safe_top = np.where(finite, top, 0.0)
+            probs = np.where(finite, np.exp(decoded - safe_top), 0.0)
+            totals = probs.sum(axis=1, keepdims=True)
+            positive = finite & (totals > 0.0)
+            safe_totals = np.where(positive, totals, 1.0)
+            combined += weight * np.where(positive, probs / safe_totals, 0.0)
         return combined
 
     def _predict_distribution(
@@ -2329,6 +2551,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         # A pickle from before a uniform parameter existed gets its default.
         for name, default in UNIFORM_DEFAULTS.items():
             state.setdefault(name, default)
+        if "handles_" in state:
+            state.setdefault("_ecoc_codebook_", None)
+            state.setdefault("_ecoc_slots_", None)
         super().__setstate__(state)
         if "handles_" in state:
             self._caches_pending = True
