@@ -301,7 +301,7 @@ disable_error_code = ["import-untyped"]
 # The optional backends and encoders: CI type-checks without the extras installed, so these
 # may be absent. Where they are installed, mypy still reads their types.
 [[tool.mypy.overrides]]
-module = ["causilo", "causilo.*", "chronos", "chronos.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "transformers", "transformers.*"]
+module = ["causilo", "causilo.*", "chronos", "chronos.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "torchvision", "torchvision.*", "transformers", "transformers.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]
