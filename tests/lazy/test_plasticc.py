@@ -14,6 +14,7 @@ import os
 import numpy as np
 import pytest
 
+from lazy import _inputs as lazy_inputs
 from lazy import _plasticc
 from lazy import datasets
 
@@ -136,6 +137,35 @@ def test_the_extragalactic_objects_load_without_the_truth_columns(zenodo):
     assert dataset.X.shape[1] == row["n_features"]
     assert (dataset.source, dataset.url) == (row["source"], row["url"])
     assert row["source"] == "Zenodo 2539456"
+
+
+def test_the_class_dataset_keeps_every_object_and_its_class_as_a_label(
+    zenodo,
+):
+    dataset = datasets.load_dataset("plasticc_ddf_classes")
+    assert list(dataset.X.columns) == COLUMNS
+    assert dataset.target == "true_target"
+    # The galactic object 13 too; 99 has no light curves in the file.
+    np.testing.assert_array_equal(dataset.y, ["42", "65", "90"])
+    np.testing.assert_array_equal(dataset.X["ra"], [7.5, 13.5, 30.5])
+    assert lazy_inputs.are_classes(dataset.y)
+    regression = datasets.load_dataset("plasticc_ddf")
+    rows = [0, 2]
+    for column in COLUMNS:
+        for a, b in zip(
+            dataset.X[column].iloc[rows], regression.X[column], strict=True
+        ):
+            np.testing.assert_array_equal(a, b)
+    # It reads the raw table, whose classes are its own.
+    raw = datasets.load_dataset("plasticc_ddf", raw=True)
+    np.testing.assert_array_equal(dataset.y, raw.X["true_target"].astype(str))
+    assert len(zenodo) == 2
+    caches = sorted(
+        p.name for p in datasets.data_home().glob("plasticc_ddf*.npz")
+    )
+    assert caches == ["plasticc_ddf-v1.npz", "plasticc_ddf_raw-v1.npz"]
+    row = datasets.list_datasets().loc["plasticc_ddf_classes"]
+    assert dataset.X.shape[1] == row["n_features"]
 
 
 def test_each_flux_column_holds_its_bands_fluxes_in_order_of_time(zenodo):

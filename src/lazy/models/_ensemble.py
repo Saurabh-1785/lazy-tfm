@@ -1064,6 +1064,35 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         recipe = self._pinned_recipe(self.version)
         return float(recipe[self.softmax_temperature_key])
 
+    def _no_classifier(self) -> str:
+        """Why this version refuses classes, naming the versions that don't."""
+        found = [
+            version
+            for version in _hub.list_versions(self.backend or "")
+            if type(self)(version=version)._has_class_head()  # noqa: SLF001 - its own class.
+        ]
+        name = self.display_name
+        others = ""
+        if found:
+            name = f"{name} {self.version}"
+            listed = " and ".join(
+                [", ".join(found[:-1]), found[-1]] if found[:-1] else found
+            )
+            others = f" {self.display_name} {listed} classify."
+        return (
+            f"{name} does not classify yet: lazy is adding each backend's own"
+            f" classifier ({base._ISSUE}). To fit numbers as numbers, pass"  # noqa: SLF001 - lazy's own.
+            f" task='regression'.{others}"
+        )
+
+    def _has_softmax(self) -> bool:
+        """Whether the task being fitted ends in a softmax; ``has_softmax``.
+
+        A backend whose classifier has a softmax where its regressor has
+        none overrides it to say so by ``task_``.
+        """
+        return self.has_softmax
+
     def _temperature(self) -> float:
         """The resolved ``softmax_temperature`` of a model with a softmax."""
         if self.softmax_temperature_ is None:
@@ -1255,11 +1284,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         self._check_version()
         self._check_class_limit()
         if self.n_classes_ > 1 and not self._has_class_head():
-            raise NotImplementedError(
-                f"{self.display_name} does not classify yet: lazy is adding "
-                f"each backend's own classifier ({base._ISSUE}). To fit "  # noqa: SLF001 - lazy's own.
-                "numbers as numbers, pass task='regression'."
-            )
+            raise NotImplementedError(self._no_classifier())
         self._import_backend()
         fell_back = self._start_fit()
         if self.n_classes_ == 1:
@@ -1497,7 +1522,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     "softmax_temperature must be 'auto' or a positive number: "
                     f"{self.softmax_temperature=}"
                 )
-            if not self.has_softmax:
+            if not self._has_softmax():
                 raise ValueError(
                     f"{self.display_name} has no softmax output, so "
                     "softmax_temperature must be 'auto': "
@@ -2298,19 +2323,35 @@ def _class_alternatives(
         unconfirmed: frozenset[str] = getattr(
             cls, "unconfirmed_classes", frozenset()
         )
-        native = [v for v, k in sorted(limits.items()) if k >= n_classes]
-        beyond = sorted({ways[v] for v in limits if v in ways})
-        if native:
-            most = max(limits[v] for v in native)
-            caveat = ", unconfirmed" if set(native) <= set(unconfirmed) else ""
-            entry = f"{name} at {' or '.join(native)} (up to {most}{caveat})"
-        elif beyond:
-            entry = f"{name} ({' or '.join(beyond).replace('ecoc', 'ECOC')})"
-        else:
-            continue
         hook = ContextEnsembleEstimator._fit_class_group  # noqa: SLF001 - its hook.
-        classifies = cls._fit_class_group is not hook
-        (ready if classifies else planned).append(entry)
+        heads = cls._fit_class_group is not hook
+        # Each version classifies, or will, on its own.
+        now = {
+            v
+            for v in limits
+            if heads and cls(version=v)._has_class_head()  # noqa: SLF001 - its own hook.
+        }
+        for classifies in (True, False):
+            versions = {
+                v: k for v, k in limits.items() if (v in now) is classifies
+            }
+            native = [v for v, k in sorted(versions.items()) if k >= n_classes]
+            beyond = sorted({ways[v] for v in versions if v in ways})
+            if native:
+                most = max(versions[v] for v in native)
+                caveat = (
+                    ", unconfirmed" if set(native) <= set(unconfirmed) else ""
+                )
+                entry = (
+                    f"{name} at {' or '.join(native)} (up to {most}{caveat})"
+                )
+            elif beyond:
+                entry = (
+                    f"{name} ({' or '.join(beyond).replace('ecoc', 'ECOC')})"
+                )
+            else:
+                continue
+            (ready if classifies else planned).append(entry)
     sentences = []
     if ready:
         sentences.append(

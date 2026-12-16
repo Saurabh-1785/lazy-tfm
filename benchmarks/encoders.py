@@ -56,6 +56,12 @@ split (``size="10k"``: three folds repeated twice with seed 42, at most
 10,000 training and 5,000 test rows). Columns of other types are dropped,
 and dates become days since 1970. ``--n-train`` and ``--n-test`` cut the
 rows further, for a quick run, drawn with ``--seed`` and ``--seed + 1``.
+``--datasets`` may name a dataset of classes too, such as PLAsTiCC's
+objects by class (``"plasticc_ddf_classes"``), whose target is labels: its
+folds are stratified (``RepeatedStratifiedKFold``, the same three folds
+repeated twice with seed 42), and every cut keeps a row of each class it
+has room for, then each class's share of the rows
+(``_common.draw_classes``).
 
 Run it from the repository root on a GPU, with the extras of the models
 and encoders::
@@ -74,7 +80,10 @@ column budget, the weights (empty for ``none``) and the table, the step of
 training that an adaptive reducer's network found best (``best_step_``)
 and whether it kept that network or the default (``kept_``), the CRPS, the
 CDE loss, the NLL and the RMSE of the mean on the test rows, all from one
-prediction, the seconds to fit (the first fit of a model loads its network)
+prediction (for classes, the ``task`` column says ``classification``, and
+the log loss, the Brier score, the accuracy, the balanced accuracy, the ECE,
+the RPS of ordered classes and the number of classes replace those four),
+the seconds to fit (the first fit of a model loads its network)
 and to score, the number of columns the model saw, and the peak memory of
 the row: the process's resident memory, and the GPU memory torch allocated
 and reserved. A dataset or a row that fails, out of memory too, records its
@@ -110,6 +119,7 @@ import warnings
 import _common
 import numpy as np
 import pandas as pd
+from sklearn import model_selection
 import torch
 
 import lazy
@@ -146,6 +156,17 @@ SPLIT = (
 )
 """How the rows of each fold are chosen, for the manifest."""
 
+CLASS_SPLIT = (
+    "For a dataset of classes: fold f is fold f % 3 of repeat f // 3 of"
+    " sklearn's RepeatedStratifiedKFold, 3 folds repeated twice with seed"
+    " 42, its training and test rows cut to 10,000 and 5,000 with seed"
+    " 42 + f; then at most --n-train of the training rows with --seed, and"
+    " at most --n-test of the test rows with --seed + 1; every cut is"
+    " _common.draw_classes, which keeps a row of every class it has room"
+    " for, then each class's share."
+)
+"""How the rows of each fold of classes are chosen, for the manifest."""
+
 COLUMNS = (
     "dataset",
     "fold",
@@ -180,6 +201,15 @@ COLUMNS = (
     "peak_gpu_reserved_mib",
     "run",
     "error",
+    # Added for classes, after the columns of the first runs.
+    "task",
+    "log_loss",
+    "brier",
+    "accuracy",
+    "balanced_accuracy",
+    "ece",
+    "rps",
+    "n_classes",
 )
 """The columns of the results, in order."""
 
@@ -369,6 +399,14 @@ _PROTOTYPE_TABLES = {
 }
 
 
+def _task(y: np.ndarray) -> str:
+    """``"regression"`` for float targets, ``"classification"`` for labels.
+
+    ``load_dataset`` gives a regression target as float64.
+    """
+    return "regression" if np.asarray(y).dtype.kind == "f" else "classification"
+
+
 def _run(
     model: Any,
     train: tuple[pd.DataFrame, np.ndarray],
@@ -379,7 +417,10 @@ def _run(
     start = time.perf_counter()
     model.fit(X_train, y_train)
     fitted = time.perf_counter()
-    scores = _common.score(model, X_test, y_test)
+    if _task(y_train) == "classification":
+        scores = _common.score_classes(model, X_test, y_test)
+    else:
+        scores = _common.score(model, X_test, y_test)
     estimator = getattr(model, "_final_estimator", model)
     return {
         **scores,
@@ -644,14 +685,43 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _folds(
-    n_rows: int, args: argparse.Namespace
+    y: np.ndarray, args: argparse.Namespace
 ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
-    """The positions of each fold's training and test rows, by fold."""
+    """The positions of each fold's training and test rows, by fold.
+
+    Args:
+        y: The dataset's targets, shape (n_rows,): float64, or labels,
+            whose folds and cuts are stratified.
+        args: The options, with ``folds``, ``n_train``, ``n_test`` and
+            ``seed``.
+
+    Returns:
+        The sorted positions of the training and test rows of each fold.
+    """
+    if _task(y) == "regression":
+        folds = {}
+        for fold in args.folds:
+            train, test = _multabench.split(len(y), fold, "10k")
+            train = train[_common.draw(len(train), args.n_train, args.seed)]
+            test = test[_common.draw(len(test), args.n_test, args.seed + 1)]
+            folds[fold] = (train, test)
+        return folds
+    # MulTaBench's scheme (_multabench.split), stratified.
+    scheme = _multabench._FOLDS, _multabench._REPEATS, _multabench._SEED  # noqa: SLF001 - lazy's own split.
+    cap = _multabench._MAX_TRAIN, _multabench._MAX_TEST  # noqa: SLF001 - as above.
+    n_splits, n_repeats, seed = scheme
+    splits = list(
+        model_selection.RepeatedStratifiedKFold(
+            n_splits=n_splits, n_repeats=n_repeats, random_state=seed
+        ).split(np.zeros(len(y)), y)
+    )
     folds = {}
     for fold in args.folds:
-        train, test = _multabench.split(n_rows, fold, "10k")
-        train = train[_common.draw(len(train), args.n_train, args.seed)]
-        test = test[_common.draw(len(test), args.n_test, args.seed + 1)]
+        train, test = splits[fold]
+        train = _common.draw_classes(train, y[train], cap[0], seed + fold)
+        test = _common.draw_classes(test, y[test], cap[1], seed + fold)
+        train = _common.draw_classes(train, y[train], args.n_train, args.seed)
+        test = _common.draw_classes(test, y[test], args.n_test, args.seed + 1)
         folds[fold] = (train, test)
     return folds
 
@@ -714,6 +784,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "command": [sys.argv[0], *(sys.argv[1:] if argv is None else argv)],
         "settings": vars(args),
         "split": SPLIT,
+        "class_split": CLASS_SPLIT,
         "datasets": {},
         "started": start,
         "ended": None,
@@ -730,8 +801,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                 row = _model_base(model_spec, base, args)
                 _write({**row, "error": _message(error)}, args.out)
             continue
-        folds = _folds(len(data[1]), args)
+        folds = _folds(data[1], args)
+        task = _task(data[1])
+        base["task"] = task
         manifest["datasets"][name] = {
+            "task": task,
             "n_rows": len(data[1]),
             "modalities": data[2],
             "folds": {

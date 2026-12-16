@@ -183,8 +183,13 @@ def test_models_lists_every_version_and_marks_the_defaults(monkeypatch, capsys):
     ]
     expected = []
     for name in [*lazy.list_estimators(), *lazy.encoders.DEFAULT_MODELS]:
-        expected.extend([name, version] for version in lazy.list_versions(name))
+        for version in lazy.list_versions(name):
+            expected.append([name, version])
+            # A classifier of its own follows its version.
+            if f"{name}:{version}:classifier" in _hub.CHECKPOINTS:
+                expected.append([name, f"{version}:classifier"])
     assert [row[:2] for row in rows[1:]] == expected
+    assert ["tabicl", "v2:classifier"] in expected
     defaults = {row[0]: row[1] for row in rows[1:] if row[2] == "yes"}
     assert defaults == {**lazy.DEFAULT_VERSIONS, **lazy.encoders.DEFAULT_MODELS}
 
@@ -196,10 +201,10 @@ def test_models_reports_which_licences_allow_commercial_use(
     assert _cli.main(["models"]) == 0
     rows = [line.split() for line in capsys.readouterr().out.splitlines()[1:]]
     assert {(row[0], row[1]): row[4] == "yes" for row in rows} == {
-        (spec.backend, spec.version): spec.commercial_use
-        for spec in [
-            *_hub.CHECKPOINTS.values(),
-            *_hub.ENCODER_CHECKPOINTS.values(),
+        tuple(key.split(":", 1)): spec.commercial_use
+        for key, spec in [
+            *_hub.CHECKPOINTS.items(),
+            *_hub.ENCODER_CHECKPOINTS.items(),
         ]
     }
 
@@ -239,11 +244,28 @@ def test_download_fetches_each_named_checkpoint(monkeypatch, capsys):
 
     monkeypatch.setattr(_hub, "download_checkpoint", download)
     assert _cli.main(["download", "tabpfn:v2.5", "tabicl"]) == 0
-    assert calls == [("tabpfn:v2.5", None), ("tabicl", None)]
+    # TabICL's classifier, a file of its own, comes with its regressor.
+    assert calls == [
+        ("tabpfn:v2.5", None),
+        ("tabicl", None),
+        ("tabicl:v2:classifier", None),
+    ]
     assert capsys.readouterr().out.splitlines() == [
         str(pathlib.Path("/cache/tabpfn:v2.5")),
         str(pathlib.Path("/cache/tabicl")),
+        str(pathlib.Path("/cache/tabicl:v2:classifier")),
     ]
+
+
+def test_download_of_a_classifier_by_its_key_fetches_it_alone(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        _hub,
+        "download_checkpoint",
+        lambda name, version=None: calls.append(name) or pathlib.Path(name),
+    )
+    assert _cli.main(["download", "tabicl:v2:classifier"]) == 0
+    assert calls == ["tabicl:v2:classifier"]
 
 
 def test_download_of_an_unknown_name_exits_2_naming_the_choices(

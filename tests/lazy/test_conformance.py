@@ -1427,6 +1427,8 @@ def test_a_version_without_a_commit_or_a_recipe_is_a_problem(monkeypatch):
     assert _conformance.problems(lazy.TabICLQuantile, "tabicl") == [
         "checkpoint tabicl:v9 pins no full commit hash (revision='main')",
         "no recipe for version 'v9' in recipes",
+        # TabICL classifies, so each of its versions has a class limit.
+        "a classifier declares max_classes for every version: ['v9'] lack one",
     ]
 
 

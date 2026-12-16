@@ -3,8 +3,9 @@
 """What the benchmarks of a backend share.
 
 :func:`setup` records what a run ran on, as "Measurements" in CLAUDE.md
-asks; :func:`sample`, :func:`draw`, :func:`tabular` and :func:`days` prepare
-the rows, :func:`score` scores a fitted model from one prediction,
+asks; :func:`sample`, :func:`draw`, :func:`draw_classes`, :func:`tabular`
+and :func:`days` prepare the rows, :func:`score` scores a fitted model from
+one prediction, :func:`score_classes` a fitted classifier,
 :func:`peak_memory` measures the peak memory of a block, and :func:`append`
 and :func:`check_header` add rows to a file of results only under its own
 columns. The benchmarks import this module from their own folder::
@@ -30,6 +31,7 @@ import pandas as pd
 
 import lazy
 from lazy import metrics
+from lazy.models import _members
 
 _PACKAGES = (
     "lazy-tfm",
@@ -137,6 +139,76 @@ def draw(n_rows: int, n: int | None, seed: int) -> np.ndarray:
     if n is None or n >= n_rows:
         return np.arange(n_rows)
     return np.sort(np.random.default_rng(seed).permutation(n_rows)[:n])
+
+
+def draw_classes(
+    rows: np.ndarray, labels: np.ndarray, n: int | None, seed: int
+) -> np.ndarray:
+    """At most ``n`` of ``rows``, stratified by class, drawn with ``seed``.
+
+    Each class gets one row first, as long as ``n`` has room (the largest
+    classes first, ties broken at random), and the rest go by each class's
+    share of ``rows``, by largest remainder: lazy's stratified bags
+    (:func:`lazy.models._members.stratum_counts`). The rows of each class
+    are then drawn at random, so a rare class is kept whatever the seed,
+    and a class of one row is never an error.
+
+    Args:
+        rows: Row positions, shape (n_rows,).
+        labels: The class of each, shape (n_rows,).
+        n: The most rows to keep; ``None`` keeps them all.
+        seed: The seed of the draw.
+
+    Returns:
+        The positions kept, sorted, shape (min(n, n_rows),).
+    """
+    rows = np.asarray(rows)
+    if n is None or n >= len(rows):
+        return np.sort(rows)
+    rng = np.random.default_rng(seed)
+    _, codes = np.unique(np.asarray(labels), return_inverse=True)
+    counts = _members.stratum_counts(np.bincount(codes), n, rng)
+    kept = [
+        rng.choice(rows[codes == code], count, replace=False)
+        for code, count in enumerate(counts)
+    ]
+    return np.sort(np.concatenate(kept))
+
+
+def score_classes(
+    model: Any, X: pd.DataFrame, y: np.ndarray
+) -> dict[str, float]:
+    """A classifier's class scores, from one prediction.
+
+    A test label the model never saw is scored as a class of probability
+    zero (``unseen="floor"``), with a warning, rather than failing the row.
+
+    Args:
+        model: A fitted classifier, or a pipeline that ends in one.
+        X: The test features.
+        y: Their labels, shape (n,).
+
+    Returns:
+        The mean log loss, Brier score and RPS (NaN unless the labels are an
+        ordered categorical), the accuracy, the balanced accuracy, the
+        expected calibration error and the number of classes the model
+        knows; :func:`lazy.metrics.summarize_classes`.
+    """
+    classes = getattr(model, "_final_estimator", model).classes_
+    ordered = bool(getattr(getattr(y, "dtype", None), "ordered", False))
+    table = metrics.summarize_classes(
+        y, model.predict_proba(X), classes, ordered=ordered, unseen="floor"
+    )
+    names = (
+        "log_loss",
+        "brier",
+        "rps",
+        "accuracy",
+        "balanced_accuracy",
+        "ece",
+    )
+    found = {name: float(table[name].iloc[0]) for name in names}
+    return {**found, "n_classes": int(table["n_classes"].iloc[0])}
 
 
 def score(model: Any, X: pd.DataFrame, y: np.ndarray) -> dict[str, float]:

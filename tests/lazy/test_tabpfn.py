@@ -209,9 +209,7 @@ def test_the_oldest_recipes_are_what_upstream_ships_for_them(version):
 _NOT_PINNED = {
     "APPEND_GROUP_AGGREGATES": "acts only with group_col, which lazy sets None",
     "AVERAGE_BEFORE_SOFTMAX": "lazy passes average_before_softmax=False",
-    "CLASS_SHIFT_METHOD": "acts on classification only",
     "MAX_CPU_SAMPLES": "a size limit that raises; changes no prediction",
-    "MAX_NUMBER_OF_CLASSES": "acts on classification only",
     "MAX_NUMBER_OF_FEATURES": "a size limit that warns; changes no prediction",
     "MAX_NUMBER_OF_SAMPLES": "a size limit that warns; changes no prediction",
     "MIN_CARDINALITY_FOR_TEXT": "lazy gives numeric columns, no text",
@@ -224,7 +222,6 @@ _NOT_PINNED = {
     "TEXT_N_COMPONENTS": "acts only with TRANSFORM_TEXT",
     "TRANSFORM_DATES": "lazy gives numeric columns, no dates",
     "TRANSFORM_TEXT": "lazy gives numeric columns, no text",
-    "USE_SKLEARN_16_DECIMAL_PRECISION": "classification output only",
     "_CLASSIFICATION_DEFAULT_OUTLIER_REMOVAL_STD": "acts on classification",
     "_REGRESSION_DEFAULT_OUTLIER_REMOVAL_STD": (
         "OUTLIER_REMOVAL_STD is pinned, so no default resolves"
@@ -233,14 +230,17 @@ _NOT_PINNED = {
 """``InferenceConfig`` fields lazy leaves to upstream, each with its reason.
 
 A field of the installed tabpfn that is neither pinned nor here fails the
-test below: decide whether it changes a regression prediction, then pin it
-in ``_RECIPES`` or add it here with the reason.
+test below: decide whether it changes a prediction, then pin it in
+``_RECIPES`` (or a classifier's in ``_CLASS_RECIPES``) or add it here with
+the reason.
 """
 
 
 def test_every_upstream_setting_is_pinned_or_named_as_left_to_upstream():
     inference_config = pytest.importorskip("tabpfn.inference_config")
-    handed = set().union(*tabpfn._RECIPES.values())
+    handed = set().union(
+        *tabpfn._RECIPES.values(), *tabpfn._CLASS_RECIPES.values()
+    )
     for version in VERSIONS:
         for group in (_group(), _group("none")):
             handed |= set(_settings(version, group, None))
