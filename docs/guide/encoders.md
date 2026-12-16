@@ -448,7 +448,9 @@ component below it holds only rounding, as would a column constant up to
 rounding if it were scaled to unit variance. A model that ranks its inputs,
 such as TabPFN v3.5, would read that rounding as signal. When the sources
 have fewer components in all than `n_columns`, they keep them all, and fewer
-columns, with a warning.
+columns, with a warning. With `noise_floor=True`, a source reduced by PCA
+also leaves out its components below the noise of its width and rows
+([The noise floor](#the-noise-floor)).
 
 A table that a projection reduces, as with `table="reduce"`, gives columns
 named `table__pc0` onwards, so a column of items named `table` is refused at
@@ -691,6 +693,9 @@ lazy.Tabularizer(
     {"poster": lazy.Source("image", columns=30), "synopsis": "text"},
     table=lazy.Source(method="corr", weight=2.0),
 )
+
+# Only the principal components above the noise floor.
+lazy.Tabularizer(columns, noise_floor=True)
 ```
 
 **Evidence.** [#685](https://github.com/biprateep/lazy-tfm/issues/685)
@@ -720,6 +725,58 @@ selected by `"corr"` by 0.8% on average, and in 18 of 24 paired runs.
 - **No setting was best everywhere.** On mango_mass with TabPFN, the block
   beside `table="reduce"` was 3 percentage points better than the
   default.
+
+### The noise floor
+
+On a small context, most of a wide embedding's principal components are
+noise, yet each is ranked against the table's. At 200 rows of galaxies, a
+512-column CLIP embedding took 94 to 96 of the 120 columns on three splits,
+and `"corr"` kept 11 of the 13 columns of photometry
+([#696](https://github.com/biprateep/lazy-tfm/issues/696)).
+`noise_floor=True`, off by default, keeps only the components that stand
+above noise.
+
+For $m_k$ independent columns over $n_k$ rows, the eigenvalues of their
+sample correlation matrix fill, as both grow, the Marchenko-Pastur interval,
+whose upper edge is
+
+$$
+\lambda_{+,k} = \left(1 + \sqrt{\frac{m_k}{n_k - 1}}\right)^2,
+$$
+
+with the $n_k - 1$ degrees of freedom that the rows keep once centred. It is
+6.8 for 512 columns at 200 rows, 2.9 at 1,000 and 1.5 at 10,000. Component
+$i$ of source $k$ is kept only if
+
+$$
+\frac{\lambda_{ki}}{\bar\sigma_k^2} > \lambda_{+,k}, \qquad
+\bar\sigma_k^2 = \frac{1}{m_k} \sum_j \operatorname{var}(z_{kj}),
+$$
+
+the variance it explains in units of the mean variance of the source's
+columns that vary, which makes it an eigenvalue of their correlation matrix;
+the first is always kept. The components below the edge leave the ranking,
+so their columns go to the other sources that share the budget: a selected
+table whose share then covers its columns passes whole. When the sources
+have fewer components above the floor than the budget, they keep them all,
+and fewer columns, with a warning that names the sources cut.
+`noise_floor_` gives, for each source the floor cut, the number of its
+components above its edge and the edge; `methods_` gives the columns it kept.
+
+The floor applies to the sources reduced by `"pca"`, a `"pls"` or `"corr"`
+that falls back to PCA included, and so to the default reduction of
+`reducer="mlp"` and its network's width. The other methods are ranked as
+without it:
+
+- **A selection** keeps raw columns by its own rule. Its share is ranked by
+  its principal components, but a narrow table of correlated columns, such as
+  photometry, has few components above its edge, though each column is
+  informative, so the floor would cut the table by its own correlations. So
+  the table, by default selected by `"corr"`, never loses columns to the
+  noise of an embedding, and keeps its own share.
+- **`"pls"`** keeps only the directions whose cross-validated $Q^2$ is above
+  0, its own test against noise.
+- **`"random"`** draws its directions, so they have no spectrum to cut.
 
 ### Sources: budgets, methods and weights
 
