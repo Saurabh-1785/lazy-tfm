@@ -560,3 +560,36 @@ def test_checkpoint_differentiable_class_parity_and_gradients(backend):
             bool(context.grad.isfinite().all())
             and float(context.grad.abs().sum()) > 0
         )
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("version", ["v2", "v2.5", "v2.6", "v3"])
+def test_tabpfn_pre_v35_checkpoint_differentiable_class_parity(version):
+    pytest.importorskip("tabpfn")
+    X, y, X_test, y_test = _class_data(n_rows=42, seed=4)
+    for cache in (False, True):
+        model = lazy.TabPFNBarDistribution(
+            version=version,
+            n_estimators=2,
+            transforms=("none",),
+            kv_cache=cache,
+            device="cpu",
+            progress=False,
+            random_state=0,
+        ).fit(X, y)
+        before = model.predict_proba(X_test)
+        query = torch.tensor(X_test, requires_grad=True)
+        context = torch.tensor(X, requires_grad=True)
+        dist = model._differentiable_density(query, context, y)
+        np.testing.assert_allclose(
+            dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+        )
+        dist.log_prob(np.searchsorted(model.classes_, y_test)).sum().backward()
+        assert (
+            bool(query.grad.isfinite().all())
+            and float(query.grad.abs().sum()) > 0
+        )
+        assert (
+            bool(context.grad.isfinite().all())
+            and float(context.grad.abs().sum()) > 0
+        )

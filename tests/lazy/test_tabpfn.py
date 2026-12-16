@@ -67,6 +67,7 @@ def _without_softmax(recipe):
 
 def test_every_version_has_a_pinned_recipe():
     assert set(tabpfn._RECIPES) == set(VERSIONS)
+    assert set(tabpfn._CLASS_RECIPES) == set(VERSIONS)
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -103,6 +104,74 @@ def test_auto_temperature_and_clip_are_each_versions_own(
     est = tabpfn.TabPFNBarDistribution(version=version)
     assert est._auto_softmax_temperature() == temperature
     assert est._auto_outlier_threshold() == threshold
+
+
+@pytest.mark.parametrize(
+    ("version", "temperature", "threshold"),
+    [
+        ("v2", 0.9, 12.0),
+        ("v2.5", 0.9, 12.0),
+        ("v2.6", 0.9, None),
+        ("v3", 0.9, 12.0),
+        ("v3.5", 1.0, 12.0),
+        ("v3.5-fast", 1.0, 12.0),
+    ],
+)
+def test_classifier_auto_temperature_and_clip_are_each_versions_own(
+    version, temperature, threshold
+):
+    est = tabpfn.TabPFNBarDistribution(version=version)
+    est.task_ = "classification"
+    assert est._auto_softmax_temperature() == temperature
+    assert est._auto_outlier_threshold() == threshold
+
+
+@pytest.mark.parametrize(
+    ("version", "separate", "expected_which"),
+    [
+        ("v2", True, "classifier"),
+        ("v2.5", True, "classifier"),
+        ("v2.6", True, "classifier"),
+        ("v3", True, "classifier"),
+        ("v3.5", False, "regressor"),
+        ("v3.5-fast", False, "regressor"),
+    ],
+)
+def test_classifier_routing_separates_pre_v35_checkpoints_and_cache_keys(
+    version, separate, expected_which, tmp_path
+):
+    torch = pytest.importorskip("torch")
+    reg = tabpfn.TabPFNBarDistribution(version=version, device="cpu")
+    reg.device_ = "cpu"
+    reg.mixed_precision_ = False
+    reg.task_ = "regression"
+    clf = tabpfn.TabPFNBarDistribution(version=version, device="cpu")
+    clf.device_ = "cpu"
+    clf.mixed_precision_ = False
+    clf.task_ = "classification"
+
+    reg_spec = reg._checkpoint_spec()
+    clf_spec = clf._checkpoint_spec()
+    if separate:
+        assert clf_spec is _hub.get_checkpoint(
+            "tabpfn", f"{version}:classifier"
+        )
+        assert clf_spec != reg_spec
+        assert clf._network_loader()[0] == f"{torch.float32}:classifier"
+    else:
+        assert clf_spec is reg_spec
+        assert clf._network_loader()[0] == torch.float32
+
+    seen = []
+
+    def fake_load(**kwargs):
+        seen.append(kwargs["which"])
+        return [torch.nn.Module()], [{}], None, None
+
+    ckpt = tmp_path / "weights.ckpt"
+    ckpt.write_bytes(b"")
+    clf._read_network(fake_load, ckpt)
+    assert seen == [expected_which]
 
 
 @pytest.mark.parametrize("threshold", [None, 3.0])
@@ -222,7 +291,9 @@ _NOT_PINNED = {
     "TEXT_N_COMPONENTS": "acts only with TRANSFORM_TEXT",
     "TRANSFORM_DATES": "lazy gives numeric columns, no dates",
     "TRANSFORM_TEXT": "lazy gives numeric columns, no text",
-    "_CLASSIFICATION_DEFAULT_OUTLIER_REMOVAL_STD": "acts on classification",
+    "_CLASSIFICATION_DEFAULT_OUTLIER_REMOVAL_STD": (
+        "OUTLIER_REMOVAL_STD is resolved and pinned in _CLASS_RECIPES"
+    ),
     "_REGRESSION_DEFAULT_OUTLIER_REMOVAL_STD": (
         "OUTLIER_REMOVAL_STD is pinned, so no default resolves"
     ),
@@ -737,6 +808,99 @@ def test_an_explicit_recipe_reaches_upstream_bare(small, outlier_threshold):
         steps = [name for name, _ in member.target_transform.steps]
         assert steps == ["standardize_target"]
         assert member.outlier_removal_std == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "limit", "encoding"),
+    [
+        ("v2", 1_000_000, "ordinal_very_common_categories_shuffled"),
+        ("v2.5", 500, "ordinal_very_common_categories_shuffled"),
+        ("v2.6", 680, "ordinal_very_common_categories_shuffled"),
+        ("v3", 200, "ordinal_very_common_categories_shuffled"),
+        ("v3.5", 768, "ordinal_shuffled"),
+        ("v3.5-fast", 768, "ordinal_shuffled"),
+    ],
+)
+def test_an_explicit_classifier_recipe_uses_classifier_limits_and_encoding(
+    version, limit, encoding
+):
+    """_CLASS_RECIPES merges before explicit transforms override the list."""
+    settings = tabpfn._upstream_settings(version, _group("none"), None, 4, True)
+    (config,) = settings["PREPROCESS_TRANSFORMS"]
+    assert config["name"] == "none"
+    assert config["categorical_name"] == encoding
+    assert config["global_transformer_name"] is None
+    assert config["append_original"] is False
+    assert config["max_features_per_estimator"] == limit
+    assert settings["FINGERPRINT_FEATURE"] is False
+    assert settings["POLYNOMIAL_FEATURES"] == "no"
+    assert settings["CLASS_SHIFT_METHOD"] == "shuffle"
+    assert settings["MAX_NUMBER_OF_CLASSES"] == (
+        160 if version in ("v3", "v3.5", "v3.5-fast") else 10
+    )
+
+
+def test_every_tabpfn_version_confirms_its_native_class_limit():
+    assert tabpfn.TabPFNBarDistribution.max_classes == {
+        "v2": 10,
+        "v2.5": 10,
+        "v2.6": 10,
+        "v3": 160,
+        "v3.5": 160,
+        "v3.5-fast": 160,
+    }
+    assert tabpfn.TabPFNBarDistribution.unconfirmed_classes == frozenset()
+
+
+def _fake_classifier(version, transforms, subsample_feature_indices=None):
+    settings = tabpfn._upstream_settings(
+        version, _group(transforms), None, 4, True
+    )
+    poly = settings.get("POLYNOMIAL_FEATURES", "no")
+    configs = [
+        types.SimpleNamespace(
+            preprocess_config=types.SimpleNamespace(
+                name=pre["name"],
+                append_original=pre["append_original"],
+                global_transformer_name=pre["global_transformer_name"],
+            ),
+            polynomial_features=poly,
+        )
+        for pre in settings["PREPROCESS_TRANSFORMS"]
+    ]
+    handle = types.SimpleNamespace(
+        ensemble_configs_=configs,
+        ensemble_preprocessor_=types.SimpleNamespace(
+            subsample_feature_indices=subsample_feature_indices
+        ),
+    )
+    model = tabpfn.TabPFNBarDistribution(version=version)
+    model.task_ = "classification"
+    model.handles_ = [handle]
+    return model
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_classifier_differentiates_own_recipe_when_unsubsampled_none(version):
+    """Differentiable shortcut accepts unsubsampled ``none``."""
+    if version in ("v3.5", "v3.5-fast"):
+        assert (
+            _fake_classifier(version, None)._differentiates_own_recipe() is True
+        )
+    else:
+        assert (
+            _fake_classifier(version, None)._differentiates_own_recipe()
+            is False
+        )
+    assert (
+        _fake_classifier(version, "none")._differentiates_own_recipe() is True
+    )
+    assert (
+        _fake_classifier(
+            version, "none", subsample_feature_indices=[[0, 1]]
+        )._differentiates_own_recipe()
+        is False
+    )
 
 
 def test_only_the_identity_is_left_to_tabpfn():

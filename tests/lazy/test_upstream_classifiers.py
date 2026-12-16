@@ -16,6 +16,7 @@ import dataclasses
 import functools
 import importlib
 import inspect
+import json
 import pickle
 import sys
 
@@ -338,56 +339,87 @@ def _bagged_groups(n_estimators):
     )
 
 
-def test_a_bagged_classifier_member_gets_upstreams_preprocessor(monkeypatch):
+def test_a_bagged_classifier_member_gets_upstreams_preprocessor():
     """A classifier shares its preprocessors in blocks, with no target ones.
 
-    Checked on v3's two preprocessors, standing in for a classifying
-    version with more than one, against upstream's own assignment.
+    Checked on every version with two classifier preprocessors against
+    upstream's own assignment.
     """
     ensemble = pytest.importorskip("tabpfn.preprocessing.ensemble")
     configs = pytest.importorskip("tabpfn.preprocessing.configs")
-    monkeypatch.setitem(
-        tabpfn._CLASS_RECIPES, "v3", tabpfn._CLASS_RECIPES["v3.5"]
-    )
-    preprocessors = tabpfn._RECIPES["v3"]["PREPROCESS_TRANSFORMS"]
-    upstream = ensemble.generate_classification_ensemble_configs(
-        num_estimators=6,
-        add_fingerprint_feature=True,
-        polynomial_features="no",
-        feature_shift_decoder="shuffle",
-        preprocessor_configs=[
-            configs.PreprocessorConfig(**fields) for fields in preprocessors
-        ],
-        class_shift_method="shuffle",
-        n_classes=3,
-        random_state=0,
-        num_models=1,
-        outlier_removal_std=None,
-    )
-    expected = [dataclasses.asdict(c.preprocess_config) for c in upstream]
-    found = [
+    for version in ("v2", "v2.5", "v2.6", "v3"):
+        preprocessors = tabpfn._CLASS_RECIPES[version]["PREPROCESS_TRANSFORMS"]
+        upstream = ensemble.generate_classification_ensemble_configs(
+            num_estimators=6,
+            add_fingerprint_feature=True,
+            polynomial_features="no",
+            feature_shift_decoder="shuffle",
+            preprocessor_configs=[
+                configs.PreprocessorConfig(**fields) for fields in preprocessors
+            ],
+            class_shift_method="shuffle",
+            n_classes=3,
+            random_state=0,
+            num_models=1,
+            outlier_removal_std=None,
+        )
+        expected = [dataclasses.asdict(c.preprocess_config) for c in upstream]
+        found = [
+            tabpfn._upstream_settings(version, group, None, 6, True)[
+                "PREPROCESS_TRANSFORMS"
+            ][0]
+            for group in _bagged_groups(6)
+        ]
+        assert found == expected
+    # A regressor pairs them with its target transforms instead.
+    reg_preprocessors = tabpfn._RECIPES["v3"]["PREPROCESS_TRANSFORMS"]
+    reg_slots = [
+        tabpfn._upstream_settings("v3", group, None, 6)[
+            "PREPROCESS_TRANSFORMS"
+        ][0]
+        for group in _bagged_groups(6)
+    ]
+    assert reg_slots != [
         tabpfn._upstream_settings("v3", group, None, 6, True)[
             "PREPROCESS_TRANSFORMS"
         ][0]
         for group in _bagged_groups(6)
     ]
-    assert found == expected
-    # A regressor pairs them with its target transforms instead.
-    assert [
-        tabpfn._upstream_settings("v3", group, None, 6)[
-            "PREPROCESS_TRANSFORMS"
-        ][0]
-        for group in _bagged_groups(6)
-    ] != expected
+    assert set(map(json.dumps, reg_slots)) == {
+        json.dumps(p) for p in reg_preprocessors
+    }
 
 
 def test_a_classifiers_settings_are_the_recipe_and_its_class_fields():
-    (group, *_) = _bagged_groups(1)
-    regression = tabpfn._upstream_settings("v3.5", group, 12.0, 1)
-    on = tabpfn._upstream_settings("v3.5", group, 12.0, 1, True)
-    off = tabpfn._upstream_settings("v3.5", group, 12.0, 1, False)
+    unbagged = _members.plan(
+        n_estimators=1,
+        transforms=_transforms.parse("auto"),
+        native_transforms=tabpfn.TabPFNBarDistribution.native_transforms,
+        feature_shuffle=True,
+        bag_rows=40,
+        n_rows=40,
+        n_features=2,
+        random_state=0,
+        supports_native_bagging=False,
+    )[0]
+    regression = tabpfn._upstream_settings("v3.5", unbagged, 12.0, 1)
+    on = tabpfn._upstream_settings("v3.5", unbagged, 12.0, 1, True)
+    off = tabpfn._upstream_settings("v3.5", unbagged, 12.0, 1, False)
     assert on == {**regression, **tabpfn._CLASS_RECIPES["v3.5"]}
     assert off == {**on, "CLASS_SHIFT_METHOD": None}
+    (bagged, *_) = _bagged_groups(1)
+    for version in ("v2", "v2.5", "v2.6", "v3"):
+        clf_on = tabpfn._upstream_settings(version, unbagged, None, 1, True)
+        clf_off = tabpfn._upstream_settings(version, unbagged, None, 1, False)
+        assert clf_on["CLASS_SHIFT_METHOD"] == "shuffle"
+        assert clf_off == {**clf_on, "CLASS_SHIFT_METHOD": None}
+        for key, value in tabpfn._CLASS_RECIPES[version].items():
+            if key != "OUTLIER_REMOVAL_STD":
+                assert clf_on[key] == value
+        bag_on = tabpfn._upstream_settings(version, bagged, None, 1, True)
+        assert bag_on["PREPROCESS_TRANSFORMS"] == (
+            tabpfn._CLASS_RECIPES[version]["PREPROCESS_TRANSFORMS"][0],
+        )
 
 
 # -- the pinned weights ----------------------------------------------------
@@ -425,7 +457,9 @@ def test_tabicls_class_limit_is_its_classifiers_own():
 
 
 @pytest.mark.checkpoint
-@pytest.mark.parametrize("version", ["v3.5", "v3.5-fast"])
+@pytest.mark.parametrize(
+    "version", ["v2", "v2.5", "v2.6", "v3", "v3.5", "v3.5-fast"]
+)
 def test_tabpfn_classifies_as_upstream_on_the_pinned_weights(version):
     upstream = pytest.importorskip("tabpfn")
     X, labels = _classes(160, 4)
@@ -440,14 +474,120 @@ def test_tabpfn_classifies_as_upstream_on_the_pinned_weights(version):
         rtol=0,
         atol=FLOAT32_ATOL,
     )
+    if version in ("v3", "v3.5", "v3.5-fast"):
+        assert model.max_classes[version] == 160
+    else:
+        assert model.max_classes[version] == 10
 
 
 @pytest.mark.checkpoint
-@pytest.mark.parametrize("version", ["v3.5", "v3.5-fast"])
+@pytest.mark.parametrize("version", ["v2", "v2.5", "v2.6", "v3"])
+def test_tabpfn_pre_v35_classifies_options_ecoc_and_pickle(version):
+    upstream = pytest.importorskip("tabpfn")
+    pandas = pytest.importorskip("pandas")
+    rng = np.random.default_rng(7)
+    raw = rng.normal(size=(90, 4))
+    X = pandas.DataFrame(
+        {
+            "x0": raw[:, 0],
+            "x1": raw[:, 1],
+            "cat": pandas.Categorical(
+                np.where(
+                    raw[:, 2] > 0, "a", np.where(raw[:, 2] > -0.7, "b", "c")
+                )
+            ),
+            "x3": raw[:, 3],
+        }
+    )
+    X.iloc[1, 0] = np.nan
+    X.iloc[4, 2] = np.nan
+    labels = np.array(["k0", "k1", "k2"] * 30)
+
+    for kv_cache, class_shuffle in ((False, False), (True, True)):
+        model = lazy.TabPFNBarDistribution(
+            version=version,
+            n_estimators=2,
+            kv_cache=kv_cache,
+            class_shuffle=class_shuffle,
+            device="cpu",
+            progress=False,
+            random_state=2,
+        ).fit(X.iloc[:60], labels[:60])
+        from lazy import _inputs  # noqa: PLC0415 - only here.
+
+        f_tr, _ = _inputs.to_frame(X.iloc[:60])
+        X_tr = _inputs.numeric_frame(f_tr, True, model.categories_).to_numpy()
+        f_te, _ = _inputs.to_frame(X.iloc[60:])
+        X_te = _inputs.numeric_frame(f_te, True, model.categories_).to_numpy()
+        reference = upstream.TabPFNClassifier(**model.regressor_.get_params())
+        reference.fit(X_tr, np.searchsorted(model.classes_, labels[:60]))
+        probs = model.predict_proba(X.iloc[60:])
+        np.testing.assert_array_equal(
+            model.regressor_.predict_raw_logits(X_te),
+            reference.predict_raw_logits(X_te),
+        )
+        # Upstream applies temperature and softmax in float32 (vs float64 in
+        # lazy), which differs by ~2e-6 on v2.6 logits of magnitude ~200.
+        np.testing.assert_allclose(
+            probs, reference.predict_proba(X_te), rtol=0, atol=1e-5
+        )
+        restored = pickle.loads(pickle.dumps(model))
+        np.testing.assert_array_equal(
+            restored.predict_proba(X.iloc[60:]), probs
+        )
+
+    # Bagged fit across multi-preprocessor versions.
+    bagged = lazy.TabPFNBarDistribution(
+        version=version,
+        n_estimators=2,
+        bag_size=30,
+        device="cpu",
+        progress=False,
+        random_state=0,
+    ).fit(X.iloc[:60], labels[:60])
+    assert bagged.predict_proba(X.iloc[60:]).shape == (30, 3)
+
+    # Past 10 classes: v3 runs natively, v2..v2.6 need class_extension="ecoc".
+    X13, y13 = _classes(90, 13, seed=3)
+    if version == "v3":
+        native13 = lazy.TabPFNBarDistribution(
+            version="v3", n_estimators=2, device="cpu", progress=False
+        ).fit(X13[:65], y13[:65])
+        assert native13.predict_proba(X13[65:]).shape == (25, 13)
+        assert "lazy_ecoc" not in native13.provenance_
+    else:
+        with pytest.raises(ValueError, match="at most 10 classes"):
+            lazy.TabPFNBarDistribution(
+                version=version, n_estimators=2, device="cpu", progress=False
+            ).fit(X13[:65], y13[:65])
+        ext = lazy.TabPFNBarDistribution(
+            version=version,
+            n_estimators=2,
+            class_extension="ecoc",
+            device="cpu",
+            progress=False,
+        ).fit(X13[:65], y13[:65])
+        assert ext.predict_proba(X13[65:]).shape == (25, 13)
+        assert "lazy_ecoc" in ext.provenance_
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("version", ["v2", "v2.5", "v2.6", "v3"])
+def test_tabpfn_regression_is_bitwise_unchanged_around_classification(version):
+    _assert_regression_bitwise(lazy.TabPFNBarDistribution, version=version)
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    "version", ["v2", "v2.5", "v2.6", "v3", "v3.5", "v3.5-fast"]
+)
 def test_the_class_recipes_are_what_the_checkpoints_store(version):
     upstream = pytest.importorskip("tabpfn")
+    ckpt_version = (
+        version if version.startswith("v3.5") else f"{version}:classifier"
+    )
     path = tabpfn.path_for_tabpfn(
-        _hub.get_checkpoint("tabpfn", version).download()
+        _hub.get_checkpoint("tabpfn", ckpt_version).download()
     )
     stored = upstream.TabPFNClassifier(
         model_path=path, device="cpu"
@@ -455,11 +595,18 @@ def test_the_class_recipes_are_what_the_checkpoints_store(version):
     recipe = {**tabpfn._RECIPES[version], **tabpfn._CLASS_RECIPES[version]}
     fields = dataclasses.asdict(stored)
     fields["PREPROCESS_TRANSFORMS"] = tuple(fields["PREPROCESS_TRANSFORMS"])
-    del recipe["SOFTMAX_TEMPERATURE"], recipe["OUTLIER_REMOVAL_STD"]
+    fields["OUTLIER_REMOVAL_STD"] = stored.get_resolved_outlier_removal_std(
+        "classifier"
+    )
+    expected_temp = recipe.pop("SOFTMAX_TEMPERATURE")
+    recipe.pop("REGRESSION_Y_PREPROCESS_TRANSFORMS", None)
     assert {k: fields[k] for k in recipe} == recipe
-    assert stored.SOFTMAX_TEMPERATURE == 1.0
+    assert stored.SOFTMAX_TEMPERATURE == expected_temp
     assert stored.AVERAGE_BEFORE_SOFTMAX is False
-    assert tabpfn.TabPFNBarDistribution.max_classes[version] == 160
+    assert (
+        tabpfn.TabPFNBarDistribution.max_classes[version]
+        == stored.MAX_NUMBER_OF_CLASSES
+    )
 
 
 def _refuse(*args, **kwargs):
@@ -470,13 +617,17 @@ def _refuse(*args, **kwargs):
 def test_a_tabpfn_version_without_a_classifier_names_those_with_one(
     monkeypatch,
 ):
+    monkeypatch.delitem(tabpfn._CLASS_RECIPES, "v3")
     monkeypatch.setattr(
         tabpfn.TabPFNBarDistribution, "_import_backend", _refuse
     )
     X = np.random.default_rng(0).normal(size=(30, 2))
     with pytest.raises(
         NotImplementedError,
-        match=r"TabPFN v3 does not .*TabPFN v3\.5 and v3\.5-fast classify\.",
+        match=(
+            r"TabPFN v3 does not .*TabPFN v2, v2\.5, v2\.6, v3\.5 and "
+            r"v3\.5-fast classify\."
+        ),
     ):
         lazy.TabPFNBarDistribution(version="v3").fit(
             X, np.array(["a", "b", "c"] * 10)
@@ -489,12 +640,18 @@ def test_the_class_limit_error_splits_a_backends_versions_by_classifier(
     """A version without a classifier is listed with those still to come."""
     from lazy.models import _ensemble  # noqa: PLC0415 - only here.
 
-    monkeypatch.setitem(tabpfn.TabPFNBarDistribution.max_classes, "v3", 20)
+    monkeypatch.delitem(tabpfn._CLASS_RECIPES, "v2.5")
+    monkeypatch.setitem(tabpfn.TabPFNBarDistribution.max_classes, "v2.5", 20)
+    monkeypatch.setattr(
+        tabpfn.TabPFNBarDistribution,
+        "unconfirmed_classes",
+        frozenset({"v2.5"}),
+    )
     found = _ensemble._class_alternatives(15, "limix", "v2")
     ready, _, planned = found.partition("These will too")
-    assert "tabpfn at v3.5 or v3.5-fast (up to 160)" in ready
-    assert "tabpfn at v3 (up to 20, unconfirmed)" in planned
-    assert "v3 " not in ready.replace("v3.5", "")
+    assert "tabpfn at v3 or v3.5 or v3.5-fast (up to 160)" in ready
+    assert "tabpfn at v2.5 (up to 20, unconfirmed)" in planned
+    assert "v2.5" not in ready
 
 
 def test_tabicls_class_api_check_passes_on_upstreams_code(tabicl_network):
@@ -505,8 +662,11 @@ def test_tabpfns_class_api_check_passes_on_upstreams_code(tabpfn_network):
     testing.backend_checks("tabpfn", n_estimators=2)["class_api"]()
 
 
-def test_the_class_api_check_takes_a_version_without_a_classifier_refusing():
+def test_the_class_api_check_takes_a_version_without_a_classifier_refusing(
+    monkeypatch,
+):
     pytest.importorskip("tabpfn")
+    monkeypatch.delitem(tabpfn._CLASS_RECIPES, "v3")
     testing.backend_checks("tabpfn", version="v3")["class_api"]()
 
 
