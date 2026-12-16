@@ -19,8 +19,12 @@ low, median, high = model.predict_quantiles(new_table, [0.16, 0.5, 0.84]).T
 An encoder is frozen: an item's row does not depend on the items that the
 encoder was fitted on, and `fit` only checks its input, unless a parameter
 asks otherwise, as `stretch="context"` of {class}`lazy.image.Pretrained` does.
-A missing item (`None` or `NaN`) gets a row of `NaN`, which the models read as
-missing features.
+A missing item gets a row of `NaN`, which the models read as missing features.
+An item is missing if it is `None`, `NaN` or `pd.NA`, or an array, list or
+tuple of any shape that is empty or has no finite value, such as a time series
+or an image of `NaN`. An item with some finite values follows its encoder's
+rules: a series reads its gaps, and an image with a `NaN` pixel is refused. A
+string, even an empty one, is a text.
 
 An encoder that scales an item by the item's own statistics gives that scale
 as columns of its own, so that the model still reads what the scaling
@@ -1051,8 +1055,9 @@ The classical encoders are baselines that need no download, and work offline.
 
 A time series is a row of a numeric array, or a sequence of numbers of any
 length. Values that are not finite are dropped, and the rest is read as evenly
-sampled. We write $x_1, \dots, x_n$ for the values that remain, $m$ for their
-mean and $s$ for their standard deviation.
+sampled. A series with no finite value, such as a band with no observation in a
+window, is a missing item, as `None` is. We write $x_1, \dots, x_n$ for the
+values that remain, $m$ for their mean and $s$ for their standard deviation.
 
 {class}`lazy.time.Statistics` gives 13 columns:
 
@@ -1101,7 +1106,8 @@ may have any number of channels. A file is read as 8-bit values with 1 (grey),
 3 (RGB) or 4 (RGBA) channels, except a file of one channel of more than 8
 bits, such as a 16-bit or floating-point TIFF, which keeps its values and needs
 `n_channels=1`. Every image of a column has `n_channels`
-channels (3 by default), and every pixel is finite.
+channels (3 by default), and every pixel is finite, except in an image with no
+finite pixel, which is a missing item.
 
 {class}`lazy.image.Statistics` gives 8 columns per channel: the mean, the
 standard deviation, the minimum, the three quartiles and the maximum of the

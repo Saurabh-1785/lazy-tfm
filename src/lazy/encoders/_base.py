@@ -31,6 +31,8 @@ from __future__ import annotations
 import abc
 from collections.abc import Callable, Sequence
 import json
+import math
+import numbers
 import os
 from typing import Any, ClassVar
 
@@ -74,8 +76,10 @@ class BaseEncoder(
     row. ``transform``
     returns float64 embeddings, shape (n, n_features_out). A missing item
     (a scalar that :func:`pandas.isna` knows, such as ``None``, ``NaN`` or
-    ``pd.NA``) gets a row of ``NaN``, which the models read as missing
-    features, and is never passed to a subclass.
+    ``pd.NA``, or an array, list or tuple of any shape that is empty or
+    has no finite value, such as a time series or an image of ``NaN``)
+    gets a row of ``NaN``, which the models read as missing features, and
+    is never passed to a subclass.
 
     An encoder is frozen: an item's embedding does not depend on the items
     that the encoder was fitted on, and ``fit`` only validates, unless a
@@ -825,6 +829,73 @@ def positive_integer(name: str, value: object) -> int:
     return int(value)
 
 
+_ARRAYS = (np.ndarray, list, tuple, pd.Series, pd.api.extensions.ExtensionArray)
+"""The types of item that hold values, which may all be missing."""
+
+
 def _is_missing(item: Any) -> bool:
-    """Whether an item is a scalar that pandas reads as missing."""
-    return pd.api.types.is_scalar(item) and bool(pd.isna(item))
+    """Whether an item is missing, which the encoders give a row of ``NaN``.
+
+    An item is missing if it is a scalar that pandas reads as missing, such
+    as ``None``, ``NaN`` or ``pd.NA``, or an array, list or tuple of any
+    shape that is empty or has no finite value, such as a series or an
+    image of ``NaN``. A string, even an empty one, is a text.
+
+    Args:
+        item: One item.
+
+    Returns:
+        Whether it is missing.
+    """
+    if pd.api.types.is_scalar(item):
+        return bool(pd.isna(item))
+    return isinstance(item, _ARRAYS) and _has_no_finite_value(item)
+
+
+def _has_no_finite_value(item: Any) -> bool:
+    """Whether an item read as float values has none that is finite.
+
+    It reads what ``np.asarray(item, dtype=float)`` reads, a masked array's
+    values without their mask, as the encoders do.
+
+    Args:
+        item: One item of a type in :data:`_ARRAYS`.
+
+    Returns:
+        Whether it is empty or every value is not finite; ``False`` if it
+        does not read as numbers, so that the encoder's own reading says
+        why.
+    """
+    if isinstance(item, np.ma.MaskedArray):
+        item = item.data
+    # Most items start with a finite value, which settles it before a copy.
+    first = None
+    if isinstance(item, np.ndarray) and item.size:
+        first = item.flat[0]
+    elif isinstance(item, (list, tuple)) and item:
+        first = item[0]
+    if isinstance(first, numbers.Real) and math.isfinite(first):
+        return False
+    try:
+        values = np.asarray(item, dtype=float)
+    except TypeError:
+        # pd.NA, which float() refuses, is a missing value too.
+        return _all_missing(item)
+    except (ValueError, RuntimeError):
+        return False
+    return not np.isfinite(values).any()
+
+
+def _all_missing(item: Any) -> bool:
+    """Whether every value of an item is one that pandas reads as missing.
+
+    Args:
+        item: One item that does not read as float values.
+
+    Returns:
+        Whether it does, element by element; ``False`` if it cannot be read.
+    """
+    try:
+        return bool(pd.isna(np.asarray(item, dtype=object)).all())
+    except (ValueError, TypeError, RuntimeError):
+        return False
