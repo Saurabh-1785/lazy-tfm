@@ -31,6 +31,7 @@ import pandas as pd
 
 import lazy
 from lazy import metrics
+from lazy.models import _members
 
 _PACKAGES = (
     "lazy-tfm",
@@ -143,11 +144,14 @@ def draw(n_rows: int, n: int | None, seed: int) -> np.ndarray:
 def draw_classes(
     rows: np.ndarray, labels: np.ndarray, n: int | None, seed: int
 ) -> np.ndarray:
-    """At most ``n`` of ``rows``, each class in proportion, drawn with ``seed``.
+    """At most ``n`` of ``rows``, stratified by class, drawn with ``seed``.
 
-    The rows are ordered by class, at random within each, and every
-    ``len(rows) / n``-th is kept, so each class keeps its share of the rows
-    to within one, and a class of one row is never an error.
+    Each class gets one row first, as long as ``n`` has room (the largest
+    classes first, ties broken at random), and the rest go by each class's
+    share of ``rows``, by largest remainder: lazy's stratified bags
+    (:func:`lazy.models._members.stratum_counts`). The rows of each class
+    are then drawn at random, so a rare class is kept whatever the seed,
+    and a class of one row is never an error.
 
     Args:
         rows: Row positions, shape (n_rows,).
@@ -161,12 +165,14 @@ def draw_classes(
     rows = np.asarray(rows)
     if n is None or n >= len(rows):
         return np.sort(rows)
+    rng = np.random.default_rng(seed)
     _, codes = np.unique(np.asarray(labels), return_inverse=True)
-    order = np.lexsort(
-        (np.random.default_rng(seed).permutation(len(rows)), codes)
-    )
-    picked = (np.arange(n) * len(rows)) // n
-    return np.sort(rows[order[picked]])
+    counts = _members.stratum_counts(np.bincount(codes), n, rng)
+    kept = [
+        rng.choice(rows[codes == code], count, replace=False)
+        for code, count in enumerate(counts)
+    ]
+    return np.sort(np.concatenate(kept))
 
 
 def score_classes(

@@ -21,6 +21,7 @@ import pytest
 import tiny_classifiers
 
 import lazy
+from lazy import testing
 from lazy.models import _hub
 from lazy.models import _members
 from lazy.models import _transforms
@@ -526,3 +527,30 @@ def test_the_class_limit_error_splits_a_backends_versions_by_classifier(
     assert "tabpfn at v3.5 or v3.5-fast (up to 160)" in ready
     assert "tabpfn at v3 (up to 20, unconfirmed)" in planned
     assert "v3 " not in ready.replace("v3.5", "")
+
+
+def test_tabicls_class_api_check_passes_on_upstreams_code(tabicl_network):
+    testing.backend_checks("tabicl", n_estimators=2)["class_api"]()
+
+
+def test_tabpfns_class_api_check_passes_on_upstreams_code(tabpfn_network):
+    testing.backend_checks("tabpfn", n_estimators=2)["class_api"]()
+
+
+def test_the_class_api_check_takes_a_version_without_a_classifier_refusing():
+    pytest.importorskip("tabpfn")
+    testing.backend_checks("tabpfn", version="v3")["class_api"]()
+
+
+def test_tabicls_hierarchy_leaves_no_tree_on_the_shared_network(
+    tabicl_network,
+):
+    """The tree holds the context's row representations; it must not stay."""
+    X, labels = _classes(120, 13)
+    model = lazy.TabICLQuantile(
+        n_estimators=2, device="cpu", progress=False
+    ).fit(X[:90], labels[:90])
+    assert model.provenance_["tabicl"]["hierarchical"] is True
+    model.predict_proba(X[90:])
+    network = model.regressor_.model_
+    assert not any("root" in vars(module) for module in network.modules())

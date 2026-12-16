@@ -26,7 +26,9 @@ recipe, so that its probabilities are those of upstream's
 | TabPFN | v3.5, v3.5-fast | 160 | Probabilities averaged, each a softmax at temperature 1 | Permuted at random |
 
 TabICL's classifier has weights of its own: the first classification fit
-downloads them (BSD-3-Clause, 110 MB). Past ten classes, TabICL predicts
+downloads them (BSD-3-Clause, 110 MB), or `lazy download tabicl` fetches
+them in advance, under the key `tabicl:v2:classifier` (see
+{doc}`../installation`). Past ten classes, TabICL predicts
 with upstream's hierarchy of classifiers, which runs without the key/value
 cache whatever `kv_cache` says; `provenance_["tabicl"]["hierarchical"]`
 records it. `softmax_temperature` sets TabICL's temperature when it
@@ -34,8 +36,8 @@ classifies, and is refused, as before, when it regresses. TabPFN v3.5
 classifies with the network it regresses with, through the classification
 head that its checkpoint holds, so no other file loads; upstream's
 `balance_probabilities` stays off. TabPFN's v2 to v3 have classifiers of
-their own, each a separate checkpoint, which LAZY does not load yet: on
-classes they refuse before loading, and the error names the versions that
+their own, each a separate checkpoint that is not pinned yet: on classes
+they refuse before loading, and the error names the versions that
 classify.
 
 `class_shuffle=False` turns off each member's class order, and with it

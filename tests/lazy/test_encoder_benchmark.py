@@ -336,15 +336,58 @@ def test_a_class_cut_keeps_every_class_even_one_of_a_single_row():
     common = _load_common()
     labels = np.array(["a"] * 50 + ["b"] * 9 + ["c"])
     rows = np.arange(100, 160)
-    kept = common.draw_classes(rows, labels, 30, seed=3)
-    assert len(kept) == 30 and np.all(np.diff(kept) > 0)
-    counts = pd.Series(labels[kept - 100]).value_counts()
-    assert counts["a"] == 25 and counts["b"] in (4, 5)
+    for seed in range(20):
+        kept = common.draw_classes(rows, labels, 30, seed)
+        assert len(kept) == 30 and np.all(np.diff(kept) > 0)
+        counts = pd.Series(labels[kept - 100]).value_counts()
+        # One row each first, then the shares by largest remainder.
+        assert (counts["a"], counts["b"], counts["c"]) == (25, 4, 1)
     # Another seed draws other rows of each class.
-    assert not np.array_equal(common.draw_classes(rows, labels, 30, 4), kept)
+    assert not np.array_equal(
+        common.draw_classes(rows, labels, 30, 4),
+        common.draw_classes(rows, labels, 30, 3),
+    )
     np.testing.assert_array_equal(
         common.draw_classes(rows, labels, None, 3), rows
     )
+
+
+# The classes of PLAsTiCC's DDF objects ("plasticc_ddf_classes"), by size.
+PLASTICC_CLASSES = {
+    "42": 15986,
+    "90": 12640,
+    "62": 2194,
+    "52": 807,
+    "88": 363,
+    "67": 362,
+    "92": 142,
+    "993": 142,
+    "95": 98,
+    "15": 68,
+    "65": 61,
+    "992": 31,
+    "991": 9,
+    "6": 6,
+    "53": 6,
+    "994": 6,
+    "16": 3,
+    "64": 2,
+}
+
+
+def test_every_class_survives_a_small_training_cut_of_every_fold(benchmark):
+    """PLAsTiCC's rarest classes, of 2 to 9 objects, in every fold's rows."""
+    rng = np.random.default_rng(0)
+    y = rng.permutation(
+        np.repeat(list(PLASTICC_CLASSES), list(PLASTICC_CLASSES.values()))
+    )
+    args = benchmark._parser().parse_args(
+        ["--out", "x", "--folds", *map(str, range(6)), "--n-train", "1000"]
+    )
+    for fold, (train, test) in benchmark._folds(y, args).items():
+        assert len(train) == 1000
+        assert set(y[train]) == set(PLASTICC_CLASSES), fold
+        assert len(test) == 5000
 
 
 def _load_common():

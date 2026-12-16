@@ -1987,7 +1987,9 @@ def _release_network_cache(regressor: Any) -> None:
     after its model is gone. Upstream's managers keep the page-locked
     staging buffers of their last offload to host memory on the network
     too, and PyTorch keeps freed page-locked memory cached
-    (:func:`lazy.models._device.release_host_memory`).
+    (:func:`lazy.models._device.release_host_memory`). Past ten classes,
+    upstream's hierarchy leaves its tree of classifiers, which holds the
+    context's row representations, on the ICL module as ``root``.
     """
     network = getattr(regressor, "model_", None)
     if network is None:
@@ -1996,6 +1998,7 @@ def _release_network_cache(regressor: Any) -> None:
     if clear is not None:
         clear()
     for module in network.modules():
+        module.__dict__.pop("root", None)
         manager = getattr(module, "inference_mgr", None)
         pool = getattr(manager, "_buffer_pool", None)
         if pool is not None:

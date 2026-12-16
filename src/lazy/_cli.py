@@ -86,8 +86,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="download the weights of checkpoints into the local cache",
         description=(
             "Download the weights of each checkpoint named, so that a "
-            "machine with no network can load them. Prints the licence "
-            "notice of a checkpoint that has one."
+            "machine with no network can load them, and of its classifier "
+            "where that is a file of its own (such as tabicl:v2:classifier). "
+            "Prints the licence notice of a checkpoint that has one."
         ),
     )
     download.add_argument(
@@ -118,7 +119,8 @@ def _models() -> int:
     """Prints a table of every pinned checkpoint, models' then encoders'.
 
     The columns are the default version, the cache status and whether the
-    license allows commercial use.
+    license allows commercial use. A version whose classifier is a file of
+    its own is followed by a row for it, ``<version>:classifier``.
 
     Returns:
         0.
@@ -126,18 +128,20 @@ def _models() -> int:
     rows = [("MODEL", "VERSION", "DEFAULT", "CACHED", "COMMERCIAL")]
     for name in [*registry.list_estimators(), *_hub.DEFAULT_ENCODER_MODELS]:
         default = _hub.tables(name)[1].get(name)
-        for version in _hub.list_versions(name):
-            rows.append(
-                (
-                    name,
-                    version,
-                    "yes" if default == version else "no",
-                    "yes" if _hub.is_cached(name, version) else "no",
-                    "yes"
-                    if _hub.get_checkpoint(name, version).commercial_use
-                    else "no",
+        for listed in _hub.list_versions(name):
+            classifier = _classifier(_hub.get_checkpoint(name, listed))
+            for version in [listed, *classifier[:1]]:
+                rows.append(
+                    (
+                        name,
+                        version,
+                        "yes" if default == version else "no",
+                        "yes" if _hub.is_cached(name, version) else "no",
+                        "yes"
+                        if _hub.get_checkpoint(name, version).commercial_use
+                        else "no",
+                    )
                 )
-            )
     widths = [max(len(cell) for cell in column) for column in zip(*rows)]
     for row in rows:
         print("  ".join(map(str.ljust, row, widths)).rstrip())
@@ -147,6 +151,9 @@ def _models() -> int:
 def _download(parser: argparse.ArgumentParser, specs: Sequence[str]) -> int:
     """Downloads each checkpoint named, after checking that all exist.
 
+    A checkpoint whose classifier is a file of its own brings it too, so
+    that a node with no network can classify as well as regress.
+
     Args:
         parser: The parser, which reports an unknown checkpoint and exits 2.
         specs: Checkpoint keys, ``NAME`` or ``NAME:VERSION``, as
@@ -155,11 +162,32 @@ def _download(parser: argparse.ArgumentParser, specs: Sequence[str]) -> int:
     Returns:
         0.
     """
+    named = []
     for spec in specs:
         try:
-            _hub.get_checkpoint(spec)
+            checkpoint = _hub.get_checkpoint(spec)
         except _hub.UnknownNameError as error:
             parser.error(str(error))
-    for spec in specs:
+        named.append((spec, checkpoint))
+    for spec, checkpoint in named:
         print(_hub.download_checkpoint(spec))
+        for version in _classifier(checkpoint):
+            print(_hub.download_checkpoint(f"{checkpoint.backend}:{version}"))
     return 0
+
+
+def _classifier(checkpoint: _hub.Checkpoint) -> list[str]:
+    """The version key of a checkpoint's own classifier file, if it has one.
+
+    Args:
+        checkpoint: A pinned checkpoint.
+
+    Returns:
+        ``["<version>:classifier"]`` when such a checkpoint is pinned beside
+        it, as TabICL's is; otherwise empty.
+    """
+    if checkpoint.task == "classification":
+        return []
+    version = f"{checkpoint.version}:classifier"
+    key = f"{checkpoint.backend}:{version}"
+    return [version] if key in _hub.CHECKPOINTS else []

@@ -96,6 +96,13 @@ lazy models
 lazy download tabpfn:v2.5 tabicl
 ```
 
+TabICL classifies with weights of their own, pinned as the checkpoint
+`tabicl:v2:classifier`, which `lazy models` lists after `tabicl`'s `v2`.
+`lazy download tabicl` fetches them beside the regressor's, so a compute node
+with no network can fit TabICL on classes as well as on numbers; in Python,
+call {func}`lazy.download_checkpoint` with that key as well. TabPFN v3.5
+classifies with the same checkpoint it regresses with.
+
 ## Installation from source
 
 ```console

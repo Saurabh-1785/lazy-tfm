@@ -1352,8 +1352,8 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
         >>> sorted(CHECKPOINTS)  # doctest: +NORMALIZE_WHITESPACE
         ['causilo:v1.0', 'causilo:v1.5', 'kumo:v1-large', 'kumo:v1-medium',
          'kumo:v1-small', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2',
-         'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5',
-         'tabpfn:v3.5-fast']
+         'tabicl:v2:classifier', 'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6',
+         'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)

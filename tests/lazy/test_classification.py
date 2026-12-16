@@ -953,8 +953,10 @@ def test_the_class_checks_pass_on_the_stand_in(label, monkeypatch):
     testing.backend_checks("standin", n_estimators=2)[label]()
 
 
-# The fakes have no classifier, so a backend that classifies has its class
-# API checked on upstream's code instead (test_upstream_classifiers.py).
+# The fakes have no classifier, so a backend whose default version
+# classifies (TabICL, TabPFN) runs class_api on upstream's code, on small
+# random networks, in test_upstream_classifiers.py, which also runs it on
+# TabPFN v3, which refuses.
 _FAKE_CLASS_CHECKS = []
 for _name, _cls in sorted(registry.ESTIMATORS.items()):
     _skipped = {"class_api"} if _cls()._has_class_head() else set()

@@ -40,9 +40,10 @@ change the API.
   so that a target with more fails before any weights load, naming the
   backends that take as many. `class_shuffle=True`, a new uniform
   parameter, lets each member permute the classes as the model's own
-  classifier does. Until a backend's own classifier is
-  added (see the next entry for the first), it raises `NotImplementedError` before loading on a target of
-  classes, and regresses on a boolean one as before (see Changed).
+  classifier does. Until a backend's own classifier is added (see the
+  next entry for the first), it raises `NotImplementedError` before
+  loading on a target of classes, and regresses on a boolean one as
+  before (see Changed).
   `lazy.testing` checks the class contract, and a `Checkpoint` records the
   `task` its weights serve.
 
@@ -54,7 +55,9 @@ change the API.
   (`softmax_temperature` sets it), shifts the classes cyclically per member,
   and past ten classes predicts with upstream's hierarchy, without the
   key/value cache; it loads the classifier's own checkpoint,
-  `tabicl:v2:classifier` (BSD-3-Clause, 110 MB). TabPFN v3.5 and v3.5-fast
+  `tabicl:v2:classifier` (BSD-3-Clause, 110 MB), which `lazy download
+  tabicl` now fetches beside the regressor's and `lazy models` lists as
+  `v2:classifier`. TabPFN v3.5 and v3.5-fast
   classify with the network they regress with, through its head of 160
   classes, averaging their members' probabilities and permuting the classes
   per member; their checkpoints now record `task="both"`. TabPFN v2 to v3
@@ -365,15 +368,20 @@ change the API.
 
 ### Changed
 
-- A boolean target warns with a `FutureWarning`: it will be read as two
-  classes. A model that classifies reads it so now; every backend still
-  runs the regression on 0 and 1 that it ran before, unchanged, until it
-  supports classification. Pass `task="regression"` to keep the regression
-  without the warning
+- A boolean target warns with a `FutureWarning`: it is, or will be, read
+  as two classes. TabICL and TabPFN v3.5 and v3.5-fast, TabPFN's default,
+  classify, so they read it as two classes now, where they ran a
+  regression on 0 and 1 before; the other backends, and TabPFN's older
+  versions, still run that regression, unchanged, until they classify.
+  Pass `task="regression"` to keep the regression without the warning
   ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
 - A backend's constructor takes two more uniform parameters, `task` and
   `class_shuffle`, so a backend in a package of its own must add them to
   register ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
+- A backend that classifies declares the classes each of its versions
+  takes in `max_classes`, so a subclass, in a package of its own, that
+  adds versions to TabICL or TabPFN must declare `max_classes` for each of
+  them to register ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
 - A pandas categorical target is classes, even when its categories are
   numbers; before, it was a regression on those numbers. Pass
   `task="regression"`, or cast the target to float, to keep the regression

@@ -473,7 +473,8 @@ def _check_class_api(name: str, params: Mapping[str, Any]) -> None:
     """
     labels = _labels()
     cls = _installed(name)
-    if not _conformance.overrides(cls, "_fit_class_group"):
+    # By version: a backend may classify at some of its versions alone.
+    if not cls(**_settings(params))._has_class_head():  # noqa: SLF001 - the hook the base asks.
         try:
             _class_fit(name, params, labels, load=False)
         except NotImplementedError:

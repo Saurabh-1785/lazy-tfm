@@ -59,8 +59,9 @@ rows further, for a quick run, drawn with ``--seed`` and ``--seed + 1``.
 ``--datasets`` may name a dataset of classes too, such as PLAsTiCC's
 objects by class (``"plasticc_ddf_classes"``), whose target is labels: its
 folds are stratified (``RepeatedStratifiedKFold``, the same three folds
-repeated twice with seed 42), and every cut keeps each class's share of the
-rows (``_common.draw_classes``).
+repeated twice with seed 42), and every cut keeps a row of each class it
+has room for, then each class's share of the rows
+(``_common.draw_classes``).
 
 Run it from the repository root on a GPU, with the extras of the models
 and encoders::
@@ -161,7 +162,8 @@ CLASS_SPLIT = (
     " 42, its training and test rows cut to 10,000 and 5,000 with seed"
     " 42 + f; then at most --n-train of the training rows with --seed, and"
     " at most --n-test of the test rows with --seed + 1; every cut is"
-    " _common.draw_classes, which keeps each class's share."
+    " _common.draw_classes, which keeps a row of every class it has room"
+    " for, then each class's share."
 )
 """How the rows of each fold of classes are chosen, for the manifest."""
 
