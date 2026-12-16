@@ -920,6 +920,46 @@ def test_the_whole_context_behind_a_trained_network_is_refused_naming_its_rows(
         _explain(model, images, method="loco", exact=False)
 
 
+def test_a_network_kept_at_step_0_suggests_no_rows(backend, images, beaten):
+    X_context, y_context, _, _ = images
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=0)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    # The network read no target, so the model read every row.
+    assert model[0].kept_ == "network" and model[0].best_step_ == 0
+    assert len(model[0].context_rows_) == len(y_context)
+    assert interp._rows_remedy(model) == ""
+
+
+@pytest.mark.parametrize("seeds", [(0, 0), (0, 1)])
+def test_an_ensembles_members_of_other_rows_are_told_no_context_is_theirs(
+    backend, images, beaten, seeds
+):
+    X_context, y_context, _, _ = images
+    members = [
+        _tabularized(
+            backend,
+            n_columns=2,
+            reducer=lazy.encoders.AdaptiveReducer(
+                architecture="joint", n_steps=2, random_state=seed
+            ),
+        )
+        for seed in seeds
+    ]
+    model = lazy.LazyEnsembleModel(members).fit(X_context, y_context)
+    rows = [member[0].context_rows_ for member in model.estimators_]
+    assert any(len(one) < len(y_context) for one in rows)
+    remedy = interp._rows_remedy(model)
+    if seeds[0] == seeds[1]:
+        # One split: the members' rows are one context.
+        np.testing.assert_array_equal(*rows)
+        assert "rows of its context_rows_" in remedy
+    else:
+        assert not np.array_equal(*rows)
+        assert "no one X_context is every member's" in remedy
+        assert "same random_state" in remedy
+
+
 def test_a_mixing_reducers_absent_column_goes_in_as_missing(
     backend, images, beaten
 ):
@@ -929,7 +969,7 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(
     model.fit(X_context, y_context)
     # The model reads every row but the network's training queries.
     rows = model[0].context_rows_
-    X_context, y_context = X_context.iloc[rows], y_context[rows]
+    X_context, y_context = X_context.iloc[rows], np.asarray(y_context)[rows]
     explanation = _explain(model, (X_context, y_context, X, y), method="loco")
     assert explanation.feature_names == ("number", "cutout")
     tab = model[0]
@@ -991,7 +1031,12 @@ def test_a_mixing_reducer_finds_its_sources_without_column_names(
     model = lazy.make_pipeline(tab, backend()).fit(X_context, y_context)
     rows = model[0].context_rows_
     explanation = interp.explain(
-        model, X, y, X_context.iloc[rows], y_context[rows], method="loco"
+        model,
+        X,
+        y,
+        X_context.iloc[rows],
+        np.asarray(y_context)[rows],
+        method="loco",
     )
     # Each column, named x0 and x1, is set missing when it is left out.
     assert explanation.exact is False

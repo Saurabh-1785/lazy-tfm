@@ -302,7 +302,12 @@ change the API.
   names those rows. The methods that refit the pipeline still take the
   whole context, and now fit the steps after the trained reducer and the
   model on the rows that its new network leaves, at a stage
-  (`at="tabularizer"`) and in an ensemble's members too
+  (`at="tabularizer"`) too. At a stage of an ensemble whose members'
+  reducers have other `random_state`s, and so leave other rows, the rest
+  is fitted on the rows that every member leaves, with a warning that gives
+  their share; the error of a method that keeps such a fitted ensemble says
+  that no one context is every member's. The default seeding gives every
+  member's reducer the same `random_state`
   ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
 - The `Tabularizer`'s defaults are now `table="corr"` and
   `statistics=True`: the table's own columns are selected, raw, by their
@@ -608,9 +613,11 @@ change the API.
   support that the validation reads. The validation queries are split in
   two halves: one chooses the network's best step, which `history_`'s
   validation loss is of, and the other decides whether it beats the
-  default, which `default_loss_` is of. Each side is scored with the
-  context it would be deployed with: the network's model reads the support
-  rows, and the default's the support rows and the training queries. A
+  default, which `default_loss_` is of. The network's model reads the
+  support rows there, and the default's the support rows and a draw of the
+  training queries, as many as keep the ratio of their contexts when
+  deployed, `n / (n - n_queries)`, also when `support_size` caps the
+  support; the draw has its own generator, spawned from `random_state`. A
   network kept after a step of training has its model read every row but
   the training queries as its context, which the new
   `Tabularizer.context_rows_` lists; a kept default's reads every row, as

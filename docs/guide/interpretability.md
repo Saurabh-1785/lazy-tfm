@@ -28,12 +28,28 @@ feature would look less important than it is.
 
 A pipeline whose `Tabularizer` kept a trained adaptive network (see
 {doc}`adapter`) fitted its model on the rows of the context that
-`context_rows_` lists, not on the training queries. A method that keeps the
-fitted pipeline, a gradient method or one with `exact=False`, needs the
-context its model was fitted on, so give it those rows,
-`X_train.iloc[model[0].context_rows_]` and `y_train[model[0].context_rows_]`.
+`context_rows_` lists, by position, not on the training queries. A method
+that keeps the fitted pipeline, a gradient method or one with `exact=False`,
+needs the context its model was fitted on, so give it those rows:
+
+```python
+rows = model[0].context_rows_
+interp.explain(
+    model, X_test, y_test, X_train.iloc[rows], np.asarray(y_train)[rows],
+    method="gradient",
+)
+```
+
 A method that refits the pipeline takes the whole context: its refit trains
 the network again and fits the rest on the rows that the new network leaves.
+An ensemble's members whose reducers have other `random_state`s split the
+rows otherwise, and their models read other rows. A refit at a stage
+(`at="tabularizer"`) then fits each member's rest on the rows that every
+member leaves, fewer than any one leaves, and warns with their share; and no
+one context is every fitted member's, so a method that keeps the fitted
+ensemble has no context to take, and its error says so. Leave the reducers'
+`random_state` at its default, or give every member the same, for the
+members to read the same rows.
 
 ## What is attributed
 

@@ -102,10 +102,13 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     Tabularizer keeps the network's best step only if its loss is lower
     than the default's by more than one standard error of their difference
     over the other half of the validation queries, which did not choose the
-    step; otherwise it keeps the default. Each is scored with the context
-    it would be deployed with: the network's model reads the support rows,
-    and the default's the support rows and the training queries, the
-    default fitted again without the validation queries. A module starts
+    step; otherwise it keeps the default. The network's model reads the
+    support rows, and the default's the support rows and a draw of the
+    training queries, so that the default's context is as much larger
+    than the network's as when they are deployed, where a kept default's
+    model reads the training queries and a kept network's does not
+    (:func:`lazy.encoders._adaptive.default_context`); the default is
+    fitted again without the validation queries. A module starts
     as it is given, and its best step is kept, as step 0 is the module
     itself: every validation query chooses its step.
 
@@ -657,6 +660,44 @@ def forward(
         shares,
         layer,
     )
+
+
+def default_context(
+    support: _typing.IntArray,
+    queries: _typing.IntArray,
+    n_rows: int,
+    random_state: int | None,
+) -> _typing.IntArray:
+    """The rows that the default's model reads when it is scored.
+
+    Deployed, a kept default's model reads every row, and a kept trained
+    network's every row but the training queries, a ratio of
+    ``n_rows / (n_rows - n_queries)``. Scored, the network's model reads
+    the support rows alone, which ``support_size`` may cap well below the
+    other rows; so the default's reads the support rows and a draw of the
+    training queries that keeps that ratio:
+    ``round(n_support * n_queries / (n_rows - n_queries))`` of them, at
+    most every one.
+
+    Args:
+        support: The support rows, as :meth:`AdaptiveReducer.split` gives
+            them.
+        queries: The training queries, likewise.
+        n_rows: The rows of the context.
+        random_state: The reducer's seed. The draw is from a generator
+            spawned from it, apart from the training's, whose draws it
+            leaves as they are.
+
+    Returns:
+        The rows, sorted.
+    """
+    n_queries = len(queries)
+    n_drawn = min(
+        n_queries, round(len(support) * n_queries / (n_rows - n_queries))
+    )
+    seeds = np.random.SeedSequence(random_state).spawn(1)[0]
+    drawn = np.random.default_rng(seeds).choice(queries, n_drawn, replace=False)
+    return np.union1d(support, drawn)
 
 
 def improves(

@@ -58,6 +58,7 @@ from lazy import _granularity
 from lazy import _inputs
 from lazy import _paths
 from lazy import _typing
+from lazy import _warnings
 from lazy import pipeline
 from lazy.encoders import _reading
 from lazy.encoders import tabularizer as tabularizer_lib
@@ -274,7 +275,8 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
     it, so that the same column of every member is one feature. For a
     refit, the members' tables are made once if no seed reaches them
     (:func:`_seeds`), since they are then the same, and the joined context
-    holds the rows that every member leaves.
+    holds the rows that every member leaves, with a warning if that is
+    fewer than any member leaves.
     """
     if refit:
         members = [
@@ -343,6 +345,16 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
             every = np.arange(len(y_context))
             held = [every if stage[4] is None else stage[4] for stage in stages]
             rows = functools.reduce(np.intersect1d, held)
+            if len(rows) < min(len(own) for own in held):
+                _warnings.warn(
+                    "the members' trained reducers leave their models"
+                    " different rows of the context, so the refit fits the"
+                    " rest on the rows that every member leaves,"
+                    f" {len(rows) / len(y_context):.0%} of them. Give every"
+                    " member's reducer the same random_state, as the"
+                    " default does, for them to leave the same rows",
+                    _warnings.LazyWarning,
+                )
             # Each member's context, of the rows that every member leaves.
             context = _joined(
                 names,

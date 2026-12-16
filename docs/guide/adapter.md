@@ -132,8 +132,7 @@ that are not validation queries (see "Training" below), so that a method that
 reads the targets, `"pls"` or `"corr"`, reads none of theirs: the comparison is
 out of sample for both. The later steps of the pipeline are fitted again on
 its columns of those rows, and the model on its columns of the support rows and
-the training queries, the context that the model of a kept default reads but
-for the validation queries; the model then predicts the validation queries that decide whether the network
+a draw of the training queries (see "Training" below); the model then predicts the validation queries that decide whether the network
 is kept as `predict` would, so a column
 that the default selects raw reaches it as it is, a category too. This refit
 costs one fit of the reduction, on fewer rows than the first, and one fit and
@@ -300,11 +299,16 @@ the defaults, a training whose $L_V$ never falls below step 0's stops at step
 step as its best. If the best step is the last of `n_steps`, $L_V$ was still
 falling, and `fit` warns that the training may not have converged.
 
-The default reduction's loss on $V_2$, $L_V^0$, is the floor. Each side is
-scored with the context it would be deployed with: the network's model reads
-the support rows, and the default's the support rows and the training queries,
-which the model of a kept default reads too, all mapped by the default fitted
-again without the validation queries. It is the loss of the model's predicted
+The default reduction's loss on $V_2$, $L_V^0$, is the floor. The network's
+model reads the support rows $S$, and the default's $S$ and a draw of
+$\mathrm{round}(|S|\,m / (n - m))$ of the $m$ training queries, all mapped by
+the default fitted again without the validation queries. Deployed, a kept
+default's model reads all $n$ rows and a kept network's all but the training
+queries, so the default's context is $n / (n - m)$ times the network's, 1.25 with the
+defaults; the draw keeps that ratio when `support_size` caps $S$ far below the
+other rows, where every training query would give the default several times
+the network's context. The draw has a generator of its own, spawned from
+`random_state`, so it leaves the training's draws as they are. It is the loss of the model's predicted
 distributions, the NLL or the CRPS on the model's grid, as for the network;
 the model's differentiable pass gives the network's densities, and `predict`
 the default's. The pass is told that its context moves, and fits again on

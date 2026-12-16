@@ -97,7 +97,7 @@ def _context_of(model, films):
     """``films`` with the context rows that a trained reducer's model reads."""
     X_context, y_context, X, y = films
     rows = model[0].context_rows_
-    return X_context.iloc[rows], y_context[rows], X, y
+    return X_context.iloc[rows], np.asarray(y_context)[rows], X, y
 
 
 def _explain(model, films, method, **options):

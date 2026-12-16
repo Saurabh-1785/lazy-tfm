@@ -537,8 +537,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             mean loss of the validation queries that decide whether the
             network is kept, which ``history_`` does not hold, in its
             units, the default fitted again without the validation
-            queries, and its model reading the support rows and the
-            training queries, as a kept default's reads them; ``NaN`` for
+            queries, and its model reading the support rows and a draw of
+            the training queries, as many more rows than the network's
+            model reads as a kept default's model reads more than a kept
+            network's; ``NaN`` for
             a module, which is compared with no
             default, and for a default that cannot be fitted again so,
             which is then kept with no network trained and no row of
@@ -2665,6 +2667,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     later,
                     model,
                     (objective, fitted.grid),
+                    reducer.random_state,
                 )
             # A default with no loss to beat is kept, and nothing trains.
             untrained = default is not None and floor is None
@@ -2757,22 +2760,25 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         later: Sequence[Any],
         model: Any,
         scoring: tuple[str, Any],
+        random_state: int | None,
     ) -> _typing.FloatArray | None:
         """The default reduction's loss of each validation query that decides.
 
-        The default is scored out of sample, with the context it would
-        be deployed with: a copy of it is fitted on the rows that are not
-        validation queries, as ``fit`` fits it; clones of the later steps
+        The default is scored out of sample: a copy of it is fitted on
+        the rows that are not validation queries, as ``fit`` fits it;
+        clones of the later steps
         are fitted on its table of those rows, and a clone of the model on
-        its support rows and its training queries, which the model of a
-        kept default reads, where a kept network's reads no training
-        query. The model's prediction of each validation query that
-        decides whether the network is kept is scored as the training
-        scores the network's (:func:`lazy.encoders._adaptive.scored`). So
-        no target of a validation query reaches the default, through
-        ``"pls"`` or ``"corr"`` either, and the model reads the columns
-        that the default selects, a category too, as ``predict`` gives
-        them.
+        its support rows and a draw of its training queries
+        (:func:`lazy.encoders._adaptive.default_context`): a kept
+        default's model reads the training queries too, and a kept
+        network's none, so the default's context is as much larger than
+        the network's as when they are deployed. The model's prediction
+        of each validation query that decides whether the network is kept
+        is scored as the training scores the network's
+        (:func:`lazy.encoders._adaptive.scored`). So no target of a
+        validation query reaches the default, through ``"pls"`` or
+        ``"corr"`` either, and the model reads the columns that the
+        default selects, a category too, as ``predict`` gives them.
 
         Args:
             X: The context, as :meth:`_fit_through` takes it.
@@ -2785,6 +2791,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             model: The pipeline's model, which is cloned.
             scoring: The objective, ``"nll"`` or ``"crps"``, and the grid
                 of the CRPS.
+            random_state: The reducer's seed, from which the draw of the
+                training queries is spawned.
 
         Returns:
             The losses, shape (n_deciding,); ``None``, with a warning,
@@ -2826,7 +2834,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 _rows_of(table, fitting), y[fitting]
             )
             table = refitted.transform(table)
-        reads = np.union1d(support, queries)
+        reads = _adaptive.default_context(
+            support, queries, len(y), random_state
+        )
         scorer = sklearn_base.clone(model).fit(_rows_of(table, reads), y[reads])
         return _adaptive.scored(
             scorer.predict_distribution(_rows_of(table, deciding)),

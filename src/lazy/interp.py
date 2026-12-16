@@ -4941,38 +4941,71 @@ def _precision_remedy(model: Any) -> str:
 
 
 def _rows_remedy(model: Any) -> str:
-    """What a context error suggests for a model behind a kept network.
+    """What a context error suggests for a model behind a trained network.
 
-    A pipeline whose adaptive reducer kept its network fits its model on
-    the rows of the context that the ``Tabularizer``'s ``context_rows_``
-    lists, not on every row.
+    A pipeline whose adaptive reducer kept a network after a step of
+    training fits its model on the rows of the context that the
+    ``Tabularizer``'s ``context_rows_`` lists, not on every row. The
+    members of an ensemble whose reducers split the rows differently fit
+    their models on different rows, which no one context can be.
 
     Args:
         model: The fitted model, a pipeline, or an ensemble of them.
 
     Returns:
         The suggestion, from ``"; "``, or ``""`` if no ``Tabularizer`` of
-        the model kept its network.
+        the model left its model fewer rows.
     """
     members = (
         model.estimators_
         if isinstance(model, ensemble.LazyEnsembleModel)
         else [model]
     )
-    for member in members:
-        if not isinstance(member, pipeline.LazyPipeline):
-            continue
-        for _, step in _paths._flattened(member)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
-            if (
-                isinstance(step, tabularizer_lib.Tabularizer)
-                and getattr(step, "kept_", None) == "network"
-            ):
-                return (
-                    "; a Tabularizer that kept its network fitted the model"
-                    " on the rows of its context_rows_ alone, so give"
-                    " X_context and y_context of those rows"
-                )
-    return ""
+    held = [_rows_left(member) for member in members]
+    left = [rows for rows in held if rows is not None]
+    if not left:
+        return ""
+    if len(left) < len(held) or any(
+        not np.array_equal(rows, left[0]) for rows in left
+    ):
+        return (
+            "; the members' trained reducers fitted their models on"
+            " different rows of the context (their context_rows_), so no"
+            " one X_context is every member's: give every member's reducer"
+            " the same random_state, as the default does"
+        )
+    return (
+        "; a Tabularizer that kept its trained network fitted the model on"
+        " the rows of its context_rows_ alone, so give X_context and"
+        " y_context of those rows"
+    )
+
+
+def _rows_left(member: Any) -> _typing.IntArray | None:
+    """The rows of the context that a fitted member's model was fitted on.
+
+    Args:
+        member: A fitted member of a model.
+
+    Returns:
+        The rows that its trained reducers left it, sorted; ``None`` for
+        every row, as for a member that is not a pipeline, a kept default
+        or a network kept at step 0, which read no target, and a reducer
+        pickled before ``context_rows_``.
+    """
+    if not isinstance(member, pipeline.LazyPipeline):
+        return None
+    rows = None
+    for _, step in _paths._flattened(member)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
+        if (
+            isinstance(step, tabularizer_lib.Tabularizer)
+            and getattr(step, "kept_", None) == "network"
+            and getattr(step, "best_step_", 0) > 0
+            and hasattr(step, "context_rows_")
+        ):
+            own = step.context_rows_
+            rows = own if rows is None else np.intersect1d(rows, own)
+    return rows
 
 
 def _rounding(model: Any) -> float:

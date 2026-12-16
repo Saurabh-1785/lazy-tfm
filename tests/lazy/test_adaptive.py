@@ -5,6 +5,7 @@
 import dataclasses
 import pickle
 import re
+import warnings
 
 import fakes
 from fakes import causilo as fake_causilo
@@ -121,7 +122,7 @@ def test_each_architecture_trains_and_reduces_to_the_defaults_width(
     np.testing.assert_allclose(
         fitted.predict(X_test[:5], method="mode"),
         sklearn_base.clone(model)
-        .fit(tab.transform(X).iloc[rows], y[rows])
+        .fit(tab.transform(X).iloc[rows], np.asarray(y)[rows])
         .predict(out[:5], method="mode"),
     )
 
@@ -610,7 +611,7 @@ def test_training_keeps_the_step_with_the_lowest_validation_nll(model, data):
     np.testing.assert_allclose(
         fitted.predict(X[:5], method="mode"),
         sklearn_base.clone(model)
-        .fit(fitted[0].transform(X).iloc[rows], y[rows])
+        .fit(fitted[0].transform(X).iloc[rows], np.asarray(y)[rows])
         .predict(fitted[0].transform(X[:5]), method="mode"),
     )
 
@@ -685,7 +686,12 @@ def test_a_gradient_method_passes_the_trained_reducer(model, data):
     fitted = _pipeline(model, n_steps=2).fit(X, y)
     rows = fitted[0].context_rows_
     explanation = interp.explain(
-        fitted, X_test[:4], y_test[:4], X.iloc[rows], y[rows], method="gradient"
+        fitted,
+        X_test[:4],
+        y_test[:4],
+        X.iloc[rows],
+        np.asarray(y)[rows],
+        method="gradient",
     )
     assert explanation.feature_names == ("curve", "number")
     assert explanation.item_values["curve"].shape == (1, 4, 1, 1, 6)
@@ -709,8 +715,8 @@ def test_a_trained_reducer_encodes_once_and_fits_on_the_support_then_after(
     monkeypatch.setattr(lazy.image.Pixels, "transform", counted_transform)
     monkeypatch.setattr(type(model), "fit", counted_fit)
     _pipeline(model, n_steps=2).fit(X, y)
-    # Once on the support rows for the training, once on them for the
-    # default's score, and once after it.
+    # Once on the support rows for the training, once on them and a draw of
+    # the training queries for the default's score, and once after it.
     assert calls == {"items": len(X), "fits": 3}
 
 
@@ -1021,17 +1027,35 @@ def test_a_refit_of_an_ensemble_fits_the_rest_on_the_rows_every_member_leaves(
         for seed in (0, 1)
     ]
     ensemble = lazy.LazyEnsembleModel(members)
-    _, _, context, _, rows = _stages.cut(
-        ensemble, "tabularizer", X_test, X, y, True
-    )
-    # Each member's network trains on its own queries; the rest reads the
-    # rows that every member's model reads.
+    # Reducers of other seeds split the rows otherwise, so the rows that
+    # every member leaves are fewer than any one leaves.
+    with pytest.warns(lazy.LazyWarning, match=r"every member leaves, \d+%"):
+        _, _, context, _, rows = _stages.cut(
+            ensemble, "tabularizer", X_test, X, y, True
+        )
     held = [
         sklearn_base.clone(member).fit(X, y)[0].context_rows_
         for member in members
     ]
     assert all(len(one) < len(y) for one in held)
     np.testing.assert_array_equal(rows, np.intersect1d(*held))
+    assert len(context) == len(rows)
+
+
+def test_an_ensembles_reducers_of_one_seed_leave_the_rest_their_rows(
+    model, data, beaten
+):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    member = _pipeline(model, n_steps=30, learning_rate=1e-2)
+    ensemble = lazy.LazyEnsembleModel([member, sklearn_base.clone(member)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.LazyWarning)
+        _, _, context, _, rows = _stages.cut(
+            ensemble, "tabularizer", X_test, X, y, True
+        )
+    own = sklearn_base.clone(member).fit(X, y)[0].context_rows_
+    assert len(own) < len(y)
+    np.testing.assert_array_equal(rows, own)
     assert len(context) == len(rows)
 
 
@@ -1781,6 +1805,63 @@ def test_the_keep_decision_reads_validation_queries_that_did_not_choose(
     assert not np.intersect1d(parts[2], parts[3]).size
 
 
+@pytest.mark.parametrize(
+    ("n_rows", "support_size"), [(5000, 256), (20000, 512), (5000, None)]
+)
+def test_the_defaults_context_is_as_much_larger_as_when_deployed(
+    n_rows, support_size
+):
+    reducer = encoders.AdaptiveReducer(support_size=support_size)
+    support, queries, choosing, deciding = reducer.split(
+        n_rows, np.random.default_rng(0)
+    )
+    rows = _adaptive.default_context(support, queries, n_rows, 0)
+    # Deployed, a kept default's model reads every row and a kept trained
+    # network's every row but the training queries.
+    deployed = n_rows / (n_rows - len(queries))
+    assert abs(len(rows) - deployed * len(support)) <= 0.5
+    assert set(support) <= set(rows) <= set(support) | set(queries)
+    assert len(rows) == len(np.unique(rows))
+    assert np.all(np.diff(rows) > 0)
+
+
+def test_the_defaults_draw_of_queries_is_seeded_apart_from_the_training():
+    reducer = encoders.AdaptiveReducer(support_size=100)
+    support, queries, _, _ = reducer.split(5000, np.random.default_rng(3))
+    first = _adaptive.default_context(support, queries, 5000, 3)
+    np.testing.assert_array_equal(
+        first, _adaptive.default_context(support, queries, 5000, 3)
+    )
+    # It is not the stream that the training draws from.
+    rng = np.random.default_rng(3)
+    shared = np.union1d(
+        support, rng.choice(queries, len(first) - len(support), replace=False)
+    )
+    assert not np.array_equal(first, shared)
+
+
+def test_a_capped_supports_default_is_scored_on_the_deployed_ratio(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    sizes = []
+    fit = type(model).fit
+
+    def recorded(self, X, y, *args, **kwargs):
+        sizes.append(len(y))
+        return fit(self, X, y, *args, **kwargs)
+
+    monkeypatch.setattr(type(model), "fit", recorded)
+    reducer = encoders.AdaptiveReducer(n_steps=1, support_size=10)
+    _pipeline(model, **reducer.get_params()).fit(X, y)
+    queries = reducer.split(len(y), np.random.default_rng(0))[1]
+    deployed = len(y) / (len(y) - len(queries))
+    # The training's model reads the 10 support rows; the default's 10 and
+    # a draw of the training queries.
+    assert sizes[0] == 10
+    assert abs(sizes[1] - deployed * 10) <= 0.5
+
+
 def test_an_mlp_split_with_fewer_than_2_deciding_queries_is_refused():
     reducer = encoders.AdaptiveReducer()
     # 17 rows hold 3 validation queries, of which 1 would decide, and could
@@ -1949,7 +2030,9 @@ def test_the_defaults_loss_is_of_a_default_fitted_without_the_validation_rows(
     # Outside a pipeline, the Tabularizer fits its default alone.
     apart = sklearn_base.clone(tab).fit(X.iloc[fitting], y[fitting])
     columns = apart.transform(X)
-    reads = np.union1d(support, queries)
+    reads = _adaptive.default_context(
+        support, queries, len(y), reducer.random_state
+    )
     # The CRPS is on the grid of the model fitted on the support rows, on
     # which the network's is.
     grid = sklearn_base.clone(model).fit(columns.iloc[support], y[support]).grid
