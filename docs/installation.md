@@ -114,16 +114,17 @@ lazy models
 lazy download tabpfn:v2.5 tabicl
 ```
 
-TabICL, Causilo and Kumo Tabular classify with separate weights of their own,
-pinned with `:classifier` keys (`tabicl:v2:classifier`,
-`causilo:v1.0:classifier`, `causilo:v1.5:classifier`,
+TabPFN v2 to v3, TabICL, Causilo and Kumo Tabular classify with separate
+weights of their own, pinned with `:classifier` keys (`tabpfn:v2:classifier`,
+`tabpfn:v2.5:classifier`, `tabpfn:v2.6:classifier`, `tabpfn:v3:classifier`,
+`tabicl:v2:classifier`, `causilo:v1.0:classifier`, `causilo:v1.5:classifier`,
 `kumo:v1-small:classifier`, `kumo:v1-medium:classifier`,
 `kumo:v1-large:classifier`), which `lazy models` lists right after each
 version. `lazy download <name>` fetches both the regressor's and classifier's
 weights together so a compute node with no network can run either task; in
 Python, call {func}`lazy.download_checkpoint` with both keys if both tasks are
-needed. TabPFN v3.5, TabFM and LimiX-2 classify with the same checkpoint file
-they use for regression.
+needed. TabPFN v3.5 and v3.5-fast, TabFM and LimiX-2 classify with the same
+checkpoint file they use for regression.
 
 ## Installation from source
 

@@ -196,8 +196,8 @@ many standard deviations of the context, and then recomputed without the
 values beyond the first bounds. A value past a bound is pulled back to the
 bound plus the logarithm of its magnitude, so extreme values keep their order
 but lose their leverage. Under `transforms="auto"`, `"auto"` is the model's
-own clip (4 on TabICL, TabFM and Kumo Tabular, 12 on TabPFN-3.5, none on the
-others), and
+own clip (4 on TabICL, TabFM and Kumo Tabular, 12 on TabPFN-3.5 and
+the v2, v2.5 and v3 classifiers, none on the others), and
 under an explicit recipe it means no clip. A number clips at that many
 standard deviations on every model (LimiX-2 has no clip of its own, so LAZY
 applies it there), and `None` turns clipping off everywhere.

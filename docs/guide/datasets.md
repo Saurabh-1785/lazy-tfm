@@ -261,7 +261,7 @@ too. The dataset has no train/test split of its own.
 string, so that a model reads it as classes (see {doc}`classification`). The
 file holds 18 classes, from 15,986 objects of class `"42"` to 2 of class
 `"64"`; Kessler et al. 2019 name the model of each code. With more than ten
-classes, it needs a model that takes as many, such as TabPFN v3.5 or
+classes, it needs a model that takes as many, such as TabPFN v3 or v3.5, or
 TabICL's hierarchy. A rare class may fall in a test fold and not in its
 training rows; {func}`~lazy.metrics.summarize_classes` scores such a label
 with `unseen="floor"`. It reads the table of `raw=True` (below), parsing it
