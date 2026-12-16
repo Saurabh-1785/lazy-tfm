@@ -6,6 +6,11 @@ Each member is a k-nearest-neighbour model on its own rows, columns and
 transform, so every piece of the shared layer -- planning, scaffolded
 transforms, bagging, combination, chunking, native grids -- runs on CPU in
 milliseconds with nothing downloaded. Not photo-z methods.
+
+Every stand-in also classifies, as a backend with a class head does: each
+member counts its neighbours' classes. Like a network, it favours the
+classes in the first positions a little, so a member's class permutation
+(``class_shuffle``) changes its answer.
 """
 
 import types
@@ -52,6 +57,8 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
         outlier_threshold="auto",
         progress="auto",
         verbose=False,
+        task="auto",
+        class_shuffle=True,
         n_neighbors=12,
     ):
         self.version = version
@@ -71,6 +78,8 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
         self.n_neighbors = n_neighbors
 
     def _import_backend(self):
@@ -103,6 +112,49 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
             token = tokens[j % len(tokens)]
             members.append((X[rows][:, columns], y[rows], columns, token))
         return members
+
+    max_classes = {"v0": 12}
+    # The bias towards the first positions, in nats per position.
+    position_bias = 0.2
+
+    def _fit_class_group(self, X, y, group):
+        rng = np.random.default_rng(group.seed)
+        members = []
+        for member in self._members(X, y, group):
+            # The position each class takes in this member, as the model's
+            # own class shuffle permutes them.
+            positions = (
+                rng.permutation(self.n_classes_)
+                if self.class_shuffle
+                else np.arange(self.n_classes_)
+            )
+            members.append((member, positions))
+        return {"members": members}
+
+    def _predict_class_group(self, handle, X):
+        log_probabilities = []
+        for member, positions in handle["members"]:
+            neighbours = self._neighbours(member, X).astype(np.intp)
+            counts = np.stack(
+                [
+                    np.bincount(row, minlength=self.n_classes_)
+                    for row in neighbours
+                ]
+            )
+            # A class absent from the member's rows has no probability.
+            present = np.isin(np.arange(self.n_classes_), member[1])
+            with np.errstate(divide="ignore"):
+                logits = np.where(
+                    present,
+                    np.log(counts + 0.5) - self.position_bias * positions,
+                    -np.inf,
+                )
+            log_probabilities.append(
+                logits - np.logaddexp.reduce(logits, axis=1, keepdims=True)
+            )
+        return np.logaddexp.reduce(log_probabilities, axis=0) - np.log(
+            len(log_probabilities)
+        )
 
     def _neighbours(self, member, X):
         """The redshifts of each query's nearest context rows."""

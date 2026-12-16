@@ -36,6 +36,14 @@ and ``_predict_pdf`` is handed the :class:`~lazy.grid.Grid` to answer
 on; the base class takes care of validation, grid resolution and
 normalization.
 
+A target of classes (``task``, :func:`lazy._inputs.resolve_task`) goes to
+:meth:`_fit_classes` instead, with each row's class as a code, and a
+subclass that classifies also implements :meth:`_predict_class_proba`; a
+boolean target on a model that does not is still a regression on 0 and 1. The
+base class keeps the labels: ``classes_``, the codes' order, label every
+answer, so ``predict`` returns labels and ``predict_proba`` the
+probability of each class, as scikit-learn's classifiers do.
+
 Note on "fitting" an in-context model: none of the backends updates any
 weights. ``fit`` stores the labeled rows that become the model's *context*,
 and the cost of a prediction scales with how many there are. That is an
@@ -48,7 +56,7 @@ from __future__ import annotations
 import abc
 from collections.abc import Iterator, Sequence
 import numbers
-from typing import Any, ClassVar, NamedTuple, TypeAlias
+from typing import Any, ClassVar, Literal, NamedTuple, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
@@ -65,6 +73,7 @@ from lazy import grid as grid_lib
 from lazy import metrics
 
 __all__ = [
+    "DEFAULT_COVERAGE",
     "DEFAULT_N_BINS",
     "DEFAULT_PADDING",
     "POINT_ESTIMATORS",
@@ -74,6 +83,10 @@ __all__ = [
 
 DEFAULT_N_BINS = 200
 """Bins of the default grid of a model without a native grid."""
+
+DEFAULT_COVERAGE = 0.95
+"""The probability that :meth:`BaseDensityRegressor.predict_interval` and
+:meth:`BaseDensityRegressor.predict_set` hold by default."""
 
 DEFAULT_PADDING = 0.05
 """How far that grid extends past the training targets, as a fraction of their
@@ -111,6 +124,13 @@ class RowScores(NamedTuple):
     pit: _typing.FloatArray
     terms: dict[str, _typing.FloatArray]
 
+
+_ISSUE = "https://github.com/biprateep/lazy-tfm/issues/695"
+"""Where native classification is planned, for the errors of what is not
+there yet."""
+
+_NO_GRID = "a classifier answers on its classes, not on a grid: {}"
+"""The error of a grid passed to a classifier."""
 
 # predict, score and evaluate reduce each row's density as they go, a block
 # of rows at a time, so that no more than about this many bytes of float64
@@ -154,6 +174,18 @@ class BaseDensityRegressor(
         n_features_in_: Number of feature columns seen by :meth:`fit`.
         feature_names_in_: Their names, an object array of shape
             (``n_features_in_``,).
+        task: What the model predicts: ``"auto"`` (the default), from the
+            target as :func:`lazy._inputs.resolve_task` reads it,
+            ``"regression"`` or ``"classification"``. A subclass without
+            the parameter takes ``"auto"``.
+        task_: The task ``fit`` ran, ``"regression"`` or
+            ``"classification"``.
+        classes_: The labels ``fit`` saw, in the order of the columns of
+            :meth:`predict_proba`: sorted, or in category order for a
+            pandas categorical. Classification only.
+        n_classes_: Their number. Classification only.
+        ordered_: Whether they are ordinal, from a pandas categorical with
+            ordered categories. Classification only.
     """
 
     backend: str | None = None
@@ -175,7 +207,8 @@ class BaseDensityRegressor(
         "y_grid": metadata_routing.UNUSED
     }
     __metadata_request__score: ClassVar[dict[str, str]] = {
-        "y_grid": metadata_routing.UNUSED
+        "y_grid": metadata_routing.UNUSED,
+        "unseen": metadata_routing.UNUSED,
     }
 
     # Set by each subclass's __init__, which scikit-learn requires to store
@@ -218,6 +251,44 @@ class BaseDensityRegressor(
             Non-negative densities at the bin centers, shape
             (n_samples, grid.n_bins).
         """
+
+    def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
+        """Fits on a target of classes; sets ``*_`` attributes.
+
+        ``classes_``, ``n_classes_`` and ``ordered_`` are set before it
+        runs. A subclass that classifies overrides it, and
+        :meth:`_predict_class_proba`.
+
+        Args:
+            X: Validated features, shape (n_samples, n_features).
+            y: Each row's class, a code in [0, ``n_classes_``), shape
+                (n_samples,).
+
+        Raises:
+            NotImplementedError: Unless the subclass classifies.
+        """
+        del X, y  # Unused: see the error.
+        raise NotImplementedError(
+            f"{type(self).__name__} does not classify yet; native "
+            f"classification is being added ({_ISSUE})"
+        )
+
+    def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
+        """Returns each row's probability of each class.
+
+        Called only after :meth:`_fit_classes`, with two classes or more.
+
+        Args:
+            X: Validated features, shape (n_samples, n_features).
+
+        Returns:
+            Non-negative probabilities, each row with a positive sum, in
+            the order of the codes, shape (n_samples, ``n_classes_``).
+        """
+        del X  # Unused: a subclass that classifies implements this.
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement _predict_class_proba"
+        )
 
     def _predict_distribution(
         self, X: pd.DataFrame
@@ -291,8 +362,9 @@ class BaseDensityRegressor(
                 NaN. Column names, when the input has them, are remembered
                 and enforced at predict time. Categorical columns are those
                 ``categorical_features`` names.
-            y: Finite target values, shape (n_samples,), with
-                n_samples >= 1.
+            y: Target values, shape (n_samples,), with n_samples >= 1:
+                finite numbers for a regression, labels for a
+                classification (``task``).
 
         Returns:
             The fitted estimator itself.
@@ -300,14 +372,34 @@ class BaseDensityRegressor(
         Raises:
             ImportError: If the backend's package is not installed.
             ValueError: If a column is neither numeric nor categorical, a
-                categorical column has no value, or ``categorical_features``
-                names a column that ``X`` does not have.
+                categorical column has no value, ``categorical_features``
+                names a column that ``X`` does not have, ``task`` is not a
+                task, or a label is missing.
             TypeError: If ``categorical_features`` is of no accepted form.
+            NotImplementedError: If the target is classes and the model
+                does not classify.
+
+        Warns:
+            FutureWarning: If ``task="auto"`` meets a boolean target: a
+                model that classifies reads it as two classes, which lazy
+                0.7 read as numbers; any other still reads it as numbers,
+                until it classifies.
+            LazyWarning: If ``task="auto"`` reads integers that look like
+                classes as numbers.
         """
         self._clear_fitted()
         frame, named = _inputs.to_frame(X)
         self._check_not_empty(frame)
-        y = _inputs.check_target(y, len(frame))
+        requested = self._requested_task()
+        task = _inputs.resolve_task(requested, y)
+        if requested == "auto" and _inputs.is_boolean(y):
+            task = self._boolean_task()
+        target: _inputs.ClassTarget | None = None
+        values: _typing.FloatArray | None = None
+        if task == "classification":
+            target = _inputs.encode_classes(y, len(frame))
+        else:
+            values = _inputs.check_target(y, len(frame))
         is_categorical = _inputs.categorical_mask(
             getattr(self, "categorical_features", "from_dtype"), frame, named
         )
@@ -323,11 +415,18 @@ class BaseDensityRegressor(
             self.n_features_in_ = int(X.shape[1])
             if named:
                 self.feature_names_in_ = np.asarray(X.columns, dtype=object)
-            self.y_range_ = (float(np.min(y)), float(np.max(y)))
-            self._fit(X, y)
-            # After _fit: a model's native grid is known only once it has
-            # seen its context.
-            self.grid_ = self._default_grid()
+            self.task_ = task
+            if target is not None:
+                self.classes_ = target.classes
+                self.n_classes_ = int(target.classes.size)
+                self.ordered_ = target.ordered
+                self._fit_classes(X, target.codes)
+            elif values is not None:
+                self.y_range_ = (float(np.min(values)), float(np.max(values)))
+                self._fit(X, values)
+                # After _fit: a model's native grid is known only once it
+                # has seen its context.
+                self.grid_ = self._default_grid()
         except BaseException:
             self._clear_fitted()
             raise
@@ -356,15 +455,79 @@ class BaseDensityRegressor(
             a model with a native distribution (every registered backend)
             this is ``predict_distribution(X).on_grid(grid)``.
 
+            A classifier (``task_ == "classification"``) gives instead each
+            row's probability of each class, in the order of ``classes_``,
+            shape (n_samples, ``n_classes_``), as scikit-learn's
+            classifiers do; it takes no ``y_grid``.
+
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
-            ValueError: If ``X`` has no rows.
+            ValueError: If ``X`` has no rows, or a classifier is given a
+                ``y_grid``.
         """
         validation.check_is_fitted(self)
+        if self._classifies():
+            self._refuse_grid(y_grid)
+            return self._checked_class_proba(self._check_features(X))
         grid = self._resolve_grid(y_grid)
         return self._densities(self._check_features(X), grid)
 
-    def predict_distribution(self, X: _Features) -> distributions.Distribution:  # noqa: GS030 - scikit-learn's X, y.
+    def predict_log_proba(self, X: _Features) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X, y.
+        """The log of each row's probability of each class; classifiers only.
+
+        Args:
+            X: Features with the columns ``fit`` saw, shape
+                (n_samples, n_features).
+
+        Returns:
+            ``log(predict_proba(X))``, ``-inf`` for a class of probability
+            0, shape (n_samples, ``n_classes_``).
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If the model is not fitted.
+            TypeError: If the model is a regressor.
+            ValueError: If ``X`` has no rows.
+        """
+        validation.check_is_fitted(self)
+        self._require_classes("predict_log_proba", "predict_proba")
+        probabilities = self._checked_class_proba(self._check_features(X))
+        with np.errstate(divide="ignore"):
+            return np.log(probabilities)
+
+    def predict_set(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: _Features, coverage: float = DEFAULT_COVERAGE
+    ) -> _typing.BoolArray:
+        """Each row's smallest set of classes holding ``coverage``.
+
+        The class counterpart of :meth:`predict_interval`: the classes are
+        taken from the most probable down until their probability reaches
+        ``coverage``, as
+        :meth:`~lazy.distributions.CategoricalDistribution.credible_set`
+        takes them. ``classes_[mask]`` lists a row's set.
+
+        Args:
+            X: Features with the columns ``fit`` saw, shape
+                (n_samples, n_features).
+            coverage: The probability each set holds, in (0, 1).
+
+        Returns:
+            Whether each class is in each row's set, in the order of
+            ``classes_``, shape (n_samples, ``n_classes_``).
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If the model is not fitted.
+            TypeError: If the model is a regressor.
+            ValueError: If ``X`` has no rows, or ``coverage`` is not in
+                (0, 1).
+        """
+        validation.check_is_fitted(self)
+        self._require_classes("predict_set", "predict_interval")
+        _inputs.check_coverage(coverage, name="coverage")
+        return self._class_distribution(X).credible_set(coverage)
+
+    def predict_distribution(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: _Features
+    ) -> distributions.Distribution | distributions.CategoricalDistribution:
         """The model's native per-row distributions, on no grid at all.
 
         A bar-distribution model answers with a
@@ -373,7 +536,9 @@ class BaseDensityRegressor(
         :class:`~lazy.distributions.QuantileDistribution`, bagged or dithered
         members with a :class:`~lazy.distributions.MixtureDistribution`. Each
         gives exact ``pdf``, ``cdf``, ``ppf``, ``rvs``, moments and
-        ``to_qp()``.
+        ``to_qp()``. A classifier answers with a
+        :class:`~lazy.distributions.CategoricalDistribution` over
+        ``classes_``.
 
         Every row's distribution is held at once, ``8 * n_buckets`` bytes per
         row for a bar distribution. :meth:`predict_quantiles`,
@@ -392,6 +557,8 @@ class BaseDensityRegressor(
             ValueError: If ``X`` has no rows.
         """
         validation.check_is_fitted(self)
+        if self._classifies():
+            return self._class_distribution(X)
         return self._predict_distribution(self._check_features(X))
 
     def predict_quantiles(  # noqa: GS030 - scikit-learn's X, y.
@@ -415,10 +582,12 @@ class BaseDensityRegressor(
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
+            TypeError: If the model is a classifier.
             ValueError: If ``X`` has no rows, or ``quantiles`` is not a
                 scalar or 1-D array within [0, 1]; the model has not run.
         """
         validation.check_is_fitted(self)
+        self._require_numbers("predict_quantiles")
         quantiles = _inputs.check_levels(quantiles, name="quantiles")
         return np.concatenate(
             [
@@ -447,9 +616,11 @@ class BaseDensityRegressor(
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
+            TypeError: If the model is a classifier.
             ValueError: If ``X`` has no rows.
         """
         validation.check_is_fitted(self)
+        self._require_numbers("predict_interval")
         _inputs.check_coverage(coverage, name="coverage")
         return np.concatenate(
             [
@@ -480,9 +651,11 @@ class BaseDensityRegressor(
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
+            TypeError: If the model is a classifier.
             ValueError: If ``X`` has no rows.
         """
         validation.check_is_fitted(self)
+        self._require_numbers("predict_pit")
         X = self._check_features(X)
         y = _inputs.check_target(y, len(X))
         pits, start = [], 0
@@ -506,8 +679,11 @@ class BaseDensityRegressor(
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
+            TypeError: If the model is a classifier.
             ValueError: If ``X`` has no rows.
         """
+        validation.check_is_fitted(self)
+        self._require_numbers("predict_pdf")
         return self.predict_proba(X, y_grid)
 
     def predict_cdf(  # noqa: GS030 - scikit-learn's X, y.
@@ -534,9 +710,11 @@ class BaseDensityRegressor(
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
+            TypeError: If the model is a classifier.
             ValueError: If ``X`` has no rows.
         """
         validation.check_is_fitted(self)
+        self._require_numbers("predict_cdf")
         centers = self._resolve_grid(y_grid).centers
         return np.concatenate(
             [
@@ -575,13 +753,20 @@ class BaseDensityRegressor(
                 default.
 
         Returns:
-            Point estimates, shape (n_samples,).
+            Point estimates, shape (n_samples,). A classifier gives each
+            row's most probable class (the first of a tie), a label of
+            ``classes_``; it takes only ``method="mode"``, without the
+            warning, and no ``y_grid``.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
             ValueError: If ``X`` has no rows.
         """
         validation.check_is_fitted(self)
+        if self._classifies():
+            self._check_class_method(method)
+            self._refuse_grid(y_grid)
+            return self._class_distribution(X).mode()
         method = _check_method(
             _warnings.resolve_default(method, "method", "median")
         )
@@ -595,29 +780,44 @@ class BaseDensityRegressor(
         )
 
     def score(  # noqa: GS030 - scikit-learn's X, y.
-        self, X: _Features, y: npt.ArrayLike, y_grid: grid_lib.GridLike = None
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        unseen: metrics.Unseen = "raise",
     ) -> float:
         """Negative conditional-density-estimate loss -- higher is better.
 
         Negated so the scikit-learn convention (greater ``score`` is a better
         model) holds, which is what ``GridSearchCV`` and friends assume.
         Rows are predicted and scored a block at a time, as in
-        :meth:`predict`.
+        :meth:`predict`. A classifier is scored by the CDE loss of its
+        class probabilities, :func:`lazy.metrics.class_cde_loss` (the
+        Brier score minus 1), so that it scores on the basis a regressor
+        does.
 
         Args:
             X: Features, shape (n_samples, n_features).
-            y: Finite true target values, shape (n_samples,).
+            y: Finite true target values, or a classifier's labels, shape
+                (n_samples,).
             y_grid: The grid to evaluate on; ``None`` for this model's
-                default.
+                default. A classifier takes none.
+            unseen: What a classifier does with a label outside
+                ``classes_``: ``"raise"``, or ``"floor"`` to score it as a
+                class of probability 0, with a warning.
 
         Returns:
-            Minus :func:`lazy.metrics.cde_loss`.
+            Minus :func:`lazy.metrics.cde_loss`, or for a classifier minus
+            :func:`lazy.metrics.class_cde_loss`.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
-            ValueError: If ``X`` has no rows.
+            ValueError: If ``X`` has no rows, or a classifier is given a
+                ``y_grid`` or, under ``unseen="raise"``, a label outside
+                ``classes_``.
         """
-        rows = self._row_scores(X, y, y_grid, ("cde_loss",))
+        rows = self._row_scores(X, y, y_grid, ("cde_loss",), unseen=unseen)
         return metrics._negated_mean(rows.terms["cde_loss"])  # noqa: SLF001 - the metric registry.
 
     def evaluate(  # noqa: GS030 - scikit-learn's X, y.
@@ -628,6 +828,7 @@ class BaseDensityRegressor(
         y_grid: grid_lib.GridLike = None,
         *,
         scale: metrics.Scale = "none",
+        unseen: metrics.Unseen = "raise",
     ) -> pd.DataFrame:
         """Scores predictions for ``X`` with the full diagnostic metric set.
 
@@ -651,16 +852,37 @@ class BaseDensityRegressor(
                 thresholds included; ``"1+y"`` divides it by ``1 + y``, the
                 photometric-redshift convention, which DC1's numbers need.
                 See :func:`lazy.metrics.point_metrics`.
+            unseen: What a classifier does with a label outside
+                ``classes_``, as in :meth:`score`.
 
         Returns:
             A one-row table labeled with :attr:`name_`; its ``scale``
-            column records the choice.
+            column records the choice. A classifier gives instead the table
+            of :func:`lazy.metrics.summarize_classes`; it takes only
+            ``method="mode"``, ``scale="none"`` and no ``y_grid``.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
             ValueError: If ``X`` has no rows.
         """
         validation.check_is_fitted(self)
+        if self._classifies():
+            self._check_class_method(method)
+            self._refuse_grid(y_grid)
+            if scale != "none":
+                raise ValueError(
+                    "scale scales the residuals of a regression; a "
+                    f"classifier has none: {scale=}"
+                )
+            X = self._check_features(X)
+            return metrics.summarize_classes(
+                y,
+                self._checked_class_proba(X),
+                self.classes_,
+                ordered=self.ordered_,
+                label=self.name_,
+                unseen=unseen,
+            )
         method = _check_method(
             _warnings.resolve_default(method, "method", "median")
         )
@@ -689,11 +911,16 @@ class BaseDensityRegressor(
         y_grid: grid_lib.GridLike,
         names: Sequence[str],
         method: str | None = None,
+        *,
+        unseen: metrics.Unseen = "raise",
     ) -> RowScores:
         """Each row's terms of the named scores, a block of rows at a time.
 
         :meth:`score`, :meth:`evaluate` and
-        :func:`lazy.metrics.density_scorer` all score through this.
+        :func:`lazy.metrics.density_scorer` all score through this. A
+        classifier gives each name's class counterpart
+        (:data:`lazy.metrics.CLASS_COUNTERPARTS`) under the name, the
+        codes of the labels as ``y`` and NaN as ``pit``.
 
         Args:
             X: Features, shape (n_samples, n_features).
@@ -702,6 +929,8 @@ class BaseDensityRegressor(
             names: Names of scores, as :data:`lazy.metrics.DENSITY_SCORES`
                 lists them.
             method: A checked point estimate to add, or ``None``.
+            unseen: What a classifier does with a label outside
+                ``classes_``, as in :meth:`score`.
 
         Returns:
             The rows' scores; ``point`` is ``None`` without ``method``.
@@ -711,6 +940,8 @@ class BaseDensityRegressor(
             ValueError: If ``X`` has no rows.
         """
         validation.check_is_fitted(self)
+        if self._classifies():
+            return self._class_row_scores(X, y, y_grid, names, unseen)
         grid = self._resolve_grid(y_grid)
         X = self._check_features(X)
         y = _inputs.check_target(y, len(X))
@@ -732,6 +963,185 @@ class BaseDensityRegressor(
                 for name in names
             },
         )
+
+    def _class_row_scores(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        y_grid: grid_lib.GridLike,
+        names: Sequence[str],
+        unseen: metrics.Unseen,
+    ) -> RowScores:
+        """:meth:`_row_scores` of a classifier, by each name's counterpart.
+
+        Raises:
+            ValueError: If ``y_grid`` is given, a name has no class
+                counterpart for these classes, or a label is outside
+                ``classes_`` under ``unseen="raise"``.
+        """
+        self._refuse_grid(y_grid)
+        counterparts = [metrics.CLASS_COUNTERPARTS[name] for name in names]
+        if "rps" in counterparts and not self.ordered_:
+            raise ValueError(
+                "the CRPS of classes is the RPS, which needs ordered classes;"
+                " these are nominal"
+            )
+        X = self._check_features(X)
+        probabilities = self._checked_class_proba(X)
+        codes, _ = metrics._class_rows(  # noqa: SLF001 - the class scores.
+            y, probabilities, self.classes_, unseen
+        )
+        terms = metrics._class_terms(probabilities, codes, counterparts)  # noqa: SLF001 - the class scores.
+        return RowScores(
+            y=codes.astype(np.float64),
+            point=None,
+            pit=np.full(len(codes), np.nan),
+            terms={
+                name: terms[counterpart]
+                for name, counterpart in zip(names, counterparts, strict=True)
+            },
+        )
+
+    def _has_class_head(self) -> bool:
+        """Whether this model classifies, as :meth:`_fit_classes` does."""
+        fit_classes = type(self)._fit_classes  # noqa: SLF001 - its own hook.
+        return fit_classes is not BaseDensityRegressor._fit_classes
+
+    def _boolean_task(self) -> Literal["regression", "classification"]:
+        """The task of a boolean target under ``task="auto"``, with a warning.
+
+        Two classes on a model that classifies; until then, the regression
+        on 0 and 1 that lazy 0.7 ran.
+
+        Returns:
+            ``"classification"`` or ``"regression"``.
+        """
+        if self._has_class_head():
+            _warnings.warn(
+                "y is boolean, so it is read as two classes "
+                "(task='classification'); lazy 0.7 read it as a regression "
+                "on 0 and 1. Pass task='regression' to keep that, or "
+                "task='classification' to silence this warning.",
+                FutureWarning,
+            )
+            return "classification"
+        _warnings.warn(
+            f"y is boolean, so {type(self).__name__} reads it as a regression "
+            "on 0 and 1 until this model supports classification "
+            f"({_ISSUE}); it will then read it as two classes. Pass "
+            "task='regression' to keep the regression without this warning.",
+            FutureWarning,
+        )
+        return "regression"
+
+    def _requested_task(self) -> str:
+        """The ``task`` parameter, ``"auto"`` for a model without one."""
+        return getattr(self, "task", "auto")
+
+    def _classifies(self) -> bool:
+        """Whether the fitted model is a classifier."""
+        return getattr(self, "task_", "regression") == "classification"
+
+    def _checked_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
+        """Each row's probability of each class, checked and normalized.
+
+        A context of one class answers it with probability 1, and runs no
+        model.
+
+        Args:
+            X: Validated features, shape (n_samples, n_features).
+
+        Returns:
+            The probabilities, float64 rows that sum to one, in the order
+            of ``classes_``, shape (n_samples, ``n_classes_``).
+
+        Raises:
+            RuntimeError: If the subclass answers with the wrong shape,
+                or with probabilities that are negative, not finite or
+                all 0 in a row.
+        """
+        if self.n_classes_ == 1:
+            return np.ones((len(X), 1))
+        probabilities = np.array(self._predict_class_proba(X), dtype=float)
+        expected = (len(X), self.n_classes_)
+        if probabilities.shape != expected:
+            raise RuntimeError(
+                f"{type(self).__name__} returned {probabilities.shape}, "
+                f"expected {expected}"
+            )
+        totals = probabilities.sum(axis=1, keepdims=True)
+        if not (
+            np.isfinite(probabilities).all()
+            and (probabilities >= 0).all()
+            and (totals > 0).all()
+        ):
+            raise RuntimeError(
+                f"{type(self).__name__} returned class probabilities that "
+                "are negative, not finite, or 0 in every class of a row"
+            )
+        probabilities /= totals
+        return probabilities
+
+    def _class_distribution(
+        self, X: _Features
+    ) -> distributions.CategoricalDistribution:
+        """The class distributions of features, once they are checked."""
+        return distributions.CategoricalDistribution(
+            self._checked_class_proba(self._check_features(X)),
+            self.classes_,
+            self.ordered_,
+        )
+
+    def _refuse_grid(self, y_grid: grid_lib.GridLike) -> None:
+        """Refuses a grid passed to a classifier."""
+        if y_grid is not None:
+            raise ValueError(_NO_GRID.format(f"{y_grid=}"))
+
+    def _check_class_method(self, method: str) -> None:
+        """Refuses a point estimate of a classifier other than the mode."""
+        if method != "mode":
+            raise ValueError(
+                "a classifier predicts each row's most probable class: "
+                f"method must be 'mode', got {method!r}"
+            )
+
+    def _require_classes(self, method: str, instead: str) -> None:
+        """Refuses a method of classifiers on a fitted regressor.
+
+        Args:
+            method: The method called.
+            instead: The regression method that stands for it.
+
+        Raises:
+            TypeError: If the model is a regressor.
+        """
+        if not self._classifies():
+            raise TypeError(
+                f"{method} is for classifiers, and this model was fitted as "
+                f"a regressor; {instead} is its counterpart"
+            )
+
+    def _require_numbers(self, method: str) -> None:
+        """Refuses a method of a continuous target on a fitted classifier.
+
+        Args:
+            method: The method called.
+
+        Raises:
+            TypeError: If the model is a classifier.
+        """
+        if self._classifies():
+            ordinal = (
+                "; the CDF and quantiles of ordered classes are in "
+                "predict_distribution(X)"
+                if self.ordered_
+                else ""
+            )
+            raise TypeError(
+                f"{method} needs a continuous target, and this model was "
+                "fitted as a classifier: use predict_proba, predict_set or "
+                f"predict_distribution{ordinal}"
+            )
 
     def _distribution_chunks(
         self, X: pd.DataFrame
@@ -882,8 +1292,10 @@ class BaseDensityRegressor(
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
+            TypeError: If the model is a classifier.
         """
         validation.check_is_fitted(self)
+        self._require_numbers("point_estimates")
         grid = self._resolve_grid(y_grid)
         return metrics.grid_point_estimates(grid, pdfs)
 
@@ -907,13 +1319,21 @@ class BaseDensityRegressor(
 
         Such a pickle lacks ``categorical_features``, which it gets at its
         default, and, if fitted, ``is_categorical_`` and ``categories_``,
-        which it gets as every column numeric, as it was fitted.
+        which it gets as every column numeric, as it was fitted. A pickle
+        from before classification lacks ``task``, which it gets at
+        ``"auto"``, and, if fitted, ``task_``, which it gets as
+        ``"regression"``, as it was fitted.
 
         Args:
             state: The pickled ``__dict__``.
         """
-        if "categorical_features" in self._get_param_names():
+        names = self._get_param_names()
+        if "categorical_features" in names:
             state.setdefault("categorical_features", "from_dtype")
+        if "task" in names:
+            state.setdefault("task", "auto")
+        if "n_features_in_" in state:
+            state.setdefault("task_", "regression")
         if "n_features_in_" in state and "categories_" not in state:
             n_features = state["n_features_in_"]
             state["is_categorical_"] = np.zeros(n_features, dtype=bool)

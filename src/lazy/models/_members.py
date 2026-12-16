@@ -66,6 +66,7 @@ __all__ = [
     "member_seed",
     "plan",
     "resolve_count",
+    "stratum_counts",
 ]
 
 MIN_BAG_ROWS = 10
@@ -229,6 +230,7 @@ def draw_bags(
     bag_rows: int,
     n_rows: int,
     seed: int | np.random.SeedSequence,
+    strata: _typing.IntArray | None = None,
 ) -> list[_typing.IntArray]:
     """Each member's sorted context rows, drawn as the paper's LimiX did.
 
@@ -236,23 +238,75 @@ def draw_bags(
     bags, from one generator seeded ``seed``. Each member's columns under
     ``max_features`` are drawn the same way, from a seed of their own.
 
+    With ``strata``, each bag is stratified (:func:`stratum_counts`): it
+    draws its share of rows from each stratum, the rows within a stratum
+    without replacement.
+
     Args:
         n_members: How many bags.
         bag_rows: Rows per bag.
         n_rows: The context size.
         seed: The generator's seed, non-negative.
+        strata: Each row's stratum, a class code in [0, n_strata), shape
+            (n_rows,), every stratum present; or None.
 
     Returns:
         One sorted index array per member.
     """
     rng = np.random.default_rng(seed)
+    if strata is not None and bag_rows < n_rows:
+        rows = [np.flatnonzero(strata == k) for k in range(strata.max() + 1)]
+        counts = stratum_counts(np.array([r.size for r in rows]), bag_rows)
     bags = []
     for _ in range(n_members):
         if bag_rows >= n_rows:
             bags.append(np.arange(n_rows))
-        else:
+        elif strata is None:
             bags.append(np.sort(rng.choice(n_rows, bag_rows, replace=False)))
+        else:
+            bags.append(
+                np.sort(
+                    np.concatenate(
+                        [
+                            rng.choice(stratum, count, replace=False)
+                            for stratum, count in zip(rows, counts, strict=True)
+                        ]
+                    )
+                )
+            )
     return bags
+
+
+def stratum_counts(sizes: _typing.IntArray, bag_rows: int) -> _typing.IntArray:
+    """How many rows a stratified bag draws from each stratum.
+
+    Each stratum's share of the bag follows its share of the context, by
+    largest remainder (Hamilton's method; ties to the first stratum). While
+    the bag has room for one row of each, a stratum whose share rounds to
+    none gets one, taken from the stratum its share most over-serves. So
+    every class is in every bag that can hold them all, and the classes'
+    shares otherwise follow the context's.
+
+    Args:
+        sizes: Each stratum's rows, positive, shape (n_strata,).
+        bag_rows: Rows per bag, at most ``sizes.sum()``.
+
+    Returns:
+        The rows drawn from each stratum, at most its size, summing to
+        ``bag_rows``, shape (n_strata,).
+    """
+    quota = bag_rows * sizes / sizes.sum()
+    counts = np.floor(quota).astype(sizes.dtype)
+    # Quotas never exceed sizes, so neither do their floors.
+    short = bag_rows - counts.sum()
+    counts[np.argsort(counts - quota, kind="stable")[:short]] += 1
+    if bag_rows >= sizes.size:
+        for empty in np.flatnonzero(counts == 0):
+            spare = np.flatnonzero(counts > 1)
+            giver = spare[np.argmax((counts - quota)[spare])]
+            counts[giver] -= 1
+            counts[empty] = 1
+    return counts
 
 
 def feature_permutations(
@@ -295,6 +349,7 @@ def plan(
     auto_tokens: Sequence[Any] | None = None,
     n_kept: int | None = None,
     native_feature_shuffle: bool = False,
+    strata: _typing.IntArray | None = None,
 ) -> tuple[MemberGroup, ...]:
     """Splits an ensemble into the groups the model is called with.
 
@@ -320,6 +375,8 @@ def plan(
         native_feature_shuffle: Whether, under ``feature_shuffle``, the
             model itself shuffles the columns of a member that gets a call
             of its own; if not, the plan gives that member a permutation.
+        strata: Each context row's class, under which bags are stratified
+            (:func:`draw_bags`), shape (n_rows,); or None.
 
     Returns:
         The groups, in order.
@@ -333,7 +390,9 @@ def plan(
     entropy = random_state % 2**64
     bagging = bag_rows < n_rows
     bags = (
-        draw_bags(n_estimators, bag_rows, n_rows, entropy) if bagging else None
+        draw_bags(n_estimators, bag_rows, n_rows, entropy, strata)
+        if bagging
+        else None
     )
     members = [
         MemberSpec(i, spec, None if bags is None else bags[i])

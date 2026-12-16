@@ -45,6 +45,7 @@ from lazy.models.causilo import CausiloQuantile
 from lazy.models.ensemble import EnsembleSizeWarning
 from lazy.models.ensemble import LazyEnsembleModel
 from lazy.models.kumo import KumoQuantile
+from lazy.models.lazy_model import LazyClassifier
 from lazy.models.lazy_model import LazyModel
 from lazy.models.limix import LimiXBarDistribution
 from lazy.models.registry import ESTIMATORS
@@ -67,6 +68,7 @@ __all__ = [
     "EnsembleSizeWarning",
     "GridCoverageWarning",
     "KumoQuantile",
+    "LazyClassifier",
     "LazyEnsembleModel",
     "LazyModel",
     "LicenseWarning",

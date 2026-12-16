@@ -493,6 +493,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
     kv_cache_rtol = 1e-4
     chunks_queries = False
     recipes = _RECIPES
+    max_classes = dict.fromkeys(_RECIPES, MAX_CLASSES)
     softmax_temperature_key = "softmax_temperature"
     outlier_threshold_key = "outlier_threshold"
 
@@ -522,6 +523,8 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         keep_cache_on_device: bool = True,
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -546,6 +549,8 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         self.keep_cache_on_device = keep_cache_on_device
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     # -- the per-backend interface -------------------------------------------
 

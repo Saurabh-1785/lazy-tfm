@@ -275,20 +275,56 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     def predict_proba(  # noqa: GS030 - scikit-learn's X, y.
         self, X: _Features, y_grid: grid_lib.GridLike = None
     ) -> _typing.FloatArray:
-        """Conditional densities on ``y_grid``.
+        """Conditional densities on ``y_grid``, or class probabilities.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
             y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+                default. A classifier takes only ``None``.
 
         Returns:
-            Normalized densities, shape (n_samples, n_bins).
+            Normalized densities, shape (n_samples, n_bins); a
+            classifier's class probabilities, shape (n_samples, n_classes).
 
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
         return self.steps[-1][1].predict_proba(self._features(X), y_grid)
+
+    @metaestimators.available_if(_last_step_has("predict_log_proba"))
+    def predict_log_proba(self, X: _Features) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X, y.
+        """A classifier's log class probabilities.
+
+        Args:
+            X: Features as the first step takes them, n_samples rows.
+
+        Returns:
+            The logarithms of ``predict_proba``, shape
+            (n_samples, n_classes).
+
+        Raises:
+            ValueError: If ``X`` has no rows; no step has run.
+        """
+        return self.steps[-1][1].predict_log_proba(self._features(X))
+
+    @metaestimators.available_if(_last_step_has("predict_set"))
+    def predict_set(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: _Features, coverage: float = base.DEFAULT_COVERAGE
+    ) -> _typing.BoolArray:
+        """A classifier's credible set of classes for each row.
+
+        Args:
+            X: Features as the first step takes them, n_samples rows.
+            coverage: The probability the set must reach, in (0, 1].
+
+        Returns:
+            Which classes are in each row's set, shape
+            (n_samples, n_classes).
+
+        Raises:
+            ValueError: If ``X`` has no rows; no step has run.
+        """
+        return self.steps[-1][1].predict_set(self._features(X), coverage)
 
     @metaestimators.available_if(_last_step_has("predict_pdf"))
     def predict_pdf(  # noqa: GS030 - scikit-learn's X, y.
@@ -329,7 +365,9 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         return self.steps[-1][1].predict_cdf(self._features(X), y_grid)
 
     @metaestimators.available_if(_last_step_has("predict_distribution"))
-    def predict_distribution(self, X: _Features) -> distributions.Distribution:  # noqa: GS030 - scikit-learn's X, y.
+    def predict_distribution(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: _Features
+    ) -> distributions.Distribution | distributions.CategoricalDistribution:
         """The model's native per-row distributions, on no grid.
 
         Args:
@@ -415,6 +453,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         y_grid: grid_lib.GridLike = None,
         *,
         scale: metrics.Scale = "none",
+        unseen: metrics.Unseen = "raise",
     ) -> pd.DataFrame:
         """Scores predictions for ``X`` with the full diagnostic metric set.
 
@@ -429,6 +468,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 default.
             scale: How the point metrics scale residuals; see
                 :func:`lazy.metrics.point_metrics`.
+            unseen: What a classifier does with a label outside its
+                classes, one of :data:`lazy.metrics.UNSEEN`.
 
         Returns:
             The one-row table of
@@ -440,27 +481,38 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             ValueError: If ``X`` has no rows; no step has run.
         """
         return self.steps[-1][1].evaluate(
-            self._features(X), y, method, y_grid, scale=scale
+            self._features(X), y, method, y_grid, scale=scale, unseen=unseen
         )
 
     @metaestimators.available_if(_last_step_has("score"))
     def score(  # noqa: GS030 - scikit-learn's X, y.
-        self, X: _Features, y: npt.ArrayLike, y_grid: grid_lib.GridLike = None
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        unseen: metrics.Unseen = "raise",
     ) -> float:
         """Negative conditional-density-estimate loss; higher is better.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y: Finite true target values, shape (n_samples,).
+            y: Finite true target values, shape (n_samples,); a
+                classifier's true labels.
             y_grid: The grid to score on; ``None`` for the model's default.
+            unseen: What a classifier does with a label outside its
+                classes, one of :data:`lazy.metrics.UNSEEN`.
 
         Returns:
-            Minus :func:`lazy.metrics.cde_loss`.
+            Minus :func:`lazy.metrics.cde_loss`; a classifier's minus
+            :func:`lazy.metrics.class_cde_loss`.
 
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].score(self._features(X), y, y_grid)
+        return self.steps[-1][1].score(
+            self._features(X), y, y_grid, unseen=unseen
+        )
 
     @metaestimators.available_if(_last_step_has("_row_scores"))
     def _row_scores(  # noqa: GS030 - scikit-learn's X, y.

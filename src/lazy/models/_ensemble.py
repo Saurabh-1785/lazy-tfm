@@ -65,6 +65,7 @@ from lazy.models import _weights
 
 __all__ = [
     "AUTO",
+    "MANY_CLASSES",
     "REQUIRED_PROVENANCE",
     "UNIFORM_DEFAULTS",
     "UNIFORM_PARAMS",
@@ -95,6 +96,8 @@ UNIFORM_PARAMS: tuple[str, ...] = (
     "outlier_threshold",
     "progress",
     "verbose",
+    "task",
+    "class_shuffle",
 )
 """The parameters every backend's constructor must take, keyword-only."""
 
@@ -115,6 +118,8 @@ UNIFORM_DEFAULTS: dict[str, Any] = {
     "outlier_threshold": "auto",
     "progress": "auto",
     "verbose": False,
+    "task": "auto",
+    "class_shuffle": True,
 }
 """Every uniform parameter's default, the same on every backend; ``version``
 alone is per backend, because the checkpoints are.
@@ -123,6 +128,12 @@ alone is per backend, because the checkpoints are.
 AUTO = "auto"
 """The ``softmax_temperature`` and ``outlier_threshold`` value that defers to
 the model's own setting.
+"""
+
+MANY_CLASSES: tuple[str, ...] = ("hierarchical", "ecoc")
+"""How an upstream classifier goes beyond its own number of classes, which a
+backend declares in ``many_classes``: a hierarchy of classifiers (TabICL's),
+or error-correcting output codes (ECOC, Kumo's and Causilo's).
 """
 
 REQUIRED_PROVENANCE: tuple[str, ...] = (
@@ -252,6 +263,17 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     ``provenance_`` holds every key in ``REQUIRED_PROVENANCE``:
     :meth:`_load_checkpoint` records the checkpoint's and :meth:`_recipe` the
     ensemble's.
+
+    A backend classifies by implementing :meth:`_fit_class_group` and
+    :meth:`_predict_class_group`, the class counterparts of the two above,
+    and declaring for each version in ``max_classes`` how many classes its
+    model takes, and in ``many_classes`` what its package does beyond that.
+    The base class reads the labels as codes, plans the members as for a
+    regression (bags stratified by class), checks the number of classes
+    before anything loads, and combines the groups' probabilities by their
+    members' shares. A fit of a target of classes on a backend that does not
+    classify raises :class:`NotImplementedError` before anything loads; a
+    context of one class needs no model, and answers it with probability 1.
 
     A context whose targets are all equal is fitted here alone, once the
     parameters, ``device`` and ``transforms`` are validated and
@@ -392,6 +414,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         outlier_threshold_key: The recipe setting that
             ``outlier_threshold="auto"`` resolves to under
             ``transforms="auto"``, or None for no clip.
+        max_classes: Each version's largest number of classes its model
+            takes natively, by version; a version that is not a key does
+            not classify.
+        many_classes: Each version's way past ``max_classes``,
+            ``"hierarchical"`` or ``"ecoc"`` (``MANY_CLASSES``), as its
+            package does it; a version that is not a key refuses more
+            classes, before anything loads.
     """
 
     display_name: ClassVar[str] = ""
@@ -427,6 +456,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     default_version: ClassVar[str] = ""
     softmax_temperature_key: ClassVar[str | None] = None
     outlier_threshold_key: ClassVar[str | None] = None
+    max_classes: ClassVar[Mapping[str, int]] = {}
+    many_classes: ClassVar[Mapping[str, str]] = {}
 
     # Set by each backend's __init__; declared for the type checker only.
     version: str
@@ -444,6 +475,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     outlier_threshold: float | str | None
     progress: _progress.Progress
     verbose: bool
+    task: str
+    class_shuffle: bool
     # Set by fit; declared for the type checker only.
     provenance_: dict[str, Any]
 
@@ -560,6 +593,63 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ``"quantiles"``. The base class checks both and raises
             otherwise. A prediction leaves the handle as it found it.
         """
+
+    def _fit_class_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.IntArray,
+        group: _members.MemberGroup,
+    ) -> Any:
+        """Fits one group of members on classes; returns a handle.
+
+        The class counterpart of :meth:`_fit_group`, under its rules. The
+        model's own permutation of the classes per member follows
+        ``class_shuffle``. ``n_classes_`` is the number of classes; a
+        group's rows (a bag) may lack some.
+
+        Args:
+            X: The group's context features, as :meth:`_fit_group` gets
+                them, shape (n_rows, n_features').
+            y: Their classes, codes in [0, ``n_classes_``), shape
+                (n_rows,).
+            group: The members to serve and how.
+
+        Returns:
+            The handle, which :meth:`_predict_class_group` gets back.
+
+        Raises:
+            NotImplementedError: Unless the backend classifies.
+        """
+        del X, y, group  # Unused: a backend that classifies implements this.
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement _fit_class_group"
+        )
+
+    def _predict_class_group(
+        self, handle: Any, X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        """Predicts one group's class log-probabilities for prepared queries.
+
+        Args:
+            handle: What :meth:`_fit_class_group` returned for the group.
+            X: Query features prepared as the group's context was, shape
+                (n_queries, n_features').
+
+        Returns:
+            Each query's log-probability of each class, up to a constant
+            per row (logits will do), shape (n_queries, ``n_classes_``),
+            each row depending on its own query alone: finite, or ``-inf``
+            for a class the group's context lacks, with at least one
+            finite entry per row. A prediction leaves the handle as it
+            found it.
+
+        Raises:
+            NotImplementedError: Unless the backend classifies.
+        """
+        del handle, X  # Unused: a backend that classifies implements this.
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement _predict_class_group"
+        )
 
     def _predict_members(
         self, handle: Any, X: _typing.FloatArray
@@ -1132,15 +1222,84 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         self._check_version()
         self._import_backend()
         self._before_fit(X, y)
+        fell_back = self._start_fit()
+        if y.min() == y.max():
+            self._fit_constant(float(y[0]), len(y))
+            return
+        self._fit_groups(X, y, fell_back, self._fit_group)
+        self.native_grid_ = self._native_grid()
+        self.provenance_ = {
+            **getattr(self, "provenance_", {}),
+            **self._recipe(),
+        }
+        self._after_fit()
+
+    @own_precision()
+    def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
+        # Neither the limit nor a missing class head needs the package, so
+        # both are reported before it is imported.
+        self._check_version()
+        self._check_class_limit()
+        if self.n_classes_ > 1 and not self._has_class_head():
+            raise NotImplementedError(
+                f"{self.display_name} does not classify yet: lazy is adding "
+                f"each backend's own classifier ({base._ISSUE}). To fit "  # noqa: SLF001 - lazy's own.
+                "numbers as numbers, pass task='regression'."
+            )
+        self._import_backend()
+        fell_back = self._start_fit()
+        if self.n_classes_ == 1:
+            self.n_context_ = int(len(y))
+            self.provenance_ = {
+                "backend": self.backend,
+                "version": self.version,
+                "task": "classification",
+                "n_classes": 1,
+            }
+            return
+        self._fit_groups(X, y, fell_back, self._fit_class_group, strata=y)
+        self.provenance_ = {
+            **getattr(self, "provenance_", {}),
+            **self._recipe(),
+            "task": "classification",
+            "n_classes": self.n_classes_,
+            "class_shuffle": self.class_shuffle,
+        }
+
+    def _start_fit(self) -> bool:
+        """Validates the parameters, then resolves the seed and the device.
+
+        Runs once the package is imported, for either task.
+
+        Returns:
+            Whether ``device="auto"`` moved the model to the CPU, as
+            :meth:`_resolve_device` says.
+        """
         self._check_uniform_params()
         self._check_backend_params()
         _progress.check_progress(self.progress)
         self.random_state_ = _resolve_seed(self.random_state)
-        fell_back = self._resolve_device()
+        return self._resolve_device()
+
+    def _fit_groups(
+        self,
+        X: pd.DataFrame,
+        y: _typing.FloatArray | _typing.IntArray,
+        fell_back: bool,
+        fit_group: Callable[..., Any],
+        strata: _typing.IntArray | None = None,
+    ) -> None:
+        """Loads the checkpoint, plans the members and fits every group.
+
+        Args:
+            X: The whole context, shape (n_rows, n_features).
+            y: Its targets, or its classes' codes, shape (n_rows,).
+            fell_back: Whether ``device="auto"`` moved the model to the CPU,
+                which has warned already.
+            fit_group: :meth:`_fit_group` or :meth:`_fit_class_group`.
+            strata: Each row's class, by which bags are stratified; or None.
+        """
         specs = _transforms.parse(self.transforms)
-        if y.min() == y.max():
-            self._fit_constant(float(y[0]), len(y))
-            return
         if not fell_back:
             self._warn_if_slow_on_cpu()
         self._load_checkpoint()
@@ -1175,6 +1334,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             auto_tokens=self.auto_tokens,
             n_kept=n_kept,
             native_feature_shuffle=self.native_feature_shuffle,
+            strata=strata,
         )
         features = X.to_numpy(dtype=np.float64)
         self.transformers_: list[_transforms.ScaffoldTransform | None] = []
@@ -1215,15 +1375,35 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"fitting group {group.index} ({group.n_members} members) on "
                 f"{len(prepared)} context rows ({self.device_})"
             )
-            self.handles_.append(self._fit_group(prepared, y[rows], group))
+            self.handles_.append(fit_group(prepared, y[rows], group))
         if len(self.handles_) == 1:
             self.regressor_ = self.handles_[0]
-        self.native_grid_ = self._native_grid()
-        self.provenance_ = {
-            **getattr(self, "provenance_", {}),
-            **self._recipe(),
-        }
-        self._after_fit()
+
+    def _has_class_head(self) -> bool:
+        """Whether the backend implements the class hooks."""
+        hook = type(self)._fit_class_group  # noqa: SLF001 - its own hook.
+        return hook is not ContextEnsembleEstimator._fit_class_group
+
+    def _check_class_limit(self) -> None:
+        """Refuses more classes than the model takes, naming who takes them.
+
+        Raises:
+            ValueError: If ``n_classes_`` exceeds the version's
+                ``max_classes`` and its package has no way past it.
+        """
+        limit = self.max_classes.get(self.version)
+        n_classes = self.n_classes_
+        if (
+            limit is None
+            or n_classes <= limit
+            or self.version in (self.many_classes)
+        ):
+            return
+        raise ValueError(
+            f"{self.display_name} {self.version} takes at most {limit} "
+            f"classes, and this target has {n_classes}. "
+            f"{_class_alternatives(n_classes, self.backend)}"
+        )
 
     def _fit_constant(self, value: float, n_rows: int) -> None:
         """Fits a context whose targets all equal ``value``, with no network.
@@ -1273,6 +1453,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         if not isinstance(self.feature_shuffle, bool):
             raise ValueError(
                 f"feature_shuffle must be a bool: {self.feature_shuffle=}"
+            )
+        if not isinstance(self.class_shuffle, bool):
+            raise ValueError(
+                f"class_shuffle must be a bool: {self.class_shuffle=}"
             )
         _transforms.parse(self.transforms)
         _members.resolve_count(self.bag_size, 1, "bag_size")
@@ -1680,9 +1864,33 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             for start in range(0, len(X), size):
                 yield point_masses(constant, min(size, len(X) - start))
             return
+        yield from self._chunked(
+            X, size, self._predict_chunk, self._progress_postfix
+        )
+
+    def _chunked(
+        self,
+        X: pd.DataFrame,
+        size: int,
+        predict: Callable[[_typing.FloatArray], Any],
+        postfix: Callable[[Any], dict[str, Any]] | None = None,
+    ) -> Generator[Any, None, None]:
+        """Each chunk's answer, chunk by chunk, under one progress bar.
+
+        Args:
+            X: Validated features, shape (n_samples, n_features), with
+                n_samples >= 1.
+            size: Rows per chunk, at least 1. A model that does not chunk
+                its queries predicts every row at once.
+            predict: Answers the features of a chunk, a float64 array.
+            postfix: The progress bar's fields for an answer, or None.
+
+        Yields:
+            One answer per chunk of rows, in order.
+        """
         features = X.to_numpy(dtype=np.float64)
         if not self.chunks_queries:
-            yield self._predict_chunk(features)
+            yield predict(features)
             return
         with _progress.bar(
             self.progress,
@@ -1694,16 +1902,71 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             for start in range(0, len(features), size):
                 stop = min(start + size, len(features))
                 self._log(f"rows {start}:{stop} of {len(features)}")
-                dists = [self._predict_chunk(features[start:stop])]
+                answers = [predict(features[start:stop])]
                 progress.set_postfix(
                     context=self.n_context_,
-                    **self._progress_postfix(dists[0]),
+                    **({} if postfix is None else postfix(answers[0])),
                     refresh=False,
                 )
                 progress.update(stop - start)
                 # Popped, so that this paused generator holds no chunk while
-                # its caller works on the densities.
-                yield dists.pop()
+                # its caller works on it.
+                yield answers.pop()
+
+    def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
+        size = int(self.chunk_size) or len(X)
+        return np.concatenate(
+            list(self._chunked(X, size, self._predict_class_chunk))
+        )
+
+    @own_precision()
+    def _predict_class_chunk(
+        self, features: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        """Every group's class probabilities, weighted by their members.
+
+        Args:
+            features: Query features, shape (n_queries, n_features).
+
+        Returns:
+            The probabilities, shape (n_queries, ``n_classes_``).
+
+        Raises:
+            RuntimeError: If a group answers with the wrong shape, ``NaN``,
+                ``+inf``, or a row of ``-inf``.
+        """
+        self._restore_caches()
+        combined = np.zeros((len(features), self.n_classes_))
+        for handle, group, fitted, clipper, weight in zip(
+            self.handles_,
+            self.member_groups_,
+            self.transformers_,
+            self.clippers_,
+            self._group_weights(),
+            strict=True,
+        ):
+            logits = np.asarray(
+                self._predict_class_group(
+                    handle, self._prepare(features, group, fitted, clipper)
+                ),
+                dtype=np.float64,
+            )
+            if logits.shape != combined.shape:
+                raise RuntimeError(
+                    f"{type(self).__name__}._predict_class_group returned "
+                    f"{logits.shape}, expected {combined.shape}"
+                )
+            top = logits.max(axis=1, keepdims=True)
+            if np.isnan(logits).any() or not np.isfinite(top).all():
+                raise RuntimeError(
+                    f"{type(self).__name__}._predict_class_group returned NaN"
+                    ", +inf, or a row with no finite log-probability"
+                )
+            probabilities = np.exp(logits - top)
+            combined += weight * (
+                probabilities / probabilities.sum(axis=1, keepdims=True)
+            )
+        return combined
 
     def _predict_distribution(
         self, X: pd.DataFrame
@@ -1977,6 +2240,40 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         """Prints a log line when ``verbose``."""
         if self.verbose:
             print(f"[{type(self).__name__}] {message}", flush=True)
+
+
+def _class_alternatives(n_classes: int, backend: str | None) -> str:
+    """The registered backends that take ``n_classes`` classes, as a sentence.
+
+    Args:
+        n_classes: The number of classes.
+        backend: The backend that refused them, left out.
+
+    Returns:
+        The sentence, which names each one's versions and how it goes past
+        its own limit.
+    """
+    # Imported here: the registry imports every backend, hence this.
+    from lazy.models import registry  # noqa: PLC0415
+
+    found = []
+    for name, cls in sorted(registry.ESTIMATORS.items()):
+        limits = getattr(cls, "max_classes", {})
+        ways = getattr(cls, "many_classes", {})
+        if name == backend:
+            continue
+        native = [v for v, k in sorted(limits.items()) if k >= n_classes]
+        beyond = sorted({ways[v] for v in limits if v in ways})
+        if native:
+            most = max(limits[v] for v in native)
+            found.append(f"{name} at {' or '.join(native)} (up to {most})")
+        elif beyond:
+            found.append(
+                f"{name} ({' or '.join(beyond).replace('ecoc', 'ECOC')})"
+            )
+    if not found:
+        return "No registered backend takes that many."
+    return f"Backends that take {n_classes} classes: {'; '.join(found)}."
 
 
 def import_extra(
