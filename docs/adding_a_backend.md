@@ -106,12 +106,18 @@ model fitted on it. It also takes a keyword `members`, the positions in the
 group of the members to run, passed only when some but not all of the
 group's members run, as at an adaptive reducer's training step
 (`members_per_step`); the pass then runs those members alone and combines
-them as it combines the group's, each member counted once, and an adaptive
-reducer refuses a backend whose hook does not take it unless
+them as it combines the group's, each member counted once. An adaptive
+reducer refuses, before it fits anything, a backend whose hook does not take
+it, if some group holds more than one member, unless
 `members_per_step=None`. A member keeps its own randomness, such as its
 column order or its seed: `lazy.models._differentiable.member_runs` maps
 members to the runs of a package that runs fewer members than the group
-serves. TabPFN's builds on upstream's `differentiable_input`;
+serves. `lazy.testing`'s `the_gradient_pass_runs_the_members_it_is_given`
+checks that two single members of a group give different passes, and,
+unless the backend sets `members_pool_as_groups = False` (TabFM, whose
+members average their logits), that the pass of both is the two combined as
+`member_combination` combines groups. TabPFN's builds on upstream's
+`differentiable_input`;
 TabICL's writes upstream's preprocessing in torch, fitting upstream's encoder
 and ensemble generator again on a context that moves, and runs its network's
 training forward, which gives the inference forward's quantiles; LimiX-2's refits

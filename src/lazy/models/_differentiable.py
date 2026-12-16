@@ -95,20 +95,35 @@ def check_moving_context(model: Any, label: str) -> None:
         )
 
 
-def check_member_choice(model: Any, label: str) -> None:
+def check_member_choice(
+    model: Any, label: str, members_per_step: int | None
+) -> None:
     """Refuses a backend whose pass cannot run some of its members alone.
 
-    Each of its hooks of the pass must take ``members``, as a backend
-    written before that argument does not; the check reads the signatures
-    only, as :func:`check_moving_context` does.
+    A pass of ``members_per_step`` members, fewer than the model's, hands
+    a group of more than one member ``members`` when it runs some of them,
+    so each hook of the pass must then take it, as a backend written before
+    that argument does not. A model whose groups each hold one member, or
+    that runs every member, is never handed it. The check reads the
+    signatures only, as :func:`check_moving_context` does.
 
     Args:
         model: A fitted backend.
         label: What runs some of the members, for the error.
+        members_per_step: The members each pass runs, or None for every
+            member.
 
     Raises:
-        ValueError: If a hook takes no ``members``.
+        ValueError: If a hook takes no ``members`` that some pass would
+            hand it.
     """
+    groups = getattr(model, "member_groups_", None) or ()
+    if (
+        members_per_step is None
+        or members_per_step >= sum(group.n_members for group in groups)
+        or all(group.n_members < 2 for group in groups)
+    ):
+        return
     hook = _hook_without(model, "members")
     if hook is not None:
         raise ValueError(
@@ -775,6 +790,14 @@ def member_runs(
     n_runs`` members in a row. A member is served by its run, so two
     members of one run give that run twice, and the group's combination
     counts each member once, as it does when every member runs.
+
+    Where ``n_runs`` does not divide ``n_members``, some runs serve one
+    member more than others, as Causilo 1.5's 8 runs do 10 members: a
+    member drawn at random then falls on such a run more often than the
+    pass of every member, which weights each run alike, reads it (2/10
+    against 1/8). No weight undoes it, since a pass of one member is that
+    member's run whatever its weight; only a draw of the runs themselves
+    would. The validation that keeps a step reads every member.
 
     Args:
         members: The positions in the group of the members to run, in

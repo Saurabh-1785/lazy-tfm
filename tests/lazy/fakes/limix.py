@@ -45,21 +45,37 @@ BORDERS = np.linspace(-3.0, 3.0, 11)
 """The network's bucket borders, in standardized units of the target."""
 
 
+MEMBER_WEIGHT = 0.2
+"""How far a member's pipeline weights a column from 1, at most."""
+
+
 class Pipeline:
-    """Stands in for a LimiX preprocessing pipeline: the identity."""
+    """Stands in for a LimiX preprocessing pipeline.
+
+    It weights each column by ``1 + MEMBER_WEIGHT u``, with ``u`` uniform
+    in [-1, 1] and drawn from the member's seeds, so that members differ,
+    as upstream's members differ by their seeds.
+    """
 
     def __init__(self, token, seeds, *, shuffle):
         self.token, self.seeds, self.shuffle = token, seeds, shuffle
 
     def fit(self, context):
         self.n_features_out_ = context.shape[1]
+        rng = np.random.default_rng(list(self.seeds))
+        self.weights_ = 1.0 + MEMBER_WEIGHT * rng.uniform(
+            -1.0, 1.0, context.shape[1]
+        )
         return self
 
     def transform(self, features):
-        return features
+        return np.asarray(features) * self.weights_
 
     def forward(self, context, query):
-        return context, query
+        import torch  # noqa: PLC0415 - optional extra.
+
+        weights = torch.as_tensor(self.weights_, dtype=context.dtype)
+        return context * weights, query * weights
 
 
 class Member(_limix_stream.Member):

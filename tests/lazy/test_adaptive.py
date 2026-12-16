@@ -5,7 +5,6 @@
 import dataclasses
 import pickle
 import re
-import types
 
 import fakes
 from fakes import causilo as fake_causilo
@@ -1477,7 +1476,7 @@ def _member_passes(model, data, monkeypatch, **reducer):
         passes.append(
             (
                 torch.is_grad_enabled(),
-                None if members is None else tuple(members.tolist()),
+                None if members is None else tuple(members),
             )
         )
         return density(*args, members=members, **kwargs)
@@ -1490,6 +1489,18 @@ def _member_passes(model, data, monkeypatch, **reducer):
         [members for grad, members in passes if not grad],
         history,
     )
+
+
+@pytest.mark.parametrize("per_step", [1, None])
+def test_a_constant_target_is_refused_with_the_reducers_error(
+    model, data, per_step
+):
+    # A model fitted on a constant target has no members to draw from.
+    X = _as_images(data[0])
+    with pytest.raises(ValueError, match="needs a target that is not constant"):
+        _pipeline(model, n_steps=1, members_per_step=per_step).fit(
+            X, np.ones(len(X))
+        )
 
 
 def test_each_training_step_runs_members_drawn_by_the_seed(
@@ -1631,17 +1642,13 @@ def _scripted_training(monkeypatch, losses, floor=None, **settings):
     y = np.zeros(50)
     rng = np.random.default_rng(0)
     parts = reducer.split(len(y), rng)
-    # A backend of one member, whose pass the density above replaces.
-    backend = types.SimpleNamespace(
-        member_groups_=[types.SimpleNamespace(n_members=1)]
-    )
     kept, history, step = encoders._adaptive.train(
         reducer,
         [weight],
         lambda drop, rows: weight * torch.ones(len(rows), 1),
         y,
         parts,
-        backend,
+        None,
         lambda: "network",
         rng,
         None,

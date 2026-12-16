@@ -792,7 +792,9 @@ def train(  # noqa: GS030 - scikit-learn's y.
         y: Every row's target, shape (n_rows,).
         parts: What :meth:`AdaptiveReducer.split` gives.
         backend: A backend fitted on the support rows, with a
-            differentiable forward pass and its ``member_groups_``.
+            differentiable forward pass, whose hooks take ``members`` if
+            some of its members run at each step
+            (:func:`lazy.models._differentiable.check_member_choice`).
         snapshot: Gives a copy of the network at its current weights.
         rng: The generator that draws the episodes and the members of
             each step.
@@ -819,8 +821,8 @@ def train(  # noqa: GS030 - scikit-learn's y.
         that step.
 
     Raises:
-        ValueError: If the backend refuses the pass, or a pass of some of
-            its members, or torch's inference mode is on.
+        ValueError: If the backend refuses the pass, or torch's inference
+            mode is on.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
@@ -829,18 +831,19 @@ def train(  # noqa: GS030 - scikit-learn's y.
     support, queries, held_out = parts
     pool = np.setdiff1d(np.arange(len(y)), held_out)
     sizes = (len(support), len(queries))
-    n_members = sum(group.n_members for group in backend.member_groups_)
+    # A backend fitted on a constant target has no members, and refuses the
+    # pass with its own error.
+    groups = getattr(backend, "member_groups_", None) or ()
+    n_members = sum(group.n_members for group in groups)
     per_step = reducer.members_per_step
-    if per_step is not None and per_step < n_members:
-        differentiable.check_member_choice(backend, label)
-    else:
+    if per_step is not None and per_step >= n_members:
         per_step = None
 
     def losses(
         columns: Any,
         context: _typing.IntArray,
         rows: _typing.IntArray,
-        members: _typing.IntArray | None = None,
+        members: list[int] | None = None,
     ) -> Any:
         """The loss of each of some rows, whose columns follow the context's.
 
@@ -888,7 +891,9 @@ def train(  # noqa: GS030 - scikit-learn's y.
             members = (
                 None
                 if per_step is None
-                else np.sort(rng.choice(n_members, per_step, replace=False))
+                else sorted(
+                    rng.choice(n_members, per_step, replace=False).tolist()
+                )
             )
             columns = features(True, np.concatenate(episode))
             if diverged(columns):

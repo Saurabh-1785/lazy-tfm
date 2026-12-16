@@ -47,6 +47,7 @@ from lazy import base
 from lazy import datasets
 from lazy import interp
 from lazy.models import _conformance
+from lazy.models import _differentiable
 from lazy.models import _ensemble
 from lazy.models import _hub
 from lazy.models import _transforms
@@ -548,6 +549,77 @@ def _check_the_gradient_pass_follows_a_context_that_moves(
     )
 
 
+def _check_the_gradient_pass_runs_the_members_it_is_given(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """A pass of some of the members runs those members alone.
+
+    An adaptive reducer's step names the members to run (``members``), and
+    a group of two or more members whose hook ignores them would run them
+    all. Of a group of at least two members (``n_estimators`` at least 2),
+    the passes of its first and its last member differ; where the group's
+    members combine as the groups do (``members_pool_as_groups``), the pass
+    of the two is the two single passes combined as ``member_combination``
+    says: the mixture of their densities, to 1e-4 in log-density, or the
+    average of their quantiles, to 1e-5 of the targets' standard
+    deviation, the float32 rounding of members run together and one at a
+    time on lazy's checkpoints. The model runs its own recipe
+    (``transforms="auto"``) where its pass covers it, as a package may run
+    one member for a group under ``"none"``, as Causilo does, and its
+    members are then alike. A model whose groups each hold one member at
+    these settings is skipped.
+    """
+    n_estimators = max(2, int(params.get("n_estimators", 2)))
+    own = {"transforms": "auto", "outlier_threshold": "auto"}
+    model = _differentiable_fit(
+        name, {**own, **params, "n_estimators": n_estimators}
+    )
+    import torch  # noqa: PLC0415 - optional; the fit checked it is installed.
+
+    group = next(
+        (group for group in model.member_groups_ if group.n_members >= 2),
+        None,
+    )
+    if group is None:
+        raise unittest.SkipTest(f"{name} has no group of two members here")
+    X, y, X_test, y_test = _data()
+    pair = [group.members[0].index, group.members[-1].index]
+
+    def values(members: list[int]) -> npt.NDArray[np.float64]:
+        density = model._differentiable_density(  # noqa: SLF001
+            torch.tensor(X_test), torch.tensor(X), y, members=members
+        )
+        if isinstance(density, _differentiable.TorchQuantiles):
+            return density.locs.detach().cpu().numpy()
+        return density.log_prob(torch.tensor(y_test)).detach().cpu().numpy()
+
+    singles = np.array([values([member]) for member in pair])
+    quantiles = singles.ndim == 3
+    _require(
+        not np.allclose(singles[0], singles[1], rtol=0, atol=1e-6),
+        "two members of a group give the same pass: does the pass run the"
+        " members it is given (members)?",
+    )
+    if not model.members_pool_as_groups:
+        return
+    if not quantiles:
+        expected = np.logaddexp.reduce(singles, axis=0) - np.log(2)
+        tolerance = 1e-4
+    else:
+        if model.member_combination == "quantile_trimmed_average":
+            cut = int(model._member_trim_fraction() * 2)  # noqa: SLF001
+            singles = np.sort(singles, axis=0)[cut : 2 - cut]
+        expected = singles.mean(axis=0)
+        tolerance = 1e-5 * float(y.std())
+    np.testing.assert_allclose(
+        values(pair),
+        expected,
+        rtol=0,
+        atol=tolerance,
+        err_msg="the pass of two members is not their single passes combined",
+    )
+
+
 def _check_explain_gives_gradients(
     name: str, params: Mapping[str, Any]
 ) -> None:
@@ -582,6 +654,7 @@ _CHECKS: tuple[_Check, ...] = (
     _check_the_gradient_pass_matches_predict,
     _check_the_gradient_pass_reads_missing_values,
     _check_the_gradient_pass_follows_a_context_that_moves,
+    _check_the_gradient_pass_runs_the_members_it_is_given,
     _check_explain_gives_gradients,
 )
 """Every check, in the order :func:`backend_checks` lists them."""

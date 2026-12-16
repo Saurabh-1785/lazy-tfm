@@ -1798,7 +1798,7 @@ def _runs(
     """
     if members is None:
         return [(None, weight) for weight in handle.weights]
-    runs = []
+    runs: list[tuple[list[int] | None, int]] = []
     start = 0
     for regressor, weight in zip(
         handle.regressors, handle.weights, strict=True

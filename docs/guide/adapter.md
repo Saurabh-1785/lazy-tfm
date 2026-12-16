@@ -341,7 +341,8 @@ its best step is kept, and step 0 is the module as given.
   autograd graph, against the support rows, which TabPFN encodes once without
   one; a validated step also runs it on the validation queries, without a
   graph. With the previous design, TabPFN v3.5-fast on 10,000 rows, 120
-  columns and 2 members in float32, the training peaked at 9.3 GB on an
+  columns and 2 members in float32, every member run at each step, the
+  training peaked at 9.3 GB on an
   NVIDIA RTX 5080, about the 9.1 GB of fitting and predicting on the same
   rows, at about 7 s a step.
   Another backend holds the graph of the support rows too, which grows with

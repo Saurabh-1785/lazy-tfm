@@ -306,7 +306,10 @@ change the API.
   model of one member or a value of at least the model's members. This
   changes the trained network, and so the output, of every adaptive reducer
   of a model of more than one member that leaves `members_per_step` unset.
-  A reducer pickled before this change runs every member. A backend's
+  An `AdaptiveReducer` pickled before this change runs every member; a
+  Tabularizer whose `reducer` is `"mlp"` or a module builds its
+  `AdaptiveReducer` at fit, so it trains with one member per step,
+  pickled or not. A backend's
   differentiable pass takes `members`, the members to run, and runs only
   those; the reducer refuses a backend whose pass does not take it, with an
   error that names `members_per_step=None`

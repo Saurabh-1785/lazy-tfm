@@ -480,6 +480,8 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
     upstream_package = "tabfm"
     native_output = "histogram"
     differentiable_missing = True
+    # A group's members average their logits, as upstream's do.
+    members_pool_as_groups = False
     mixed_precision_dtype = "bfloat16"
     # Only TabFM's norm methods that are lazy's transforms: its robust scales
     # to unit variance, its quantile subsamples 10,000 rows and its

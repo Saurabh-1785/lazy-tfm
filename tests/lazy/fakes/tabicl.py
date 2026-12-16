@@ -32,6 +32,15 @@ SETTINGS = {"n_estimators": 2}
 SPREAD = np.linspace(-1.5, 1.5, 9)
 """Where the fake's quantiles sit, in standardized units of the target."""
 
+MEMBER_TILT = 0.2
+"""How far a member's order of the columns moves its signal.
+
+A member's signal moves by ``MEMBER_TILT`` times the difference between a
+mean of its query row's columns weighted by their place (1 to 2) and their
+plain mean, so that members whose columns upstream shuffles otherwise
+differ. :meth:`Regressor.predict` adds the members' mean of that term.
+"""
+
 N_WEIGHTS = 500_000
 """Float64 weights in the fake network, so that a pickled one shows (4 MB)."""
 
@@ -78,7 +87,26 @@ def _quantiles(queries, context_mean):
     import torch  # noqa: PLC0415 - optional extra.
 
     signal = torch.tanh(queries.mean(dim=-1) - context_mean[:, None])
+    signal = signal + _member_term(queries)
     return signal[..., None] + torch.as_tensor(SPREAD, dtype=queries.dtype)
+
+
+def _member_term(queries):
+    """The move of each member's signal by its order of the columns.
+
+    Args:
+        queries: The members' query rows, a torch tensor of shape
+            (n_members, n_queries, n_features).
+
+    Returns:
+        :data:`MEMBER_TILT` times the place-weighted mean of each row less
+        its mean, shape (n_members, n_queries).
+    """
+    import torch  # noqa: PLC0415 - optional extra.
+
+    place = torch.linspace(1.0, 2.0, queries.shape[-1], dtype=queries.dtype)
+    place = place / place.mean()
+    return MEMBER_TILT * ((queries * place).mean(dim=-1) - queries.mean(dim=-1))
 
 
 class Network:
@@ -283,6 +311,7 @@ class Regressor:
             self.model_._cache = self.model_kv_cache_
             context = self.model_.cached_context()
         signal = fakes.response(self.X_encoder_.transform(X), context)
+        signal = signal + _members_term(self, X)
         return (signal[:, None] + SPREAD).astype(np.float32)
 
     def __getstate__(self):
@@ -305,6 +334,29 @@ class Regressor:
             self.model_.to(self.device_)
             self._build_inference_config()
             self._move_cache_to_device()
+
+
+def _members_term(regressor, X):
+    """The members' mean of :func:`_member_term`, on upstream's views.
+
+    Args:
+        regressor: The fitted fake.
+        X: Query features, shape (n_queries, n_features).
+
+    Returns:
+        The mean move, float64, shape (n_queries,).
+    """
+    import torch  # noqa: PLC0415 - optional extra.
+
+    views = regressor.ensemble_generator_.transform(
+        regressor.X_encoder_.transform(X), mode="both"
+    )
+    members = torch.as_tensor(
+        np.concatenate([view[0] for view in views.values()]),
+        dtype=torch.float64,
+    )
+    term = _member_term(members[:, len(regressor.context_) :])
+    return term.mean(dim=0).numpy()
 
 
 def _predicted_from_views(regressor, X):

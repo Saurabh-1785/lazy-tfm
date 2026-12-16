@@ -369,6 +369,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             missing value, ``NaN``, as ``predict`` reads it, with a
             gradient of 0 in it. If not, ``_differentiable_density``
             refuses a ``NaN``.
+        members_pool_as_groups: Whether a group's members combine as
+            ``member_combination`` combines the groups: a mixture of their
+            densities, or an average, trimmed or not, of their quantiles.
+            :mod:`lazy.testing` then checks that a pass of two members of
+            a group is the two single members' passes, so combined. TabFM's
+            members average their logits instead.
         mixed_precision_dtype: The type the model computes in under
             ``mixed_precision``, ``"float16"`` or ``"bfloat16"``. The
             context check of :mod:`lazy.interp` allows the model's pass
@@ -424,6 +430,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     ranking_versions: ClassVar[tuple[str, ...]] = ()
     differentiable_versions: ClassVar[tuple[str, ...] | None] = None
     differentiable_missing: ClassVar[bool] = False
+    members_pool_as_groups: ClassVar[bool] = True
     mixed_precision_dtype: ClassVar[Literal["float16", "bfloat16"]] = "float16"
     quantile_method: ClassVar[_compat.QuantileMethod] = "linear"
     cpu_note: ClassVar[str] = ""
@@ -768,11 +775,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 forward pass.
             ValueError: If a shape does not match the fit, a feature is
                 infinite, a feature is missing and the backend is not
-                ``differentiable_missing``, or the fit is not
-                differentiable (:meth:`_check_differentiable`).
+                ``differentiable_missing``, the fit is not differentiable
+                (:meth:`_check_differentiable`), or ``members`` are not
+                distinct indices of the ensemble's members.
         """
         validation.check_is_fitted(self)
         self._check_differentiable(context_moves)
+        chosen = None if members is None else self._chosen_members(members)
         with own_precision():
             self._restore_caches()
         y = np.asarray(y, dtype=np.float64)
@@ -808,7 +817,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 forward_members, context_moves=True
             )
             forward_group = functools.partial(forward_group, context_moves=True)
-        chosen = None if members is None else set(members)
         # Histograms, or quantiles under "quantile_average"; each member's
         # quantiles under a trim, which spans every member run, as
         # predicting.
@@ -855,12 +863,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 parts.extend(answers)
             else:
                 parts.append(forward_group(*args, **some))
-        if not parts:
-            raise ValueError(
-                "members must hold the index of a member of the ensemble,"
-                f" below {sum(g.n_members for g in self.member_groups_)};"
-                f" got {sorted(chosen or ())}"
-            )
         return self._pooled(
             parts,
             _differentiable.TorchQuantiles,
@@ -869,6 +871,38 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ),
             None if chosen is None else np.array(counts, float) / sum(counts),
         )
+
+    def _chosen_members(self, members: Sequence[int]) -> set[int]:
+        """The members a pass runs, checked.
+
+        Args:
+            members: Indices of the ensemble's members, as
+                :meth:`_differentiable_density` takes them.
+
+        Returns:
+            The indices.
+
+        Raises:
+            ValueError: Unless ``members`` holds at least one index, each
+                an integer in [0, n_members), and none twice.
+        """
+        n_members = sum(group.n_members for group in self.member_groups_)
+        given = list(members)
+        if (
+            not given
+            or not all(
+                isinstance(member, numbers.Integral)
+                and not isinstance(member, bool)
+                and 0 <= member < n_members
+                for member in given
+            )
+            or len(set(given)) != len(given)
+        ):
+            raise ValueError(
+                "members must be distinct indices of the ensemble's members,"
+                f" integers in [0, {n_members}), at least one; got {given}"
+            )
+        return {int(member) for member in given}
 
     def _check_differentiable(self, context_moves: bool = False) -> None:
         """Refuses a fit whose prediction is not differentiable.

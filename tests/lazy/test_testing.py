@@ -2,15 +2,19 @@
 # Copyright (c) 2025 Biprateep Dey
 """The exported checks of lazy.testing, on a backend that meets the contract."""
 
+import functools
+import types
 import unittest
 
 import fakes
+from fakes import causilo as fake_causilo
 import numpy as np
 import pandas as pd
 import pytest
 
 import lazy
 from lazy import testing
+from lazy.models import _differentiable
 from lazy.models import registry
 
 # The fake LimiX needs no upstream package, and its densities, unlike the
@@ -88,6 +92,45 @@ def test_each_backends_pass_on_a_moved_context_predicts_as_a_fit_on_it(
     testing.backend_checks(name, **fakes.settings(name), **settings)[
         "the_gradient_pass_follows_a_context_that_moves"
     ]()
+
+
+@pytest.mark.parametrize(
+    "name", ["tabpfn", "tabicl", "limix", "kumo", "tabfm", "causilo"]
+)
+def test_each_backends_pass_runs_the_members_it_is_given(
+    name, monkeypatch, tmp_path
+):
+    pytest.importorskip("torch")
+    settings = fakes.settings(name)
+    if name == "causilo":
+        # Upstream's own pass, on a random network of Causilo 1.5.
+        fake_causilo.install_random_network(monkeypatch, tmp_path, "v1.5")
+        settings = {"version": "v1.5"}
+    else:
+        fakes.install(name, monkeypatch)
+    testing.backend_checks(name, **settings)[
+        "the_gradient_pass_runs_the_members_it_is_given"
+    ]()
+
+
+def test_the_members_check_fails_a_pass_that_runs_every_member(monkeypatch):
+    pytest.importorskip("torch")
+    fakes.install("limix", monkeypatch)
+    forward = lazy.LimiXBarDistribution._forward_group
+
+    def every_member(self, handle, X, y, query, group, **kwargs):
+        """LimiX's pass, run on every member whatever it is given."""
+        kwargs.pop("members", None)
+        return forward(self, handle, X, y, query, group, **kwargs)
+
+    monkeypatch.setattr(
+        lazy.LimiXBarDistribution, "_forward_group", every_member
+    )
+    check = testing.backend_checks("limix", **fakes.settings("limix"))[
+        "the_gradient_pass_runs_the_members_it_is_given"
+    ]
+    with pytest.raises(AssertionError, match="give the same pass"):
+        check()
 
 
 def test_the_moved_context_check_fails_a_pass_that_keeps_the_fits_steps(
@@ -205,6 +248,57 @@ def test_a_reducer_runs_some_members_only_of_a_pass_that_takes_members(
     monkeypatch.setattr(
         lazy.LimiXBarDistribution, "_forward_group", without_members
     )
-    with pytest.raises(ValueError, match="_forward_group takes no members"):
-        _fit_behind_a_reducer()
+    floor = lazy.Tabularizer._floor
+    with monkeypatch.context() as patch:
+        # Refused before the default's loss is computed.
+        patch.setattr(
+            lazy.Tabularizer,
+            "_floor",
+            lambda *args: pytest.fail("the default's loss was computed"),
+        )
+        with pytest.raises(ValueError, match="_forward_group takes no members"):
+            _fit_behind_a_reducer()
+    assert lazy.Tabularizer._floor is floor
     _fit_behind_a_reducer(members_per_step=None)
+
+
+@pytest.mark.parametrize(
+    ("sizes", "per_step", "refused"),
+    [
+        ((2,), 1, True),
+        ((1, 2), 1, True),
+        # A group of one member is never handed members.
+        ((1, 1), 1, False),
+        # Every member runs.
+        ((2,), None, False),
+        ((2,), 2, False),
+    ],
+)
+def test_a_pass_without_members_is_refused_only_if_a_group_runs_some(
+    monkeypatch, sizes, per_step, refused
+):
+    pytest.importorskip("torch")
+    fakes.install("limix", monkeypatch)
+    forward = lazy.LimiXBarDistribution._forward_group
+
+    def without_members(
+        self, handle, X, y, query, group, *, context_moves=False
+    ):
+        """LimiX's pass as a backend wrote it before ``members``."""
+        return forward(
+            self, handle, X, y, query, group, context_moves=context_moves
+        )
+
+    monkeypatch.setattr(
+        lazy.LimiXBarDistribution, "_forward_group", without_members
+    )
+    model = lazy.LimiXBarDistribution(**fakes.settings("limix"))
+    model.member_groups_ = [types.SimpleNamespace(n_members=n) for n in sizes]
+    check = functools.partial(
+        _differentiable.check_member_choice, model, "a reducer", per_step
+    )
+    if refused:
+        with pytest.raises(ValueError, match="takes no members"):
+            check()
+    else:
+        check()

@@ -2634,6 +2634,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             buckets = fitted.native_grid
             backend = differentiable.backend(fitted, label)
             differentiable.check_moving_context(backend, label)
+            differentiable.check_member_choice(
+                backend, label, reducer.members_per_step
+            )
             objective = reducer.objective_for(backend)
             if default is not None:
                 floor = self._floor(
