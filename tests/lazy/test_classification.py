@@ -2,9 +2,9 @@
 # Copyright (c) 2025 Biprateep Dey
 """Native classification: targets, labels, distributions, scores, models.
 
-No backend classifies yet; the stand-ins' class head (a k-nearest-neighbour
-vote) runs the shared path end to end, and the registered backends are
-checked to refuse a target of classes before any weights load.
+The stand-ins' class head (a k-nearest-neighbour vote) runs the shared path
+end to end, and any version without a pinned classifier is checked to refuse a
+target of classes before any weights load.
 """
 
 import inspect

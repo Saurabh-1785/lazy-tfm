@@ -17,8 +17,9 @@ Pass `task="regression"` to fit numbers as numbers.
 ## Which models classify
 
 Each backend that classifies runs its upstream classifier at upstream's own
-recipe, so that its probabilities match upstream's with the same members,
-seed and rows.
+recipe (or, for LimiX-2, LAZY's 8-member LimiX preprocessing recipe after
+upstream's context `MinMaxScaler`), so that its probabilities match upstream's
+with the same members, seed and rows.
 
 | Model | Versions | Classes | Members combined | Classes per member |
 | ----- | -------- | ------- | ---------------- | ------------------ |
@@ -26,14 +27,17 @@ seed and rows.
 | TabPFN | v3.5, v3.5-fast | 160 | Probabilities averaged, each a softmax at temperature 1 | Permuted at random |
 | TabFM | v1.0, v1.1 | 10 | Logits averaged, then a softmax at temperature 0.9 | Shifted cyclically |
 | Causilo | v1.0, v1.5 | 10, and more by upstream ECOC | Logits averaged, then softmax (v1.0/v1.5 native), or ECOC probabilities | Permuted or shifted per member |
-| Kumo Tabular | v1-small, v1-medium, v1-large | 10, and more by upstream ECOC | Logits averaged, then softmax (native), or ECOC probabilities | Shifted cyclically |
+| Kumo Tabular | v1-small, v1-medium, v1-large | 10, and more by upstream ECOC | Logits (native) or log-probabilities (ECOC) averaged, then softmax | Shifted cyclically |
 | LimiX-2 | v2 | 10 | Softmaxes at temperature 0.9 averaged | Balanced permutations |
 
 TabICL, Causilo and Kumo Tabular classify with separate weights of their own
 (listed as `<version>:classifier` in `lazy models`, and fetched beside the
 regressor by `lazy download`; see {doc}`../installation`). TabPFN v3.5, TabFM
 and LimiX-2 classify with the same checkpoint file they use for regression, so
-no second file downloads.
+no second file downloads. LimiX-2 applies upstream's context-fitted
+`MinMaxScaler`, balanced class permutations, and softmax averaging at
+temperature 0.9 over LAZY's 8-member LimiX preprocessing recipe rather than
+upstream's 32-member classification configurations (see {doc}`../models/limix`).
 
 Past ten classes, TabICL predicts with upstream's hierarchy of classifiers
 (without the key/value cache; `provenance_["tabicl"]["hierarchical"]` records

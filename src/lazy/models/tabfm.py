@@ -79,6 +79,7 @@ from lazy import grid as grid_lib
 from lazy.models import _bucket_head
 from lazy.models import _differentiable
 from lazy.models import _ensemble
+from lazy.models import _hub
 from lazy.models import _icl_stream
 from lazy.models import _install
 from lazy.models import _members
@@ -442,7 +443,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         verbose: Print per-level log messages to stdout.
         task: ``"auto"``, ``"regression"`` or ``"classification"``; when
             classifying, TabFM runs one classifier per member group on up
-            to :data:`MAX_CLASSES` (10) classes.
+            to 10 classes (``max_classes``).
         class_shuffle: TabFM's cyclic shifts of the classes per member
             (``class_shift=True`` upstream; ``False`` when False).
 
@@ -653,9 +654,9 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         # The backbone is several gigabytes and loads lazily on the first
         # prediction (see _network_loader); fit only records what it will
         # load.
-        self.provenance_ = self._checkpoint_spec().provenance(
-            device=self.device_
-        )
+        self.provenance_ = _hub.get_checkpoint(
+            self.backend, self.version
+        ).provenance(device=self.device_)
         if self._classifies():
             self.inference_ = self._resolve_inference()
 
@@ -810,7 +811,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             y,
             _frame(X),
             group.seed,
-            None,
+            getattr(group, "member_rows", None),
             raw_fallback=True,
         )
         full[:, classes.astype(int)] = (
@@ -854,8 +855,8 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
                 keep_cache_on_device=self.keep_cache_on_device,
             )
             return classes, logits["query"]["mean_logits"]
-        internal = classifier._predict_proba_internal  # noqa: SLF001 - the raw logits.
         if raw_fallback:
+            internal = classifier._predict_proba_internal  # noqa: SLF001 - the raw logits.
             return classes, _in_chunks(
                 lambda rows: np.mean(internal(rows), axis=0, dtype=np.float64),
                 X_query,

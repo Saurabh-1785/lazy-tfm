@@ -1,18 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""CausiloRegressor without a network, with upstream's signatures.
+"""CausiloRegressor and CausiloClassifier without a network.
 
-The stand-in regressor takes upstream's constructor arguments, bound to its
-signature, so this fake needs the causilo package. Like upstream's, it runs
+The stand-in estimators take upstream's constructor arguments, bound to its
+signatures, so this fake needs the causilo package. Like upstream's, each runs
 on the engine that ``causilo.estimators.engine_for_fit`` gives it, whose
 network the backend sets before the fit, and records its members in the
-engine's fitted state; it returns its raw quantiles in the target's units,
-answering from the context it was fitted on.
-
-It replaces the private lazy names in ``LAZY_SEAMS``, and upstream's
-``engine_for_fit``, whose engine would read the checkpoint's config.
-:func:`install_random_network` instead keeps upstream's regressor and runs
-it on a small random network of either release's architecture.
+engine's fitted state.
 """
 
 import inspect

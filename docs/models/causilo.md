@@ -45,7 +45,9 @@ context holds more than 10 classes. Classification has no logit temperature
 every member's class ordering unshuffled while still building key/value caches
 when `kv_cache=True`. The regressor and classifier share the same repository
 revision under separate in-memory cache keys, so switching tasks never evicts
-or mixes weights.
+or mixes weights. Note that upstream's `CausiloClassifier` defaults to 4
+estimators in `v1.5` (and runs one member per ECOC code row beyond 10 classes),
+whereas LAZY defaults to `n_estimators=8` across models.
 
 ## Defaults
 

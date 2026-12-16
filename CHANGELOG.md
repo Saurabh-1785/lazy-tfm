@@ -139,9 +139,11 @@ change the API.
   class permutations and still builds key/value caches when
   `class_shuffle=False`, Kumo disables `ShuffleCategories` and sets
   `trim_fraction=0.0` while drawing ECOC codebooks on the CPU generator, and
-  LimiX-2 matches upstream balanced class permutations and caches sample
-  attention inputs on the context for `kv_cache=True`. Only TabPFN v2 to v3
-  still refuse classes until their classifier checkpoints are pinned.
+  LimiX-2 applies upstream's context-fitted `MinMaxScaler` over LAZY's
+  8-member preprocessing block, matches upstream balanced class permutations,
+  and caches sample attention inputs on the context for `kv_cache=True`. Only
+  TabPFN v2 to v3 still refuse classes until their classifier checkpoints are
+  pinned.
 
 - `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
   files hold, for all 32,926 objects of the Deep Drilling Fields, the 227

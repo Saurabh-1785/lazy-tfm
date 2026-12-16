@@ -53,8 +53,10 @@ import types
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 from scipy import special
+from sklearn import preprocessing
 
 from lazy import _typing
 from lazy import _warnings
@@ -409,6 +411,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         if present.size == 1:
             return {"members": [], "constant_class": int(present[0])}
         _, local_y = np.unique(y, return_inverse=True)
+        scaler, scaled_X = _fit_cls_scaler(X)
         tokens, seeds = self._group_member_specs(group)
         permutations = _class_permutations(
             group.n_members,
@@ -422,9 +425,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         ):
             pipeline = _limix_preprocess.MemberPipeline(
                 token, member_seed, shuffle=group.feature_shuffle
-            ).fit(X)
+            ).fit(scaled_X)
             member = _limix_stream.Member(
-                pipeline.transform(X),
+                pipeline.transform(scaled_X),
                 permutation[local_y].astype(np.float32),
                 seed=group.seed,
                 task="classification",
@@ -438,7 +441,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
                     "permutation": permutation,
                 }
             )
-        return {"members": members, "present": present}
+        return {"members": members, "present": present, "scaler": scaler}
 
     def _fit_group(
         self,
@@ -475,10 +478,11 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             full[:, handle["constant_class"]] = 0.0
             return full
         present = handle["present"]
+        scaled_X = _apply_cls_scaler(handle["scaler"], X)
         temperature = self._temperature()
         member_log_probs = []
         for entry in handle["members"]:
-            logits = self._member_logits(entry, X)[:, : len(present)]
+            logits = self._member_logits(entry, scaled_X)[:, : len(present)]
             scaled = logits.astype(np.float64) / temperature
             reordered = scaled[..., entry["permutation"]]
             member_log_probs.append(special.log_softmax(reordered, axis=-1))
@@ -896,6 +900,41 @@ def _cache_dtype(network: Any, *, mixed_precision: bool) -> Any:
 def _release_device_memory(network: Any) -> None:
     """Returns the memory PyTorch holds unused on the network's GPU."""
     _device.release_memory(next(network.parameters()).device)
+
+
+def _fit_cls_scaler(
+    X: _typing.FloatArray,
+) -> tuple[tuple[Any, npt.NDArray[np.bool_]], _typing.FloatArray]:
+    """Fits upstream's classification ``MinMaxScaler`` on non-empty columns."""
+    return _cls_scaled(None, X)
+
+
+def _apply_cls_scaler(
+    state: tuple[Any, npt.NDArray[np.bool_]], X: _typing.FloatArray
+) -> _typing.FloatArray:
+    """Applies the fitted classification ``MinMaxScaler`` and casts float32."""
+    return _cls_scaled(state, X)[1]
+
+
+def _cls_scaled(
+    state: tuple[Any, npt.NDArray[np.bool_]] | None, X: _typing.FloatArray
+) -> tuple[tuple[Any, npt.NDArray[np.bool_]], _typing.FloatArray]:
+    """Fits (``state is None``) or applies classification ``MinMaxScaler``."""
+    values = np.asarray(X, dtype=np.float64)
+    if state is None:
+        finite_col = ~np.isnan(values).all(axis=0)
+        scaler = preprocessing.MinMaxScaler() if finite_col.any() else None
+        transform = scaler.fit_transform if scaler is not None else None
+    else:
+        scaler, finite_col = state
+        transform = scaler.transform if scaler is not None else None
+    if finite_col.all() and transform is not None:
+        scaled = transform(values)
+    else:
+        scaled = np.full(values.shape, np.nan, dtype=np.float64)
+        if transform is not None:
+            scaled[:, finite_col] = transform(values[:, finite_col])
+    return (scaler, finite_col), np.asarray(scaled, dtype=np.float32)
 
 
 def _free_device_memory(network: Any) -> int | None:

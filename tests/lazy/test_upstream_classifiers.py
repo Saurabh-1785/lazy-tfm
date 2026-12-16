@@ -1,21 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""TabICL's and TabPFN's classifiers: lazy answers as upstream's own.
+"""Upstream classifier parity tests: lazy answers as upstream's own.
 
 lazy runs each upstream classifier at its own recipe; here its
-``predict_proba`` is checked against upstream's ``TabICLClassifier`` and
-``TabPFNClassifier`` with the same members, seed and rows. Most tests run
-upstream's code on a small seeded random network of the release's
-architecture, which needs the package and torch but no download; those
-marked ``checkpoint`` load the pinned weights, on the CPU, and run only with
-``LAZY_RUN_CHECKPOINT_TESTS=1``.
+``predict_proba`` is checked against upstream's classifiers (TabPFN, TabICL,
+TabFM, Causilo, Kumo Tabular, and LimiX-2) with the same members, seed and
+rows. Most tests run upstream's code on a small seeded random network of the
+release's architecture, which needs the package and torch (plus LimiX's source
+tree for LimiX) but no download; those marked ``checkpoint`` load the pinned
+weights, on the CPU, and run only with ``LAZY_RUN_CHECKPOINT_TESTS=1``.
 """
 
 import collections
 import dataclasses
 import functools
+import importlib
 import inspect
 import pickle
+import sys
 
 import limix_skip
 import numpy as np
@@ -26,6 +28,7 @@ import lazy
 from lazy import _warnings
 from lazy import testing
 from lazy.models import _hub
+from lazy.models import _limix_source
 from lazy.models import _limix_stream
 from lazy.models import _members
 from lazy.models import _transforms
@@ -569,25 +572,28 @@ def test_tabicls_hierarchy_leaves_no_tree_on_the_shared_network(
 
 
 def _assert_constant_bag_and_pickle(cls, **params):
-    """Fits a bagged 2-class problem with constant bags and tests pickle."""
-    X, _ = _classes(48, 2)
-    labels = np.array(["a"] * 39 + ["b"] + ["a"] * 8)
-    with pytest.warns(_warnings.LazyWarning, match="bag_size=4"):
+    """Fits one-row bags (constant classes) and verifies pickle round-trip."""
+    X, labels = _classes(28, 2)
+    with pytest.warns(_warnings.LazyWarning, match="bag_size=1"):
         model = cls(
-            n_estimators=6,
-            bag_size=4,
+            n_estimators=4,
+            bag_size=1,
             device="cpu",
             progress=False,
             random_state=0,
             **params,
-        ).fit(X[:40], labels[:40])
-    # Only one "b" in 40 training rows guarantees constant-"a" bags of size 4.
+        ).fit(X[:20], labels[:20])
+    assert model.bag_rows_ == 1
+    for group in model.member_groups_:
+        if group.rows is not None:
+            assert np.unique(labels[:20][group.rows]).size == 1
     restored = pickle.loads(pickle.dumps(model))
-    probs = model.predict_proba(X[40:])
-    again = restored.predict_proba(X[40:])
+    probs = model.predict_proba(X[20:])
+    again = restored.predict_proba(X[20:])
     assert probs.shape == (8, 2)
     np.testing.assert_allclose(probs.sum(axis=1), 1.0, rtol=0, atol=1e-12)
     np.testing.assert_allclose(again, probs, rtol=0, atol=FLOAT32_ATOL)
+    return model
 
 
 def _assert_regression_bitwise(cls, *, kv_cache=True, **params):
@@ -747,7 +753,34 @@ def test_tabfms_class_api_check_passes_on_upstreams_code(tabfm_network):
 
 def test_tabfm_pickle_and_constant_bag_succeed(tabfm_network):
     del tabfm_network
-    _assert_constant_bag_and_pickle(lazy.TabFMHistogram, kv_cache=True)
+    native = _assert_constant_bag_and_pickle(lazy.TabFMHistogram, kv_cache=True)
+    assert len(native.member_groups_[0].member_rows) == 4
+    scaffolded = _assert_constant_bag_and_pickle(
+        lazy.TabFMHistogram, transforms=("quantile",), kv_cache=True
+    )
+    assert all(np.unique(h["y"]).size == 1 for h in scaffolded.handles_)
+
+
+def test_tabfm_classification_respects_bag_size(tabfm_network):
+    del tabfm_network
+    X, labels = _classes(60, 3)
+    full = lazy.TabFMHistogram(
+        n_estimators=4, device="cpu", progress=False, random_state=0
+    ).fit(X[:45], labels[:45])
+    bagged = lazy.TabFMHistogram(
+        n_estimators=4,
+        bag_size=10,
+        device="cpu",
+        progress=False,
+        random_state=0,
+    ).fit(X[:45], labels[:45])
+    group = bagged.member_groups_[0]
+    assert group.rows is None
+    assert [len(rows) for rows in group.member_rows] == [10, 10, 10, 10]
+    diff = np.max(
+        np.abs(bagged.predict_proba(X[45:]) - full.predict_proba(X[45:]))
+    )
+    assert diff > 1e-4
 
 
 def test_tabfm_regression_is_unchanged(tabfm_network):
@@ -919,9 +952,10 @@ def test_causilo_class_shuffle_false_keeps_identity_order_and_cache(
 @pytest.mark.parametrize("version", ["v1.0", "v1.5"])
 def test_causilo_pickle_and_constant_bag_succeed(causilo_network, version):
     causilo_network(version)
-    _assert_constant_bag_and_pickle(
+    model = _assert_constant_bag_and_pickle(
         lazy.CausiloQuantile, version=version, kv_cache=True
     )
+    assert all(h.constant_class is not None for h in model.handles_)
 
 
 @pytest.mark.parametrize("version", ["v1.0", "v1.5"])
@@ -1017,9 +1051,10 @@ def test_kumo_classifies_as_upstreams_network(
 
 def test_kumo_pickle_and_constant_bag_succeed(kumo_network):
     del kumo_network
-    _assert_constant_bag_and_pickle(
+    model = _assert_constant_bag_and_pickle(
         lazy.KumoQuantile, version="v1-small", kv_cache=True
     )
+    assert all(h.constant_class is not None for h in model.handles_)
 
 
 def test_kumos_class_api_check_passes_on_upstreams_code(kumo_network):
@@ -1054,13 +1089,14 @@ def _upstream_limix_probs(model, X_query):
     prepared = model._prepare(
         X_query, group, model.transformers_[0], model.clippers_[0]
     )
+    scaled_X = limix._apply_cls_scaler(handle["scaler"], prepared)
     present = handle["present"]
     temperature = model._temperature()
     probs = []
     with torch.inference_mode():
         for entry in handle["members"]:
             member = entry["member"]
-            q_trans = entry["pipeline"].transform(prepared)
+            q_trans = entry["pipeline"].transform(scaled_X)
             x_all = np.concatenate([member.x, q_trans]).astype(np.float32)
             out = network(
                 x=torch.from_numpy(x_all)[None],
@@ -1130,9 +1166,89 @@ def test_limixs_class_api_check_passes_on_upstreams_code(limix_network):
     testing.backend_checks("limix", n_estimators=2)["class_api"]()
 
 
+def test_limix_matches_upstream_limix_predictor_on_shifted_features(
+    limix_network, monkeypatch, tmp_path
+):
+    """Confirms upstream's context MinMaxScaler runs on unscaled features."""
+    torch = pytest.importorskip("torch")
+    if not limix_skip.source_present():
+        pytest.skip("needs LimiX's source")
+    limix_root = _limix_source.locate(download=False).root
+    config_path = (
+        limix_root
+        / "ldm_limix"
+        / "config"
+        / "reg_default_noretrieval_v2_lagacy.json"
+    )
+    if not config_path.is_file():
+        pytest.skip("needs LimiX v2 config layout")
+    monkeypatch.syspath_prepend(str(limix_root))
+    saved_modules = dict(sys.modules)
+    try:
+        predictor_mod = importlib.import_module(
+            "ldm_limix.inference.v2_0.predictor"
+        )
+        loaded = _limix_stream.load_network(limix_network, "cpu")
+        monkeypatch.setattr(
+            loaded, "add_embeddings", lambda x, *, generator=None: x
+        )
+        ckpt_path = tmp_path / "limix-tiny-full.ckpt"
+        torch.save(
+            {
+                "config": tiny_classifiers.LIMIX_TINY,
+                "state_dict": loaded.state_dict(),
+            },
+            ckpt_path,
+        )
+        monkeypatch.setattr(
+            predictor_mod,
+            "load_model",
+            lambda model_path, **kwargs: (loaded, tiny_classifiers.LIMIX_TINY),
+        )
+        rng = np.random.default_rng(7)
+        X = rng.normal(loc=100.0, scale=50.0, size=(120, 4))
+        score = X[:, 0] + 0.5 * X[:, 1]
+        edges = np.quantile(score, [1 / 3, 2 / 3])
+        labels = np.array([f"k{c:02d}" for c in np.digitize(score, edges)])
+        lazy_model = lazy.LimiXBarDistribution(
+            n_estimators=8,
+            kv_cache=False,
+            device="cpu",
+            progress=False,
+            random_state=0,
+        ).fit(X[:90], labels[:90])
+        upstream = predictor_mod.LimiXPredictor(
+            device=torch.device("cpu"),
+            model_path=str(ckpt_path),
+            inference_config=str(config_path),
+            mix_precision=False,
+            softmax_temperature=0.9,
+            seed=lazy_model.member_groups_[0].seed,
+        )
+        expected = upstream.predict(
+            X[:90],
+            np.searchsorted(lazy_model.classes_, labels[:90]),
+            X[90:],
+            task_type="Classification",
+        )
+        np.testing.assert_allclose(
+            lazy_model.predict_proba(X[90:]),
+            expected,
+            rtol=0,
+            atol=FLOAT32_ATOL,
+        )
+    finally:
+        for name in set(sys.modules) - set(saved_modules):
+            if name == "ldm_limix" or name.startswith("ldm_limix."):
+                sys.modules.pop(name, None)
+
+
 def test_limix_pickle_and_constant_bag_succeed(limix_network):
     del limix_network
-    _assert_constant_bag_and_pickle(lazy.LimiXBarDistribution, kv_cache=True)
+    model = _assert_constant_bag_and_pickle(
+        lazy.LimiXBarDistribution, kv_cache=True
+    )
+    assert all("constant_class" in h for h in model.handles_)
 
 
 def test_limix_regression_is_unchanged(limix_network):
