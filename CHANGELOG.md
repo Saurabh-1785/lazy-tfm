@@ -14,7 +14,9 @@ change the API.
   takes `task="auto"`, which reads a target of strings, bytes, a pandas
   categorical or an `object` array of labels as classes (an ordered
   categorical as ordinal classes) and leaves numbers as numbers, warning
-  when integers have at most 20 values in at least 20 times as many rows;
+  when integers have at most 20 values in at least 20 times as many rows,
+  and when strings or bytes all parse as finite numbers, which stay a
+  regression on those numbers, as before;
   `"regression"` and `"classification"` decide. A classifier stores
   `classes_`, `n_classes_`, `ordered_` and `task_`; `predict` returns
   labels, `predict_proba` each class's probability in the order of
@@ -338,7 +340,10 @@ change the API.
 - A backend's constructor takes two more uniform parameters, `task` and
   `class_shuffle`, so a backend in a package of its own must add them to
   register ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
-
+- A pandas categorical target is classes, even when its categories are
+  numbers; before, it was a regression on those numbers. Pass
+  `task="regression"`, or cast the target to float, to keep the regression
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
 - The `Tabularizer`'s defaults are now `table="corr"` and
   `statistics=True`: the table's own columns are selected, raw, by their
   association with the targets' ranks, in place of being reduced by

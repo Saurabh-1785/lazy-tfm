@@ -503,8 +503,9 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
     # The classes each classifier takes: 160 by the v3.5 checkpoints' own
     # metadata, 10 by upstream's inference config for v2 and v2.5. v2.6's
     # and v3's are read from their classifier checkpoints once they are
-    # pinned; until then they are taken as 10.
+    # pinned; until then they are taken as 10, and marked unconfirmed.
     max_classes = {**dict.fromkeys(_RECIPES, 10), "v3.5": 160, "v3.5-fast": 160}
+    unconfirmed_classes = frozenset({"v2.6", "v3"})
     softmax_temperature_key = "SOFTMAX_TEMPERATURE"
     outlier_threshold_key = "OUTLIER_REMOVAL_STD"
 

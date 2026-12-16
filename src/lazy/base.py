@@ -391,7 +391,7 @@ class BaseDensityRegressor(
         frame, named = _inputs.to_frame(X)
         self._check_not_empty(frame)
         requested = self._requested_task()
-        task = _inputs.resolve_task(requested, y)
+        task = _inputs.resolve_task(requested, y, takes_task=self._takes_task())
         if requested == "auto" and _inputs.is_boolean(y):
             task = self._boolean_task()
         target: _inputs.ClassTarget | None = None
@@ -1016,23 +1016,37 @@ class BaseDensityRegressor(
         Returns:
             ``"classification"`` or ``"regression"``.
         """
+        takes_task = self._takes_task()
         if self._has_class_head():
+            advice = (
+                "Pass task='regression' to keep that, or "
+                "task='classification' to silence this warning."
+                if takes_task
+                else "Cast y to float to keep that."
+            )
             _warnings.warn(
-                "y is boolean, so it is read as two classes "
-                "(task='classification'); lazy 0.7 read it as a regression "
-                "on 0 and 1. Pass task='regression' to keep that, or "
-                "task='classification' to silence this warning.",
+                "y is boolean, so it is read as two classes; lazy 0.7 read "
+                f"it as a regression on 0 and 1. {advice}",
                 FutureWarning,
             )
             return "classification"
+        advice = (
+            "Pass task='regression' to keep the regression without this "
+            "warning."
+            if takes_task
+            else "Cast y to float to keep the regression without this warning."
+        )
         _warnings.warn(
             f"y is boolean, so {type(self).__name__} reads it as a regression "
             "on 0 and 1 until this model supports classification "
-            f"({_ISSUE}); it will then read it as two classes. Pass "
-            "task='regression' to keep the regression without this warning.",
+            f"({_ISSUE}); it will then read it as two classes. {advice}",
             FutureWarning,
         )
         return "regression"
+
+    def _takes_task(self) -> bool:
+        """Whether this model has a ``task`` parameter."""
+        return "task" in self.get_params(deep=False)
 
     def _requested_task(self) -> str:
         """The ``task`` parameter, ``"auto"`` for a model without one."""
@@ -1045,6 +1059,20 @@ class BaseDensityRegressor(
     def _checked_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
         """Each row's probability of each class, checked and normalized.
 
+        Args:
+            X: Validated features, shape (n_samples, n_features).
+
+        Returns:
+            The probabilities of :meth:`_categorical`, a writable copy,
+            shape (n_samples, ``n_classes_``).
+        """
+        return self._categorical(X).probabilities.copy()
+
+    def _categorical(
+        self, X: pd.DataFrame
+    ) -> distributions.CategoricalDistribution:
+        """The class distributions of validated features, normalized once.
+
         A context of one class answers it with probability 1, and runs no
         model.
 
@@ -1052,8 +1080,8 @@ class BaseDensityRegressor(
             X: Validated features, shape (n_samples, n_features).
 
         Returns:
-            The probabilities, float64 rows that sum to one, in the order
-            of ``classes_``, shape (n_samples, ``n_classes_``).
+            The distributions, whose probabilities are float64 rows that
+            sum to one, in the order of ``classes_``.
 
         Raises:
             RuntimeError: If the subclass answers with the wrong shape,
@@ -1061,36 +1089,35 @@ class BaseDensityRegressor(
                 all 0 in a row.
         """
         if self.n_classes_ == 1:
-            return np.ones((len(X), 1))
-        probabilities = np.array(self._predict_class_proba(X), dtype=float)
+            probabilities = np.ones((len(X), 1))
+        else:
+            probabilities = np.asarray(
+                self._predict_class_proba(X), dtype=float
+            )
         expected = (len(X), self.n_classes_)
         if probabilities.shape != expected:
             raise RuntimeError(
                 f"{type(self).__name__} returned {probabilities.shape}, "
                 f"expected {expected}"
             )
-        totals = probabilities.sum(axis=1, keepdims=True)
         if not (
             np.isfinite(probabilities).all()
             and (probabilities >= 0).all()
-            and (totals > 0).all()
+            and (probabilities.sum(axis=1) > 0).all()
         ):
             raise RuntimeError(
                 f"{type(self).__name__} returned class probabilities that "
                 "are negative, not finite, or 0 in every class of a row"
             )
-        probabilities /= totals
-        return probabilities
+        return distributions.CategoricalDistribution(
+            probabilities, self.classes_, self.ordered_
+        )
 
     def _class_distribution(
         self, X: _Features
     ) -> distributions.CategoricalDistribution:
         """The class distributions of features, once they are checked."""
-        return distributions.CategoricalDistribution(
-            self._checked_class_proba(self._check_features(X)),
-            self.classes_,
-            self.ordered_,
-        )
+        return self._categorical(self._check_features(X))
 
     def _refuse_grid(self, y_grid: grid_lib.GridLike) -> None:
         """Refuses a grid passed to a classifier."""

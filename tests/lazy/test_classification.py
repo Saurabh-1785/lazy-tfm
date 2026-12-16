@@ -82,6 +82,66 @@ def test_auto_keeps_numbers_as_regression(y):
         assert _inputs.resolve_task("auto", y) == "regression"
 
 
+@pytest.mark.parametrize(
+    "y",
+    [
+        np.array(["1.5", "2", "-3e2"]),
+        np.array([b"1.5", b"2", b"-3e2"]),
+        np.array(["1.5", 2.0, "-3e2"], dtype=object),
+    ],
+    ids=["str", "bytes", "mixed"],
+)
+def test_text_of_numbers_stays_a_regression_with_a_warning(y):
+    with pytest.warns(lazy.LazyWarning, match="task='classification'"):
+        assert _inputs.resolve_task("auto", y) == "regression"
+
+
+def test_text_of_numbers_fits_as_the_numbers_it_holds(labelled):
+    X, _, X_test, _ = labelled
+    z = np.round(X[:, 0], 3)
+    with pytest.warns(lazy.LazyWarning, match="parses as numbers"):
+        text = _model().fit(X, z.astype(str))
+    numbers = _model().fit(X, z)
+    assert text.task_ == "regression"
+    np.testing.assert_array_equal(
+        text.predict_proba(X_test), numbers.predict_proba(X_test)
+    )
+
+
+def test_text_with_a_word_or_a_nan_is_classes():
+    assert _inputs.resolve_task("auto", np.array(["1", "x"])) == (
+        "classification"
+    )
+    assert _inputs.resolve_task("auto", np.array(["1", "nan"])) == (
+        "classification"
+    )
+
+
+def test_a_categorical_of_numbers_is_classes():
+    y = pd.Series([1.5, 2.0, 1.5], dtype="category")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _inputs.resolve_task("auto", y) == "classification"
+
+
+def test_the_warnings_advise_a_cast_to_a_model_without_task():
+    with pytest.warns(lazy.LazyWarning, match="Cast y to float") as caught:
+        _inputs.resolve_task("auto", np.arange(400) % 4, takes_task=False)
+    assert "task=" not in str(caught[0].message)
+    with pytest.warns(lazy.LazyWarning, match="Cast y to float"):
+        _inputs.resolve_task("auto", np.array(["1", "2"]), takes_task=False)
+
+
+def test_a_model_without_task_is_advised_to_cast_a_boolean(monkeypatch):
+    monkeypatch.setattr(
+        lazy.BaseDensityRegressor, "_takes_task", lambda self: False
+    )
+    X = np.random.default_rng(0).normal(size=(40, 2))
+    with pytest.warns(FutureWarning, match="Cast y to float") as caught:
+        _model().fit(X, X[:, 0] > 0)
+    assert "task=" not in str(caught[0].message)
+
+
 def test_integers_with_few_values_warn_and_stay_regression():
     with pytest.warns(lazy.LazyWarning, match="task='classification'"):
         assert _inputs.resolve_task("auto", np.arange(400) % 4) == "regression"
@@ -187,6 +247,33 @@ def test_a_categorical_keeps_its_category_order_and_drops_unused_ones():
     assert list(target.classes) == ["hi", "lo"]
     np.testing.assert_array_equal(target.codes, [1, 0, 1])
     assert target.ordered
+
+
+@pytest.mark.parametrize("missing", [None, np.nan], ids=["None", "NaN"])
+def test_a_missing_label_is_refused_at_fit_and_at_scoring(labelled, missing):
+    X, y, X_test, y_test = labelled
+    broken = y.astype(object)
+    broken[0] = missing
+    with pytest.raises(ValueError, match="missing classes"):
+        _model().fit(X, broken)
+    model = _model().fit(X, y)
+    broken = y_test.astype(object)
+    broken[0] = missing
+    for unseen in ("raise", "floor"):
+        with pytest.raises(ValueError, match="missing labels"):
+            model.evaluate(X_test, broken, unseen=unseen)
+
+
+def test_an_unseen_label_makes_the_rps_nan_under_floor(labelled):
+    X, y, X_test, y_test = labelled
+    order = pd.Categorical(y, categories=["lo", "mid", "hi"], ordered=True)
+    model = _model().fit(X, order)
+    y_test = y_test.astype(object)
+    y_test[0] = "new"
+    with pytest.warns(lazy.LazyWarning, match="outside the classes"):
+        table = model.evaluate(X_test, y_test, unseen="floor")
+    assert np.isnan(table["rps"].iloc[0])
+    assert np.isfinite(table["cde_loss"].iloc[0])
 
 
 def test_a_missing_label_raises():
@@ -357,6 +444,31 @@ def test_the_ranked_probability_score_matches_its_definition(scored):
     )
 
 
+def test_the_calibration_error_keeps_ties_in_one_bin():
+    p = np.array([[0.6, 0.4]] * 4)
+    first = metrics.expected_calibration_error([0, 0, 1, 1], p, n_bins=2)
+    second = metrics.expected_calibration_error([0, 1, 0, 1], p, n_bins=2)
+    # One bin of confidence 0.6 and accuracy 0.5.
+    assert abs(first - 0.1) <= 1e-12 and abs(second - 0.1) <= 1e-12
+
+
+def test_the_calibration_error_does_not_depend_on_the_row_order(scored):
+    y, p, classes = scored
+    # Rounded, so that many rows tie.
+    p = np.round(p, 1) + 1e-3
+    rng = np.random.default_rng(4)
+    expected = metrics.expected_calibration_error(y, p, classes)
+    for _ in range(5):
+        order = rng.permutation(len(y))
+        assert (
+            abs(
+                metrics.expected_calibration_error(y[order], p[order], classes)
+                - expected
+            )
+            <= 1e-12
+        )
+
+
 def test_a_perfect_calibration_has_no_calibration_error():
     p = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
     assert metrics.expected_calibration_error([0, 1, 0], p) == 0.0
@@ -405,10 +517,37 @@ def test_the_torch_categorical_matches_the_numpy_scores(scored):
 
 
 def test_stratum_counts_give_every_class_one_row_then_share_by_size():
+    rng = np.random.default_rng(0)
     np.testing.assert_array_equal(
-        _members.stratum_counts(np.array([90, 9, 1]), 10), [8, 1, 1]
+        _members.stratum_counts(np.array([90, 9, 1]), 10, rng), [8, 1, 1]
     )
-    assert _members.stratum_counts(np.array([5, 5, 5]), 2).sum() == 2
+    np.testing.assert_array_equal(
+        _members.stratum_counts(np.array([150, 40, 10]), 20, rng), [15, 4, 1]
+    )
+
+
+def test_a_small_bag_takes_the_largest_classes_ties_at_random():
+    sizes = np.array([1, 1, 1, 97])
+    picked = set()
+    rng = np.random.default_rng(1)
+    for _ in range(50):
+        counts = _members.stratum_counts(sizes, 3, rng)
+        assert counts.sum() == 3 and (counts <= 1).all()
+        assert counts[3] == 1
+        picked.add(tuple(counts[:3]))
+    # Each pair of the three ties is drawn.
+    assert picked == {(0, 1, 1), (1, 0, 1), (1, 1, 0)}
+
+
+def test_stratum_counts_hold_as_many_classes_as_fit_within_sizes():
+    rng = np.random.default_rng(2)
+    for _ in range(2_000):
+        sizes = rng.integers(1, 30, rng.integers(1, 8))
+        bag_rows = int(rng.integers(1, sizes.sum() + 1))
+        counts = _members.stratum_counts(sizes, bag_rows, rng)
+        assert counts.sum() == bag_rows
+        assert ((counts >= 0) & (counts <= sizes)).all()
+        assert (counts > 0).sum() >= min(bag_rows, sizes.size)
 
 
 def test_stratified_bags_hold_every_class_in_proportion():
@@ -444,6 +583,18 @@ def test_predict_proba_is_in_the_order_of_classes(labelled):
     )
     np.testing.assert_allclose(
         np.exp(model.predict_log_proba(X_test)), p, rtol=1e-12
+    )
+
+
+def test_predict_proba_is_exactly_the_distributions_probabilities():
+    rng = np.random.default_rng(6)
+    X = rng.normal(size=(300, 3))
+    y = np.array([f"c{k}" for k in range(10)])[np.arange(300) % 10]
+    model = _model(n_estimators=5, bag_size=0.7).fit(X, y)
+    X_test = rng.normal(size=(200, 3))
+    np.testing.assert_array_equal(
+        model.predict_proba(X_test),
+        model.predict_distribution(X_test).probabilities,
     )
 
 
@@ -569,12 +720,41 @@ def test_too_many_classes_fail_before_loading_naming_the_limit(
 
 
 def test_the_limit_names_the_backends_that_go_further():
-    message = _ensemble._class_alternatives(40, "tabfm")
+    message = _ensemble._class_alternatives(40, "tabfm", "v1.1")
     assert "tabpfn at v3.5 or v3.5-fast (up to 160)" in message
     assert "tabicl (hierarchical)" in message
     assert "kumo (ECOC)" in message
     assert "causilo (ECOC)" in message
     assert "tabfm" not in message
+    # None classifies yet, so they are named as coming with #695.
+    assert "classifies yet" in message and "issues/695" in message
+
+
+def test_the_limit_names_the_backends_own_other_versions():
+    X = np.random.default_rng(0).normal(size=(220, 2))
+    with pytest.raises(ValueError) as caught:
+        lazy.TabPFNBarDistribution(
+            version="v2.5", device="cpu", task="classification"
+        ).fit(X, np.arange(220) % 11)
+    assert "tabpfn at v3.5 or v3.5-fast (up to 160)" in str(caught.value)
+
+
+def test_an_unconfirmed_limit_says_so():
+    X = np.random.default_rng(0).normal(size=(220, 2))
+    with pytest.raises(ValueError, match="at most 10 classes .unconfirmed"):
+        lazy.TabPFNBarDistribution(
+            version="v3", device="cpu", task="classification"
+        ).fit(X, np.arange(220) % 11)
+
+
+def test_the_limit_names_a_backend_that_classifies_apart(monkeypatch):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    message = _ensemble._class_alternatives(11, "tabfm", "v1.1")
+    ready, planned = message.split("once their classifiers")
+    assert "standin at v0 (up to 12)" in ready
+    assert "tabpfn" in planned
 
 
 @pytest.mark.parametrize("name", sorted(registry.ESTIMATORS))
@@ -633,6 +813,15 @@ def test_a_pipeline_forwards_the_class_methods(labelled):
 
 
 # -- LazyClassifier --------------------------------------------------------
+
+
+def test_lazy_classifier_prints_its_own_name_without_its_task():
+    assert repr(lazy.LazyClassifier("tabicl", n_estimators=4)) == (
+        "LazyClassifier('tabicl', n_estimators=4)"
+    )
+    assert "task='classification'" in repr(
+        lazy.LazyModel("tabicl", task="classification")
+    )
 
 
 def test_lazy_classifier_is_a_classifier_before_it_is_fitted():
@@ -731,15 +920,19 @@ def test_the_class_checks_pass_on_the_stand_in(label, monkeypatch):
 
 
 @pytest.mark.parametrize("label", CLASS_CHECKS)
-def test_the_class_checks_pass_on_a_backend_without_a_class_head(
-    label, monkeypatch
+@pytest.mark.parametrize("name", sorted(registry.ESTIMATORS))
+def test_the_class_checks_pass_on_every_backend_without_a_class_head(
+    name, label, monkeypatch
 ):
     pytest.importorskip("torch")
-    fakes.install("limix", monkeypatch)
+    fakes.install(name, monkeypatch)
     try:
-        testing.backend_checks("limix", **fakes.settings("limix"))[label]()
+        testing.backend_checks(name, **fakes.settings(name))[label]()
     except unittest.SkipTest:
-        pass
+        # Only a limit the version's package goes past is skipped.
+        assert label == "the_class_limit_is_checked_before_loading"
+        cls = registry.ESTIMATORS[name]
+        assert cls(**fakes.settings(name)).version in cls.many_classes
 
 
 def test_the_class_api_check_fails_a_backend_that_ignores_class_shuffle(

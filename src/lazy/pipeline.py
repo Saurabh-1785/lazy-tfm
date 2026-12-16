@@ -315,7 +315,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            coverage: The probability the set must reach, in (0, 1].
+            coverage: The probability the set must reach, in (0, 1).
 
         Returns:
             Which classes are in each row's set, shape

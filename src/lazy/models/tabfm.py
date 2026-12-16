@@ -619,6 +619,9 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
                 f"{self.keep_cache_on_device=}"
             )
         self._check_grid_bins()
+
+    def _check_regression_params(self) -> None:
+        """Fixes the bins and the inference path for the context's targets."""
         # _fit sets the clipped context targets before the base class
         # validates, so the layout is fixed here, before any group is fitted.
         self._resolve_bins(self.y_context_.size)
