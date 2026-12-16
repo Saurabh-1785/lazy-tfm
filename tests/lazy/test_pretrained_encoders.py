@@ -8,11 +8,13 @@ and run in the backends job. The golden test runs the real weights, on
 request.
 """
 
+import builtins
 import dataclasses
 from importlib import metadata
 import itertools
 import json
 import sys
+import types
 import warnings
 
 import fakes as backend_fakes
@@ -595,7 +597,7 @@ def test_an_image_that_is_not_8_bit_is_stretched_band_by_band():
 @pytest.mark.parametrize(
     ("array", "message"),
     [
-        (np.zeros((4, 4, 5)), r"or \(height, width, 3\)"),
+        (np.zeros((4, 4, 5, 1)), r"or \(height, width, bands\)"),
         (np.full((4, 4), np.nan), "all of them finite"),
     ],
 )
@@ -759,7 +761,7 @@ def test_a_band_of_one_value_gets_a_finite_gradient_through_its_std():
     torch = pytest.importorskip("torch")
     images = torch.ones((2, 6, 5, 3), dtype=torch.float64, requires_grad=True)
     bounds = torch.zeros((2, 2, 3), dtype=torch.float64)
-    columns = lazy.image._band_statistics(images, bounds, ("std", "clipped"))
+    columns = lazy.image._band_statistics(images, bounds, ("std", "clipped"), 3)
     columns.sum().backward()
     np.testing.assert_array_equal(columns[:, :3].detach(), 0)
     assert torch.isfinite(images.grad).all()
@@ -878,6 +880,349 @@ def test_the_context_stretch_refuses_images_its_bounds_do_not_cover(
     encoder = _encoder("image:dinov2-with-registers-small", stretch="context")
     with pytest.raises(ValueError, match=message):
         encoder.fit(fitted).transform(given)
+
+
+def _bands_warnings(encoder, *calls):
+    """The LazyWarnings that each call of ``encoder`` gives, as texts.
+
+    Args:
+        encoder: A fitted encoder.
+        *calls: Columns of images, each one call of ``transform``.
+
+    Returns:
+        A list of the texts of each call's LazyWarnings.
+    """
+    texts = []
+    for items in calls:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            encoder.transform(items)
+        texts.append(
+            [
+                str(warning.message)
+                for warning in caught
+                if issubclass(warning.category, lazy.LazyWarning)
+            ]
+        )
+    return texts
+
+
+def _alone(encoder, images):
+    """Each band of ``images`` embedded as a grey image of its own.
+
+    Returns:
+        A list, one per band, of the rows of the grey images.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        return [
+            sklearn_base.clone(encoder)
+            .fit([image[..., band] for image in images])
+            .transform([image[..., band] for image in images])
+            for band in range(images[0].shape[-1])
+        ]
+
+
+@pytest.mark.parametrize("stretch", ["item", "context"])
+@pytest.mark.parametrize(
+    ("bands", "n_bands"), [("auto", 4), ("auto", 5), ("each", 4), ("each", 3)]
+)
+def test_an_image_not_read_as_rgb_is_its_bands_embedded_alone_and_joined(
+    fakes, stretch, bands, n_bands
+):
+    generator = np.random.default_rng(21)
+    images = list(generator.lognormal(size=(3, 12, 10, n_bands)))
+    encoder = _encoder(
+        "image:dinov2-with-registers-small",
+        bands=bands,
+        stretch=stretch,
+        append=("low", "high", "mean", "std", "clipped"),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        rows = encoder.fit(images).transform(images)
+    width = encoder._recipe().width
+    alone = _alone(encoder, images)
+    # The network's embedding of each band as a grey image, in band order.
+    network = width * n_bands
+    np.testing.assert_array_equal(
+        rows[:, :network], np.hstack([one[:, :width] for one in alone])
+    )
+    # Each statistic of each band: the grey image's, whose band is
+    # repeated, to the rounding of torch's sums, whose order the layout of
+    # the bands sets.
+    statistics = rows[:, network:].reshape(len(images), 5, n_bands)
+    for band, one in enumerate(alone):
+        np.testing.assert_allclose(
+            statistics[:, :, band], one[:, width::3], rtol=1e-13, atol=0
+        )
+    names = list(encoder.get_feature_names_out())
+    assert names[width - 1 : width + 1] == [
+        f"image_pretrained_band0_{width - 1}",
+        "image_pretrained_band1_0",
+    ]
+    assert names[network : network + n_bands + 1] == [
+        *(f"image_pretrained_low{band}" for band in range(n_bands)),
+        "image_pretrained_high0",
+    ]
+    assert rows.shape == (len(images), network + 5 * n_bands)
+
+
+@pytest.mark.parametrize("stretch", ["item", "context"])
+def test_a_grey_image_under_auto_is_rgb_of_its_band_and_warns(fakes, stretch):
+    """As it was read before ``bands``, which only the warning changes."""
+    generator = np.random.default_rng(22)
+    grey = [generator.lognormal(size=(12, 10)) for _ in range(3)]
+    grey.append(generator.integers(0, 256, (12, 10), dtype=np.uint8))
+    rgb = [np.repeat(image[..., None], 3, axis=-1) for image in grey]
+    key = "image:dinov2-with-registers-small"
+    appended = ("low", "high", "mean", "std", "clipped")
+    options = {"stretch": stretch, "append": appended}
+    items = grey if stretch == "item" else grey[:3]
+    auto = _encoder(key, **options).fit(items)
+    as_rgb = _encoder(key, bands="rgb", **options).fit(rgb[: len(items)])
+    (texts,) = _bands_warnings(auto, items)
+    assert len(texts) == 1
+    assert "another number of bands (1)" in texts[0]
+    assert "bands='each'" in texts[0] and "bands='rgb'" in texts[0]
+    rows = auto.transform(items)
+    expected = as_rgb.transform(rgb[: len(items)])
+    width = auto._recipe().width
+    np.testing.assert_array_equal(rows[:, :width], expected[:, :width])
+    # The statistics to the rounding of torch's sums, whose order the
+    # layout of the bands sets.
+    np.testing.assert_allclose(rows, expected, rtol=1e-13, atol=0)
+    assert list(auto.get_feature_names_out()) == list(
+        as_rgb.get_feature_names_out()
+    )
+
+
+def test_the_bands_warning_comes_once_per_call_and_only_at_auto(
+    fakes, tmp_path
+):
+    generator = np.random.default_rng(23)
+    four = list(generator.lognormal(size=(5, 8, 8, 4)))
+    rgb = list(generator.lognormal(size=(2, 8, 8, 3)))
+    key = "image:dinov2-with-registers-small"
+    auto = _encoder(key, cache=tmp_path).fit(four)
+    # The second call is served by the cache, and warns all the same.
+    first, cached = _bands_warnings(auto, [*four, None], four)
+    assert len(first) == len(cached) == 1
+    assert "5 of the 5 images that are not missing" in first[0]
+    each = _encoder(key, bands="each").fit(four)
+    assert _bands_warnings(each, four) == [[]]
+    assert _bands_warnings(_encoder(key).fit(rgb), rgb) == [[]]
+
+
+@pytest.mark.parametrize(
+    ("options", "items", "message"),
+    [
+        ({"bands": "rgb"}, [np.ones((4, 4, 4))], "bands='rgb' reads an image"),
+        ({"bands": "rgb"}, [np.ones((4, 4))], "of 3 bands as RGB; got an"),
+        ({"bands": "grey"}, [np.ones((4, 4, 3))], "bands must be one of"),
+        ({}, [np.ones((3, 32, 32))], r"looks like \(channels, height"),
+        ({"bands": "each"}, [np.ones((4, 32, 32))], "move its channels last"),
+    ],
+)
+def test_bands_it_cannot_read_are_refused_at_fit(
+    fakes, options, items, message
+):
+    encoder = _encoder("image:dinov2-with-registers-small", **options)
+    with pytest.raises(ValueError, match=message):
+        encoder.fit(items)
+
+
+def _of_bands(n_bands):
+    """An image of ones of ``n_bands`` bands, of two axes for one."""
+    return np.ones((6, 6)) if n_bands == 1 else np.ones((6, 6, n_bands))
+
+
+@pytest.mark.parametrize(
+    ("bands", "fitted", "given"),
+    [("auto", 4, 3), ("auto", 3, 4), ("each", 3, 1), ("rgb", 3, 4)],
+)
+def test_an_image_that_gives_other_columns_than_fits_is_refused(
+    fakes, bands, fitted, given
+):
+    encoder = _encoder("image:dinov2-with-registers-small", bands=bands)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        encoder.fit([_of_bands(fitted)])
+        with pytest.raises(ValueError, match="bands"):
+            encoder.transform([_of_bands(given)])
+
+
+def test_bands_enter_the_cache_key_but_at_auto(fakes, tmp_path):
+    """A cache filed before ``bands`` existed stays valid at "auto"."""
+    images = list(np.random.default_rng(24).lognormal(size=(3, 8, 8, 4)))
+    key = "image:dinov2-with-registers-small"
+    auto = _encoder(key, cache=tmp_path).fit(images)
+    identity = json.loads(auto._cache_identity())
+    assert "bands" not in identity[-1]
+    each = _encoder(key, bands="each", cache=tmp_path).fit(images)
+    assert json.loads(each._cache_identity())[-1] == {
+        **identity[-1],
+        "bands": "each",
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        rows = auto.transform(images)
+        calls = auto._network().calls
+        passes = len(calls)
+        np.testing.assert_array_equal(auto.transform(images), rows)
+    assert len(calls) == passes
+    # Each band is a pass of its own image: 4 of them per image.
+    assert calls[-1][0][0] == 4 * len(images)
+
+
+def test_a_channels_first_image_after_fit_is_refused(fakes):
+    encoder = _encoder("image:dinov2-with-registers-small")
+    encoder.fit([np.ones((32, 32, 3))])
+    with pytest.raises(ValueError, match="move its channels last"):
+        encoder.transform([np.ones((3, 32, 32))])
+
+
+def test_an_8_bit_rgba_image_loses_its_alpha_before_an_augmentation(fakes):
+    rng = np.random.default_rng(27)
+    rgba = [rng.integers(0, 256, (6, 5, 4), dtype=np.uint8) for _ in range(3)]
+    rgb = [image[:, :, :3] for image in rgba]
+    rows = []
+    for images in (rgba, rgb):
+        encoder = lazy.image.Pretrained(device="cpu", cache=False)
+        tabularizer = lazy.Tabularizer(
+            {"cutout": [lazy.augment.Rescale(), encoder]},
+            n_columns=None,
+            table="reduce",
+            statistics=False,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            table = pd.DataFrame({"cutout": images})
+            rows.append(tabularizer.fit_transform(table).to_numpy())
+        assert not [w for w in caught if "bands" in str(w.message)]
+    np.testing.assert_array_equal(rows[0], rows[1])
+
+
+def test_a_pickle_from_before_bands_reads_its_images_as_before(fakes):
+    images = list(np.random.default_rng(25).lognormal(size=(3, 8, 8)))
+    encoder = _encoder("image:dinov2-with-registers-small").fit(images)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        rows = encoder.transform(images)
+        state = encoder.__getstate__()
+        del state["bands"], state["n_bands_"]  # Neither existed before.
+        old = lazy.image.Pretrained.__new__(lazy.image.Pretrained)
+        old.__setstate__(state)
+        assert old.bands == "auto"
+        np.testing.assert_array_equal(old.transform(images), rows)
+
+
+def test_a_band_embedded_alone_gets_its_own_gradient(fakes):
+    torch = pytest.importorskip("torch")
+    images = list(np.random.default_rng(26).lognormal(size=(2, 16, 12, 4)))
+    encoder = _encoder("image:dinov2-with-registers-small", bands="each")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        forward, transform, gradient = _forward_and_transform(encoder, images)
+    np.testing.assert_allclose(forward, transform, rtol=1e-6, atol=1e-6)
+    _check_gradient(gradient)
+    stacked = torch.tensor(encoder._stacked(images), requires_grad=True)
+    embedding = encoder.forward(stacked)
+    width = encoder._recipe().width
+    for band in range(4):
+        # Band b's embedding, and its bounds low<b> and high<b>.
+        own = [*range(band * width, (band + 1) * width)]
+        own += [4 * width + band, 4 * width + 4 + band]
+        (grad,) = torch.autograd.grad(
+            embedding[:, own].sum(), stacked, retain_graph=True
+        )
+        others = [b for b in range(4) if b != band]
+        assert (grad[..., others] == 0).all()
+        assert (grad[..., band].abs().sum(dim=(1, 2)) > 0).all()
+
+
+_UNIMPORTABLE = "Could not import module 'CLIPVisionModelWithProjection'"
+
+
+def _network_that_cannot_import(monkeypatch, torchvision_error):
+    """``image.Pretrained._load`` failing as transformers fails.
+
+    transformers stands in as a module of the network's class, whose
+    loading raises transformers' own message; ``import torchvision``
+    raises ``torchvision_error``, or loads as it does, if ``None``.
+    Installed versions of torch and torchvision are pinned.
+    """
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(CLIPVisionModelWithProjection=object),
+    )
+
+    def load(network, path):
+        del network, path  # Unused: the load fails.
+        raise ModuleNotFoundError(_UNIMPORTABLE)
+
+    monkeypatch.setattr(_pretrained, "load_quietly", load)
+    pytest.importorskip("torch")  # Loaded before its metadata is pinned.
+    versions = {"torch": "2.15.0", "torchvision": "0.29.2"}
+    installed = metadata.version
+
+    def version(name):
+        return versions[name] if name in versions else installed(name)
+
+    monkeypatch.setattr(metadata, "version", version)
+    if torchvision_error is not None:
+        real_import = builtins.__import__
+
+        def failing_import(name, *args, **kwargs):
+            if name == "torchvision":
+                raise torchvision_error
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", failing_import)
+    return lazy.image.Pretrained(device="cpu", cache=False)
+
+
+def test_a_torchvision_built_for_another_torch_is_named_with_its_fix(
+    monkeypatch, tmp_path
+):
+    error = RuntimeError("operator torchvision::nms does not exist")
+    encoder = _network_that_cannot_import(monkeypatch, error)
+    with pytest.raises(ImportError) as caught:
+        encoder._load(tmp_path, "cpu")
+    message = str(caught.value)
+    assert "torchvision 0.29.2 was built for another torch" in message
+    assert "torch 2.15.0" in message
+    assert "torchvision::nms does not exist" in message
+    assert "Install the torchvision built for torch 2.15.0" in message
+    assert "installation.html" in message
+    assert str(caught.value.__cause__) == _UNIMPORTABLE
+
+
+def test_a_network_that_cannot_import_without_torchvision_keeps_its_error(
+    monkeypatch, tmp_path
+):
+    encoder = _network_that_cannot_import(monkeypatch, None)
+
+    installed = metadata.version
+
+    def version(name):
+        if name == "torchvision":
+            raise metadata.PackageNotFoundError(name)
+        return installed(name)
+
+    monkeypatch.setattr(metadata, "version", version)
+    with pytest.raises(ModuleNotFoundError, match=_UNIMPORTABLE):
+        encoder._load(tmp_path, "cpu")
+
+
+def test_a_network_that_cannot_import_beside_a_sound_torchvision_keeps_it(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("torchvision")
+    encoder = _network_that_cannot_import(monkeypatch, None)
+    with pytest.raises(ModuleNotFoundError, match=_UNIMPORTABLE):
+        encoder._load(tmp_path, "cpu")
 
 
 @pytest.mark.parametrize("name", sorted(PRETRAINED))
@@ -1265,10 +1610,11 @@ def test_a_forward_stretches_images_as_transform_does(fakes, stretch, shape):
     _check_gradient(gradient)
 
 
-def test_an_image_forward_refuses_a_tensor_that_is_not_grey_or_rgb(fakes):
+def test_an_image_forward_refuses_a_tensor_of_other_bands_than_fits(fakes):
     torch = pytest.importorskip("torch")
     encoder = _encoder("image:dinov2-with-registers-small")
-    with pytest.raises(steps.BarrierError, match="grey or RGB"):
+    encoder.fit([np.ones((8, 8, 3))])
+    with pytest.raises(steps.BarrierError, match="of 3 bands as fit's"):
         encoder.forward(torch.zeros((2, 8, 8, 4), dtype=torch.float64))
 
 
@@ -1667,7 +2013,7 @@ def test_an_explanation_records_the_pixels_a_networks_crop_reads(
     assert by_default.crops is None
 
 
-@pytest.mark.parametrize("bands", [1, 3])
+@pytest.mark.parametrize("bands", [1, 3, 4])
 @pytest.mark.parametrize(
     ("stretch", "moved"),
     [("item", ("low", "high")), ("context", ("clipped",))],
@@ -1676,31 +2022,36 @@ def test_beside_a_block_what_the_stretch_removes_joins_the_block(
     fakes, bands, stretch, moved
 ):
     # What Statistics lacks of what the stretch removes, the bounds at
-    # "item" and the fraction clipped at "context", joins the block.
-    shape = (12, 8, 8) if bands == 1 else (12, 8, 8, 3)
+    # "item" and the fraction clipped at "context", joins the block: one
+    # column per band, a grey image's band repeated as RGB's three.
+    shape = (12, 8, 8) if bands == 1 else (12, 8, 8, bands)
     images = list(np.random.default_rng(16).lognormal(size=shape))
     X = pd.DataFrame({"cutout": images})
     encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
-    tab = lazy.Tabularizer(
-        {"cutout": encoder}, statistics=True, n_columns=None
-    ).fit(X)
-    width = encoder._recipe().width
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        tab = lazy.Tabularizer(
+            {"cutout": encoder}, statistics=True, n_columns=None
+        ).fit(X)
+    width = encoder._recipe().width * (4 if bands == 4 else 1)
     assert tab.encoders_["cutout"].append == moved
     assert tab.statistics_["cutout"].n_channels == bands
     stretched = [
         f"stretch_{name}{band}"
-        for name, band in itertools.product(moved, range(3))
+        for name, band in itertools.product(moved, range(max(bands, 3)))
     ]
     statistics = lazy.image.Statistics(n_channels=bands).fit(images)
     block = [
         f"cutout__statistics__{name.removeprefix('image_statistics_')}"
         for name in [*stretched, *statistics.get_feature_names_out()]
     ]
-    out = tab.transform(X)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        out = tab.transform(X)
+        # The network's columns and the stretch's are the encoder's alone.
+        alone = sklearn_base.clone(encoder).set_params(append=moved)
+        rows = alone.fit(images).transform(images)
     assert list(out.columns[width:]) == block
-    # The network's columns and the stretch's are the encoder's alone.
-    alone = sklearn_base.clone(encoder).set_params(append=moved)
-    rows = alone.fit(images).transform(images)
     np.testing.assert_array_equal(out.iloc[:, :width], rows[:, :width])
     np.testing.assert_array_equal(out[block[: len(stretched)]], rows[:, width:])
     np.testing.assert_array_equal(

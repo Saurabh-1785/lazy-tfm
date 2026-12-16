@@ -26,6 +26,7 @@ import numpy as np
 from lazy import _inputs
 from lazy import _steps
 from lazy import _typing
+from lazy import _warnings
 from lazy.encoders import _base
 from lazy.models import _device
 from lazy.models import _differentiable
@@ -74,6 +75,21 @@ class Network(_base.BaseEncoder):
     - ``"time"``: an array of shape (length,) or (length, channels).
     - ``"text"``: a string.
 
+    A value of a series that is not finite, ``NaN`` or infinite, is a gap.
+    With ``missing="interpolate"``, the default, the module reads the
+    series with each gap filled linearly between the nearest finite values
+    before and after it, in the same channel, and an end that is a gap
+    holds the nearest finite value: the series as :func:`numpy.interp`
+    gives it at each position. With ``missing="refuse"``, a gap is an
+    error. A series with no finite value at all is a missing item, which
+    gets a row of ``NaN``; so, at ``"interpolate"``, is a series of which
+    one channel has no finite value, such as a light curve with no
+    observation in one passband, since nothing in that channel fills it:
+    ``fit`` and its training skip it, and ``transform`` warns once per call
+    of how many it found. An image must have finite pixels, whatever
+    ``missing`` says: a fill along one axis would depend on the image's
+    orientation.
+
     ``preprocess`` maps a batch of items to the module's input. For an
     image or a series, it takes a float torch tensor of the items' shape
     with a first axis of n items, in the module's float type and on its
@@ -98,7 +114,10 @@ class Network(_base.BaseEncoder):
     needs, when ``preprocess``, the module and ``output`` are written in
     torch: ``fit`` checks that the gradient reaches the first item.
     Otherwise, and for texts, the encoder is a barrier to gradients
-    (``gradient_kind``).
+    (``gradient_kind``). The gradient pass fills a series' gaps as
+    ``transform`` does: a filled value is a fixed linear function of the
+    finite values beside it, so its gradient goes to them, and a gap has
+    none.
 
     The cache keys an embedding by the module's class, a digest of its
     weights and buffers, after any training, and the qualified names of
@@ -115,6 +134,8 @@ class Network(_base.BaseEncoder):
         module: The torch module.
         modality: What the module reads: ``"image"`` (the default),
             ``"time"`` or ``"text"``.
+        missing: What a gap in a series becomes: ``"interpolate"`` (the
+            default) or ``"refuse"``; part of the cache's key.
         preprocess: What maps a batch of items to the module's input;
             ``None`` for the default of ``modality``.
         output: What maps the module's output to the embeddings; ``None``
@@ -142,12 +163,16 @@ class Network(_base.BaseEncoder):
         "device",
         "random_state",
     )
+    # A cache filed before missing existed holds series without gaps, which
+    # "interpolate" reads as they were read then.
+    _KEYED_UNLESS: ClassVar[dict[str, Any]] = {"missing": "interpolate"}
 
     def __init__(
         self,
         module: Any = None,
         *,
         modality: str = "image",
+        missing: str = "interpolate",
         preprocess: Callable[[Any], Any] | None = None,
         output: Callable[[Any], Any] | None = None,
         device: str = "auto",
@@ -159,6 +184,7 @@ class Network(_base.BaseEncoder):
         self.module = module
         # An instance chooses its modality, which other encoders fix.
         self.modality = modality  # type: ignore[misc]
+        self.missing = missing
         self.preprocess = preprocess
         self.output = output
         self.device = device
@@ -166,6 +192,18 @@ class Network(_base.BaseEncoder):
         self.cache = cache
         self.train = train
         self.random_state = random_state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores a pickle, one from before ``missing`` too.
+
+        Such a pickle gets ``missing="interpolate"``, the default, which
+        reads a series without gaps as it read it.
+
+        Args:
+            state: The pickled ``__dict__``.
+        """
+        state.setdefault("missing", "interpolate")
+        super().__setstate__(state)
 
     @property
     def gradient_kind(self) -> str:  # type: ignore[override]  # By fit.
@@ -226,13 +264,14 @@ class Network(_base.BaseEncoder):
                 column of items.
             ValueError: If ``modality`` is not one of
                 :data:`~lazy.encoders.MODALITIES`; if it is ``"text"`` and
-                ``preprocess`` is ``None``; if every item is missing; if
-                the first item cannot be read; if the module's output is
-                not a tensor of one row per item; if ``train`` is given
-                with another number of targets than items, or with fewer
-                than two items that are not missing and have a finite
-                target; or if
-                ``device``, ``batch_size`` or ``cache`` is not valid.
+                ``preprocess`` is ``None``; if ``missing`` is not
+                ``"interpolate"`` or ``"refuse"``; if every item is
+                missing; if the first item cannot be read; if the module's
+                output is not a tensor of one row per item; if ``train`` is
+                given with another number of targets than items, or with
+                fewer than two items that are not missing and have a finite
+                target; or if ``device``, ``batch_size`` or ``cache`` is not
+                valid.
             RuntimeError: If ``device`` names an accelerator that is not
                 there.
         """
@@ -248,6 +287,11 @@ class Network(_base.BaseEncoder):
                 "modality must be one of"
                 f" {', '.join(map(repr, _base.MODALITIES))}:"
                 f" modality={self.modality!r}"
+            )
+        if self.missing not in _MISSING:
+            raise ValueError(
+                f"missing must be one of {', '.join(map(repr, _MISSING))}:"
+                f" missing={self.missing!r}"
             )
         if self.modality == "text" and self.preprocess is None:
             raise ValueError(
@@ -266,14 +310,16 @@ class Network(_base.BaseEncoder):
             (
                 item
                 for item in _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
-                if not _base._is_missing(item)  # noqa: SLF001 - as above.
+                if not self._skipped(item)
             ),
             None,
         )
         if first is None:
             raise ValueError(
                 "a Network sets its width from the first item that is not"
-                " missing, and every item that fit got is missing"
+                " missing, and every item that fit got is missing, or, at"
+                " missing='interpolate', is a series with a channel of no"
+                " finite value"
             )
         module = copy.deepcopy(self.module).to(device).eval()
         # The weights that the caller froze stay frozen in training.
@@ -313,7 +359,9 @@ class Network(_base.BaseEncoder):
 
         Args:
             items: Images or series of one shape, as they are read
-                (:meth:`_array`), a float torch tensor of shape (n, ...).
+                (:meth:`_array`), a float torch tensor of shape (n, ...);
+                ``NaN`` in a series marks a gap, which is filled as
+                ``transform`` fills it.
 
         Returns:
             What ``transform`` gives, shape (n, width), of the type and on
@@ -339,7 +387,7 @@ class Network(_base.BaseEncoder):
                 than two items are not missing and have a finite target.
         """
         items = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
-        kept = np.array([not _base._is_missing(item) for item in items])  # noqa: SLF001 - as above.
+        kept = np.array([not self._skipped(item) for item in items])
         targets = None if y is None else _inputs.as_target(y)
         if targets is not None:
             if len(targets) != len(items):
@@ -354,7 +402,7 @@ class Network(_base.BaseEncoder):
                 "a Network with train needs two items at least that are not"
                 f" missing and have a finite target; got {len(rows)}"
             )
-        read = self._text if self.modality == "text" else self._read
+        read = self._text if self.modality == "text" else self._filled
         with self._trainable() as network:
             train(
                 network,
@@ -384,6 +432,63 @@ class Network(_base.BaseEncoder):
         """The width of the module's output on the first item."""
         return self.width_
 
+    def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X.
+        """The embedding of each item; a row of ``NaN`` for a missing one.
+
+        At ``missing="interpolate"``, a series with a channel of no finite
+        value is missing too, and it warns once of how many there are.
+
+        Args:
+            X: One column of items; see the class docstring.
+
+        Returns:
+            The embeddings, shape (n, width).
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If the encoder is not fitted.
+            TypeError: If ``X`` is not a column of items.
+            ValueError: If ``X`` has more than one column, or an item
+                cannot be read.
+        """
+        items = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
+        unobserved = [
+            not _base._is_missing(item) and self._unobserved(item)  # noqa: SLF001 - as above.
+            for item in items
+        ]
+        n_unobserved = sum(unobserved)
+        if n_unobserved:
+            items = [
+                None if skip else item
+                for item, skip in zip(items, unobserved, strict=True)
+            ]
+            _warnings.warn(
+                f"a Network gives a row of NaN to {n_unobserved} of"
+                f" {len(items)} series that have a channel with no finite"
+                " value, as missing items: nothing in such a channel fills"
+                " its gaps. Pass missing='refuse' to raise an error at"
+                " them instead",
+                _warnings.LazyWarning,
+            )
+        return super().transform(items)
+
+    def _skipped(self, item: Any) -> bool:
+        """Whether ``fit`` passes over an item: missing, or unobserved."""
+        return _base._is_missing(item) or self._unobserved(item)  # noqa: SLF001 - the encoders' reading.
+
+    def _unobserved(self, item: Any) -> bool:
+        """Whether a series, at ``"interpolate"``, has a channel of no value.
+
+        Such a series is missing: nothing in that channel fills its gaps.
+        An item that cannot be read is left to :meth:`_read` to refuse.
+        """
+        if self.modality != "time" or self.missing != "interpolate":
+            return False
+        try:
+            array = np.asarray(self._read_item(item), dtype=float)
+        except (TypeError, ValueError):
+            return False
+        return array.ndim == 2 and not np.isfinite(array).any(axis=0).all()
+
     def _encode(self, items: list[Any]) -> _typing.FloatArray:
         """The embeddings of a batch, items of one shape passing together."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
@@ -401,7 +506,11 @@ class Network(_base.BaseEncoder):
         return embeddings
 
     def _array(self, item: Any) -> _typing.FloatArray | None:
-        """One image or series as it is read; ``None`` for a text."""
+        """One image or series as it is read, ``NaN`` in a gap of a series.
+
+        Returns:
+            The array; ``None`` for a text, or an item that is refused.
+        """
         if self.modality == "text":
             return None
         try:
@@ -465,11 +574,13 @@ class Network(_base.BaseEncoder):
     # -- the module's pass ---------------------------------------------------
 
     def _read(self, item: Any) -> _typing.FloatArray:
-        """An image or a series as a finite float64 array.
+        """An image or a series as a float64 array, ``NaN`` in each gap.
 
         Raises:
-            ValueError: If it has another number of axes, no value, or a
-                value that is not finite.
+            ValueError: If it has another number of axes or no value; if
+                a value is not finite and the item is an image or
+                ``missing`` is ``"refuse"``; or if a channel of a series
+                has no finite value.
         """
         array = np.asarray(self._read_item(item), dtype=float)
         axes = (2, 3) if self.modality == "image" else (1, 2)
@@ -479,12 +590,38 @@ class Network(_base.BaseEncoder):
                 f" {' or '.join(map(str, axes))} axes; got the shape"
                 f" {array.shape}"
             )
-        if not np.isfinite(array).all():
+        finite = np.isfinite(array)
+        if finite.all():
+            return array
+        if self.modality == "image":
             raise ValueError(
-                "a Network reads finite values; fill or drop the missing ones"
-                " first"
+                "a Network of images reads finite values; fill or drop the"
+                " missing pixels first (missing= fills the gaps of series"
+                " alone)"
             )
-        return array
+        if self.missing == "refuse":
+            raise ValueError(
+                "a Network with missing='refuse' reads finite values; fill"
+                " or drop the missing ones first, or pass"
+                " missing='interpolate' to fill each gap linearly"
+            )
+        if not finite.any(axis=0).all():
+            raise ValueError(
+                "a Network fills a gap of a series from the finite values of"
+                " its channel, and a channel of this series has none; drop"
+                " or fill that channel first"
+            )
+        return np.where(finite, array, np.nan)
+
+    def _filled(self, item: Any) -> _typing.FloatArray:
+        """An image or a series as a finite float64 array, its gaps filled.
+
+        It is what the module reads, which ``train`` gets.
+
+        Raises:
+            ValueError: As :meth:`_read`.
+        """
+        return _interpolated(self._read(item)[None])[0]
 
     def _text(self, item: Any) -> str:
         """One text, checked to be a string."""
@@ -499,7 +636,8 @@ class Network(_base.BaseEncoder):
 
         Args:
             items: Images or series of one shape, a float torch tensor of
-                shape (n, ...), or a list of n texts.
+                shape (n, ...), ``NaN`` in a gap of a series, which is
+                filled (:func:`_interpolated`); or a list of n texts.
 
         Returns:
             The embeddings, a tensor of shape (n, width) on the module's
@@ -515,6 +653,8 @@ class Network(_base.BaseEncoder):
             assert self.preprocess is not None  # Checked by fit.
             inputs = _to_device(self.preprocess(items), self.device_)
         else:
+            if self.modality == "time":
+                items = _interpolated(items)
             batch = items.to(self.device_, self.dtype_)
             preprocess = self.preprocess or _DEFAULTS[self.modality]
             inputs = preprocess(batch)
@@ -544,6 +684,76 @@ class Network(_base.BaseEncoder):
                 f" fit found {width}"
             )
         return embeddings
+
+
+_MISSING = ("interpolate", "refuse")
+"""What a Network's ``missing`` can say of a gap in a series."""
+
+
+def _interpolated(values: Any) -> Any:
+    """Series with each gap filled linearly along their first axis.
+
+    A gap's value is ``(1 - w) * a + w * b``, with ``a`` and ``b`` the
+    nearest finite values before and after it in its channel and ``w`` its
+    share of the way from ``a`` to ``b``; a gap at an end takes the nearest
+    finite value. That is :func:`numpy.interp` at each position, to
+    rounding. A finite value is kept, exactly.
+
+    Args:
+        values: Items of one shape, a float numpy array or torch tensor of
+            shape (n, length, ...); ``NaN`` marks a gap.
+
+    Returns:
+        ``values`` itself if it has no gap; else the filled items, of its
+        shape, type and device, on the autograd graph of the finite values
+        alone: a gap's gradient is 0.
+
+    Raises:
+        ValueError: If a channel of an item has no finite value, which
+            nothing fills.
+    """
+    is_numpy = isinstance(values, np.ndarray)
+    finite = np.isfinite(values) if is_numpy else values.isfinite()
+    if finite.all():
+        return values
+    finite = finite if is_numpy else finite.cpu().numpy()
+    if not finite.any(axis=1).all():
+        raise ValueError(
+            "a Network fills a gap of a series from the finite values of"
+            " its channel, and a channel of a series has none; such a"
+            " series is a missing item, which transform gives a row of NaN"
+        )
+    length = finite.shape[1]
+    index = np.arange(length).reshape(1, length, *[1] * (finite.ndim - 2))
+    index = np.broadcast_to(index, finite.shape)
+    before = np.maximum.accumulate(np.where(finite, index, -1), axis=1)
+    after = np.minimum.accumulate(
+        np.where(finite, index, length)[:, ::-1], axis=1
+    )[:, ::-1]
+    # At an end, both neighbours are the nearest finite value.
+    left = np.where(before < 0, after, before)
+    right = np.where(after == length, before, after)
+    span = right - left
+    weight = np.where(span > 0, (index - left) / np.maximum(span, 1), 0.0)
+    # The values at the neighbours of each position, and the weight of the
+    # one after it.
+    ends: Any
+    share: Any = weight
+    if is_numpy:
+        ends = [np.take_along_axis(values, i, 1) for i in (left, right)]
+    else:
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        ends = [
+            torch.take_along_dim(
+                values,
+                torch.from_numpy(np.ascontiguousarray(i)).to(values.device),
+                1,
+            )
+            for i in (left, right)
+        ]
+        share = torch.from_numpy(weight).to(values)
+    return (1 - share) * ends[0] + share * ends[1]
 
 
 def by_shape(items: list[Any]) -> list[list[int]]:

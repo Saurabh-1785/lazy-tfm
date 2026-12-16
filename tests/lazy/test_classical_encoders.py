@@ -235,6 +235,82 @@ def test_a_file_a_pillow_image_and_their_array_give_the_same_row(
     np.testing.assert_array_equal(rows[1:], rows[:1].repeat(3, axis=0))
 
 
+def _palette():
+    """A Pillow image of a palette of one colour, red."""
+    image = Image.new("P", (4, 4))
+    image.putpalette([255, 0, 0] * 256)
+    return image
+
+
+@pytest.mark.parametrize("encoder", [lazy.image.Statistics, lazy.image.Pixels])
+@pytest.mark.parametrize(
+    ("first", "channels"),
+    [
+        (np.ones((5, 4)), 1),
+        (np.ones((5, 4, 1)), 1),
+        (np.ones((5, 4, 4)), 4),
+        (np.ones((5, 4, 5)), 5),
+        (Image.new("L", (4, 5)), 3),
+        (Image.new("I;16", (4, 5)), 1),
+        (Image.new("RGBA", (4, 5)), 3),
+        (_palette(), 3),
+        (None, 3),
+    ],
+)
+def test_without_n_channels_the_first_image_sets_them(encoder, first, channels):
+    items = [None, first]
+    inferred = encoder().fit(items)
+    given = encoder(n_channels=channels).fit(items)
+    assert inferred.n_channels is None
+    assert inferred.n_channels_ == channels
+    np.testing.assert_array_equal(
+        inferred.transform(items), given.transform(items)
+    )
+    assert list(inferred.get_feature_names_out()) == list(
+        given.get_feature_names_out()
+    )
+
+
+def _image_files(tmp_path):
+    """A grey and an RGB file, of the same grey, in a column of three."""
+    grey, rgb = tmp_path / "grey.png", tmp_path / "rgb.png"
+    values = np.arange(48, dtype=np.uint8).reshape(6, 8) * 5
+    Image.fromarray(values, "L").save(grey)
+    Image.fromarray(np.repeat(values[:, :, None], 3, axis=2)).save(rgb)
+    return [grey, rgb, rgb]
+
+
+@pytest.mark.parametrize("augmented", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_without_n_channels_8_bit_files_read_as_rgb_in_any_order(
+    tmp_path, augmented, reverse
+):
+    files = _image_files(tmp_path)
+    files = files[::-1] if reverse else files
+    frame = pd.DataFrame({"x": files})
+    rows = {}
+    for channels in (None, 3):
+        steps = [lazy.augment.Dihedral()] if augmented else []
+        encoder = lazy.image.Statistics(n_channels=channels)
+        tabularizer = lazy.Tabularizer({"x": [*steps, encoder]}, n_columns=None)
+        rows[channels] = tabularizer.fit_transform(frame)
+    # As main's default, n_channels=3, read them.
+    assert rows[None].shape == (3, 24)
+    np.testing.assert_array_equal(rows[None], rows[3])
+
+
+@pytest.mark.parametrize("encoder", [lazy.image.Statistics, lazy.image.Pixels])
+def test_without_n_channels_a_channels_first_array_is_refused(encoder):
+    with pytest.raises(ValueError, match="looks like"):
+        encoder().fit([np.ones((3, 32, 32))])
+
+
+def test_an_image_unlike_the_first_says_how_to_set_n_channels():
+    encoder = lazy.image.Statistics().fit([np.ones((5, 4, 4))])
+    with pytest.raises(ValueError, match="set n_channels to the images'"):
+        encoder.transform([np.ones((5, 4, 3))])
+
+
 @pytest.mark.parametrize("dtype", [np.uint16, np.int32, np.float32])
 def test_an_image_of_more_than_8_bits_keeps_its_values(dtype, tmp_path):
     array = (np.arange(48).reshape(6, 8) * 1000.5).astype(dtype)
@@ -244,7 +320,7 @@ def test_an_image_of_more_than_8_bits_keeps_its_values(dtype, tmp_path):
     rows = encoder.fit_transform([path, array])
     np.testing.assert_array_equal(rows[0], rows[1])
     with pytest.raises(ValueError, match="set n_channels=1"):
-        lazy.image.Pixels().fit_transform([path])
+        lazy.image.Pixels(n_channels=3).fit_transform([path])
 
 
 def test_palette_images_are_cached_by_their_colours(tmp_path):
@@ -285,7 +361,7 @@ def test_a_file_is_cached_by_its_content_not_by_its_path(tmp_path):
 @pytest.mark.parametrize(
     ("image", "params", "message"),
     [
-        (np.ones((4, 4)), {}, "as n_channels says"),
+        (np.ones((4, 4)), {"n_channels": 3}, "as n_channels says"),
         (np.ones((4, 4, 3, 1)), {}, "as n_channels says"),
         (
             np.where(np.eye(4)[..., None], np.nan, np.ones((4, 4, 3))),
