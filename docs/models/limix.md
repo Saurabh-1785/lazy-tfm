@@ -23,6 +23,18 @@ Face](https://huggingface.co/stable-ai/LimiX-2), under the StableAI LimiX
 Non-Commercial License, which also requires the attribution "Built with
 StableAI LimiX".
 
+## Classification
+
+`LazyModel("limix")` classifies using the same `LimiX-2.ckpt` weights as regression
+through LimiX-2's 10-class head (`task_type="Classification"`). Targets with
+more than 10 classes raise `ValueError` before any weights load. When
+`class_shuffle=True` (the default), each member receives balanced permutations of
+the classes matching upstream `LimiXPredictor`; `class_shuffle=False` keeps the
+identity class order. Member logits are divided by `softmax_temperature` (0.9 by
+default), unpermuted, softmaxed per member, and averaged across the ensemble.
+`kv_cache=True` caches the context's sample-attention inputs just as it does for
+regression.
+
 ## Defaults
 
 The table lists the creators' defaults in their `LimiXPredictor` and the

@@ -92,8 +92,8 @@ class Member(_limix_stream.Member):
     recorder = None
     """Set by :func:`install`."""
 
-    def __init__(self, x, y, seed):
-        super().__init__(x, y, seed)
+    def __init__(self, x, y, seed, task="regression"):
+        super().__init__(x, y, seed, task=task)
         self.recorder.add(seed, rows=fakes.row_ids(x), y=np.array(y))
 
 
@@ -128,6 +128,25 @@ def _logits(network, member, queries, **kwargs):
     """A member's fake logits, the same with a cache or without."""
     del kwargs  # Unused: the cache and the precision change nothing.
     place = _place(np.shape(queries)[1])
+    if member.task == "classification":
+        ctx = np.asarray(member.x) * place
+        q = np.asarray(queries) * place
+        valid = np.isfinite(ctx)
+        centre = ctx[valid].mean() if valid.any() else 0.0
+        spread = ctx[valid].std() if valid.any() else 1.0
+        spread = spread or 1.0
+        ctx_sig = np.tanh(
+            np.nan_to_num((np.nanmean(ctx, axis=1) - centre) / spread)
+        )
+        q_sig = np.tanh(
+            np.nan_to_num((np.nanmean(q, axis=1) - centre) / spread)
+        )
+        codes = np.asarray(member.y, dtype=int)
+        logits = np.full((len(q), 10), -30.0, dtype=np.float32)
+        for code in np.unique(codes):
+            mean = ctx_sig[codes == code].mean()
+            logits[:, code] = (-4.0 * (q_sig - mean) ** 2).astype(np.float32)
+        return logits
     signal = fakes.response(
         np.asarray(queries) * place, np.asarray(member.x) * place
     )

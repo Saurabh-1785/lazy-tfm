@@ -45,6 +45,19 @@ pip install 'lazy-tfm[kumo]'
 LAZY was validated on release 0.3.0, the extra's lowest version, at commit
 [c4e6485](https://github.com/NVIDIA/structured-data-models/commit/c4e648505c09bbd54768618223b0b8f91b296313).
 
+## Classification
+
+Kumo Tabular classifies with its size-specific classifier weights pinned as
+`kumo:v1-small:classifier` (~110 MB), `kumo:v1-medium:classifier` (~250 MB) and
+`kumo:v1-large:classifier` (~850 MB), all under OpenMDW-1.1. Up to 10 classes run
+through the native classification head (`trim_fraction=0.0`, averaging logits across all
+members); more than 10 classes switch automatically to upstream error-correcting
+output codes (`ECOC`, recorded in `provenance_["kumo"]["ecoc"]`), with random
+codebooks drawn on the CPU generator so CPU and GPU ensembles stay aligned.
+`softmax_temperature` stays `"auto"`, and `class_shuffle=False` disables
+`ShuffleCategories(method="shift")`. Regressor and classifier weights stay
+separately cached in memory.
+
 ## Defaults
 
 The table lists the creators' defaults in their `KumoTabular` model and its

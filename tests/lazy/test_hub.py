@@ -296,3 +296,42 @@ def test_named_files_come_from_the_cache_else_the_hub_at_the_pin(
     ]
     with pytest.raises(ValueError, match="no file of intfloat/e5-small-v2"):
         spec.download_files([])
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+def test_sibling_snapshots_of_one_repo_keep_separate_markers(
+    tmp_path, monkeypatch
+):
+    """Regressor and classifier snapshots of one Causilo repo do not clash."""
+    spec_reg = _hub.get_checkpoint("causilo", "v1.0")
+    spec_clf = _hub.get_checkpoint("causilo", "v1.0:classifier")
+    snapshot = (
+        tmp_path / "models--nums-ai--causilo" / "snapshots" / spec_reg.revision
+    )
+    files = {
+        "LICENSE": b"lic",
+        "regressor/config.json": b"{}",
+        "regressor/model.safetensors": b"reg",
+        "classifier/config.json": b"{}",
+        "classifier/model.safetensors": b"clf",
+    }
+
+    def snapshot_download(**kwargs):
+        for name in huggingface_hub.utils.filter_repo_objects(
+            files, allow_patterns=kwargs["allow_patterns"]
+        ):
+            dest = snapshot / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(files[name])
+        return str(snapshot)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(
+        huggingface_hub.HfApi,
+        "list_repo_files",
+        lambda api, repo_id, revision=None: list(files),
+    )
+    spec_reg.download()
+    spec_clf.download()
+    assert lazy.is_cached("causilo", "v1.0")
+    assert lazy.is_cached("causilo", "v1.0:classifier")

@@ -79,7 +79,6 @@ from lazy import grid as grid_lib
 from lazy.models import _bucket_head
 from lazy.models import _differentiable
 from lazy.models import _ensemble
-from lazy.models import _hub
 from lazy.models import _icl_stream
 from lazy.models import _install
 from lazy.models import _members
@@ -441,6 +440,11 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             stages, ``n_dither * (1 + n_coarse_bins)`` of them per member
             group, because each runs over every query row.
         verbose: Print per-level log messages to stdout.
+        task: ``"auto"``, ``"regression"`` or ``"classification"``; when
+            classifying, TabFM runs one classifier per member group on up
+            to :data:`MAX_CLASSES` (10) classes.
+        class_shuffle: TabFM's cyclic shifts of the classes per member
+            (``class_shift=True`` upstream; ``False`` when False).
 
     Attributes:
         grid_: The resolved default output grid.
@@ -649,9 +653,25 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         # The backbone is several gigabytes and loads lazily on the first
         # prediction (see _network_loader); fit only records what it will
         # load.
-        self.provenance_ = _hub.get_checkpoint(
-            self.backend, self.version
-        ).provenance(device=self.device_)
+        self.provenance_ = self._checkpoint_spec().provenance(
+            device=self.device_
+        )
+        if self._classifies():
+            self.inference_ = self._resolve_inference()
+
+    def _fit_class_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.IntArray,
+        group: _members.MemberGroup,
+    ) -> Any:
+        if self.inference_ == "predict_proba":
+            self.kv_cache_ = False
+        return {
+            "X": _frame(X),
+            "y": np.asarray(y, dtype=np.intp),
+            "group": group,
+        }
 
     def _fit_group(
         self,
@@ -759,6 +779,8 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         return grid_lib.as_grid(self.y_grid)
 
     def _recipe(self) -> dict[str, Any]:
+        if self._classifies():
+            return super()._recipe()
         return {
             **super()._recipe(),
             "bins": self.bins_,
@@ -771,6 +793,77 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             fixed = grid_lib.as_grid(self.y_grid)
             return fixed.y_min, fixed.y_max
         return float(y.min()), float(y.max())
+
+    def _predict_class_group(
+        self, handle: Any, X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        y, X_context, group = handle["y"], handle["X"], handle["group"]
+        present = np.unique(y)
+        full = np.full((len(X), self.n_classes_), -np.inf)
+        if present.size < 2:
+            full[:, int(present[0])] = 0.0
+            return full
+        classes, mean_logits = self._group_logits(
+            self._network(),
+            group,
+            X_context,
+            y,
+            _frame(X),
+            group.seed,
+            None,
+            raw_fallback=True,
+        )
+        full[:, classes.astype(int)] = (
+            np.asarray(mean_logits, dtype=np.float64) / self._temperature()
+        )
+        return full
+
+    def _group_logits(
+        self,
+        model: Any,
+        group: _members.MemberGroup,
+        X_context: pd.DataFrame,
+        labels: _typing.IntArray,
+        X_query: pd.DataFrame,
+        seed: int,
+        member_rows: tuple[_typing.IntArray, ...] | None = None,
+        *,
+        raw_fallback: bool = False,
+    ) -> tuple[np.ndarray, _typing.FloatArray]:
+        """Member-averaged logits (before temperature) and ``classes_``."""
+        classifier = self._classifier(model, group, seed)
+        classifier.fit(X_context.reset_index(drop=True), labels)
+        classes = np.asarray(classifier.classes_)
+        if member_rows is not None:
+            # TabFM stacks its members' contexts into one tensor, so members
+            # of different lengths are run one by one, each in its place in
+            # the classifier, and their logits averaged as TabFM would.
+            members = [
+                self._member_logits(model, view, X_query)
+                for view in _member_views(classifier, member_rows)
+            ]
+            return classes, np.mean(members, axis=0)
+        if self.inference_ == "stream":
+            logits = _icl_stream.classification_logits(
+                classifier,
+                model,
+                {"query": X_query},
+                member_batch_size=self.member_batch_size,
+                query_block_rows=self.query_block_rows,
+                chunk_size=self.chunk_size,
+                keep_cache_on_device=self.keep_cache_on_device,
+            )
+            return classes, logits["query"]["mean_logits"]
+        internal = classifier._predict_proba_internal  # noqa: SLF001 - the raw logits.
+        if raw_fallback:
+            return classes, _in_chunks(
+                lambda rows: np.mean(internal(rows), axis=0, dtype=np.float64),
+                X_query,
+                self.chunk_size,
+            )
+        return classes, _in_chunks(
+            classifier.predict_proba, X_query, self.chunk_size
+        )
 
     def _predict_group(
         self, handle: Any, X: _typing.FloatArray
@@ -1212,38 +1305,31 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         if member_rows is not None and not any(map(len, member_rows)):
             share = np.bincount(labels, minlength=n_classes) / labels.size
             return np.tile(share, (len(X_query), 1))
-        classifier = self._classifier(model, group, seed)
-        classifier.fit(X_context.reset_index(drop=True), labels)
-        classes = np.asarray(classifier.classes_)
-
-        if member_rows is not None:
-            # TabFM stacks its members' contexts into one tensor, so members
-            # of different lengths are run one by one, each in its place in
-            # the classifier, and their logits averaged as TabFM would.
-            members = [
-                self._member_logits(model, view, X_query)
-                for view in _member_views(classifier, member_rows)
-            ]
-            probs = _bucket_head.softmax(
-                np.mean(members, axis=0), self._temperature()
-            )
-        elif self.inference_ == "stream":
-            logits = _icl_stream.classification_logits(
-                classifier,
+        if self.inference_ == "predict_proba" and member_rows is None:
+            classes, probs = self._group_logits(
                 model,
-                {"query": X_query},
-                member_batch_size=self.member_batch_size,
-                query_block_rows=self.query_block_rows,
-                chunk_size=self.chunk_size,
-                keep_cache_on_device=self.keep_cache_on_device,
+                group,
+                X_context,
+                labels,
+                X_query,
+                seed,
+                member_rows,
+                raw_fallback=False,
             )
-            probs = _bucket_head.softmax(
-                logits["query"]["mean_logits"], self._temperature()
-            )
-        else:
-            probs = _in_chunks(
-                classifier.predict_proba, X_query, self.chunk_size
-            )
+            full = np.zeros((probs.shape[0], n_classes))
+            full[:, classes.astype(int)] = probs
+            return full
+        classes, mean_logits = self._group_logits(
+            model,
+            group,
+            X_context,
+            labels,
+            X_query,
+            seed,
+            member_rows,
+            raw_fallback=True,
+        )
+        probs = _bucket_head.softmax(mean_logits, self._temperature())
 
         # A class with no context rows at all never appears in `classes_`; it
         # gets zero probability rather than shifting every later column.
@@ -1333,6 +1419,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             "batch_size": self.member_batch_size,
             "random_state": seed,
             **_PINNED_CLASSIFIER_ARGS,
+            "class_shift": self.class_shuffle if self._classifies() else True,
         }
         accepted = inspect.signature(tabfm.TabFMClassifier.__init__).parameters
         cache_args = {

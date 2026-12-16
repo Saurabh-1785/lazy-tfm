@@ -71,6 +71,7 @@ from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _differentiable
 from lazy.models import _ensemble
+from lazy.models import _hub
 from lazy.models import _kumo_draws
 from lazy.models import _locks
 from lazy.models import _members
@@ -247,6 +248,9 @@ class KumoQuantile(
             ``transforms="auto"``.
         progress: A progress bar over the query rows.
         verbose: Print log messages to stdout.
+        task: ``"auto"``, ``"regression"`` or ``"classification"``.
+        class_shuffle: Whether each member shifts the class codes
+            (``ShuffleCategories(method="shift")`` upstream).
 
     Attributes:
         grid_: The resolved default output grid.
@@ -371,12 +375,22 @@ class KumoQuantile(
             )
         return sdm
 
+    def _checkpoint_spec(self) -> _hub.Checkpoint:
+        # The classifier's weights are a file of its own per size.
+        if self._classifies():
+            return _hub.get_checkpoint(
+                self.backend or "", f"{self.version}:classifier"
+            )
+        return super()._checkpoint_spec()
+
     def _check_backend_params(self) -> None:
-        # The trim is part of Kumo's recipe, so it follows transforms as
-        # outlier_threshold="auto" does: an explicit recipe drops it.
+        # The trim is part of Kumo's regression recipe, so it follows
+        # transforms as outlier_threshold="auto" does: an explicit recipe
+        # drops it, and classification never trims.
         self.trim_fraction_ = (
             float(self._pinned_recipe(self.version)["trim_fraction"])
-            if _transforms.parse(self.transforms) is None
+            if not self._classifies()
+            and _transforms.parse(self.transforms) is None
             else 0.0
         )
 
@@ -400,15 +414,15 @@ class KumoQuantile(
     def _after_fit(self) -> None:
         self.n_quantiles_ = _N_QUANTILES
 
-    def _fit_group(
+    def _make_group(
         self,
         X: _typing.FloatArray,
-        y: _typing.FloatArray,
+        target: Any,
         group: _members.MemberGroup,
+        *,
+        offset: float = 0.0,
+        scale: float = 1.0,
     ) -> _KumoGroup:
-        # Each group is standardized on its own rows, a bagged member on its
-        # bag.
-        target, offset, scale = _scaled_target(y)
         tokens = _group_tokens(group)
         categorical = self._categorical_columns(group)
         handle = _KumoGroup(
@@ -426,13 +440,40 @@ class KumoQuantile(
             scale=scale,
             cpu_draws=True,
             categorical=categorical if categorical.any() else None,
+            # The context is kept under either cache setting, so that a
+            # pickle, which leaves the cache out, can record it again.
+            context=(X, target),
         )
-        # The context is kept under either cache setting, so that a pickle,
-        # which leaves the cache out, can record it again.
-        handle.context = (X, target)
         if self.kv_cache:
             handle.cache = self._record(handle)
         return handle
+
+    def _fit_class_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.IntArray,
+        group: _members.MemberGroup,
+    ) -> _KumoGroup:
+        present = np.unique(y)
+        if present.size == 1:
+            return _KumoGroup(
+                n_members=group.n_members,
+                seed=group.seed,
+                recipe=None,
+                constant_class=int(present[0]),
+            )
+        return self._make_group(X, np.asarray(y, dtype=np.int64), group)
+
+    def _fit_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.FloatArray,
+        group: _members.MemberGroup,
+    ) -> _KumoGroup:
+        # Each group is standardized on its own rows, a bagged member on its
+        # bag.
+        target, offset, scale = _scaled_target(y)
+        return self._make_group(X, target, group, offset=offset, scale=scale)
 
     def _record(self, handle: _KumoGroup) -> Any:
         """Fits upstream on a group's context; returns its recorded cache.
@@ -473,9 +514,8 @@ class KumoQuantile(
             generator=self._generator(handle),
         )
 
-    def _predict_members(
-        self, handle: _KumoGroup, X: _typing.FloatArray
-    ) -> list[distributions.QuantileDistribution]:
+    def _raw_output(self, handle: _KumoGroup, X: _typing.FloatArray) -> Any:
+        """Runs upstream's cached ``predict`` or uncached ``forward``."""
         if self.kv_cache and handle.cache is None:
             # The lock is the estimator's, since a group compares by value
             # and so is not hashable.
@@ -486,7 +526,7 @@ class KumoQuantile(
         with self._autocast():
             if handle.cache is None:
                 x, target = self._context(handle)
-                out = network(
+                return network(
                     x_context=x,
                     y_context=target,
                     x_query=queries,
@@ -495,9 +535,30 @@ class KumoQuantile(
                     estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
                     generator=self._generator(handle),
                 )
-            else:
-                with _lending(network, handle.cache):
-                    out = network.predict(queries)
+            with _lending(network, handle.cache):
+                return network.predict(queries)
+
+    def _predict_class_group(
+        self, handle: _KumoGroup, X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        full = np.full((len(X), self.n_classes_), -np.inf)
+        if handle.constant_class is not None:
+            full[:, handle.constant_class] = 0.0
+            return full
+        out = self._raw_output(handle, X)
+        scores = out.numerical.cpu().double().numpy()
+        if scores.ndim == 3:
+            scores = scores.squeeze(0)
+        present = np.array(
+            [int(column) for column in out.numerical_columns], dtype=np.intp
+        )
+        full[:, present] = scores
+        return full
+
+    def _predict_members(
+        self, handle: _KumoGroup, X: _typing.FloatArray
+    ) -> list[distributions.QuantileDistribution]:
+        out = self._raw_output(handle, X)
         # Shape (n_members, n_queries, n_quantiles), each member's sorted.
         quantiles = out.numerical.cpu().double().numpy()
         if quantiles.shape[-1] != self.n_quantiles_:
@@ -649,27 +710,34 @@ class KumoQuantile(
             _group_tokens(group),
             feature_shuffle=group.feature_shuffle,
             outlier_threshold=self.outlier_threshold_,
+            task="classification" if self._classifies() else "regression",
+            class_shuffle=self.class_shuffle,
         )
 
     def _network_loader(self) -> tuple[str, Callable[..., Any]]:
-        """The network's precision and loader; see :meth:`_network`.
+        """The network's precision (and task) and loader; see :meth:`_network`.
 
         Every fit with the same checkpoint and device runs on one network:
         the fitted context lives in each group's handle, which is handed to
         the network only for the duration of a prediction. The weights are
         float32 whatever ``mixed_precision`` says, which only autocasts.
         """
-        return "float32", _load_network
+        precision = (
+            "float32:classification" if self._classifies() else "float32"
+        )
+        return precision, _load_network
 
     def _read_network(
         self, load: Callable[..., Any], checkpoint: pathlib.Path
     ) -> Any:
         """Builds the version's network; see :meth:`_network`."""
+        task = "classification" if self._classifies() else "regression"
         return load(
             self._import_backend(),
             checkpoint,
             SIZES[self.version],
             self.device_,
+            task=task,
         )
 
     def _tensors(self, *arrays: _Array) -> tuple[Any, ...]:
@@ -749,6 +817,27 @@ class KumoQuantile(
         if handle.context is None:
             raise RuntimeError("the group kept no context to record from")
         X, target = handle.context
+        if self._classifies():
+            sdm = self._import_backend()
+            import torch  # noqa: PLC0415 - torch comes with the extra.
+
+            present, codes = np.unique(
+                np.asarray(target, dtype=np.int64), return_inverse=True
+            )
+            y_table = sdm.TableTensor(
+                columns={sdm.Stype.categorical: ["y"]},
+                categorical=sdm.CategoricalTensor(
+                    torch.tensor(
+                        codes[:, None], dtype=torch.int64, device=self.device_
+                    ),
+                    categories=[
+                        torch.tensor(
+                            present, dtype=torch.int64, device=self.device_
+                        )
+                    ],
+                ),
+            )
+            return self._features(X, handle.categorical), y_table
         return self._features(X, handle.categorical), self._tensors(target)[0]
 
     def _generator(self, handle: _KumoGroup) -> Any:
@@ -774,6 +863,11 @@ class KumoQuantile(
         return str(_PINNED_RECIPE["autocast_dtype"])
 
     def _recipe(self) -> dict[str, Any]:
+        extra = (
+            {"ecoc": self.n_classes_ > self.max_classes[self.version]}
+            if self._classifies()
+            else {}
+        )
         return {
             **super()._recipe(),
             "kumo": {
@@ -781,6 +875,7 @@ class KumoQuantile(
                 "outlier_threshold": self.outlier_threshold_,
                 "autocast": self._autocast_dtype(),
                 "trim_fraction": self._member_trim_fraction(),
+                **extra,
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }
@@ -804,7 +899,11 @@ class KumoQuantile(
         Args:
             handle: The group, with its context.
         """
-        if self.kv_cache and handle.cache is None:
+        if (
+            self.kv_cache
+            and handle.cache is None
+            and handle.constant_class is None
+        ):
             handle.cache = self._record(handle)
 
     def _relocated_provenance(self) -> dict[str, Any]:
@@ -855,6 +954,7 @@ class _KumoGroup:
     context: tuple[_typing.FloatArray, _Array] | None = None
     cpu_draws: bool = False
     categorical: npt.NDArray[np.bool_] | None = None
+    constant_class: int | None = None
 
     def provenance(self) -> dict[str, Any]:
         """What ran, for ``provenance_``."""
@@ -1500,8 +1600,10 @@ def _recipe(
     *,
     feature_shuffle: bool,
     outlier_threshold: float | None,
+    task: str = "regression",
+    class_shuffle: bool = True,
 ) -> Any:
-    """Upstream's regression recipe for a group, from the pinned settings.
+    """Upstream's regression or classification recipe for a group.
 
     Categorical columns take upstream's categorical route, and the numerical
     columns its numerical one; each runs the members' transforms.
@@ -1512,9 +1614,12 @@ def _recipe(
             in order (:data:`AUTO_TRANSFORMS` under ``"auto"``).
         feature_shuffle: Whether to shuffle the members' columns.
         outlier_threshold: The soft clip in standard deviations, or None.
+        task: ``"regression"`` or ``"classification"``.
+        class_shuffle: Whether classification shifts each member's classes.
 
     Returns:
-        An ``sdm.processing.Recipe`` whose output keeps every member.
+        An ``sdm.processing.Recipe`` whose regression output keeps every
+        member, or whose classification output averages logits/ECOC scores.
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
@@ -1548,6 +1653,17 @@ def _recipe(
         sp.SelectColumns(pinned["max_columns"], method="first"),
         sp.Cast(torch.float32),
     ]
+    if task == "classification":
+        target: list[Any] = [
+            sp.AlignCategories(sort_by=pinned["category_order"]),
+        ]
+        if class_shuffle:
+            target.append(_kumo_draws.ShuffleCategories(method="shift"))
+        return sp.Recipe(
+            features=features,
+            target=[sp.StypeDispatch(categorical=target)],
+            output=[sp.AverageEstimators()],
+        )
     return sp.Recipe(
         features=features,
         target=[
@@ -1627,9 +1743,14 @@ def _group_tokens(group: _members.MemberGroup) -> tuple[str, ...]:
 
 
 def _load_network(
-    sdm: types.ModuleType, path: pathlib.Path, size: str, device: str
+    sdm: types.ModuleType,
+    path: pathlib.Path,
+    size: str,
+    device: str,
+    *,
+    task: str = "regression",
 ) -> Any:
-    """Builds the regression network of a size and loads its weights.
+    """Builds the regression or classification network and loads its weights.
 
     The network is built without memory (on PyTorch's meta device) and the
     checkpoint's tensors become its parameters, as upstream loads its own;
@@ -1637,9 +1758,10 @@ def _load_network(
 
     Args:
         sdm: The ``sdm`` package.
-        path: The pinned ``regressor.pt``.
+        path: The pinned ``regressor.pt`` or ``classifier.pt``.
         size: ``"small"``, ``"medium"`` or ``"large"``.
         device: Where the weights go.
+        task: ``"regression"`` or ``"classification"``.
 
     Returns:
         The ``sdm.models.KumoTabular``, in evaluation mode.
@@ -1647,8 +1769,10 @@ def _load_network(
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     network = sdm.models.KumoTabular(
-        task="regression", size=size, pretrained=False, device="meta"
+        task=task, size=size, pretrained=False, device="meta"
     )
     state = torch.load(path, map_location=device, weights_only=True)
-    network.models["regression"].load_state_dict(state, assign=True)
+    network.models[task].load_state_dict(state, assign=True)
+    if task == "classification":
+        network.ecoc = _kumo_draws.ECOC(max_classes=10)
     return network.eval()

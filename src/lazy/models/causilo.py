@@ -80,6 +80,7 @@ from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
+from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
 from lazy.models import _progress
@@ -194,6 +195,9 @@ class CausiloQuantile(
             lazy's; Causilo's own arcsinh compression applies anyway.
         progress: A progress bar over the query rows.
         verbose: Print log messages to stdout.
+        task: ``"auto"``, ``"regression"`` or ``"classification"``.
+        class_shuffle: Whether each member permutes the classes differently
+            in classification (``False`` gives identical class ordering).
 
     Attributes:
         grid_: The resolved default output grid.
@@ -296,6 +300,34 @@ class CausiloQuantile(
     def _after_fit(self) -> None:
         self.n_quantiles_ = _N_QUANTILES
 
+    def _checkpoint_spec(self) -> _hub.Checkpoint:
+        # The classifier has a snapshot of its own beside the regressor.
+        if self._classifies():
+            return _hub.get_checkpoint(
+                self.backend or "", f"{self.version}:classifier"
+            )
+        return super()._checkpoint_spec()
+
+    def _fit_class_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.IntArray,
+        group: _members.MemberGroup,
+    ) -> _CausiloGroup:
+        present = np.unique(y)
+        handle = _CausiloGroup(
+            n_estimators=(
+                group.n_members if group.native_transforms is None else 1
+            ),
+            seed=group.seed,
+            context=(X, np.asarray(y, dtype=np.int64)),
+            categorical=self._categorical_columns(group),
+            constant_class=(int(present[0]) if present.size == 1 else None),
+        )
+        if handle.constant_class is None:
+            self._fit_classifier(handle)
+        return handle
+
     def _fit_group(
         self,
         X: _typing.FloatArray,
@@ -313,17 +345,33 @@ class CausiloQuantile(
         self._fit_regressor(handle)
         return handle
 
-    def _fit_regressor(self, handle: _CausiloGroup) -> None:
-        """Fits a group's ``CausiloRegressor`` on the shared network.
-
-        The regressor's engine is made before its fit and handed the
-        network, and upstream's fit then reuses that engine. Every argument
-        is lazy's or pinned (:data:`_RECIPES`).
+    def _fit_upstream_estimator(
+        self, handle: _CausiloGroup, estimator: Any, task: str
+    ) -> None:
+        """Fits a group's upstream estimator on the shared network.
 
         Args:
-            handle: The group, with its context; its regressor and the
-                members upstream ran are set here.
+            handle: The group, with its context; ``handle.regressor`` is set.
+            estimator: Unfitted ``CausiloRegressor`` or ``CausiloClassifier``.
+            task: ``"regression"`` or ``"classification"``.
         """
+        causilo = self._import_backend()
+        network = self._network()
+        engine = causilo.estimators.engine_for_fit(estimator, task)
+        engine.model = network
+        if self._release() == "1.5":
+            # 1.5 keeps a network per device and loads any it lacks.
+            engine._model_replicas[engine.device] = network  # noqa: SLF001
+        X, y = handle.context
+        # Upstream sizes its query chunks by a CUDA device's free memory at
+        # each call, so calls on one network take turns; on any device, for
+        # simplicity.
+        with _locks.network_lock(network):
+            estimator.fit(_table(X, handle.categorical), y)
+        handle.regressor = estimator
+
+    def _fit_regressor(self, handle: _CausiloGroup) -> None:
+        """Fits a group's ``CausiloRegressor`` on the shared network."""
         causilo = self._import_backend()
         recipe = self._pinned_recipe(self.version)
         regressor = causilo.CausiloRegressor(
@@ -336,19 +384,55 @@ class CausiloQuantile(
             checkpoint_path=str(self._checkpoint() / "regressor"),
             **recipe["regressor"],
         )
-        network = self._network()
-        engine = causilo.estimators.engine_for_fit(regressor, "regression")
-        engine.model = network
-        if recipe["regressor"]["model_version"] == "1.5":
-            # 1.5 keeps a network per device and loads any it lacks.
-            engine._model_replicas[engine.device] = network  # noqa: SLF001
-        X, y = handle.context
-        # Upstream sizes its query chunks by a CUDA device's free memory at
-        # each call, so calls on one network take turns; on any device, for
-        # simplicity.
-        with _locks.network_lock(network):
-            regressor.fit(_table(X, handle.categorical), y)
-        handle.regressor = regressor
+        self._fit_upstream_estimator(handle, regressor, "regression")
+
+    def _fit_classifier(self, handle: _CausiloGroup) -> None:
+        """Fits a group's ``CausiloClassifier`` on the shared network."""
+        causilo = self._import_backend()
+        recipe = self._pinned_recipe(self.version)
+        classifier = causilo.CausiloClassifier(
+            n_estimators=handle.n_estimators,
+            random_state=handle.seed,
+            device=_device.indexed(self.device_),
+            use_kv_cache=bool(self.kv_cache_) and self.class_shuffle,
+            checkpoint_path=str(self._checkpoint() / "classifier"),
+            **recipe["regressor"],
+        )
+        self._fit_upstream_estimator(handle, classifier, "classification")
+        if not self.class_shuffle:
+            with _locks.network_lock(self._network()):
+                _disable_class_shuffles(
+                    classifier._engine,  # noqa: SLF001 - upstream's engine.
+                    self._release(),
+                    kv_cache=bool(self.kv_cache_),
+                )
+
+    def _predict_class_group(
+        self, handle: _CausiloGroup, X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        full = np.full((len(X), self.n_classes_), -np.inf)
+        if handle.constant_class is not None:
+            full[:, handle.constant_class] = 0.0
+            return full
+        table = _table(X, handle.categorical)
+        with _locks.network_lock(self._network()):
+            state = handle.regressor._engine.state  # noqa: SLF001
+            codec = getattr(state, "codec", None) or getattr(
+                state.dataset, "codec", None
+            )
+            if codec is None:
+                values = np.asarray(
+                    handle.regressor.predict_logits(table), dtype=np.float64
+                )
+            else:
+                probs = np.asarray(
+                    handle.regressor.predict_proba(table), dtype=np.float64
+                )
+                with np.errstate(divide="ignore"):
+                    values = np.log(probs)
+        classes = np.asarray(handle.regressor.classes_, dtype=np.intp)
+        full[:, classes] = values
+        return full
 
     def _predict_group(
         self, handle: _CausiloGroup, X: _typing.FloatArray
@@ -462,22 +546,30 @@ class CausiloQuantile(
         )
 
     def _network_loader(self) -> tuple[str, Callable[..., Any]]:
-        """The network's precision and loader; see :meth:`_network`.
+        """The network's precision (and task) and loader; see :meth:`_network`.
 
         The weights are float32: upstream autocasts on CUDA and casts
-        nothing but 1.5's output projections.
+        nothing but 1.5's output projections. Classifier and regressor
+        snapshots share a repository path, so classification keeps a key of
+        its own.
         """
-        return "float32", _load_network
+        precision = (
+            "float32:classification" if self._classifies() else "float32"
+        )
+        return precision, _load_network
 
     def _read_network(
         self, load: Callable[..., Any], checkpoint: pathlib.Path
     ) -> Any:
         """Builds the version's network on ``device_``; see :meth:`_network`."""
+        task = "classification" if self._classifies() else "regression"
+        sub = "classifier" if self._classifies() else "regressor"
         return load(
-            checkpoint / "regressor",
+            checkpoint / sub,
             self._pinned_recipe(self.version)["regressor"]["model_version"],
             self.device_,
             self._bf16_output_projection(),
+            task=task,
         )
 
     def _bf16_output_projection(self) -> bool:
@@ -499,11 +591,17 @@ class CausiloQuantile(
 
     def _recipe(self) -> dict[str, Any]:
         recipe = self._pinned_recipe(self.version)
+        extra = (
+            {"ecoc": self.n_classes_ > self.max_classes[self.version]}
+            if self._classifies()
+            else {}
+        )
         return {
             **super()._recipe(),
             "causilo": {
                 **recipe["regressor"],
                 **self._precision(),
+                **extra,
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }
@@ -530,14 +628,17 @@ class CausiloQuantile(
         return dataclasses.replace(handle, regressor=None)
 
     def _rebuild_caches(self) -> None:
-        """Fits again each group's regressor that a pickle left out.
+        """Fits again each group's estimator that a pickle left out.
 
-        The same context and seed give the same regressor as the fit, on
+        The same context and seed give the same estimator as the fit, on
         this model's device.
         """
+        fit = (
+            self._fit_classifier if self._classifies() else self._fit_regressor
+        )
         for handle in self.handles_:
-            if handle.regressor is None:
-                self._fit_regressor(handle)
+            if handle.regressor is None and handle.constant_class is None:
+                fit(handle)
 
     def _relocated_provenance(self) -> dict[str, Any]:
         return {"causilo": {**self.provenance_["causilo"], **self._precision()}}
@@ -553,22 +654,28 @@ class _CausiloGroup:
         context: The group's prepared context features and targets.
         categorical: Which columns of the features are categorical, shape
             (n_columns,).
-        regressor: The fitted ``causilo.CausiloRegressor``, or None in a
-            pickle.
+        regressor: The fitted ``causilo.CausiloRegressor`` or
+            ``CausiloClassifier``, or None in a pickle or a constant bag.
+        constant_class: Single class code when the bag holds one class.
     """
 
     n_estimators: int
     seed: int
-    context: tuple[_typing.FloatArray, _typing.FloatArray]
+    context: tuple[_typing.FloatArray, _typing.FloatArray | _typing.IntArray]
     categorical: npt.NDArray[np.bool_]
     regressor: Any = None
+    constant_class: int | None = None
 
     def provenance(self) -> dict[str, Any]:
         """What ran, for ``provenance_``; only of a fitted group."""
         return {
             "random_state": self.seed,
             "n_estimators": self.n_estimators,
-            "members_run": _members_run(self.regressor),
+            "members_run": (
+                0
+                if self.constant_class is not None
+                else _members_run(self.regressor)
+            ),
         }
 
 
@@ -2078,22 +2185,112 @@ def _members_run(regressor: Any) -> int:
     return len(dataset.members)
 
 
+def _disable_class_shuffles(
+    engine: Any, release: str, *, kv_cache: bool
+) -> None:
+    """Replaces each member's class permutation with the identity order.
+
+    Used when ``class_shuffle=False``, then builds the key/value cache when
+    requested so cached targets match the unshuffled class ordering.
+    """
+    state = engine.state
+    if (
+        state is None
+        or not dataclasses.is_dataclass(state)
+        or isinstance(state, type)
+    ):
+        return
+    fit_state: Any = state
+    if release == "1.5":
+        ensemble = fit_state.dataset.ensemble
+        perms = ensemble.class_permutations
+        dataset = fit_state.dataset
+        if perms is not None:
+            identity = np.broadcast_to(
+                np.arange(perms.shape[1], dtype=perms.dtype), perms.shape
+            ).copy()
+            dataset = dataclasses.replace(
+                dataset,
+                ensemble=dataclasses.replace(
+                    ensemble, class_permutations=identity
+                ),
+            )
+        caches = fit_state.runner.build_cache(dataset) if kv_cache else None
+        engine.state = dataclasses.replace(
+            fit_state, dataset=dataset, caches=caches
+        )
+        return
+    from causilo.v1_0.execution import runner as v1_0_runner  # noqa: PLC0415
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    members = tuple(
+        dataclasses.replace(
+            member,
+            class_order=(
+                None
+                if member.class_order is None
+                else tuple(range(len(member.class_order)))
+            ),
+        )
+        for member in fit_state.dataset.members
+    )
+    dataset = dataclasses.replace(fit_state.dataset, members=members)
+    code_datasets = (
+        None
+        if fit_state.code_datasets is None
+        else tuple(
+            dataclasses.replace(ds, members=members)
+            for ds in fit_state.code_datasets
+        )
+    )
+    caches = None
+    code_caches = None
+    if kv_cache:
+        runner = v1_0_runner.ModelRunner(engine.model)
+        weights = engine._frequency_weights(dataset)  # noqa: SLF001
+        with torch.inference_mode():
+            if code_datasets is None:
+                caches = engine._build_caches(  # noqa: SLF001
+                    runner, dataset, weights=weights
+                )
+            else:
+                code_caches = tuple(
+                    engine._build_caches(  # noqa: SLF001
+                        runner, ds, weights=weights
+                    )
+                    for ds in code_datasets
+                )
+    engine.state = dataclasses.replace(
+        fit_state,
+        dataset=dataset,
+        caches=caches,
+        code_datasets=code_datasets,
+        code_caches=code_caches,
+    )
+
+
 def _load_network(
-    path: pathlib.Path, model_version: str, device: str, bf16_output: bool
+    path: pathlib.Path,
+    model_version: str,
+    device: str,
+    bf16_output: bool,
+    *,
+    task: str = "regression",
 ) -> Any:
-    """Builds a release's regression network from the pinned files.
+    """Builds a release's regression or classification network.
 
     Upstream's own loader, which checks the config against the weights, on
     the pinned snapshot rather than upstream's download.
 
     Args:
-        path: The snapshot's ``regressor`` directory, holding
-            ``config.json`` and ``model.safetensors``.
+        path: The snapshot's head directory, holding ``config.json`` and
+            ``model.safetensors``.
         model_version: ``"1.0"`` or ``"1.5"``.
         device: Where the weights go.
         bf16_output: Whether 1.5's feed-forward layers keep a bfloat16 copy
             of their output projections, as upstream places them on a GPU
             with native bfloat16.
+        task: ``"regression"`` or ``"classification"``.
 
     Returns:
         The network, in evaluation mode, on ``device``.
@@ -2110,7 +2307,7 @@ def _load_network(
     from causilo.v1_5 import checkpoints as checkpoints15  # noqa: PLC0415
     from causilo.v1_5.execution import precision  # noqa: PLC0415
 
-    network = checkpoints15.load_checkpoint(checkpoint, "regression")
+    network = checkpoints15.load_checkpoint(checkpoint, task)
     return precision.place_model(
         network, target, bf16_output_projection=bf16_output
     )

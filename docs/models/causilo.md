@@ -32,6 +32,21 @@ pip install 'lazy-tfm[causilo]'
 LAZY was validated on release 1.5.1, the extra's lowest version. LAZY pins
 the checkpoint revisions that release pins.
 
+## Classification
+
+Causilo classifies through upstream's `CausiloClassifier` using the head under
+`classifier/` in the same Hugging Face repository, pinned as
+`causilo:v1.0:classifier` (~140 MB, Causilo License v1.0) and
+`causilo:v1.5:classifier` (~1.1 GB, Nums AI Model License). Both versions support
+up to 10 classes natively and switch automatically to upstream error-correcting
+output codes (`ECOC`, recorded in `provenance_["causilo"]["ecoc"]`) when the
+context holds more than 10 classes. Classification has no logit temperature
+(`softmax_temperature` must stay `"auto"`). Setting `class_shuffle=False` keeps
+every member's class ordering unshuffled while still building key/value caches
+when `kv_cache=True`. The regressor and classifier share the same repository
+revision under separate in-memory cache keys, so switching tasks never evicts
+or mixes weights.
+
 ## Defaults
 
 The table lists the creators' defaults in their `CausiloRegressor`, next to

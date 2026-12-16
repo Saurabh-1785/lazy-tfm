@@ -183,12 +183,7 @@ def test_booleans_are_classes_with_a_future_warning_on_a_classifier(
 
 
 # Backends, and a version, that do not classify yet, on their fakes.
-FAKED = (
-    ("kumo", {}),
-    ("limix", {}),
-    ("tabfm", {}),
-    ("tabpfn", {"version": "v3"}),
-)
+FAKED = (("tabpfn", {"version": "v3"}),)
 
 
 @pytest.mark.parametrize(
@@ -225,11 +220,16 @@ def test_lazy_model_regresses_on_booleans_its_backend_cannot_classify(
     monkeypatch,
 ):
     pytest.importorskip("torch")
-    fakes.install("limix", monkeypatch)
+    fakes.install("tabpfn", monkeypatch)
     X = np.random.default_rng(2).normal(size=(120, 2))
-    params = {**fakes.settings("limix"), "device": "cpu", "progress": False}
+    params = {
+        **fakes.settings("tabpfn"),
+        "version": "v3",
+        "device": "cpu",
+        "progress": False,
+    }
     with pytest.warns(FutureWarning) as caught:
-        model = lazy.LazyModel("limix", **params).fit(X, X[:, 0] > 0)
+        model = lazy.LazyModel("tabpfn", **params).fit(X, X[:, 0] > 0)
     assert model.task_ == "regression"
     assert model.estimator_.task_ == "regression"
     # One warning, from the wrapper: the backend is handed numbers.
@@ -746,16 +746,13 @@ def test_too_many_classes_fail_before_loading_naming_the_limit(
 
 def test_the_limit_names_the_backends_that_go_further():
     message = _ensemble._class_alternatives(40, "tabfm", "v1.1")
-    assert "tabpfn at v3.5 or v3.5-fast (up to 160)" in message
-    assert "tabicl (hierarchical)" in message
-    assert "kumo (ECOC)" in message
     assert "causilo (ECOC)" in message
+    assert "kumo (ECOC)" in message
+    assert "tabicl (hierarchical)" in message
+    assert "tabpfn at v3.5 or v3.5-fast (up to 160)" in message
     assert "tabfm" not in message
-    # TabICL and TabPFN classify; the others are named as coming with #695.
-    ready, _, planned = message.partition("These will too")
-    assert "tabicl" in ready and "tabpfn" in ready
-    assert "kumo" in planned and "causilo" in planned
-    assert "issues/695" in planned
+    assert "limix" not in message
+    assert "These will too" not in message
 
 
 def test_the_limit_names_the_backends_own_other_versions():
@@ -779,11 +776,21 @@ def test_the_limit_names_a_backend_that_classifies_apart(monkeypatch):
     monkeypatch.setitem(
         registry.ESTIMATORS, "standin", standins.HistogramStandIn
     )
+    planned_cls = type(
+        "FutureModel",
+        (standins.HistogramStandIn,),
+        {
+            "max_classes": {"v0": 20},
+            "_has_class_head": lambda self: False,
+        },
+    )
+    monkeypatch.setitem(registry.ESTIMATORS, "planned", planned_cls)
     message = _ensemble._class_alternatives(11, "tabfm", "v1.1")
     ready, planned = message.split("once their classifiers")
     assert "standin at v0 (up to 12)" in ready
     assert "tabpfn at v3.5" in ready
-    assert "kumo (ECOC)" in planned
+    assert "kumo (ECOC)" in ready
+    assert "planned at v0 (up to 20)" in planned
 
 
 _REFUSING = [
@@ -927,7 +934,13 @@ def test_cross_val_score_splits_a_lazy_classifier_by_class(
 
 
 def test_every_pinned_checkpoint_keeps_its_key_and_task():
-    both = {"tabpfn:v3.5", "tabpfn:v3.5-fast"}
+    both = {
+        "limix:v2",
+        "tabfm:v1.0",
+        "tabfm:v1.1",
+        "tabpfn:v3.5",
+        "tabpfn:v3.5-fast",
+    }
     for key, spec in _hub.CHECKPOINTS.items():
         assert spec.key == key
         if spec.task == "classification":

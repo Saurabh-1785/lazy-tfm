@@ -124,6 +124,24 @@ change the API.
   the number of classes, in new columns after the others with a `task`
   column, on stratified folds and cuts; a regression's rows are as before,
   with `task` set to `regression`.
+- TabFM (`v1.0`, `v1.1`), Causilo (`v1.0`, `v1.5`), Kumo Tabular (`v1-small`,
+  `v1-medium`, `v1-large`) and LimiX-2 (`v2`) classify
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)). TabFM and
+  LimiX-2 reuse the checkpoints they already pin (`task="both"`), support up
+  to 10 classes natively (refusing more before loading), divide logits by
+  `softmax_temperature` (0.9 by default), and respect `class_shuffle`. Causilo
+  and Kumo load separate classifier checkpoints (`causilo:v1.0:classifier`,
+  `causilo:v1.5:classifier`, and `kumo:v1-{small,medium,large}:classifier`,
+  each downloaded alongside the regressor by `lazy download`), keep regressor
+  and classifier completion markers and in-memory networks under separate
+  keys so neither overwrites the other, and extend past 10 classes via each
+  package's upstream `ECOC` (recorded in `provenance_`). Causilo disables
+  class permutations and still builds key/value caches when
+  `class_shuffle=False`, Kumo disables `ShuffleCategories` and sets
+  `trim_fraction=0.0` while drawing ECOC codebooks on the CPU generator, and
+  LimiX-2 matches upstream balanced class permutations and caches sample
+  attention inputs on the context for `kv_cache=True`. Only TabPFN v2 to v3
+  still refuse classes until their classifier checkpoints are pinned.
 
 - `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
   files hold, for all 32,926 objects of the Deep Drilling Fields, the 227

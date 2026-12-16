@@ -15,16 +15,25 @@ import collections
 import dataclasses
 import functools
 import inspect
+import pickle
 
+import limix_skip
 import numpy as np
 import pytest
 import tiny_classifiers
 
 import lazy
+from lazy import _warnings
 from lazy import testing
 from lazy.models import _hub
+from lazy.models import _limix_stream
 from lazy.models import _members
 from lazy.models import _transforms
+from lazy.models import _weights
+from lazy.models import causilo
+from lazy.models import kumo
+from lazy.models import limix
+from lazy.models import tabfm
 from lazy.models import tabicl
 from lazy.models import tabpfn
 
@@ -554,3 +563,696 @@ def test_tabicls_hierarchy_leaves_no_tree_on_the_shared_network(
     model.predict_proba(X[90:])
     network = model.regressor_.model_
     assert not any("root" in vars(module) for module in network.modules())
+
+
+# -- shared helpers for PR 3 backends --------------------------------------
+
+
+def _assert_constant_bag_and_pickle(cls, **params):
+    """Fits a bagged 2-class problem with constant bags and tests pickle."""
+    X, _ = _classes(48, 2)
+    labels = np.array(["a"] * 39 + ["b"] + ["a"] * 8)
+    with pytest.warns(_warnings.LazyWarning, match="bag_size=4"):
+        model = cls(
+            n_estimators=6,
+            bag_size=4,
+            device="cpu",
+            progress=False,
+            random_state=0,
+            **params,
+        ).fit(X[:40], labels[:40])
+    # Only one "b" in 40 training rows guarantees constant-"a" bags of size 4.
+    restored = pickle.loads(pickle.dumps(model))
+    probs = model.predict_proba(X[40:])
+    again = restored.predict_proba(X[40:])
+    assert probs.shape == (8, 2)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(again, probs, rtol=0, atol=FLOAT32_ATOL)
+
+
+def _assert_regression_bitwise(cls, *, kv_cache=True, **params):
+    """Fits regression before and after classification and checks invariance."""
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(80, 4))
+    y = X[:, 0] + 0.3 * X[:, 1]
+    X_cls, labels = _classes(80, 3)
+    levels = np.linspace(0.05, 0.95, 19)
+
+    _weights._NETWORKS.clear()
+    before = (
+        cls(
+            n_estimators=2,
+            kv_cache=kv_cache,
+            device="cpu",
+            progress=False,
+            random_state=2,
+            **params,
+        )
+        .fit(X[:60], y[:60])
+        .predict_distribution(X[60:])
+        .quantiles(levels)
+    )
+    cls(
+        n_estimators=2,
+        kv_cache=kv_cache,
+        device="cpu",
+        progress=False,
+        random_state=2,
+        **params,
+    ).fit(X_cls[:60], labels[:60]).predict_proba(X_cls[60:])
+    after = (
+        cls(
+            n_estimators=2,
+            kv_cache=kv_cache,
+            device="cpu",
+            progress=False,
+            random_state=2,
+            **params,
+        )
+        .fit(X[:60], y[:60])
+        .predict_distribution(X[60:])
+        .quantiles(levels)
+    )
+    np.testing.assert_array_equal(before, after)
+
+
+# -- TabFM -----------------------------------------------------------------
+
+
+@pytest.fixture
+def tabfm_network(monkeypatch, tmp_path):
+    """A seeded random TabFM network served as every pinned checkpoint."""
+    return tiny_classifiers.install_tabfm(monkeypatch, tmp_path)
+
+
+def _upstream_tabfm(model):
+    """Upstream's ``TabFMClassifier`` matching group 0's settings."""
+    upstream = pytest.importorskip("tabfm")
+    group = model.member_groups_[0]
+    params = model._classifier(model._network(), group, group.seed).get_params()
+    return upstream.TabFMClassifier(**params)
+
+
+def _tabfm_features(model, X):
+    """Group 0's prepared features wrapped as a DataFrame for upstream."""
+    group = model.member_groups_[0]
+    prepared = model._prepare(
+        X, group, model.transformers_[0], model.clippers_[0]
+    )
+    return tabfm._frame(prepared)
+
+
+@pytest.mark.parametrize(
+    ("kv_cache", "feature_shuffle", "class_shuffle"),
+    [
+        (True, True, True),
+        (False, True, True),
+        (True, False, True),
+        (True, True, False),
+    ],
+    ids=["cached", "uncached", "no-feature-shuffle", "no-class-shuffle"],
+)
+def test_tabfm_classifies_as_upstreams_classifier_with_its_members(
+    tabfm_network, kv_cache, feature_shuffle, class_shuffle
+):
+    del tabfm_network
+    X, labels = _classes(160, 3)
+    model = lazy.TabFMHistogram(
+        n_estimators=4,
+        kv_cache=kv_cache,
+        feature_shuffle=feature_shuffle,
+        class_shuffle=class_shuffle,
+        device="cpu",
+        progress=False,
+        random_state=5,
+    ).fit(X[:120], labels[:120])
+    upstream = _upstream_tabfm(model)
+    assert upstream.class_shift is class_shuffle
+    upstream.fit(
+        _tabfm_features(model, X[:120]),
+        np.searchsorted(model.classes_, labels[:120]),
+    )
+    np.testing.assert_allclose(
+        model.predict_proba(X[120:]),
+        upstream.predict_proba(_tabfm_features(model, X[120:])),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
+    assert model.task_ == "classification"
+    assert model.provenance_["softmax_temperature"] == 0.9
+    assert model.provenance_["kv_cache"] is kv_cache
+    assert model.provenance_["class_shuffle"] is class_shuffle
+
+
+def test_a_tabfm_temperature_divides_the_classifiers_logits(tabfm_network):
+    del tabfm_network
+    X, labels = _classes(120, 3)
+    model = lazy.TabFMHistogram(
+        n_estimators=2,
+        softmax_temperature=0.5,
+        device="cpu",
+        progress=False,
+        random_state=3,
+    ).fit(X[:90], labels[:90])
+    upstream = _upstream_tabfm(model)
+    assert upstream.softmax_temperature == 0.5
+    upstream.fit(
+        _tabfm_features(model, X[:90]),
+        np.searchsorted(model.classes_, labels[:90]),
+    )
+    np.testing.assert_allclose(
+        model.predict_proba(X[90:]),
+        upstream.predict_proba(_tabfm_features(model, X[90:])),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
+
+
+def test_tabfm_regression_keeps_temperature_and_is_unchanged(tabfm_network):
+    del tabfm_network
+    _assert_regression_bitwise(lazy.TabFMHistogram, softmax_temperature=0.5)
+
+
+def test_tabfm_refuses_more_than_ten_classes_before_loading(monkeypatch):
+    monkeypatch.setattr(tabfm.TabFMHistogram, "_import_backend", _refuse)
+    X, labels = _classes(80, 11)
+    with pytest.raises(ValueError, match="takes at most 10 classes"):
+        lazy.TabFMHistogram(device="cpu").fit(X, labels)
+
+
+def test_tabfms_class_api_check_passes_on_upstreams_code(tabfm_network):
+    del tabfm_network
+    testing.backend_checks("tabfm", n_estimators=2)["class_api"]()
+
+
+def test_tabfm_pickle_and_constant_bag_succeed(tabfm_network):
+    del tabfm_network
+    _assert_constant_bag_and_pickle(lazy.TabFMHistogram, kv_cache=True)
+
+
+def test_tabfm_regression_is_unchanged(tabfm_network):
+    del tabfm_network
+    X, _ = _classes(80, 3)
+    y = X[:, 0] + 0.5 * X[:, 1]
+    _weights._NETWORKS.clear()
+    before = (
+        lazy.TabFMHistogram(
+            n_estimators=2, device="cpu", progress=False, random_state=2
+        )
+        .fit(X[:60], y[:60])
+        .predict_distribution(X[60:])
+    )
+    X_c, labels = _classes(80, 3)
+    lazy.TabFMHistogram(
+        n_estimators=2, device="cpu", progress=False, random_state=2
+    ).fit(X_c[:60], labels[:60]).predict_proba(X_c[60:])
+    after = (
+        lazy.TabFMHistogram(
+            n_estimators=2, device="cpu", progress=False, random_state=2
+        )
+        .fit(X[:60], y[:60])
+        .predict_distribution(X[60:])
+    )
+    np.testing.assert_array_equal(before.masses, after.masses)
+
+
+# -- Causilo ---------------------------------------------------------------
+
+
+@pytest.fixture
+def causilo_network(monkeypatch, tmp_path):
+    """Factory installing a seeded random Causilo network per version."""
+
+    def install(version="v1.0"):
+        return tiny_classifiers.install_causilo(
+            monkeypatch, tmp_path / version, version=version
+        )
+
+    return install
+
+
+def _upstream_causilo(model, snapshot, version, *, use_kv_cache=False):
+    """Upstream's ``CausiloClassifier`` wired to ``model._network()``."""
+    upstream = pytest.importorskip("causilo")
+    handle = model.handles_[0]
+    clf = upstream.CausiloClassifier(
+        n_estimators=handle.n_estimators,
+        random_state=handle.seed,
+        device="cpu",
+        use_kv_cache=use_kv_cache,
+        checkpoint_path=str(snapshot / "classifier"),
+        **causilo._RECIPES[version]["regressor"],
+    )
+    engine = upstream.estimators.engine_for_fit(clf, "classification")
+    network = model._network()
+    engine.model = network
+    if version == "v1.5":
+        engine._model_replicas[engine.device] = network
+    return clf
+
+
+def _causilo_table(model, X):
+    """Group 0's prepared table with categorical types preserved."""
+    group = model.member_groups_[0]
+    handle = model.handles_[0]
+    prepared = model._prepare(
+        X, group, model.transformers_[0], model.clippers_[0]
+    )
+    return causilo._table(prepared, handle.categorical)
+
+
+@pytest.mark.parametrize(
+    ("version", "n_classes", "kv_cache"),
+    [
+        ("v1.0", 3, True),
+        ("v1.0", 3, False),
+        ("v1.0", 13, True),
+        ("v1.0", 13, False),
+        ("v1.5", 3, True),
+        ("v1.5", 3, False),
+        ("v1.5", 13, True),
+        ("v1.5", 13, False),
+    ],
+)
+def test_causilo_classifies_as_upstreams_classifier(
+    causilo_network, version, n_classes, kv_cache
+):
+    snapshot = causilo_network(version)
+    X, labels = _classes(160, n_classes)
+    model = lazy.CausiloQuantile(
+        version=version,
+        n_estimators=3,
+        kv_cache=kv_cache,
+        device="cpu",
+        progress=False,
+        random_state=5,
+    ).fit(X[:120], labels[:120])
+    upstream = _upstream_causilo(model, snapshot, version)
+    upstream.fit(
+        _causilo_table(model, X[:120]),
+        np.searchsorted(model.classes_, labels[:120]),
+    )
+    np.testing.assert_allclose(
+        model.predict_proba(X[120:]),
+        upstream.predict_proba(_causilo_table(model, X[120:])),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
+    assert model.provenance_["causilo"]["ecoc"] is (n_classes > 10)
+
+
+@pytest.mark.parametrize(
+    ("version", "n_classes", "kv_cache"),
+    [
+        ("v1.0", 3, True),
+        ("v1.0", 3, False),
+        ("v1.5", 3, True),
+        ("v1.5", 13, True),
+    ],
+)
+def test_causilo_class_shuffle_false_keeps_identity_order_and_cache(
+    causilo_network, version, n_classes, kv_cache
+):
+    causilo_network(version)
+    X, labels = _classes(140, n_classes)
+    cached = lazy.CausiloQuantile(
+        version=version,
+        n_estimators=3,
+        kv_cache=kv_cache,
+        class_shuffle=False,
+        device="cpu",
+        progress=False,
+        random_state=4,
+    ).fit(X[:100], labels[:100])
+    state = cached.handles_[0].regressor._engine.state
+    if version == "v1.5":
+        perms = state.dataset.ensemble.class_permutations
+        expected = np.arange(perms.shape[1], dtype=perms.dtype)
+        for row in perms:
+            np.testing.assert_array_equal(row, expected)
+        assert (state.caches is not None) is kv_cache
+    else:
+        for member in state.dataset.members:
+            if member.class_order is not None:
+                assert member.class_order == tuple(
+                    range(len(member.class_order))
+                )
+        if kv_cache:
+            assert (state.code_caches is not None) or (state.caches is not None)
+    uncached = lazy.CausiloQuantile(
+        version=version,
+        n_estimators=3,
+        kv_cache=False,
+        class_shuffle=False,
+        device="cpu",
+        progress=False,
+        random_state=4,
+    ).fit(X[:100], labels[:100])
+    np.testing.assert_allclose(
+        cached.predict_proba(X[100:]),
+        uncached.predict_proba(X[100:]),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
+
+
+@pytest.mark.parametrize("version", ["v1.0", "v1.5"])
+def test_causilo_pickle_and_constant_bag_succeed(causilo_network, version):
+    causilo_network(version)
+    _assert_constant_bag_and_pickle(
+        lazy.CausiloQuantile, version=version, kv_cache=True
+    )
+
+
+@pytest.mark.parametrize("version", ["v1.0", "v1.5"])
+def test_causilos_class_api_check_passes_on_upstreams_code(
+    causilo_network, version
+):
+    causilo_network(version)
+    testing.backend_checks("causilo", version=version, n_estimators=2)[
+        "class_api"
+    ]()
+
+
+def test_causilo_caches_regressor_and_classifier_separately(causilo_network):
+    causilo_network("v1.0")
+    _assert_regression_bitwise(lazy.CausiloQuantile, version="v1.0")
+    precisions = {key[5] for key in _weights._NETWORKS}
+    assert precisions == {"float32", "float32:classification"}
+
+
+# -- Kumo ------------------------------------------------------------------
+
+
+@pytest.fixture
+def kumo_network(monkeypatch, tmp_path):
+    """A seeded random Kumo network served for both tasks."""
+    return tiny_classifiers.install_kumo(monkeypatch, tmp_path)
+
+
+def _upstream_kumo_probs(model, X_query):
+    """Upstream ``KumoTabular`` classification probabilities for group 0."""
+    torch = pytest.importorskip("torch")
+    handle = model.handles_[0]
+    group = model.member_groups_[0]
+    network = model._network()
+    prepared = model._prepare(
+        X_query, group, model.transformers_[0], model.clippers_[0]
+    )
+    x_ctx, y_ctx = model._context(handle)
+    out = network(
+        x_context=x_ctx,
+        y_context=y_ctx,
+        x_query=model._features(prepared, handle.categorical),
+        recipe=None if model.class_shuffle else handle.recipe,
+        num_estimators=handle.n_members,
+        estimator_batch_size=kumo._PINNED_RECIPE["estimator_batch_size"],
+        generator=model._generator(handle),
+    )
+    scores = out.numerical.cpu().double()
+    if not model.class_shuffle:
+        scores = torch.softmax(scores, dim=-1)
+    probs = scores.numpy()
+    order = np.array([int(col) for col in out.numerical_columns])
+    full = np.zeros_like(probs)
+    full[:, order] = probs
+    return full
+
+
+@pytest.mark.parametrize(
+    ("n_classes", "kv_cache", "class_shuffle"),
+    [
+        (3, True, True),
+        (3, False, True),
+        (3, True, False),
+        (13, True, True),
+        (13, False, True),
+        (13, True, False),
+    ],
+)
+def test_kumo_classifies_as_upstreams_network(
+    kumo_network, n_classes, kv_cache, class_shuffle
+):
+    del kumo_network
+    X, labels = _classes(160, n_classes)
+    model = lazy.KumoQuantile(
+        version="v1-small",
+        n_estimators=2,
+        kv_cache=kv_cache,
+        class_shuffle=class_shuffle,
+        device="cpu",
+        progress=False,
+        random_state=5,
+    ).fit(X[:120], labels[:120])
+    np.testing.assert_allclose(
+        model.predict_proba(X[120:]),
+        _upstream_kumo_probs(model, X[120:]),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
+    assert model.provenance_["kumo"]["ecoc"] is (n_classes > 10)
+    assert model.provenance_["kumo"]["trim_fraction"] == 0.0
+    assert model.provenance_["class_shuffle"] is class_shuffle
+
+
+def test_kumo_pickle_and_constant_bag_succeed(kumo_network):
+    del kumo_network
+    _assert_constant_bag_and_pickle(
+        lazy.KumoQuantile, version="v1-small", kv_cache=True
+    )
+
+
+def test_kumos_class_api_check_passes_on_upstreams_code(kumo_network):
+    del kumo_network
+    testing.backend_checks("kumo", version="v1-small", n_estimators=2)[
+        "class_api"
+    ]()
+
+
+def test_kumo_caches_regressor_and_classifier_separately(kumo_network):
+    del kumo_network
+    _assert_regression_bitwise(lazy.KumoQuantile, version="v1-small")
+    precisions = {key[5] for key in _weights._NETWORKS}
+    assert precisions == {"float32", "float32:classification"}
+
+
+# -- LimiX-2 ---------------------------------------------------------------
+
+
+@pytest.fixture
+def limix_network(monkeypatch, tmp_path):
+    """A seeded random LimiX-2 network with classification head."""
+    return tiny_classifiers.install_limix(monkeypatch, tmp_path)
+
+
+def _upstream_limix_probs(model, X_query):
+    """Direct ``FeaturesTransformer`` + ``LimiXPredictor`` logit averaging."""
+    torch = pytest.importorskip("torch")
+    handle = model.handles_[0]
+    group = model.member_groups_[0]
+    network = model._network()
+    prepared = model._prepare(
+        X_query, group, model.transformers_[0], model.clippers_[0]
+    )
+    present = handle["present"]
+    temperature = model._temperature()
+    probs = []
+    with torch.inference_mode():
+        for entry in handle["members"]:
+            member = entry["member"]
+            q_trans = entry["pipeline"].transform(prepared)
+            x_all = np.concatenate([member.x, q_trans]).astype(np.float32)
+            out = network(
+                x=torch.from_numpy(x_all)[None],
+                y=torch.from_numpy(member.y.astype(np.float32))[None],
+                eval_pos=len(member.y),
+                task_type="Classification",
+                feature_positional_embedding_generator=_limix_stream._generator(
+                    member.seed
+                ),
+            )
+            logits = out["cls_output"][0, :, : len(present)].float()
+            logits = logits / temperature
+            logits = logits[..., entry["permutation"]]
+            probs.append(torch.softmax(logits, dim=-1).numpy())
+    averaged = np.mean(probs, axis=0)
+    full = np.zeros((len(X_query), model.n_classes_))
+    full[:, present] = averaged
+    return full
+
+
+@pytest.mark.parametrize(
+    ("kv_cache", "class_shuffle", "temperature"),
+    [
+        (True, True, 0.9),
+        (False, True, 0.9),
+        (True, False, 0.9),
+        (True, True, 0.5),
+    ],
+    ids=["cached", "uncached", "no-class-shuffle", "temp-0.5"],
+)
+def test_limix_classifies_as_upstreams_forward_pass(
+    limix_network, kv_cache, class_shuffle, temperature
+):
+    del limix_network
+    X, labels = _classes(120, 3)
+    model = lazy.LimiXBarDistribution(
+        n_estimators=2,
+        kv_cache=kv_cache,
+        class_shuffle=class_shuffle,
+        softmax_temperature=temperature,
+        device="cpu",
+        progress=False,
+        random_state=5,
+    ).fit(X[:90], labels[:90])
+    atol = 2e-5 if kv_cache else FLOAT32_ATOL
+    np.testing.assert_allclose(
+        model.predict_proba(X[90:]),
+        _upstream_limix_probs(model, X[90:]),
+        rtol=0,
+        atol=atol,
+    )
+    if not class_shuffle:
+        expected = np.arange(3, dtype=np.intp)
+        for entry in model.handles_[0]["members"]:
+            np.testing.assert_array_equal(entry["permutation"], expected)
+
+
+def test_limix_refuses_more_than_ten_classes_before_loading(monkeypatch):
+    monkeypatch.setattr(limix.LimiXBarDistribution, "_import_backend", _refuse)
+    X, labels = _classes(80, 11)
+    with pytest.raises(ValueError, match="takes at most 10 classes"):
+        lazy.LimiXBarDistribution(device="cpu").fit(X, labels)
+
+
+def test_limixs_class_api_check_passes_on_upstreams_code(limix_network):
+    del limix_network
+    testing.backend_checks("limix", n_estimators=2)["class_api"]()
+
+
+def test_limix_pickle_and_constant_bag_succeed(limix_network):
+    del limix_network
+    _assert_constant_bag_and_pickle(lazy.LimiXBarDistribution, kv_cache=True)
+
+
+def test_limix_regression_is_unchanged(limix_network):
+    del limix_network
+    _assert_regression_bitwise(lazy.LimiXBarDistribution, kv_cache=True)
+
+
+# -- Real-weight CPU parity checks -----------------------------------------
+
+
+@pytest.mark.checkpoint
+def test_tabfm_checkpoint_predicts_as_upstreams_classifier():
+    pytest.importorskip("tabfm")
+    X, labels = _classes(40, 3)
+    for cache in (True, False):
+        model = lazy.TabFMHistogram(
+            version="v1.1",
+            n_estimators=2,
+            kv_cache=cache,
+            device="cpu",
+            progress=False,
+            random_state=5,
+        ).fit(X[:30], labels[:30])
+        upstream = _upstream_tabfm(model)
+        upstream.fit(
+            _tabfm_features(model, X[:30]),
+            np.searchsorted(model.classes_, labels[:30]),
+        )
+        # Streamed KV-cache attention accumulation in float32 rounds by ~2.4e-6
+        # on v1.1 relative to upstream's full uncached pass (1.3e-7 uncached).
+        atol = 5e-6 if cache else FLOAT32_ATOL
+        np.testing.assert_allclose(
+            model.predict_proba(X[30:]),
+            upstream.predict_proba(_tabfm_features(model, X[30:])),
+            rtol=0,
+            atol=atol,
+        )
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    ("version", "n_classes"),
+    [("v1.0", 3), ("v1.0", 13), ("v1.5", 3)],
+)
+def test_causilo_checkpoint_predicts_as_upstreams_classifier(
+    version, n_classes
+):
+    pytest.importorskip("causilo")
+    X, labels = _classes(80, n_classes)
+    model = lazy.CausiloQuantile(
+        version=version,
+        n_estimators=2,
+        kv_cache=True,
+        device="cpu",
+        progress=False,
+        random_state=5,
+    ).fit(X[:60], labels[:60])
+    snapshot = model.checkpoint_
+    upstream = _upstream_causilo(model, snapshot, version, use_kv_cache=True)
+    upstream.fit(
+        _causilo_table(model, X[:60]),
+        np.searchsorted(model.classes_, labels[:60]),
+    )
+    np.testing.assert_allclose(
+        model.predict_proba(X[60:]),
+        upstream.predict_proba(_causilo_table(model, X[60:])),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("n_classes", [3, 13])
+def test_kumo_checkpoint_predicts_as_upstreams_network(n_classes):
+    pytest.importorskip("sdm")
+    X, labels = _classes(80, n_classes)
+    model = lazy.KumoQuantile(
+        version="v1-small",
+        n_estimators=2,
+        kv_cache=True,
+        device="cpu",
+        progress=False,
+        random_state=5,
+    ).fit(X[:60], labels[:60])
+    np.testing.assert_allclose(
+        model.predict_proba(X[60:]),
+        _upstream_kumo_probs(model, X[60:]),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
+
+
+@pytest.mark.checkpoint
+def test_limix_checkpoint_cached_matches_uncached_and_upstream_forward():
+    if not limix_skip.source_present():
+        pytest.skip("needs LimiX's source")
+    X, labels = _classes(40, 3)
+    uncached = lazy.LimiXBarDistribution(
+        n_estimators=2,
+        kv_cache=False,
+        device="cpu",
+        progress=False,
+        random_state=5,
+    ).fit(X[:30], labels[:30])
+    cached = lazy.LimiXBarDistribution(
+        n_estimators=2,
+        kv_cache=True,
+        device="cpu",
+        progress=False,
+        random_state=5,
+    ).fit(X[:30], labels[:30])
+    np.testing.assert_allclose(
+        uncached.predict_proba(X[30:]),
+        _upstream_limix_probs(uncached, X[30:]),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
+    np.testing.assert_allclose(
+        cached.predict_proba(X[30:]),
+        uncached.predict_proba(X[30:]),
+        rtol=0,
+        atol=3e-5,
+    )

@@ -6,44 +6,51 @@ values say so, and every model then answers with the probability of each
 class instead of a density.
 
 ```{note}
-TabICL and TabPFN v3.5 classify; the other backends' classifiers are being
-added ([#695](https://github.com/biprateep/lazy-tfm/issues/695)). Until a
-backend has one, fitting it on classes raises `NotImplementedError` before
-any weights load, except on a boolean target, which it regresses on as 0 and
-1, as before, with a `FutureWarning`. Pass `task="regression"` to fit numbers
-as numbers.
+TabPFN v3.5, TabICLv2, TabFM, Causilo, Kumo Tabular and LimiX-2 all
+classify ([#695](https://github.com/biprateep/lazy-tfm/issues/695)). Only
+TabPFN v2 to v3 lack classifier checkpoints yet: fitting them on classes
+raises `NotImplementedError` before any weights load, except on a boolean
+target, which they regress on as 0 and 1, as before, with a `FutureWarning`.
+Pass `task="regression"` to fit numbers as numbers.
 ```
 
 ## Which models classify
 
 Each backend that classifies runs its upstream classifier at upstream's own
-recipe, so that its probabilities are those of upstream's
-`predict_proba` with the same members, seed and rows.
+recipe, so that its probabilities match upstream's with the same members,
+seed and rows.
 
 | Model | Versions | Classes | Members combined | Classes per member |
 | ----- | -------- | ------- | ---------------- | ------------------ |
 | TabICL | v2 | 10, and more by upstream's hierarchy | Logits averaged, then a softmax at temperature 0.9 | Shifted cyclically |
 | TabPFN | v3.5, v3.5-fast | 160 | Probabilities averaged, each a softmax at temperature 1 | Permuted at random |
+| TabFM | v1.0, v1.1 | 10 | Logits averaged, then a softmax at temperature 0.9 | Shifted cyclically |
+| Causilo | v1.0, v1.5 | 10, and more by upstream ECOC | Logits averaged, then softmax (v1.0/v1.5 native), or ECOC probabilities | Permuted or shifted per member |
+| Kumo Tabular | v1-small, v1-medium, v1-large | 10, and more by upstream ECOC | Logits averaged, then softmax (native), or ECOC probabilities | Shifted cyclically |
+| LimiX-2 | v2 | 10 | Softmaxes at temperature 0.9 averaged | Balanced permutations |
 
-TabICL's classifier has weights of its own: the first classification fit
-downloads them (BSD-3-Clause, 110 MB), or `lazy download tabicl` fetches
-them in advance, under the key `tabicl:v2:classifier` (see
-{doc}`../installation`). Past ten classes, TabICL predicts
-with upstream's hierarchy of classifiers, which runs without the key/value
-cache whatever `kv_cache` says; `provenance_["tabicl"]["hierarchical"]`
-records it. `softmax_temperature` sets TabICL's temperature when it
-classifies, and is refused, as before, when it regresses. TabPFN v3.5
-classifies with the network it regresses with, through the classification
-head that its checkpoint holds, so no other file loads; upstream's
-`balance_probabilities` stays off. TabPFN's v2 to v3 have classifiers of
-their own, each a separate checkpoint that is not pinned yet: on classes
-they refuse before loading, and the error names the versions that
+TabICL, Causilo and Kumo Tabular classify with separate weights of their own
+(listed as `<version>:classifier` in `lazy models`, and fetched beside the
+regressor by `lazy download`; see {doc}`../installation`). TabPFN v3.5, TabFM
+and LimiX-2 classify with the same checkpoint file they use for regression, so
+no second file downloads.
+
+Past ten classes, TabICL predicts with upstream's hierarchy of classifiers
+(without the key/value cache; `provenance_["tabicl"]["hierarchical"]` records
+it), while Causilo and Kumo Tabular switch to upstream error-correcting output
+codes (`ECOC`, recorded in `provenance_["causilo"]["ecoc"]` and
+`provenance_["kumo"]["ecoc"]`). `softmax_temperature` sets the softmax
+temperature on TabICL, TabPFN v3.5, TabFM and LimiX-2; Causilo and Kumo have
+no logit temperature and refuse values other than `"auto"`. Upstream's
+`balance_probabilities` on TabPFN stays off. TabPFN's v2 to v3 have
+classifiers of their own, each a separate checkpoint that is not pinned yet: on
+classes they refuse before loading, and the error names the versions that
 classify.
 
-`class_shuffle=False` turns off each member's class order, and with it
-TabICL's shifts or TabPFN's permutations. An ensemble of groups, bagged or
-of several transforms, averages the groups' probabilities, weighted by
-their members, as it averages densities.
+`class_shuffle=False` turns off each member's class permutation or shift across
+all six classifying backends. An ensemble of groups, bagged or of several
+transforms, averages the groups' probabilities, weighted by their members, as
+it averages densities.
 
 ## When a target is read as classes
 
