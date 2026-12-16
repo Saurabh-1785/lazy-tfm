@@ -872,11 +872,11 @@ class CalibratedClassifier(
     unlabeled deployment features (:meth:`adapt`), and overrides
     :meth:`predict_set` with finite-sample split-conformal sets.
 
-    Typical usage example:
+    Typical usage example::
 
-    >>> model = CalibratedClassifier(classifier).fit(X_train, y_train)
-    >>> model.calibrate(X_cal, y_cal).adapt(X_target)
-    >>> sets = model.predict_set(X_test, coverage=0.95)
+        model = CalibratedClassifier(classifier).fit(X_train, y_train)
+        model.calibrate(X_cal, y_cal).adapt(X_target)
+        sets = model.predict_set(X_test, coverage=0.95)
 
     Args:
         estimator: Unfitted (or cloned) classifier with ``predict_proba``.

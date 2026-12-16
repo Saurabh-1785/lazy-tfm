@@ -978,10 +978,12 @@ def test_ensemble_handles_single_class_without_loading(
     standin_backends, class_data, monkeypatch
 ):
     X_train, _, X_test, _ = class_data
-    monkeypatch.setattr(
-        standins.HistogramStandIn, "_load_checkpoint", standins.refuse_every_row
-    )
-    model = lazy.LazyEnsembleModel(["tabpfn", "tabfm"]).fit(
+
+    def fail_load(self):
+        raise AssertionError("checkpoint loaded")
+
+    monkeypatch.setattr(standins._KNNStandIn, "_load_checkpoint", fail_load)
+    model = lazy.LazyEnsembleModel(["tabpfn", "tabicl"]).fit(
         X_train, ["only"] * len(X_train)
     )
     assert model.n_classes_ == 1
