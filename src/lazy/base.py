@@ -65,6 +65,7 @@ from sklearn import base as sklearn_base
 from sklearn.utils import metadata_routing
 from sklearn.utils import validation
 
+from lazy import _calibration
 from lazy import _inputs
 from lazy import _typing
 from lazy import _warnings
@@ -186,6 +187,11 @@ class BaseDensityRegressor(
         n_classes_: Their number. Classification only.
         ordered_: Whether they are ordinal, from a pandas categorical with
             ordered categories. Classification only.
+        context_prior_: Empirical class frequencies in the training context,
+            shape ``(n_classes_,)``. Classification only.
+        class_prior_weights_: Per-class prior reweighting factors applied
+            at prediction time, shape ``(n_classes_,)``, or ``None``.
+            Classification only.
     """
 
     backend: str | None = None
@@ -420,6 +426,20 @@ class BaseDensityRegressor(
                 self.classes_ = target.classes
                 self.n_classes_ = int(target.classes.size)
                 self.ordered_ = target.ordered
+                counts = np.bincount(target.codes, minlength=self.n_classes_)
+                context_prior = np.asarray(
+                    counts / counts.sum(), dtype=np.float64
+                )
+                self.context_prior_ = context_prior
+                prior = getattr(self, "class_prior", "context")
+                _calibration.check_class_prior_spec(prior)
+                self.class_prior_weights_ = (
+                    None
+                    if prior == "context"
+                    else _calibration.prior_weights(
+                        context_prior, prior, self.classes_
+                    )
+                )
                 self._fit_classes(X, target.codes)
             elif values is not None:
                 self.y_range_ = (float(np.min(values)), float(np.max(values)))
@@ -1140,6 +1160,9 @@ class BaseDensityRegressor(
                 f"{type(self).__name__} returned class probabilities that "
                 "are negative, not finite, or 0 in every class of a row"
             )
+        weights = getattr(self, "class_prior_weights_", None)
+        if weights is not None and self.n_classes_ > 1:
+            probabilities = _calibration.reweight_prior(probabilities, weights)
         return distributions.CategoricalDistribution(
             probabilities, self.classes_, self.ordered_
         )
@@ -1411,6 +1434,8 @@ class BaseDensityRegressor(
             state.setdefault("categorical_features", "from_dtype")
         if "task" in names:
             state.setdefault("task", "auto")
+        if "class_prior" in names:
+            state.setdefault("class_prior", "context")
         if "n_features_in_" in state:
             state.setdefault("task_", "regression")
         if "n_features_in_" in state and "categories_" not in state:

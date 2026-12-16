@@ -198,6 +198,9 @@ class CausiloQuantile(
         task: ``"auto"``, ``"regression"`` or ``"classification"``.
         class_shuffle: Whether each member permutes the classes differently
             in classification (``False`` gives identical class ordering).
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a
+            sequence of weights matching ``classes_``.
 
     Attributes:
         grid_: The resolved default output grid.
@@ -268,6 +271,7 @@ class CausiloQuantile(
         verbose: bool = False,
         task: str = "auto",
         class_shuffle: bool = True,
+        class_prior: Any = "context",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -288,6 +292,7 @@ class CausiloQuantile(
         self.verbose = verbose
         self.task = task
         self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
 
     def _device_problem(self, device: str) -> str | None:
         if device.startswith("cuda") and not self.mixed_precision:

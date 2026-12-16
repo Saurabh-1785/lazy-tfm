@@ -59,6 +59,7 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
         verbose=False,
         task="auto",
         class_shuffle=True,
+        class_prior="context",
         n_neighbors=12,
     ):
         self.version = version
@@ -80,6 +81,7 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
         self.verbose = verbose
         self.task = task
         self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
         self.n_neighbors = n_neighbors
 
     def _import_backend(self):

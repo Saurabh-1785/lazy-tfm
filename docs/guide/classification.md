@@ -93,7 +93,11 @@ probabilities, and `task_` the task that was read.
 
 The methods that need numbers (`predict_pdf`, `predict_cdf`,
 `predict_quantiles`, `predict_interval`, `predict_pit`) raise `TypeError` on
-a classifier.
+a nominal classifier. On an **ordered** classifier (fitted on an ordered pandas
+categorical, `ordered_ is True`), `predict(method="median")`,
+`predict_quantiles`, `predict_interval`, `predict_cdf`, and seeded
+`predict_pit(..., random_state=...)` are defined directly from the ordered
+cumulative probabilities.
 
 A context of one class needs no model: every row is that class with
 probability 1, and no weights load. A model takes a limited number of
@@ -151,7 +155,53 @@ different order to each member: `class_shuffle=True`, the default, lets
 each backend permute the classes per member as its own classifier does, and
 `provenance_` records the setting.
 
-A pool of models, {class}`~lazy.models.ensemble.LazyEnsembleModel`, does not
-classify yet: it raises `NotImplementedError` on a target of classes until
-the fourth pull request of
-[#695](https://github.com/biprateep/lazy-tfm/issues/695).
+A pool of models, {class}`~lazy.models.ensemble.LazyEnsembleModel`, also
+classifies (`task="auto"`, `"classification"`, or wrapping class-capable
+members). `"geometric"` (the default) pools member probabilities directly in
+log space and `"linear"` averages them on the class simplex without any
+grid; `"quantile"` is refused (for ordered classes, averaging class CDFs
+equals `"linear"`). `LazyPipeline` preserves classification end-to-end,
+forwarding `random_state` in `predict_pit`, keeping integer targets compatible
+with upstream {class}`~lazy.Tabularizer` feature selection, and refusing
+`reducer` training through a classifier until the differentiable class pass
+arrives.
+
+## Prior adjustment, recalibration and conformal sets
+
+By default, every classifier predicts under the class frequencies of its
+training context (`class_prior="context"`). Every backend, `LazyModel`,
+`LazyClassifier`, and `LazyEnsembleModel` accepts `class_prior`: `"uniform"`, a
+mapping `{label: weight}`, or a sequence of weights matching `classes_` applies
+Bayes' rule $p'(k \mid x) \propto p(k \mid x)\, w_k / p_{\text{context}}(k)$
+at prediction time with no refitting.
+
+{mod}`lazy.calibration` provides post-fit logit recalibration, unsupervised
+label-shift adaptation ([#300](https://github.com/biprateep/lazy-tfm/issues/300)),
+and split-conformal prediction sets:
+
+* {class}`~lazy.calibration.CalibratedClassifier` (or
+  {meth}`~lazy.calibration.CalibratedClassifier.from_fitted`) wraps a
+  classifier (keep `class_prior="context"` on the wrapped estimator so
+  recalibration precedes prior reweighting).
+* `calibrate(X_cal, y_cal)` fits temperature scaling (`"temperature"`),
+  bias-corrected temperature scaling (`"bcts"`), or diagonal vector scaling
+  (`"vector"`) by convex cross-entropy, and stores split-conformal scores
+  (`"aps"` or `"lac"`).
+* `adapt(X_target)` runs Saerens-Latinne-Decaestecker MLLS EM on calibrated
+  source posteriors to store fixed per-class Bayes weights, keeping later
+  row predictions independent of query chunking.
+* `predict_set(X_test, coverage=0.95)` computes finite-sample split-conformal
+  sets (`conformal_threshold`, `conformal_set`) when calibrated, or falls back
+  to model credible sets otherwise.
+
+## Interpretability for classifiers
+
+{func}`lazy.interp.explain`, {func}`~lazy.interp.buildup`, and
+{func}`~lazy.interp.explain_context` support classifiers across all removal
+and permutation methods (`"shapley"`, `"loco"`, `"permutation"`, and context
+`"loo"`), using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
+`"log_loss"`, `"rps"`) or {data}`~lazy.interp.CLASS_PREDICTIONS`
+(`"p_true"`, `"p:<label>"`). Plots of continuous densities on a grid
+({func}`~lazy.plotting.plot_buildup`,
+{func}`~lazy.plotting.plot_context_density`) and gradient attributions raise a
+clear error until the differentiable class pass is added.

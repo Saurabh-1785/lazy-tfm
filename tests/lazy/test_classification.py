@@ -762,12 +762,13 @@ def test_an_old_pickle_without_the_class_parameters_unpickles(labelled):
     X, y, X_test, _ = labelled
     model = _model().fit(X, np.where(y == "hi", 1.0, 0.0))
     state = model.__getstate__()
-    for key in ("task", "class_shuffle", "task_"):
+    for key in ("task", "class_shuffle", "class_prior", "task_"):
         state.pop(key)
     old = standins.HistogramStandIn.__new__(standins.HistogramStandIn)
     old.__setstate__(state)
     assert old.task == "auto"
     assert old.class_shuffle is True
+    assert old.class_prior == "context"
     assert old.task_ == "regression"
     np.testing.assert_array_equal(
         old.predict_proba(X_test), model.predict_proba(X_test)
@@ -903,6 +904,7 @@ def test_every_backend_takes_task_and_class_shuffle(name):
     params = registry.ESTIMATORS[name]().get_params()
     assert params["task"] == "auto"
     assert params["class_shuffle"] is True
+    assert params["class_prior"] == "context"
 
 
 def test_task_regression_fits_labels_that_are_numbers_as_numbers(labelled):

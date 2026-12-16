@@ -50,6 +50,7 @@ from sklearn import base as sklearn_base
 from sklearn import utils as sklearn_utils
 
 from lazy import _arrays
+from lazy import _calibration
 from lazy import _inputs
 from lazy import _typing
 from lazy import _warnings
@@ -198,6 +199,10 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             probabilities directly on the simplex, and ``"quantile"`` is
             refused. Member models with ``task="auto"`` are fitted with
             the pool's resolved classification task.
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a 1-D
+            sequence of weights matching ``classes_``. Applied post-pooling
+            by Bayes' rule.
 
     Attributes:
         estimators_: The fitted members, a list, in the order of
@@ -244,6 +249,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         random_state: int | None = 0,
         device: str = "auto",
         task: _inputs.Task = "auto",
+        class_prior: Any = "context",
     ):
         self.models = models
         self.pooling = pooling
@@ -255,6 +261,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         self.random_state = random_state
         self.device = device
         self.task = task
+        self.class_prior = class_prior
 
     # -- naming ------------------------------------------------------------
 
@@ -365,6 +372,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
     def _fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         pooling = _check_pooling(self.pooling)
         _check_options(self.pool_bins, self.chunk_size)
+        _calibration.check_class_prior_spec(self.class_prior)
         named = _check_models(self.models)
         weights = _arrays.normalized_weights(self.weights, len(named))
         members = [
@@ -441,6 +449,15 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 )
             if requested == "auto" and "task" in end.get_params(deep=False):
                 end.set_params(task="classification")
+            if (
+                self.class_prior != "context"
+                and getattr(end, "class_prior", "context") != "context"
+            ):
+                raise ValueError(
+                    f"member {name!r} sets class_prior, which conflicts with "
+                    f"pooling under {type(self).__name__}'s class_prior; keep "
+                    "member class_prior='context'"
+                )
         _warn_if_small(len(X), int(np.count_nonzero(weights)))
         contexts = self._member_features(X, [m for _, m in members])
         labels = pd.Categorical.from_codes(
@@ -471,6 +488,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             recipe["task"] = "classification"
             recipe["n_classes"] = self.n_classes_
             recipe["ordered"] = self.ordered_
+            recipe["class_prior"] = self.class_prior
             if self.n_classes_ == 1:
                 recipe["constant_class"] = self.classes_[0]
             if self.pooling_ == "geometric" and self.n_classes_ > 1:
@@ -502,6 +520,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         """
         # Pickles from before ``weights`` existed hold equal weights.
         state.setdefault("weights", None)
+        state.setdefault("class_prior", "context")
         super().__setstate__(state)
         if "provenance_" in state:
             self.provenance_ = {

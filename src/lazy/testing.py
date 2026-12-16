@@ -526,6 +526,10 @@ def _check_class_api(name: str, params: Mapping[str, Any]) -> None:
         model.provenance_.get("class_shuffle") is model.class_shuffle,
         "provenance_ does not record class_shuffle",
     )
+    _require(
+        model.provenance_.get("class_prior") == model.class_prior,
+        "provenance_ does not record class_prior",
+    )
     again = pickle.loads(pickle.dumps(model))
     np.testing.assert_array_equal(again.predict_proba(X_test), probabilities)
     np.testing.assert_array_equal(again.predict(X_test), predicted)

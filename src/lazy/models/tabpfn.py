@@ -493,6 +493,9 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             v3.5 and v3.5-fast classify, up to 160 classes.
         class_shuffle: TabPFN's permutation of the classes per member
             (``CLASS_SHIFT_METHOD="shuffle"``; None when False).
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a
+            sequence of weights matching ``classes_``.
 
     Attributes:
         grid_: The resolved default output grid.
@@ -585,6 +588,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         verbose: bool = False,
         task: str = "auto",
         class_shuffle: bool = True,
+        class_prior: Any = "context",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -606,6 +610,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.verbose = verbose
         self.task = task
         self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
 
     @classmethod
     def clear_upstream_caches(cls) -> None:

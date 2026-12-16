@@ -178,6 +178,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             classification head takes up to 10 classes.
         class_shuffle: Whether each member sees a balanced class
             permutation (``False`` gives identity permutations).
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a
+            sequence of weights matching ``classes_``.
 
     Attributes:
         grid_: The resolved default output grid.
@@ -257,6 +260,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         verbose: bool = False,
         task: str = "auto",
         class_shuffle: bool = True,
+        class_prior: Any = "context",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -277,6 +281,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.verbose = verbose
         self.task = task
         self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
 
     # -- the per-backend interface -------------------------------------------
 

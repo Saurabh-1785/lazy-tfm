@@ -64,6 +64,9 @@ The package is laid out as follows.
 :mod:`lazy.interp`
     :func:`~lazy.interp.explain`: which features a model's predicted
     distributions rely on, by Shapley values, leave-one-out or permutation.
+:mod:`lazy.calibration`
+    Post-fit probability recalibration, label-shift prior adaptation, and
+    split-conformal sets (:class:`~lazy.calibration.CalibratedClassifier`).
 :mod:`lazy.testing`
     The checks a backend meets with its real weights, for a backend in a
     package of its own. Not imported with :mod:`lazy`: ``from lazy import
@@ -96,6 +99,7 @@ import typing
 from lazy import _compat
 from lazy import _namespace
 from lazy import augment
+from lazy import calibration
 from lazy import encoders
 from lazy import image
 from lazy import interp
@@ -105,6 +109,7 @@ from lazy._namespace import ImportNameWarning
 from lazy._warnings import LazyWarning
 from lazy.base import BaseDensityRegressor
 from lazy.base import POINT_ESTIMATORS
+from lazy.calibration import CalibratedClassifier
 from lazy.encoders import Source
 from lazy.encoders import Tabularizer
 from lazy.grid import as_grid
@@ -154,6 +159,7 @@ _compat.apply()  # noqa: GS026 - the patches must run at import.
 __all__ = [
     "BaseDensityRegressor",
     "CHECKPOINTS",
+    "CalibratedClassifier",
     "CausiloQuantile",
     "Checkpoint",
     "ContextSizeWarning",
@@ -184,6 +190,7 @@ __all__ = [
     "__version__",
     "as_grid",
     "augment",
+    "calibration",
     "clear_model_cache",
     "download_checkpoint",
     "encoders",
