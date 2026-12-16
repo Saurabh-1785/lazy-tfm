@@ -61,6 +61,7 @@ import math
 import numbers
 import typing
 from typing import Any
+import warnings
 
 import numpy as np
 import numpy.typing as npt
@@ -68,6 +69,7 @@ import pandas as pd
 from scipy import special
 from sklearn import base as sklearn_base
 from sklearn import exceptions
+from sklearn import utils as sklearn_utils
 from sklearn.utils import validation
 
 from lazy import _granularity
@@ -78,6 +80,7 @@ from lazy import _steps
 from lazy import _typing
 from lazy import _warnings
 from lazy import base
+from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
 from lazy import pipeline
@@ -91,6 +94,8 @@ if typing.TYPE_CHECKING:
     from lazy import plotting
 
 __all__ = [
+    "CLASS_METRICS",
+    "CLASS_PREDICTIONS",
     "CONTEXT_METHODS",
     "DEFAULT_PERMUTATIONS",
     "DEFAULT_REPEATS",
@@ -119,6 +124,15 @@ METRICS: tuple[str, ...] = (*metrics.DENSITY_SCORES, *PREDICTIONS)
 """The accepted values of ``metric``: the scores of
 :data:`lazy.metrics.DENSITY_SCORES`, each attributed as minus the score at
 each row's true target, then :data:`PREDICTIONS`."""
+
+CLASS_PREDICTIONS: tuple[str, ...] = ("p_true",)
+"""Named class probability quantities accepted by ``metric`` for
+classifiers, alongside ``"p:<label>"`` for a single class."""
+
+CLASS_METRICS: tuple[str, ...] = (*metrics.CLASS_SCORES, *CLASS_PREDICTIONS)
+"""The accepted named values of ``metric`` for classifiers: the scores of
+:data:`lazy.metrics.CLASS_SCORES`, each attributed as minus the score, then
+:data:`CLASS_PREDICTIONS` (and ``"p:<label>"`` for a single class)."""
 
 METHODS: tuple[str, ...] = (
     "shapley",
@@ -220,8 +234,22 @@ class Metric:
     directed: bool
 
 
+_CLASS_METRIC_INFO: dict[str, tuple[str, str]] = {
+    "cde_loss": ("minus class CDE loss", "probability units"),
+    "brier": ("minus Brier score", "probability units"),
+    "log_loss": ("minus log loss", "nats"),
+    "rps": ("minus RPS", "rank units"),
+}
+
+_CONTINUOUS_COUNTERPARTS: dict[str, str] = {
+    "crps": "use 'rps' for ordered classes or 'brier'/'log_loss'",
+    "nll": "use 'log_loss'",
+    "mean": "use 'p_true' or 'p:<label>'",
+}
+
+
 def _check_metric(metric: str | Sequence[str]) -> tuple[Metric, ...]:
-    """The metrics that ``metric`` names, checked.
+    """The regression metrics that ``metric`` names, checked.
 
     Args:
         metric: A name of :data:`METRICS`, or a sequence of distinct names.
@@ -256,6 +284,100 @@ def _check_metric(metric: str | Sequence[str]) -> tuple[Metric, ...]:
         )
         for name in names
     )
+
+
+def _check_class_metric_syntax(
+    metric: str | Sequence[str],
+) -> tuple[str, ...]:
+    """Validates classifier metric names before target classes are known."""
+    if not isinstance(metric, (str, Sequence)):
+        raise ValueError(
+            f"metric must be one of {CLASS_METRICS} or 'p:<label>', or a "
+            f"list of them: {metric=}"
+        )
+    names = (metric,) if isinstance(metric, str) else tuple(metric)
+    if not names:
+        raise ValueError(
+            f"metric must be one of {CLASS_METRICS} or 'p:<label>', or a "
+            f"list of them: {metric=}"
+        )
+    if len(set(names)) < len(names):
+        raise ValueError(f"metric names a metric twice: {metric=}")
+    for name in names:
+        if not isinstance(name, str):
+            raise ValueError(
+                f"metric must be one of {CLASS_METRICS} or 'p:<label>', "
+                f"got {name!r}"
+            )
+        if name in _CONTINUOUS_COUNTERPARTS:
+            raise ValueError(
+                f"regression metric {name!r} does not apply to classifiers; "
+                f"{_CONTINUOUS_COUNTERPARTS[name]}"
+            )
+        if name == "p:":
+            raise ValueError(
+                "class probability metric 'p:<label>' needs a label after 'p:'"
+            )
+        if name not in CLASS_METRICS and not name.startswith("p:"):
+            raise ValueError(
+                f"metric must be one of {CLASS_METRICS} or 'p:<label>', "
+                f"got {name!r}"
+            )
+    return names
+
+
+def _resolve_class_label(label: str, classes: npt.NDArray[Any]) -> int:
+    """Finds the column index of ``<label>`` in ``classes``."""
+    exact = [
+        index
+        for index, value in enumerate(classes)
+        if isinstance(value, str) and value == label
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    matches = [
+        index for index, value in enumerate(classes) if str(value) == label
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(
+            f"metric 'p:{label}' matches multiple classes in {list(classes)}"
+        )
+    raise ValueError(f"metric 'p:{label}' names no class in {list(classes)}")
+
+
+def _resolve_class_metrics(
+    names: tuple[str, ...],
+    classes: npt.NDArray[Any],
+    ordered: bool,
+) -> tuple[Metric, ...]:
+    """Builds checked :class:`Metric` objects for a classification run."""
+    resolved = []
+    for name in names:
+        if name in _CLASS_METRIC_INFO:
+            if name == "rps" and not ordered:
+                raise ValueError(
+                    "metric 'rps' needs ordered classes; these are nominal"
+                )
+            label, units = _CLASS_METRIC_INFO[name]
+            resolved.append(Metric(name, label, units, directed=True))
+        elif name == "p_true":
+            resolved.append(
+                Metric(
+                    "p_true",
+                    "true-class probability",
+                    "probability",
+                    directed=False,
+                )
+            )
+        else:
+            suffix = name[2:]
+            _resolve_class_label(suffix, classes)
+            resolved.append(
+                Metric(name, f"P({suffix})", "probability", directed=False)
+            )
+    return tuple(resolved)
 
 
 def _metric_index(chosen: tuple[Metric, ...], metric: str | None) -> int:
@@ -455,7 +577,7 @@ class Explanation:
     draws: _typing.FloatArray | None = None
     n_members: int | None = None
     modalities: Mapping[str, str] | None = None
-    y: _typing.FloatArray | None = None
+    y: Any = None
     element_grids: Mapping[str, _granularity.ElementGrid] | None = None
     crops: Mapping[str, _typing.Crop] | None = None
     index: pd.Index | None = None
@@ -935,8 +1057,8 @@ class ContextExplanation:
     context_rows: _typing.IntArray
     full_values: _typing.FloatArray
     exact: bool | None = None
-    y_context: _typing.FloatArray | None = None
-    y: _typing.FloatArray | None = None
+    y_context: Any = None
+    y: Any = None
     modalities: Mapping[str, str] | None = None
     n_members: int | None = None
     grid: grid_lib.Grid | None = None
@@ -956,7 +1078,7 @@ class ContextExplanation:
         names = tuple(
             f"context {r}"
             if self.y_context is None
-            else f"context {r} (y={self.y_context[r]:.3g})"
+            else f"context {r} (y={_format_target(self.y_context[r])})"
             for r in self.context_rows
         )
         return Explanation(
@@ -1488,7 +1610,17 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``"permutation"`` or a gradient method, or ``exact`` is
             ``False`` on a pipeline, and ``model`` is not fitted.
     """
-    attributed = _check_metric(metric)
+    classifies = _is_classification_run(
+        model,
+        y,
+        y_context,
+        uses_fitted=method in ("permutation", *_GRADIENT_METHODS),
+    )
+    metric_spec: tuple[str, ...] | tuple[Metric, ...] = (
+        _check_class_metric_syntax(metric)
+        if classifies
+        else _check_metric(metric)
+    )
     method = _check_method(method, X_context, y_context)
     _check_options(
         method,
@@ -1498,30 +1630,45 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         baseline=baseline,
         exact=exact,
     )
+    if classifies:
+        if method in _GRADIENT_METHODS:
+            raise NotImplementedError(
+                f"method={method!r} for classifiers needs the differentiable "
+                f"class pass ({base._ISSUE})"  # noqa: SLF001 - package-internal issue link.
+            )
+        if y_grid is not None:
+            raise ValueError(
+                f"a classifier answers on its classes, not on a grid: {y_grid=}"
+            )
+        y_context = _class_categorical_if_numeric(y_context)
     prepared = _prepare(
         model, X, X_context, y_context, method, expand, at, exact
     )
     if prepared.X.empty:
         raise ValueError("X has no rows to explain")
-    y = _inputs.check_target(y, len(prepared.X))
-    rng = np.random.default_rng(random_state)
     run = _checked_run(
         prepared,
         model,
         method,
-        attributed,
+        metric_spec,
         y,
         prepared.y_context,
         y_grid,
+        classifies=classifies,
         n_permutations=n_permutations,
         n_repeats=n_repeats,
         n_steps=n_steps,
         baseline=baseline,
     )
-    explanation = _explain(run, groups, rng, random_state)
+    explanation = _explain(
+        run,
+        groups,
+        rng=np.random.default_rng(random_state),
+        random_state=random_state,
+    )
     recorded: dict[str, Any] = {
         "modalities": _modalities_of(model),
-        "y": y,
+        "y": run.y,
         "index": prepared.labels.rows,
         "crops": _crops_of(model, explanation),
     }
@@ -1637,7 +1784,7 @@ def _prepare(
         if rows is not None:
             # The rest is fitted on the rows that a trained reducer leaves
             # the model, as the pipeline's fit fits it.
-            y_context = np.asarray(y_context)[rows]
+            y_context = sklearn_utils._safe_indexing(y_context, rows)  # noqa: SLF001 - preserves Categorical order/dtype.
             if labels.context is not None:
                 labels = labels._replace(context=labels.context.take(rows))
     X, named = _frame(X)
@@ -1720,39 +1867,43 @@ class _Run:
     prepared: _Prepared
     method: str
     attributed: tuple[Metric, ...]
-    y: _typing.FloatArray
-    context: tuple[pd.DataFrame, _typing.FloatArray] | None
-    grid: grid_lib.Grid
+    y: Any
+    context: tuple[pd.DataFrame, Any] | None
+    grid: grid_lib.Grid | None
     n_permutations: int | None
     n_repeats: int | None
     n_steps: int | None
     baseline: _typing.FloatArray | None
+    classes: npt.NDArray[Any] | None = None
 
 
 def _checked_run(
     prepared: _Prepared,
     model: Any,
     method: str,
-    attributed: tuple[Metric, ...],
-    y: _typing.FloatArray,
-    y_context: npt.ArrayLike | None,
+    metric_spec: tuple[str, ...] | tuple[Metric, ...],
+    y: Any,
+    y_context: Any,
     y_grid: grid_lib.Grid | npt.ArrayLike | None,
     *,
+    classifies: bool = False,
     n_permutations: int | None = None,
     n_repeats: int | None = None,
     n_steps: int | None = None,
     baseline: npt.ArrayLike | None = None,
 ) -> _Run:
-    """Checks the baseline and the context, and resolves the grid.
+    """Checks the baseline, targets and context, and resolves metrics and grid.
 
     Args:
         prepared: The checked arguments, at the stage.
         model: The model as given, whose fitted grid is the default.
         method: The checked method.
-        attributed: The metrics.
-        y: The rows' checked targets, shape (n,).
+        metric_spec: Checked metric names (classification) or
+            :class:`Metric` objects (regression).
+        y: The rows' targets as given.
         y_context: The context's targets as given.
         y_grid: ``y_grid`` as given.
+        classifies: Whether this run explains a classifier.
         n_permutations: ``n_permutations`` as given.
         n_repeats: ``n_repeats`` as given.
         n_steps: ``n_steps`` as given.
@@ -1768,24 +1919,45 @@ def _checked_run(
             ``"permutation"`` and the model is not fitted.
     """
     checked = _check_baseline(baseline)
-    if method == "permutation":
-        validation.check_is_fitted(prepared.model)
-        context = None
-        grid = _grid(y_grid, model)
+    classes: npt.NDArray[Any] | None = None
+    if classifies:
+        names = typing.cast(tuple[str, ...], metric_spec)
+        if method == "permutation":
+            validation.check_is_fitted(prepared.model)
+            context = None
+            classes, ordered = _fitted_class_info(model)
+        else:
+            context = _context(
+                prepared.X_context, y_context, prepared.X, classifies=True
+            )
+            cat = context[1]
+            classes = np.asarray(cat.categories)
+            ordered = bool(cat.ordered)
+        checked_y = _check_class_targets(y, len(prepared.X), classes)
+        attributed = _resolve_class_metrics(names, classes, ordered)
+        grid = None
     else:
-        context = _context(prepared.X_context, y_context, prepared.X)
-        grid = _grid(y_grid, model, y, context[1])
+        attributed = typing.cast(tuple[Metric, ...], metric_spec)
+        checked_y = _inputs.check_target(y, len(prepared.X))
+        if method == "permutation":
+            validation.check_is_fitted(prepared.model)
+            context = None
+            grid = _grid(y_grid, model)
+        else:
+            context = _context(prepared.X_context, y_context, prepared.X)
+            grid = _grid(y_grid, model, checked_y, context[1])
     return _Run(
         prepared,
         method,
         attributed,
-        y,
+        checked_y,
         context,
         grid,
         n_permutations,
         n_repeats,
         n_steps,
         checked,
+        classes,
     )
 
 
@@ -1844,6 +2016,7 @@ def _explain(
                 run.attributed,
                 n_repeats,
                 rng,
+                classes=run.classes,
             )
             return values, full, None, draws
 
@@ -1861,7 +2034,7 @@ def _explain(
             y,
             prepared.named,
             prepared.labels,
-            grid,
+            typing.cast(grid_lib.Grid, grid),
             run.baseline,
             n_steps,
             at,
@@ -1883,7 +2056,7 @@ def _explain(
             n_features = len(names)
             _warn_of_fits(method, n_features, run.n_permutations)
             value_function = _value_function(
-                distribution_of, y, grid, run.attributed
+                distribution_of, y, grid, run.attributed, classes=run.classes
             )
             if method == "loco":
                 return *_loco(value_function, n_features), None, None
@@ -2080,7 +2253,11 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``
             and ``model`` is not fitted.
     """
-    attributed = _check_metric(metric)
+    classifies = _is_classification_run(
+        model, y, y_context, uses_fitted=method == "gradient"
+    )
+    metric_names = _check_class_metric_syntax(metric) if classifies else None
+    attributed = () if classifies else _check_metric(metric)
     if method not in CONTEXT_METHODS:
         raise ValueError(f"method must be one of {CONTEXT_METHODS}: {method=}")
     _check_options(
@@ -2092,6 +2269,16 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         through_encoders=through_encoders,
         exact=exact,
     )
+    if classifies:
+        if method == "gradient":
+            raise NotImplementedError(
+                "method='gradient' for classifiers needs the differentiable "
+                f"class pass ({base._ISSUE})"  # noqa: SLF001 - package-internal issue link.
+            )
+        if y_grid is not None:
+            raise ValueError(
+                f"a classifier answers on its classes, not on a grid: {y_grid=}"
+            )
     exact = _check_exact(exact, method, model, None)
     frozen = exact is False
     baseline = _check_baseline(baseline)
@@ -2099,9 +2286,24 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     X, named = _frame(X)
     if X.empty:
         raise ValueError("X has no rows to explain")
-    y = _inputs.check_target(y, len(X))
-    context, context_targets = _context(X_context, y_context, X)
-    grid = _grid(y_grid, None, y, context_targets)
+    context, context_targets = _context(
+        X_context, y_context, X, classifies=classifies
+    )
+    classes: npt.NDArray[Any] | None = None
+    checked_y: Any
+    if classifies:
+        classes = np.asarray(context_targets.categories)
+        checked_y = _check_class_targets(y, len(X), classes)
+        attributed = _resolve_class_metrics(
+            typing.cast(tuple[str, ...], metric_names),
+            classes,
+            bool(context_targets.ordered),
+        )
+        grid: grid_lib.Grid | None = None
+    else:
+        y_numeric = _inputs.check_target(y, len(X))
+        checked_y = y_numeric
+        grid = _grid(y_grid, None, y_numeric, context_targets)
     # Read before the frozen path replaces the model by its last step.
     modalities = _modalities_of(model)
     n_members = _n_members(model)
@@ -2112,10 +2314,10 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             context,
             context_targets,
             X,
-            y,
+            y_numeric,
             named,
             labels,
-            grid,
+            typing.cast(grid_lib.Grid, grid),
             attributed,
             baseline,
             at,
@@ -2136,13 +2338,14 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             context,
             context_targets,
             queries,
-            y,
+            checked_y,
             named,
             labels,
             grid,
             attributed,
             chosen,
             check=frozen,
+            classes=classes,
         )
     return ContextExplanation(
         method,
@@ -2152,7 +2355,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         full,
         exact=exact,
         y_context=context_targets,
-        y=y,
+        y=checked_y,
         modalities=modalities,
         n_members=n_members,
         grid=grid,
@@ -2195,11 +2398,11 @@ class Buildup:
     """
 
     features_added: tuple[tuple[str, ...], ...]
-    grid: grid_lib.Grid
+    grid: grid_lib.Grid | None
     densities: _typing.FloatArray
     metrics: tuple[Metric, ...]
     scores: _typing.FloatArray
-    y: float
+    y: Any
     row: int
     exact: bool
     stage: str | None
@@ -2208,6 +2411,7 @@ class Buildup:
     sources: tuple[str, ...]
     n_members: int | None
     order_by: str | None
+    classes: npt.NDArray[Any] | None = None
 
     @property
     def steps(self) -> tuple[str, ...]:
@@ -2341,25 +2545,46 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         sklearn.exceptions.NotFittedError: If ``exact=False`` on a pipeline
             that is not fitted.
     """
-    attributed = _check_metric(metric)
+    classifies = _is_classification_run(model, y, y_context)
+    metric_spec: tuple[str, ...] | tuple[Metric, ...] = (
+        _check_class_metric_syntax(metric)
+        if classifies
+        else _check_metric(metric)
+    )
     _check_method("shapley", X_context, y_context)
     if max_features is not None:
         validation.check_scalar(
             max_features, "max_features", numbers.Integral, min_val=1
         )
+    if classifies:
+        if y_grid is not None:
+            raise ValueError(
+                f"a classifier answers on its classes, not on a grid: {y_grid=}"
+            )
+        y_context = _class_categorical_if_numeric(y_context)
     prepared = _prepare(
         model, X, X_context, y_context, "shapley", expand, at, exact
     )
-    y = _inputs.check_target(y, len(prepared.X))
+    if prepared.X.empty:
+        raise ValueError("X has no rows to explain")
+    run = _checked_run(
+        prepared,
+        model,
+        "shapley",
+        metric_spec,
+        y,
+        prepared.y_context,
+        y_grid,
+        classifies=classifies,
+    )
+    targets: Any = run.y
+    attributed = run.attributed
+    grid = run.grid
+    classes = run.classes
     validation.check_scalar(
         row, "row", numbers.Integral, min_val=0, max_val=len(prepared.X) - 1
     )
-    run = _checked_run(
-        prepared, model, "shapley", attributed, y, prepared.y_context, y_grid
-    )
-    grid = run.grid
-    # A run of "shapley" always has a context; the cast narrows its type.
-    context = typing.cast(tuple[pd.DataFrame, _typing.FloatArray], run.context)
+    context = typing.cast(tuple[pd.DataFrame, Any], run.context)
     rows = np.array([int(row)])
     # The row alone, at its own index, which seeds its noise as explain's.
     _, names, levels, origins, distribution_of = _removal(
@@ -2394,7 +2619,11 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             )
         values, full = _loco(
             _value_function(
-                ranked_of, y[rows] if one_row else y, grid, attributed
+                ranked_of,
+                targets[rows] if one_row else targets,
+                grid,
+                attributed,
+                classes=classes,
             ),
             len(names),
         )
@@ -2408,7 +2637,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         names,
         prepared.at,
         0 if one_row else int(row),
-        1 if one_row else len(y),
+        1 if one_row else len(prepared.X),
     )
     alone = order if max_features is None else order[:max_features]
     rest = tuple(name for name in names if name not in alone)
@@ -2418,19 +2647,38 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     for features in added:
         present[[names.index(name) for name in features]] = True
         distribution = of_row(present)
-        densities.append(distribution.on_grid(grid)[0])
+        if isinstance(distribution, distributions.CategoricalDistribution):
+            target_classes = typing.cast(npt.NDArray[Any], classes)
+            densities.append(
+                _align_class_probabilities(distribution, target_classes)[0]
+            )
+        else:
+            densities.append(
+                distribution.on_grid(typing.cast(grid_lib.Grid, grid))[0]
+            )
         scores.append(
             np.stack(
-                _distribution_metrics(distribution, y[rows], grid, attributed)
+                _distribution_metrics(
+                    distribution,
+                    targets[rows],
+                    grid,
+                    attributed,
+                    classes=classes,
+                )
             )[:, 0]
         )
+    row_target: Any = (
+        np.asarray(targets)[int(row)]
+        if classifies
+        else float(targets[int(row)])
+    )
     return Buildup(
         tuple(added),
         grid,
         np.stack(densities),
         attributed,
         np.stack(scores, axis=1),
-        float(y[row]),
+        row_target,
         int(row),
         bool(prepared.exact),
         prepared.at,
@@ -2439,6 +2687,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         origins,
         _n_members(model),
         order_by,
+        classes,
     )
 
 
@@ -3001,27 +3250,46 @@ def _warn_of_fits(
 
 
 def _context(  # noqa: GS030 - scikit-learn's X, y.
-    X_context: Any, y_context: Any, X: pd.DataFrame
-) -> tuple[pd.DataFrame, _typing.FloatArray]:
+    X_context: Any,
+    y_context: Any,
+    X: pd.DataFrame,
+    *,
+    classifies: bool = False,
+) -> tuple[pd.DataFrame, Any]:
     """The context, checked against the rows.
 
     Args:
         X_context: The context features, as given.
         y_context: Their targets, as given.
         X: The rows to explain, shape (n, n_columns).
+        classifies: Whether to encode ``y_context`` as classes.
 
     Returns:
         A tuple (X_context, y_context): the context as a frame, shape
         (n_context, n_columns), and its targets, shape (n_context,).
 
     Raises:
-        ValueError: If the targets are not finite, their number is not the
+        ValueError: If the targets are invalid, their number is not the
             context's, or the context has other columns than ``X``.
     """
     context, _ = _frame(X_context)
-    targets = _inputs.check_target(
-        y_context, len(context), names=("X_context", "y_context")
-    )
+    targets: Any
+    if classifies:
+        if y_context is None:
+            raise ValueError(
+                "This estimator requires y_context to be passed, but "
+                "y_context is None"
+            )
+        encoded = _inputs.encode_classes(y_context, len(context))
+        targets = pd.Categorical.from_codes(
+            encoded.codes,
+            categories=pd.Index(encoded.classes),
+            ordered=encoded.ordered,
+        )
+    else:
+        targets = _inputs.check_target(
+            y_context, len(context), names=("X_context", "y_context")
+        )
     if not context.columns.equals(X.columns):
         raise ValueError(
             "X_context must have the columns of X:"
@@ -3358,11 +3626,13 @@ def _table(
 def _metric_values(
     model: Any,
     X: pd.DataFrame,  # noqa: GS030 - scikit-learn's X, y.
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
     labels: pd.Index | None,
+    *,
+    classes: npt.NDArray[Any] | None = None,
 ) -> _typing.FloatArray:
     """Every attributed metric of each row's predicted distribution.
 
@@ -3371,43 +3641,77 @@ def _metric_values(
         X: Query rows, shape (n, p).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
-        grid: The grid on which the scores are computed.
+        grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         labels: The caller's labels of the rows; see :func:`_labelled`.
+        classes: Full class order for aligned classifier metrics, or ``None``.
 
     Returns:
         The metrics, in the order of ``attributed``, shape (n_metrics, n).
     """
     distribution = model.predict_distribution(_table(X, named, labels))
-    return np.stack(_distribution_metrics(distribution, y, grid, attributed))
+    return np.stack(
+        _distribution_metrics(
+            distribution, y, grid, attributed, classes=classes
+        )
+    )
 
 
 def _distribution_metrics(
     distribution: Any,
-    y: _typing.FloatArray,
-    grid: grid_lib.Grid,
+    y: Any,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
+    *,
+    classes: npt.NDArray[Any] | None = None,
 ) -> list[Any]:
     """The attributed metrics of numpy's or torch's distributions, in order.
 
-    A score is minus its terms in :data:`lazy.metrics._METRICS`, each of
-    which is lower-is-better; the mean is the distribution's own.
+    A score is minus its terms in :data:`lazy.metrics._METRICS` or
+    :data:`lazy.metrics.CLASS_SCORES`, each lower-is-better; continuous
+    predictions return the distribution mean, and classifier predictions
+    return ``p_true`` or ``p:<label>``.
 
     Args:
         distribution: One distribution per row, with ``on_grid`` and
-            ``mean``: a :mod:`lazy.distributions` one, or a torch density,
-            whose metrics keep its autograd graph.
+            ``mean`` (continuous) or ``CategoricalDistribution`` (classes).
         y: Their true targets, shape (n,).
-        grid: The grid on which the scores are computed.
+        grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
+        classes: Canonical ``classes_`` order when attributing a classifier,
+            so refits missing a singleton class align cleanly.
 
     Returns:
         The metrics, in the order of ``attributed``, each of the
         distribution's array kind and shape (n,).
     """
+    if isinstance(distribution, distributions.CategoricalDistribution):
+        target_classes = distribution.classes if classes is None else classes
+        probabilities = _align_class_probabilities(distribution, target_classes)
+        codes = _class_codes(y, target_classes)
+        score_names = [metric.name for metric in attributed if metric.directed]
+        terms = (
+            metrics._class_terms(probabilities, codes, score_names)  # noqa: SLF001 - shared class terms.
+            if score_names
+            else {}
+        )
+        out = []
+        rows = np.arange(len(codes))
+        for metric in attributed:
+            if metric.directed:
+                out.append(-terms[metric.name])
+            elif metric.name == "p_true":
+                out.append(probabilities[rows, codes])
+            else:
+                column = _resolve_class_label(metric.name[2:], target_classes)
+                out.append(probabilities[:, column])
+        return out
+    checked_grid = typing.cast(grid_lib.Grid, grid)
     scores = [metric.name for metric in attributed if metric.directed]
     terms = (
-        metrics._row_terms(y, grid, distribution.on_grid(grid), scores)[1]  # noqa: SLF001 - the metric registry, for torch too.
+        metrics._row_terms(  # noqa: SLF001 - the metric registry, for torch too.
+            y, checked_grid, distribution.on_grid(checked_grid), scores
+        )[1]
         if scores
         else {}
     )
@@ -3476,9 +3780,11 @@ def _removal(
 
 def _value_function(
     distribution_of: _DistributionFunction,
-    y: _typing.FloatArray,
-    grid: grid_lib.Grid,
+    y: Any,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
+    *,
+    classes: npt.NDArray[Any] | None = None,
 ) -> _ValueFunction:
     """The value function that scores each coalition's distributions.
 
@@ -3486,8 +3792,9 @@ def _value_function(
         distribution_of: The distributions of the explained rows for a
             coalition.
         y: Their true targets, shape (n,).
-        grid: The grid on which the scores are computed.
+        grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
+        classes: Canonical ``classes_`` order when attributing a classifier.
 
     Returns:
         The value function.
@@ -3499,7 +3806,11 @@ def _value_function(
             [
                 np.stack(
                     _distribution_metrics(
-                        distribution_of(coalition), y, grid, attributed
+                        distribution_of(coalition),
+                        y,
+                        grid,
+                        attributed,
+                        classes=classes,
                     )
                 )
                 for coalition in coalitions
@@ -3769,16 +4080,29 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     # The whole coalition first, so that a context the pipeline was not
     # fitted on fails before any other fit.
     full = play(np.ones(int(feature_of.max()) + 1, dtype=bool))
-    _check_context(
-        label,
-        y_context,
-        full.mean(),
-        end.predict_distribution(
-            _table(queries_full, named_out, labels.rows)
-        ).mean(),
-        "; pass exact=True to refit the whole pipeline" + _rows_remedy(model),
-        _rounding(end),
+    reference = end.predict_distribution(
+        _table(queries_full, named_out, labels.rows)
     )
+    remedy = "; pass exact=True to refit the whole pipeline" + _rows_remedy(
+        model
+    )
+    if isinstance(full, distributions.CategoricalDistribution):
+        _check_class_context(
+            label,
+            full,
+            reference,
+            remedy,
+            _rounding(end),
+        )
+    else:
+        _check_context(
+            label,
+            y_context,
+            full.mean(),
+            reference.mean(),
+            remedy,
+            _rounding(end),
+        )
 
     def distribution_of(coalition: npt.NDArray[np.bool_]) -> Any:
         """The rows' distributions, for one coalition."""
@@ -3941,15 +4265,17 @@ def _through_steps(
 def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X_context: pd.DataFrame,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
     labels: _Labels,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
     chosen: _typing.IntArray,
     check: bool,
+    *,
+    classes: npt.NDArray[Any] | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when a clone is fitted without a row.
 
@@ -3962,12 +4288,13 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows; a
             clone's context keeps the labels of its rows.
-        grid: The grid on which the scores are computed.
+        grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         chosen: The positions of the context rows to leave out, shape (m,).
         check: Whether ``model`` is fitted on ``X_context``, and the clone
             fitted on it must predict its means, on the first
             ``_QUERY_BUDGET`` rows.
+        classes: Canonical ``classes_`` order when attributing a classifier.
 
     Returns:
         A tuple (values, full): each metric with the whole context minus
@@ -3976,7 +4303,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
 
     Raises:
         ValueError: If ``check`` and the clone fitted on the whole context
-            predicts other means than ``model``: ``X_context`` is not its
+            predicts other outputs than ``model``: ``X_context`` is not its
             context.
     """
     context = _table(X_context, named, labels.context)
@@ -4005,20 +4332,34 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             y_context[keep],
             queries,
         )
-        scores = _distribution_metrics(distribution, y, grid, attributed)
+        scores = _distribution_metrics(
+            distribution, y, grid, attributed, classes=classes
+        )
         return np.stack(scores), distribution
 
     full, distribution = metric_values(slice(None))
     if check:
-        _check_context(
-            "method='loo'",
-            y_context,
-            distribution.mean()[:_QUERY_BUDGET],
-            model.predict_distribution(queries[:_QUERY_BUDGET]).mean(),
-            "; pass exact=True to refit the whole pipeline"
-            + _rows_remedy(model),
-            _rounding(model),
+        reference = model.predict_distribution(queries[:_QUERY_BUDGET])
+        remedy = "; pass exact=True to refit the whole pipeline" + _rows_remedy(
+            model
         )
+        if isinstance(distribution, distributions.CategoricalDistribution):
+            _check_class_context(
+                "method='loo'",
+                distribution[:_QUERY_BUDGET],
+                reference,
+                remedy,
+                _rounding(model),
+            )
+        else:
+            _check_context(
+                "method='loo'",
+                y_context,
+                distribution.mean()[:_QUERY_BUDGET],
+                reference.mean(),
+                remedy,
+                _rounding(model),
+            )
     values = np.empty((*full.shape, len(chosen)))
     for index, row in enumerate(chosen):
         keep = np.delete(np.arange(len(X_context)), row)
@@ -4137,14 +4478,16 @@ def _sampled_shapley(
 def _permutation(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
     labels: pd.Index | None,
     feature_of: _typing.IntArray,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
     n_repeats: int,
     rng: np.random.Generator,
+    *,
+    classes: npt.NDArray[Any] | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when one feature is shuffled among rows.
 
@@ -4157,10 +4500,11 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
             row's label.
         feature_of: The index of each column's feature, shape (n_columns,);
             a feature's columns are shuffled together.
-        grid: The grid on which the scores are computed.
+        grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         n_repeats: The shuffles of each feature, which are averaged.
         rng: The source of the shuffles.
+        classes: Canonical ``classes_`` order when attributing a classifier.
 
     Returns:
         A tuple (values, full, draws): the mean loss of each metric, shape
@@ -4168,7 +4512,9 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         shape (n_metrics, n); and the loss of each shuffle, shape
         (n_metrics, n, n_features, n_repeats).
     """
-    full = _metric_values(model, X, y, named, grid, attributed, labels)
+    full = _metric_values(
+        model, X, y, named, grid, attributed, labels, classes=classes
+    )
     n_features = feature_of.max() + 1
     values = np.zeros((*full.shape, n_features))
     draws = np.empty((*values.shape, n_repeats))
@@ -4180,7 +4526,14 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
             # A frame keeps each column's type, a category's included.
             shuffled.loc[:, columns] = moved.set_axis(X.index)
             draws[..., j, r] = full - _metric_values(
-                model, shuffled, y, named, grid, attributed, labels
+                model,
+                shuffled,
+                y,
+                named,
+                grid,
+                attributed,
+                labels,
+                classes=classes,
             )
             values[..., j] += draws[..., j, r]
     return values / n_repeats, full, draws
@@ -5085,3 +5438,161 @@ def _check_context(
             " predicts means that differ from predict's by up to"
             f" {np.abs(means - predicted).max():.3g}{remedy}"
         )
+
+
+def _check_class_context(
+    label: str,
+    got: distributions.CategoricalDistribution,
+    expected: distributions.CategoricalDistribution,
+    remedy: str = "",
+    rounding: float = _ensemble.CONTEXT_ROUNDING,
+) -> None:
+    """Refuses a classifier check that disagrees with the fitted model."""
+    if not np.array_equal(got.classes, expected.classes):
+        raise ValueError(
+            f"{label} needs X_context and y_context to be the context the "
+            f"model was fitted on: classes {list(got.classes)} != "
+            f"{list(expected.classes)}{remedy}"
+        )
+    if not np.allclose(
+        got.probabilities, expected.probabilities, rtol=0.0, atol=rounding
+    ):
+        diff = float(np.abs(got.probabilities - expected.probabilities).max())
+        raise ValueError(
+            f"{label} needs X_context and y_context to be the context the "
+            "model was fitted on: predicted probabilities differ by up to "
+            f"{diff:.3g}{remedy}"
+        )
+
+
+def _format_target(value: Any) -> str:
+    """Short text label for a context row's target value or class label."""
+    if isinstance(value, (bool, np.bool_)):
+        return str(bool(value))
+    if isinstance(value, (float, np.floating)):
+        return f"{value:.3g}"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    return str(value)
+
+
+def _final_model(model: Any) -> Any:
+    """Unwraps any outer :class:`~lazy.pipeline.LazyPipeline`."""
+    while isinstance(model, pipeline.LazyPipeline):
+        model = model.steps[-1][1]
+    return model
+
+
+def _is_classification_run(
+    model: Any, y: Any, y_context: Any, *, uses_fitted: bool = False
+) -> bool:
+    """Whether an interp call explains a classifier."""
+    end = _final_model(model)
+    if uses_fitted:
+        fitted_task = getattr(end, "task_", None)
+        if fitted_task in ("regression", "classification"):
+            return bool(fitted_task == "classification")
+    probe = y if y_context is None else y_context
+    if probe is None:
+        return bool(
+            isinstance(end, base.BaseDensityRegressor)
+            and end._requested_task() == "classification"  # noqa: SLF001 - package-internal contract.
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", (_warnings.LazyWarning, FutureWarning))
+        if isinstance(end, base.BaseDensityRegressor):
+            requested = end._requested_task()  # noqa: SLF001 - package-internal contract.
+            task = _inputs.resolve_task(
+                requested,
+                probe,
+                takes_task=end._takes_task(),  # noqa: SLF001 - package-internal contract.
+            )
+            if requested == "auto" and _inputs.is_boolean(probe):
+                return bool(end._has_class_head())  # noqa: SLF001 - package-internal contract.
+            return task == "classification"
+        if sklearn_base.is_classifier(end):
+            return True
+        return _inputs.resolve_task("auto", probe) == "classification"
+
+
+def _class_categorical_if_numeric(y: Any) -> Any:  # noqa: GS030 - y matches scikit-learn naming.
+    """Wraps valid integer/float targets as categorical for classifier cuts."""
+    if y is None or _inputs.are_classes(y):
+        return y
+    try:
+        values = _inputs.class_values(y, warn=False)
+        encoded = _inputs.encode_classes(values, len(values), warn=False)
+    except (ValueError, TypeError):
+        return y
+    return pd.Categorical.from_codes(
+        encoded.codes,
+        categories=pd.Index(encoded.classes),
+        ordered=encoded.ordered,
+    )
+
+
+def _fitted_class_info(model: Any) -> tuple[npt.NDArray[Any], bool]:
+    """Reads ``classes_`` and ``ordered_`` from a fitted classifier."""
+    end = _final_model(model)
+    classes = getattr(end, "classes_", None)
+    if classes is None:
+        classes = getattr(model, "classes_", None)
+    if classes is None:
+        raise exceptions.NotFittedError(
+            f"This {type(model).__name__} instance has no classes_; "
+            "call 'fit' first"
+        )
+    ordered = bool(getattr(end, "ordered_", getattr(model, "ordered_", False)))
+    return np.asarray(classes), ordered
+
+
+def _class_codes(y: Any, classes: npt.NDArray[Any]) -> _typing.IntArray:  # noqa: GS030 - y matches scikit-learn naming.
+    """Maps validated labels in ``y`` to column indices in ``classes``."""
+    values = _inputs.class_values(y, warn=False)
+    codes = pd.Index(classes, dtype=object).get_indexer(
+        pd.Index(np.asarray(values), dtype=object)
+    )
+    if (codes < 0).any():
+        unknown = list(dict.fromkeys(np.asarray(values)[codes < 0]))
+        raise ValueError(
+            f"y holds labels {unknown} not among classes {list(classes)}"
+        )
+    return codes.astype(np.intp)
+
+
+def _check_class_targets(
+    y: Any,
+    n_rows: int,
+    classes: npt.NDArray[Any],  # noqa: GS030 - y matches scikit-learn naming.
+) -> Any:
+    """Checks classifier targets against ``n_rows`` and ``classes``."""
+    values = _inputs.class_values(y, n_rows)
+    if pd.isna(np.asarray(values, dtype=object)).any():
+        raise ValueError(
+            "y contains missing classes (None or NaN); every row needs a label"
+        )
+    _class_codes(values, classes)
+    return values
+
+
+def _align_class_probabilities(
+    distribution: distributions.CategoricalDistribution,
+    classes: npt.NDArray[Any],
+) -> _typing.FloatArray:
+    """Aligns ``distribution.probabilities`` to ``classes``.
+
+    Zero-fills any class missing from ``distribution.classes``.
+    """
+    if np.array_equal(distribution.classes, classes):
+        return distribution.probabilities
+    aligned = np.zeros((distribution.npdf, classes.size), dtype=np.float64)
+    index = pd.Index(classes, dtype=object).get_indexer(
+        pd.Index(distribution.classes, dtype=object)
+    )
+    if (index < 0).any():
+        extra = list(dict.fromkeys(distribution.classes[index < 0]))
+        raise ValueError(
+            f"predicted classes {extra} are not among {list(classes)}"
+        )
+    aligned[:, index] = distribution.probabilities
+    return aligned

@@ -1099,9 +1099,7 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
         max_text=max_text,
         modalities=modalities,
         value_label="influence",
-        color=_interp_style.METRIC_COLORS.get(
-            chosen.name, _interp_style.CATEGORICAL[0]
-        ),
+        color=_interp_style.metric_color(chosen.name),
     )
     # plot_rows draws into a new figure when given none.
     figure = typing.cast(mpl_figure.Figure, drawn.figure)
