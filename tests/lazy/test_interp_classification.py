@@ -108,9 +108,7 @@ def test_explain_permutation_and_ordinal_rps(class_data, model):
     assert loco_ord.importance().loc["signal", "rps"] > 0.01
 
 
-def test_explain_and_context_refuse_invalid_class_metrics_and_gradients(
-    class_data, model
-):
+def test_explain_and_context_refuse_invalid_class_metrics(class_data, model):
     X_context, y_context, X, y = class_data
     fitted = model.fit(X_context, y_context)
 
@@ -134,6 +132,28 @@ def test_explain_and_context_refuse_invalid_class_metrics_and_gradients(
             y_grid=np.linspace(0, 1, 10),
         )
 
+    reg_y = X_context["signal"].to_numpy()
+    reg_test = X["signal"].to_numpy()
+    for cls_metric in ("brier", "log_loss", "p_true", "p:hi"):
+        with pytest.raises(ValueError, match="metric must be one of"):
+            interp.explain(
+                model,
+                X,
+                reg_test,
+                X_context,
+                reg_y,
+                metric=cls_metric,
+                method="loco",
+            )
+
+
+def test_explain_and_context_refuse_gradients_without_class_pass(
+    class_data, model
+):
+    pytest.importorskip("torch")
+    X_context, y_context, X, y = class_data
+    fitted = model.fit(X_context, y_context)
+
     for method in ("gradient", "integrated_gradients"):
         with pytest.raises(
             ValueError, match="no differentiable classification pass"
@@ -154,20 +174,6 @@ def test_explain_and_context_refuse_invalid_class_metrics_and_gradients(
         interp.explain_context(
             fitted, X, y, X_context, y_context, method="gradient"
         )
-
-    reg_y = X_context["signal"].to_numpy()
-    reg_test = X["signal"].to_numpy()
-    for cls_metric in ("brier", "log_loss", "p_true", "p:hi"):
-        with pytest.raises(ValueError, match="metric must be one of"):
-            interp.explain(
-                model,
-                X,
-                reg_test,
-                X_context,
-                reg_y,
-                metric=cls_metric,
-                method="loco",
-            )
 
 
 def test_explain_handles_integer_lazy_classifier_ensemble_and_pipeline(
