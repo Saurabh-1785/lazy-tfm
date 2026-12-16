@@ -3,7 +3,8 @@
 """Encoders of time series.
 
 A time series is one row of a numeric array, or a sequence of numbers of
-any length, read as evenly sampled.
+any length, read as evenly sampled. A series with no finite value, such as
+one of ``NaN``, is a missing item, as ``None`` is: its row is ``NaN``.
 
 :class:`Pretrained`
     A frozen Chronos, TimesFM or TiRex network, chosen by ``model``: the

@@ -233,7 +233,9 @@ def test_a_module_whose_output_is_a_tuple_takes_output():
         ({"output": 3}, [np.ones((4, 4))], TypeError, "callable"),
         ({}, [None, None], ValueError, "every item that fit got"),
         ({}, [np.ones(4)], ValueError, r"2 or 3 axes"),
-        ({}, [np.full((4, 4), np.nan)], ValueError, "finite values"),
+        ({}, [np.where(np.eye(4), np.nan, 1.0)], ValueError, "finite values"),
+        # An image with no finite value is missing, as None is.
+        ({}, [np.full((4, 4), np.nan)], ValueError, "every item that fit got"),
     ],
 )
 def test_what_a_network_cannot_read_is_refused(options, items, error, message):
