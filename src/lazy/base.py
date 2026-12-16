@@ -565,11 +565,14 @@ class BaseDensityRegressor(
         self,
         X: _Features,
         quantiles: npt.ArrayLike = (0.16, 0.5, 0.84),
-    ) -> _typing.FloatArray:
+    ) -> npt.NDArray[Any]:
         """Quantiles of each row's distribution, exactly.
 
         Computed on the native distribution (:meth:`predict_distribution`),
         never on a grid, so they carry the model's full resolution.
+        An ordinal classifier (ordered pandas categories) returns the
+        discrete quantiles as labels of ``classes_``; nominal classes raise
+        ``TypeError``.
 
         Args:
             X: Features with the columns ``fit`` saw, shape
@@ -578,16 +581,19 @@ class BaseDensityRegressor(
                 shape (k,).
 
         Returns:
-            The value at each level, shape (n_samples, k).
+            The value or label at each level, shape (n_samples, k).
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
-            TypeError: If the model is a classifier.
+            TypeError: If the model is a classifier on nominal classes.
             ValueError: If ``X`` has no rows, or ``quantiles`` is not a
                 scalar or 1-D array within [0, 1]; the model has not run.
         """
         validation.check_is_fitted(self)
-        self._require_numbers("predict_quantiles")
+        if self._classifies():
+            self._require_ordered("predict_quantiles")
+            quantiles = _inputs.check_levels(quantiles, name="quantiles")
+            return self._class_distribution(X).ppf(quantiles)
         quantiles = _inputs.check_levels(quantiles, name="quantiles")
         return np.concatenate(
             [
@@ -598,12 +604,13 @@ class BaseDensityRegressor(
 
     def predict_interval(  # noqa: GS030 - scikit-learn's X, y.
         self, X: _Features, coverage: float = 0.95
-    ) -> _typing.FloatArray:
+    ) -> npt.NDArray[Any]:
         """The central interval holding ``coverage`` of each row's probability.
 
         The bounds are the quantiles at ``(1 - coverage) / 2`` and
         ``(1 + coverage) / 2``, computed exactly, as in
-        :meth:`predict_quantiles`.
+        :meth:`predict_quantiles`. An ordinal classifier returns class
+        labels; nominal classes raise ``TypeError`` (use :meth:`predict_set`).
 
         Args:
             X: Features with the columns ``fit`` saw, shape
@@ -616,11 +623,15 @@ class BaseDensityRegressor(
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
-            TypeError: If the model is a classifier.
-            ValueError: If ``X`` has no rows.
+            TypeError: If the model is a classifier on nominal classes.
+            ValueError: If ``X`` has no rows, or ``coverage`` is not in
+                (0, 1).
         """
         validation.check_is_fitted(self)
-        self._require_numbers("predict_interval")
+        if self._classifies():
+            self._require_ordered("predict_interval")
+            _inputs.check_coverage(coverage, name="coverage")
+            return self._class_distribution(X).interval(coverage)
         _inputs.check_coverage(coverage, name="coverage")
         return np.concatenate(
             [
@@ -630,7 +641,11 @@ class BaseDensityRegressor(
         )
 
     def predict_pit(  # noqa: GS030 - scikit-learn's X, y.
-        self, X: _Features, y: npt.ArrayLike
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        *,
+        random_state: int | np.random.Generator | None = 0,
     ) -> _typing.FloatArray:
         """Each row's probability integral transform (PIT), exactly.
 
@@ -639,23 +654,31 @@ class BaseDensityRegressor(
         (:meth:`predict_distribution`), never on a grid, as in
         :meth:`predict_quantiles`; the PIT values of a well-calibrated
         model are uniform on [0, 1] (:func:`lazy.metrics.pit_statistics`).
+        An ordinal classifier returns the randomized discrete PIT
+        (Brockwell 2007) seeded by ``random_state``.
 
         Args:
             X: Features with the columns ``fit`` saw, shape
                 (n_samples, n_features).
-            y: Finite target values, one per row of ``X``, shape
-                (n_samples,).
+            y: Finite target values or ordinal class labels, one per row
+                of ``X``, shape (n_samples,).
+            random_state: Seed or NumPy generator for the randomized
+                discrete PIT on ordinal classes; unused for regression.
 
         Returns:
             The PIT values, within [0, 1], shape (n_samples,).
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
-            TypeError: If the model is a classifier.
-            ValueError: If ``X`` has no rows.
+            TypeError: If the model is a classifier on nominal classes.
+            ValueError: If ``X`` has no rows, or ``y`` holds labels outside
+                ``classes_``.
         """
         validation.check_is_fitted(self)
-        self._require_numbers("predict_pit")
+        if self._classifies():
+            self._require_ordered("predict_pit")
+            X = self._check_features(X)
+            return self._categorical(X).pit(y, random_state=random_state)
         X = self._check_features(X)
         y = _inputs.check_target(y, len(X))
         pits, start = [], 0
@@ -689,7 +712,7 @@ class BaseDensityRegressor(
     def predict_cdf(  # noqa: GS030 - scikit-learn's X, y.
         self, X: _Features, y_grid: grid_lib.GridLike = None
     ) -> _typing.FloatArray:
-        """Each row's cumulative distribution at the centers of ``y_grid``.
+        """Each row's cumulative distribution at ``y_grid`` or ``classes_``.
 
         Computed on the native distribution (:meth:`predict_distribution`),
         never on a grid, as in :meth:`predict_quantiles`: column ``j`` of
@@ -698,23 +721,29 @@ class BaseDensityRegressor(
         need not be zero, nor the last column one. A model that predicts
         only densities answers from its default grid's histogram, so
         ``y_grid`` sets where the CDF is read, not its resolution.
+        An ordinal classifier returns the cumulative class probabilities
+        ``P(Y <= c_j | X)`` across ``classes_``, taking no ``y_grid``.
 
         Args:
             X: Features, shape (n_samples, n_features).
             y_grid: The grid whose bin centers to evaluate at; ``None`` for
-                this model's default.
+                this model's default. An ordinal classifier takes none.
 
         Returns:
-            The probability below each bin center, within [0, 1], shape
-            (n_samples, n_bins).
+            The cumulative probabilities within [0, 1], shape
+            (n_samples, n_bins) or (n_samples, ``n_classes_``).
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
-            TypeError: If the model is a classifier.
-            ValueError: If ``X`` has no rows.
+            TypeError: If the model is a classifier on nominal classes.
+            ValueError: If ``X`` has no rows, or an ordinal classifier is
+                given a ``y_grid``.
         """
         validation.check_is_fitted(self)
-        self._require_numbers("predict_cdf")
+        if self._classifies():
+            self._require_ordered("predict_cdf")
+            self._refuse_grid(y_grid)
+            return self._class_distribution(X).cdf(self.classes_)
         centers = self._resolve_grid(y_grid).centers
         return np.concatenate(
             [
@@ -728,7 +757,7 @@ class BaseDensityRegressor(
         X: _Features,
         method: str = _warnings.POINT_DEFAULT,
         y_grid: grid_lib.GridLike = None,
-    ) -> _typing.FloatArray:
+    ) -> npt.NDArray[Any]:
         """One value per row, reducing each density by ``method``.
 
         The four definitions disagree exactly when a PDF is multimodal,
@@ -754,9 +783,10 @@ class BaseDensityRegressor(
 
         Returns:
             Point estimates, shape (n_samples,). A classifier gives each
-            row's most probable class (the first of a tie), a label of
-            ``classes_``; it takes only ``method="mode"``, without the
-            warning, and no ``y_grid``.
+            row's most probable class (the first of a tie) under
+            ``method="mode"``, or the median class under ``method="median"``
+            for ordinal classes; it emits no default-change warning and takes
+            no ``y_grid``.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
@@ -764,9 +794,10 @@ class BaseDensityRegressor(
         """
         validation.check_is_fitted(self)
         if self._classifies():
-            self._check_class_method(method)
+            resolved = self._check_class_method(method, allow_median=True)
             self._refuse_grid(y_grid)
-            return self._class_distribution(X).mode()
+            dist = self._class_distribution(X)
+            return dist.median() if resolved == "median" else dist.mode()
         method = _check_method(
             _warnings.resolve_default(method, "method", "median")
         )
@@ -1124,12 +1155,33 @@ class BaseDensityRegressor(
         if y_grid is not None:
             raise ValueError(_NO_GRID.format(f"{y_grid=}"))
 
-    def _check_class_method(self, method: str) -> None:
-        """Refuses a point estimate of a classifier other than the mode."""
-        if method != "mode":
-            raise ValueError(
-                "a classifier predicts each row's most probable class: "
-                f"method must be 'mode', got {method!r}"
+    def _check_class_method(
+        self, method: str, *, allow_median: bool = False
+    ) -> str:
+        """Checks a classifier's point-estimate name."""
+        if method == "mode" or (
+            allow_median and self.ordered_ and method == "median"
+        ):
+            return method
+        allowed = (
+            "'mode' or 'median' (for ordered classes)"
+            if allow_median and self.ordered_
+            else "'mode'"
+        )
+        raise ValueError(
+            f"a classifier predicts with method {allowed}, got {method!r}"
+        )
+
+    def _require_ordered(self, method: str) -> None:
+        """Refuses ordinal methods on a classifier fitted on nominal classes.
+
+        Raises:
+            TypeError: If the fitted classifier's classes are not ordered.
+        """
+        if not self.ordered_:
+            raise TypeError(
+                f"{method} needs ordered classes, and this classifier was "
+                "fitted on nominal classes; use predict_set instead"
             )
 
     def _require_classes(self, method: str, instead: str) -> None:
@@ -1159,8 +1211,8 @@ class BaseDensityRegressor(
         """
         if self._classifies():
             ordinal = (
-                "; the CDF and quantiles of ordered classes are in "
-                "predict_distribution(X)"
+                "; for ordered classes, predict_cdf, predict_quantiles, "
+                "predict_interval and predict_pit are available instead"
                 if self.ordered_
                 else ""
             )

@@ -221,3 +221,73 @@ def test_a_pipeline_warns_once_of_a_point_estimate_left_out(
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         getattr(piped, name)(*args, method="mode")
+
+
+def test_a_classifier_pipeline_aligns_integer_targets_for_tabularizer_corr(
+    monkeypatch,
+):
+    import pandas as pd  # noqa: PLC0415 - only here.
+
+    from lazy.models import registry  # noqa: PLC0415 - only here.
+
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    rng = np.random.default_rng(7)
+    X = pd.DataFrame(
+        {
+            "a": rng.normal(size=90),
+            "b": rng.normal(size=90),
+            "notes": rng.choice(["red", "blue", "green"], size=90),
+        }
+    )
+    y_int = np.where(X["a"] ** 2 > 0.7, 2, np.where(X["b"] > 0, 1, 0))
+    piped = lazy.make_pipeline(
+        lazy.Tabularizer({"notes": "text_hashing"}, table="corr"),
+        lazy.LazyClassifier("standin", n_estimators=2, progress=False),
+    )
+    piped.fit(X, y_int)
+    assert piped.steps[-1][1].task_ == "classification"
+    np.testing.assert_array_equal(piped.steps[-1][1].classes_, [0, 1, 2])
+    assert piped.predict_proba(X.iloc[:5]).shape == (5, 3)
+
+
+def test_a_trained_step_through_a_classifier_refuses_clearly(regression):
+    X, _ = regression
+    y_cls = np.array(["a", "b", "c"] * (len(X) // 3))
+
+    class _TrainedStep(
+        sklearn_base.TransformerMixin, sklearn_base.BaseEstimator
+    ):
+        trains_through_model = True
+
+        def fit(self, X, y=None):
+            return self
+
+        def transform(self, X):
+            return X
+
+    piped = lazy.make_pipeline(
+        _TrainedStep(), standins.HistogramStandIn(n_estimators=1)
+    )
+    with pytest.raises(NotImplementedError, match="differentiable class pass"):
+        piped.fit(X, y_cls)
+
+
+def test_predict_pit_forwards_without_random_state_for_custom_estimators(
+    regression,
+):
+    X, y = regression
+
+    class _LegacyPitEstimator(sklearn_base.BaseEstimator):
+        def fit(self, X, y):
+            self.is_fitted_ = True
+            return self
+
+        def predict_pit(self, X, y):
+            return np.full(len(X), 0.5)
+
+    piped = lazy.make_pipeline(
+        preprocessing.StandardScaler(), _LegacyPitEstimator()
+    ).fit(X, y)
+    np.testing.assert_array_equal(piped.predict_pit(X[:4], y[:4]), 0.5)

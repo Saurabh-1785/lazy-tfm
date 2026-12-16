@@ -1683,6 +1683,27 @@ class CategoricalDistribution:
         """
         return self.ppf([0.5])[:, 0]
 
+    def interval(self, coverage: float = 0.95) -> npt.NDArray[Any]:
+        """Equal-tailed credible interval of classes, ordinal only.
+
+        The lower and upper bounds are the discrete quantiles at
+        ``(1 - coverage) / 2`` and ``(1 + coverage) / 2`` from :meth:`ppf`.
+
+        Args:
+            coverage: The probability the interval spans, in (0, 1).
+
+        Returns:
+            The lower and upper class labels, shape (n_rows, 2).
+
+        Raises:
+            TypeError: If the classes are not ordered.
+            ValueError: If ``coverage`` is not in (0, 1).
+        """
+        self._require_order("interval")
+        _inputs.check_coverage(coverage, name="coverage")
+        half = 0.5 * (1.0 - coverage)
+        return self.ppf([half, 1.0 - half])
+
     def pit(
         self,
         values: npt.ArrayLike,

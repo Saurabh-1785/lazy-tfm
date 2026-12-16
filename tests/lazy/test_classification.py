@@ -362,13 +362,22 @@ def test_an_ordinal_cdf_and_ppf_invert_each_other(categorical):
         categorical.ppf([0.5, 0.65]), [["b", "b"], ["a", "b"], ["c", "c"]]
     )
     np.testing.assert_array_equal(categorical.median(), ["b", "a", "c"])
+    np.testing.assert_array_equal(
+        categorical.interval(0.5),
+        categorical.ppf([0.25, 0.75]),
+    )
 
 
 def test_an_unordered_distribution_refuses_ordinal_methods():
     dist = distributions.CategoricalDistribution(
         np.array([[0.5, 0.5]]), np.array(["a", "b"])
     )
-    for method, arg in (("cdf", ["a"]), ("ppf", 0.5), ("pit", ["a"])):
+    for method, arg in (
+        ("cdf", ["a"]),
+        ("ppf", 0.5),
+        ("interval", 0.8),
+        ("pit", ["a"]),
+    ):
         with pytest.raises(TypeError, match="ordered"):
             getattr(dist, method)(arg)
 
@@ -660,12 +669,83 @@ def test_score_floors_an_unseen_label_only_when_asked(labelled):
 
 
 def test_a_classifier_refuses_the_density_methods(labelled):
-    X, y, X_test, _ = labelled
+    X, y, X_test, y_test = labelled
     model = _model().fit(X, y)
-    with pytest.raises(TypeError):
-        model.predict_quantiles(X_test, [0.5])
-    with pytest.raises(TypeError):
-        model.predict_pdf(X_test)
+    for call in (
+        lambda: model.predict_quantiles(X_test, [0.5]),
+        lambda: model.predict_interval(X_test, 0.8),
+        lambda: model.predict_cdf(X_test),
+        lambda: model.predict_pit(X_test, y_test),
+        lambda: model.predict_pdf(X_test),
+    ):
+        with pytest.raises(TypeError):
+            call()
+    with pytest.raises(ValueError, match="'mode'"):
+        model.predict(X_test, method="median")
+
+
+def test_an_ordinal_classifier_supports_quantiles_interval_cdf_pit_and_median(
+    labelled,
+):
+    from sklearn import preprocessing  # noqa: PLC0415 - only here.
+
+    X, y, X_test, y_test = labelled
+    cats = ["lo", "mid", "hi"]
+    y_ord = pd.Categorical(y, categories=cats, ordered=True)
+    y_test_ord = pd.Categorical(y_test, categories=cats, ordered=True)
+    model = _model().fit(X, y_ord)
+    dist = model.predict_distribution(X_test)
+    assert model.ordered_ is True
+    assert list(model.classes_) == cats
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        np.testing.assert_array_equal(model.predict(X_test), dist.mode())
+    np.testing.assert_array_equal(
+        model.predict(X_test, method="median"), dist.median()
+    )
+    with pytest.raises(ValueError, match="'mode' or 'median'"):
+        model.predict(X_test, method="mean")
+
+    np.testing.assert_array_equal(
+        model.predict_quantiles(X_test, [0.16, 0.5, 0.84]),
+        dist.ppf([0.16, 0.5, 0.84]),
+    )
+    np.testing.assert_array_equal(
+        model.predict_interval(X_test, 0.8), dist.interval(0.8)
+    )
+    np.testing.assert_array_equal(
+        model.predict_cdf(X_test), dist.cdf(model.classes_)
+    )
+    with pytest.raises(ValueError, match="not on a grid"):
+        model.predict_cdf(X_test, [0.0, 1.0])
+
+    pit = model.predict_pit(X_test, y_test_ord, random_state=7)
+    assert pit.shape == (len(X_test),)
+    assert np.all((pit >= 0.0) & (pit <= 1.0))
+    np.testing.assert_array_equal(pit, dist.pit(y_test_ord, random_state=7))
+    assert not np.array_equal(
+        pit, model.predict_pit(X_test, y_test_ord, random_state=8)
+    )
+
+    piped = lazy.make_pipeline(preprocessing.StandardScaler(), _model())
+    piped.fit(X, y_ord)
+    np.testing.assert_array_equal(
+        piped.predict(X_test, method="median"),
+        piped.predict_distribution(X_test).median(),
+    )
+    np.testing.assert_array_equal(
+        piped.predict_quantiles(X_test, [0.25, 0.75]),
+        piped.predict_interval(X_test, 0.5),
+    )
+    np.testing.assert_array_equal(
+        piped.predict_cdf(X_test),
+        piped.predict_distribution(X_test).cdf(piped.classes_),
+    )
+    np.testing.assert_array_equal(
+        piped.predict_pit(X_test, y_test_ord, random_state=11),
+        piped.predict_distribution(X_test).pit(y_test_ord, random_state=11),
+    )
 
 
 def test_a_pickled_classifier_predicts_the_same(labelled):
