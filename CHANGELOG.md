@@ -9,6 +9,42 @@ change the API.
 
 ### Added
 
+- Native classification, its shared layer
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)). Every model
+  takes `task="auto"`, which reads a target of strings, bytes, a pandas
+  categorical or an `object` array of labels as classes (an ordered
+  categorical as ordinal classes) and leaves numbers as numbers, warning
+  when integers have at most 20 values in at least 20 times as many rows,
+  and when strings or bytes all parse as finite numbers, which stay a
+  regression on those numbers, as before;
+  `"regression"` and `"classification"` decide. A classifier stores
+  `classes_`, `n_classes_`, `ordered_` and `task_`; `predict` returns
+  labels, `predict_proba` each class's probability in the order of
+  `classes_`, `predict_log_proba` their logarithms, `predict_distribution` a
+  `lazy.distributions.CategoricalDistribution` (mode, entropy, sampling
+  from an explicit generator, credible sets, and for ordinal classes the
+  CDF, quantiles and the randomized PIT), `predict_set(X, coverage)` each
+  row's credible set, and `score` minus the class CDE loss (the Brier score
+  less 1), whose `unseen="floor"` scores a label the context lacked as a
+  class of probability 0. `lazy.LazyClassifier` is `LazyModel` with
+  `task="classification"`, a scikit-learn classifier before it is fitted,
+  so that `cross_val_score` splits it in stratified folds. `lazy.metrics`
+  adds `class_cde_loss`, `brier_score`, `log_loss`,
+  `ranked_probability_score`, `accuracy`, `balanced_accuracy`,
+  `expected_calibration_error`, `per_object_class_scores` and
+  `summarize_classes`, and `evaluate` and `density_scorer` score a
+  classifier with them. Bags (`bag_size`) are stratified by class, a
+  context of one class answers it with probability 1 and loads no weights,
+  and every backend lists the classes each version takes in `max_classes`
+  (TabPFN v3.5 160, the others 10) and its way past them in `many_classes`,
+  so that a target with more fails before any weights load, naming the
+  backends that take as many. `class_shuffle=True`, a new uniform
+  parameter, lets each member permute the classes as the model's own
+  classifier does. No backend classifies yet: until its own classifier is
+  added, each raises `NotImplementedError` before loading on a target of
+  classes, and regresses on a boolean one as before (see Changed).
+  `lazy.testing` checks the class contract, and a `Checkpoint` records the
+  `task` its weights serve.
 - `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
   files hold, for all 32,926 objects of the Deep Drilling Fields, the 227
   galactic ones included: `object_id`, every column of the metadata, the
@@ -325,6 +361,19 @@ change the API.
   does not take it and has a group of more than one member, with an error
   that names `members_per_step=None`
   ([#570](https://github.com/biprateep/lazy-tfm/issues/570)).
+- A boolean target warns with a `FutureWarning`: it will be read as two
+  classes. A model that classifies reads it so now; every backend still
+  runs the regression on 0 and 1 that it ran before, unchanged, until it
+  supports classification. Pass `task="regression"` to keep the regression
+  without the warning
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
+- A backend's constructor takes two more uniform parameters, `task` and
+  `class_shuffle`, so a backend in a package of its own must add them to
+  register ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
+- A pandas categorical target is classes, even when its categories are
+  numbers; before, it was a regression on those numbers. Pass
+  `task="regression"`, or cast the target to float, to keep the regression
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
 - `lazy.interp.explain` and `explain_context`, on a pipeline whose
   `Tabularizer` kept a trained adaptive network, take a different context
   for the methods that keep the fitted pipeline: the gradient methods and

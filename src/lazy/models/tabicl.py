@@ -325,6 +325,9 @@ class TabICLQuantile(
     kv_cache_rtol = 1e-4
     cpu_friendly = True
     recipes = _RECIPES
+    # Beyond 10 classes, TabICL's classifier runs a hierarchy of them.
+    max_classes = dict.fromkeys(_RECIPES, 10)
+    many_classes = dict.fromkeys(_RECIPES, "hierarchical")
     outlier_threshold_key = "outlier_threshold"
 
     def __init__(  # noqa: D107 - arguments documented on the class.
@@ -347,6 +350,8 @@ class TabICLQuantile(
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -365,6 +370,8 @@ class TabICLQuantile(
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     def _after_fit(self) -> None:
         # The base class keeps the one group's handle; regressor_ is the

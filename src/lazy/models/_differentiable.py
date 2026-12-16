@@ -1337,6 +1337,84 @@ class TorchQuantiles(_OnGrid):
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class TorchCategorical:
+    """Each row's class probabilities, held as torch log-probabilities.
+
+    The torch twin of :class:`lazy.distributions.CategoricalDistribution`,
+    for a loss or an attribution through a classifier. Labels are codes,
+    the columns of :attr:`log_probabilities`.
+
+    Attributes:
+        log_probabilities: Each row's log-probability of each class, up to
+            a constant per row (logits are accepted), a torch tensor of
+            shape (n_rows, n_classes) that may carry gradients.
+    """
+
+    log_probabilities: Any
+
+    def _normalized(self) -> Any:
+        """The log-probabilities, each row normalized, float64 on the CPU."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        return torch.log_softmax(self.log_probabilities.cpu().double(), dim=1)
+
+    def _codes(self, codes: Any) -> _typing.IntArray:
+        """``codes`` as a numpy array, checked to be one class per row."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        values = torch.as_tensor(codes).detach().cpu().numpy()
+        n_rows, n_classes = self.log_probabilities.shape
+        if (
+            values.shape != (n_rows,)
+            or not ((values >= 0) & (values < n_classes)).all()
+        ):
+            raise ValueError(
+                f"codes must be one class in [0, {n_classes}) per row, shape "
+                f"({n_rows},); got {values.shape}"
+            )
+        return values.astype(np.intp)
+
+    def probabilities(self) -> Any:
+        """Each row's probabilities, a float64 tensor on the CPU, (n, K)."""
+        return self._normalized().exp()
+
+    def log_prob(self, codes: Any) -> Any:
+        """Each row's log-probability of its own class: minus the log loss.
+
+        Args:
+            codes: One class per row, in [0, n_classes), shape (n_rows,).
+
+        Returns:
+            The log-probabilities, a float64 torch tensor on the CPU, of
+            shape (n_rows,).
+
+        Raises:
+            ValueError: If ``codes`` is not one class per row.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        index = torch.as_tensor(self._codes(codes))
+        return self._normalized().gather(1, index[:, None])[:, 0]
+
+    def brier(self, codes: Any) -> Any:
+        """Each row's Brier score, as :func:`lazy.metrics.brier_score`'s.
+
+        Args:
+            codes: One class per row, in [0, n_classes), shape (n_rows,).
+
+        Returns:
+            The scores, a float64 torch tensor on the CPU, of shape
+            (n_rows,), on the autograd graph.
+
+        Raises:
+            ValueError: If ``codes`` is not one class per row.
+        """
+        return metrics._class_terms(  # noqa: SLF001 - the class scores, for torch too.
+            self.probabilities(), self._codes(codes), ["brier"]
+        )["brier"]
+
+
 TorchDensity = TorchHistogram | TorchMixture | TorchQuantiles
 """A density on torch's autograd graph, with ``log_prob``, ``on_grid`` and
 ``mean``."""

@@ -500,6 +500,12 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
     # differed by 3.1e-5 relatively, 1.7e-5 of the peak.
     kv_cache_rtol = 1e-4
     recipes = _RECIPES
+    # The classes each classifier takes: 160 by the v3.5 checkpoints' own
+    # metadata, 10 by upstream's inference config for v2 and v2.5. v2.6's
+    # and v3's are read from their classifier checkpoints once they are
+    # pinned; until then they are taken as 10, and marked unconfirmed.
+    max_classes = {**dict.fromkeys(_RECIPES, 10), "v3.5": 160, "v3.5-fast": 160}
+    unconfirmed_classes = frozenset({"v2.6", "v3"})
     softmax_temperature_key = "SOFTMAX_TEMPERATURE"
     outlier_threshold_key = "OUTLIER_REMOVAL_STD"
 
@@ -524,6 +530,8 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         ignore_pretraining_limits: bool = False,
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -543,6 +551,8 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.ignore_pretraining_limits = ignore_pretraining_limits
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     @classmethod
     def clear_upstream_caches(cls) -> None:
