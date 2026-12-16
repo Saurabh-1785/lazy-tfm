@@ -60,6 +60,7 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
         task="auto",
         class_shuffle=True,
         class_prior="context",
+        class_extension="auto",
         n_neighbors=12,
     ):
         self.version = version
@@ -82,6 +83,7 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
         self.n_neighbors = n_neighbors
 
     def _import_backend(self):
@@ -120,31 +122,30 @@ class _KNNStandIn(_ensemble.ContextEnsembleEstimator):
     position_bias = 0.2
 
     def _fit_class_group(self, X, y, group):
+        n_classes = self._group_n_classes()
         rng = np.random.default_rng(group.seed)
         members = []
         for member in self._members(X, y, group):
             # The position each class takes in this member, as the model's
             # own class shuffle permutes them.
             positions = (
-                rng.permutation(self.n_classes_)
+                rng.permutation(n_classes)
                 if self.class_shuffle
-                else np.arange(self.n_classes_)
+                else np.arange(n_classes)
             )
             members.append((member, positions))
         return {"members": members}
 
     def _predict_class_group(self, handle, X):
+        n_classes = self._group_n_classes()
         log_probabilities = []
         for member, positions in handle["members"]:
             neighbours = self._neighbours(member, X).astype(np.intp)
             counts = np.stack(
-                [
-                    np.bincount(row, minlength=self.n_classes_)
-                    for row in neighbours
-                ]
+                [np.bincount(row, minlength=n_classes) for row in neighbours]
             )
             # A class absent from the member's rows has no probability.
-            present = np.isin(np.arange(self.n_classes_), member[1])
+            present = np.isin(np.arange(n_classes), member[1])
             with np.errstate(divide="ignore"):
                 logits = np.where(
                     present,

@@ -762,13 +762,20 @@ def test_an_old_pickle_without_the_class_parameters_unpickles(labelled):
     X, y, X_test, _ = labelled
     model = _model().fit(X, np.where(y == "hi", 1.0, 0.0))
     state = model.__getstate__()
-    for key in ("task", "class_shuffle", "class_prior", "task_"):
+    for key in (
+        "task",
+        "class_shuffle",
+        "class_prior",
+        "class_extension",
+        "task_",
+    ):
         state.pop(key)
     old = standins.HistogramStandIn.__new__(standins.HistogramStandIn)
     old.__setstate__(state)
     assert old.task == "auto"
     assert old.class_shuffle is True
     assert old.class_prior == "context"
+    assert old.class_extension == "auto"
     assert old.task_ == "regression"
     np.testing.assert_array_equal(
         old.predict_proba(X_test), model.predict_proba(X_test)
@@ -905,6 +912,7 @@ def test_every_backend_takes_task_and_class_shuffle(name):
     assert params["task"] == "auto"
     assert params["class_shuffle"] is True
     assert params["class_prior"] == "context"
+    assert params["class_extension"] == "auto"
 
 
 def test_task_regression_fits_labels_that_are_numbers_as_numbers(labelled):
@@ -920,7 +928,9 @@ def test_a_regression_is_unchanged_by_the_class_parameters(labelled):
     X, _, X_test, _ = labelled
     z = X[:, 0] + 0.1 * X[:, 1]
     default = _model().fit(X, z).predict_proba(X_test)
-    other = _model(class_shuffle=False, task="regression").fit(X, z)
+    other = _model(
+        class_shuffle=False, class_extension="ecoc", task="regression"
+    ).fit(X, z)
     np.testing.assert_array_equal(other.predict_proba(X_test), default)
 
 

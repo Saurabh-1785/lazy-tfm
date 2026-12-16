@@ -337,6 +337,7 @@ class KumoQuantile(
         task: str = "auto",
         class_shuffle: bool = True,
         class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -358,6 +359,7 @@ class KumoQuantile(
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
 
     def _import_backend(self) -> types.ModuleType:
         # Another package installs as sdm too, so the import alone proves
@@ -546,7 +548,7 @@ class KumoQuantile(
     def _predict_class_group(
         self, handle: _KumoGroup, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self.n_classes_), -np.inf)
+        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if handle.constant_class is not None:
             full[:, handle.constant_class] = 0.0
             return full
@@ -869,7 +871,12 @@ class KumoQuantile(
 
     def _recipe(self) -> dict[str, Any]:
         extra = (
-            {"ecoc": self.n_classes_ > self.max_classes[self.version]}
+            {
+                "ecoc": (
+                    self.n_classes_ > self.max_classes[self.version]
+                    and not self._uses_lazy_ecoc()
+                )
+            }
             if self._classifies()
             else {}
         )

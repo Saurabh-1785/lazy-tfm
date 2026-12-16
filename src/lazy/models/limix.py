@@ -261,6 +261,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         task: str = "auto",
         class_shuffle: bool = True,
         class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -282,6 +283,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
 
     # -- the per-backend interface -------------------------------------------
 
@@ -378,9 +380,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
 
     def _after_fit(self) -> None:
         tokens: dict[int, str] = {}
-        for group, handle in zip(
-            self.member_groups_, self.handles_, strict=True
-        ):
+        for group, handle in self._iter_group_handles():
             if not handle["members"]:
                 continue
             for member, entry in zip(
@@ -478,7 +478,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     def _predict_class_group(
         self, handle: Any, X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        full = np.full((len(X), self.n_classes_), -np.inf)
+        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if "constant_class" in handle:
             full[:, handle["constant_class"]] = 0.0
             return full

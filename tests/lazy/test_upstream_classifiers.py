@@ -241,51 +241,7 @@ def test_a_pickled_tabicl_classifier_answers_bit_for_bit(tabicl_network):
 @pytest.fixture
 def tabpfn_network(monkeypatch, tmp_path):
     """A seeded random TabPFN v3.5 network, served as the pinned one."""
-    torch = pytest.importorskip("torch")
-    architecture = pytest.importorskip("tabpfn.architectures.tabpfn_v3_5")
-    inference_config = pytest.importorskip("tabpfn.inference_config")
-    configs = pytest.importorskip("tabpfn.preprocessing.configs")
-    config = architecture.TabPFNV3p5Config(
-        max_num_classes=160,
-        num_buckets=100,
-        embed_dim=16,
-        dist_embed_num_blocks=1,
-        dist_embed_num_heads=2,
-        dist_embed_num_inducing_points=4,
-        feature_group_size=3,
-        feat_agg_num_blocks=1,
-        feat_agg_num_heads=2,
-        feat_agg_num_cls_tokens=2,
-        nlayers=1,
-        icl_num_heads=2,
-        decoder_head_dim=8,
-        decoder_num_heads=2,
-        ff_factor=2,
-        softmax_scaling_mlp_hidden_dim=8,
-        fourier_encoding_num_frequencies=4,
-        cell_ecdf_num_frequencies=2,
-        cell_ecdf_num_buckets=64,
-    )
-    torch.manual_seed(0)
-    network = architecture.get_architecture(config).eval()
-    recipe = {
-        **tabpfn._RECIPES["v3.5"],
-        **tabpfn._CLASS_RECIPES["v3.5"],
-    }
-    recipe["PREPROCESS_TRANSFORMS"] = [
-        configs.PreprocessorConfig(**fields)
-        for fields in recipe["PREPROCESS_TRANSFORMS"]
-    ]
-    stored = inference_config.InferenceConfig(**recipe)
-    path = tmp_path / "tabpfn-v3.5-20260909.safetensors"
-    path.write_bytes(b"")
-    tiny_classifiers.no_download_but(monkeypatch, path)
-    monkeypatch.setattr(
-        tabpfn.TabPFNBarDistribution,
-        "_read_network",
-        lambda self, load, checkpoint: ([network], [config], None, stored),
-    )
-    return network
+    return tiny_classifiers.install_tabpfn(monkeypatch, tmp_path)
 
 
 def _upstream_tabpfn(model):

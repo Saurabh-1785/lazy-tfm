@@ -392,6 +392,7 @@ class TabICLQuantile(
         task: str = "auto",
         class_shuffle: bool = True,
         class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -413,6 +414,7 @@ class TabICLQuantile(
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
 
     def _after_fit(self) -> None:
         self._expose_regressor()
@@ -485,7 +487,7 @@ class TabICLQuantile(
             ):
                 logits = _averaged_logits(classifier, X)
             pooled = pooled + (weight / total) * logits
-        logits = np.full((len(X), self.n_classes_), -np.inf)
+        logits = np.full((len(X), self._group_n_classes()), -np.inf)
         # A bag that lacks a class has no column for it.
         present = np.asarray(handle.regressors[0].classes_, dtype=np.intp)
         logits[:, present] = pooled / self._temperature()
@@ -1076,8 +1078,10 @@ class TabICLQuantile(
                 **_CLASS_RECIPES[self.version],
                 "class_shuffle_method": self._class_shuffle_method(),
                 "softmax_temperature": self._temperature(),
-                "hierarchical": self.n_classes_
-                > self.max_classes[self.version],
+                "hierarchical": (
+                    self.n_classes_ > self.max_classes[self.version]
+                    and not self._uses_lazy_ecoc()
+                ),
             }
         return {
             **super()._recipe(),

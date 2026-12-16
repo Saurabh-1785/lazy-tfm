@@ -526,6 +526,10 @@ def _check_class_api(name: str, params: Mapping[str, Any]) -> None:
         model.provenance_.get("class_shuffle") is model.class_shuffle,
         "provenance_ does not record class_shuffle",
     )
+    _require(
+        model.provenance_.get("class_extension") == model.class_extension,
+        "provenance_ does not record class_extension",
+    )
     recorded_prior = model.provenance_.get("class_prior")
     expected_prior = model.class_prior
     if isinstance(recorded_prior, str | Mapping) or isinstance(

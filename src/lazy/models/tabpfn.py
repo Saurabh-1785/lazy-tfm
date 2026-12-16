@@ -589,6 +589,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         task: str = "auto",
         class_shuffle: bool = True,
         class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -611,6 +612,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
 
     @classmethod
     def clear_upstream_caches(cls) -> None:
@@ -789,7 +791,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         pooled = special.logsumexp(log_probabilities, axis=0) - np.log(
             len(members)
         )
-        logits = np.full((len(X), self.n_classes_), -np.inf)
+        logits = np.full((len(X), self._group_n_classes()), -np.inf)
         # A bag that lacks a class has no column for it.
         logits[:, np.asarray(handle.classes_, dtype=np.intp)] = pooled
         return logits

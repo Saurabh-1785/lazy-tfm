@@ -536,6 +536,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         task: str = "auto",
         class_shuffle: bool = True,
         class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -563,6 +564,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
 
     # -- the per-backend interface -------------------------------------------
 
@@ -805,7 +807,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
     ) -> _typing.FloatArray:
         y, X_context, group = handle["y"], handle["X"], handle["group"]
         present = np.unique(y)
-        full = np.full((len(X), self.n_classes_), -np.inf)
+        full = np.full((len(X), self._group_n_classes()), -np.inf)
         if present.size < 2:
             full[:, int(present[0])] = 0.0
             return full
