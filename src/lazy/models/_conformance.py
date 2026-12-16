@@ -225,6 +225,7 @@ def _declaration_problems(
     if cls.native_output not in ("histogram", "quantiles"):
         found.append(f"native_output {cls.native_output!r} is not known")
     found.extend(_combination_problems(cls))
+    found.extend(_class_problems(cls, name))
     # Removed from the contract: a backend that still sets one would be
     # ignored without a word.
     for removed, instead in (
@@ -263,6 +264,49 @@ def _declaration_problems(
         found.append(f"native_transforms has unknown names {unknown}")
     if cls.native_transforms and "none" not in cls.native_transforms:
         found.append("native_transforms must include 'none' (for scaffolds)")
+    return found
+
+
+def _class_problems(
+    cls: type[_ensemble.ContextEnsembleEstimator], name: str
+) -> list[str]:
+    """Valid class limits, and both class hooks or neither.
+
+    A limit of a version the backend does not pin is ignored rather than
+    refused, as a subclass that pins other versions inherits its parent's.
+    """
+    found = []
+    versions = set(pins(cls, name)[0])
+    for version, limit in cls.max_classes.items():
+        if not _ensemble.is_integer(limit) or limit < 2:
+            found.append(f"max_classes[{version!r}] must be an int >= 2")
+    for version, way in cls.many_classes.items():
+        if way not in _ensemble.MANY_CLASSES:
+            found.append(
+                f"many_classes[{version!r}] = {way!r} is not one of "
+                f"{_ensemble.MANY_CLASSES}"
+            )
+        if version not in cls.max_classes:
+            found.append(f"many_classes[{version!r}] needs a max_classes")
+    if not (
+        isinstance(cls.unconfirmed_classes, frozenset)
+        and cls.unconfirmed_classes <= set(cls.max_classes)
+    ):
+        found.append("unconfirmed_classes must be a frozenset of max_classes")
+    hooks = [
+        overrides(cls, hook)
+        for hook in ("_fit_class_group", "_predict_class_group")
+    ]
+    if any(hooks) and not all(hooks):
+        found.append(
+            "a classifier implements both _fit_class_group and "
+            "_predict_class_group"
+        )
+    if all(hooks) and not versions <= set(cls.max_classes):
+        found.append(
+            "a classifier declares max_classes for every version: "
+            f"{sorted(versions - set(cls.max_classes))} lack one"
+        )
     return found
 
 

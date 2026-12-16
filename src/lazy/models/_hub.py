@@ -33,6 +33,7 @@ from collections.abc import Sequence
 import dataclasses
 from importlib import metadata
 import pathlib
+from typing import Literal
 
 from lazy import _warnings
 
@@ -174,6 +175,11 @@ class Checkpoint:
             (``"lazy-mymodel 1.0"``), or the module of a class passed to
             :func:`lazy.models.register`. Set by the registry; None for
             lazy's own.
+        task: Which heads the weights hold: ``"regression"``,
+            ``"classification"``, or ``"both"`` for one file that serves
+            either. A classifier of its own is filed under
+            ``"<backend>:<version>:classifier"``, so that it never takes
+            the key of its regressor.
 
     The six fields from ``display_name`` to ``cpu`` write the
     documentation's table of the models (docs/models/index.md), so they
@@ -199,16 +205,21 @@ class Checkpoint:
     page: str = ""
     extra: str = ""
     plugin: str | None = None
+    task: Literal["regression", "classification", "both"] = "regression"
 
     @property
     def key(self) -> str:
         """The ``"<backend>:<version>"`` key this checkpoint is filed under.
 
+        A checkpoint that holds only a classifier is filed under
+        ``"<backend>:<version>:classifier"``.
+
         Examples:
             >>> get_checkpoint("tabpfn").key
             'tabpfn:v3.5'
         """
-        return f"{self.backend}:{self.version}"
+        suffix = ":classifier" if self.task == "classification" else ""
+        return f"{self.backend}:{self.version}{suffix}"
 
     def download(self, *, local_files_only: bool = False) -> pathlib.Path:
         """Fetches (or locates) the weights and returns the path they live at.
@@ -1280,7 +1291,9 @@ def list_versions(name: str) -> list[str]:
     """
     checkpoints, _ = tables(name)
     return sorted(
-        spec.version for spec in checkpoints.values() if spec.backend == name
+        spec.version
+        for spec in checkpoints.values()
+        if spec.backend == name and spec.task != "classification"
     )
 
 

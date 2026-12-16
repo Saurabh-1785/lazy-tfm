@@ -45,8 +45,8 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 ### Behaviour to know
 
 - `predict` returns the mode of each row's density when `method=` is left out, with a `FutureWarning`: from 0.8.0 the default is the median. `predict(method=...)` picks a point estimate without the warning.
-- `predict_proba` returns densities on a grid, not class probabilities; `predict_pdf` is an alias.
-- `score` returns the negative CDE loss, not R².
+- `predict_proba` returns densities on a grid, not class probabilities; `predict_pdf` is an alias. A target of classes (`task=`, read from its type by default) makes a classifier, whose `predict_proba` returns class probabilities in the order of `classes_` and whose `predict_pdf` raises. A boolean target on a backend without a class head is not classes yet: it still regresses on 0 and 1, with a `FutureWarning`.
+- `score` returns the negative CDE loss, not R²; a classifier's is the negative class CDE loss, the Brier score less 1.
 - The 15 checkpoints and their default versions are pinned in `models/_hub.py`, and each backend pins its recipe per checkpoint version.
 
 ### Code

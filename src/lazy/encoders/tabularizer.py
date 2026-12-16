@@ -1946,8 +1946,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             return None
         readers = [index for index, m in enumerate(methods) if m == reader]
         try:
-            if reader == "corr" and _are_classes(y):
-                return _class_codes(y, n_rows)
+            if reader == "corr" and inputs_lib.are_classes(y):
+                codes = inputs_lib.encode_classes(y, n_rows, warn=False).codes
+                # Numbered as the classes first appear, so that the sums
+                # over the classes run in the order they always have.
+                return pd.factorize(codes)[0].astype(np.intp)
             return inputs_lib.check_target(y, n_rows)
         except ValueError as error:
             each = (
@@ -4170,72 +4173,6 @@ def _block_pivots(
         )
     rest = [owner for owner in range(width) if owner not in picked]
     return [*picked, *rest][:k]
-
-
-def _are_classes(y: Any) -> bool:
-    """Whether targets are classes: not numbers, as ``"corr"`` reads them.
-
-    Args:
-        y: The targets given to ``fit``, not ``None``.
-
-    Returns:
-        Whether they are booleans, strings or bytes, a pandas categorical,
-        or objects that pandas does not infer as numbers. Integers are
-        numbers.
-    """
-    if isinstance(y, pd.DataFrame) and y.shape[1] == 1:
-        y = y.iloc[:, 0]
-    dtype = getattr(y, "dtype", None)
-    if not isinstance(dtype, (np.dtype, pd.api.extensions.ExtensionDtype)):
-        y = np.asarray(y)
-        dtype = y.dtype
-    if not isinstance(dtype, np.dtype):
-        return (
-            isinstance(dtype, pd.CategoricalDtype)
-            or pd.api.types.is_bool_dtype(dtype)
-            or pd.api.types.is_string_dtype(dtype)
-        )
-    if dtype.kind == "O":
-        inferred = pd.api.types.infer_dtype(
-            np.asarray(y, dtype=object).ravel(), skipna=True
-        )
-        return inferred not in _NUMBERS
-    # Booleans, strings and bytes.
-    return dtype.kind in "bSU"
-
-
-# What pandas infers of objects that are numbers.
-_NUMBERS = ("integer", "floating", "mixed-integer-float", "decimal", "empty")
-
-
-def _class_codes(y: Any, n_rows: int) -> _typing.IntArray:
-    """The class of each row, as an integer from 0.
-
-    Args:
-        y: Targets that are classes, as :func:`_are_classes` finds them,
-            shape (n_rows,) or (n_rows, 1).
-        n_rows: The number of rows.
-
-    Returns:
-        Each row's class, in the order the classes first appear, shape
-        (n_rows,).
-
-    Raises:
-        ValueError: If there are not ``n_rows`` targets, or one is missing.
-    """
-    if isinstance(y, pd.DataFrame) and y.shape[1] == 1:
-        y = y.iloc[:, 0]
-    if not isinstance(y, (pd.Series, pd.Categorical)):
-        y = np.asarray(y, dtype=object)
-        y = y.ravel() if y.ndim == 2 and y.shape[1] == 1 else y
-        if y.ndim != 1:
-            raise ValueError(f"y must have one class per row; shape {y.shape}")
-    codes, _ = pd.factorize(y)
-    if len(codes) != n_rows:
-        raise ValueError(f"X has {n_rows} rows but y has {len(codes)} values")
-    if (codes < 0).any():
-        raise ValueError("y contains missing classes")
-    return codes.astype(np.intp)
 
 
 def _association(

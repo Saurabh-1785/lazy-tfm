@@ -314,6 +314,28 @@ command line: it prints a line saying what it did, skips a backend whose extra
 is not installed, and returns whether the backend is complete (TabFM installs
 its repository build, and LimiX downloads its source).
 
+## Classes
+
+A backend classifies once it implements `_fit_class_group` and
+`_predict_class_group`, the class counterparts of `_fit_group` and
+`_predict_group` (see {doc}`guide/classification`). The first gets the
+group's prepared context and its classes as codes in `[0, n_classes_)`, and
+returns a handle; the second returns each query's log-probability of each
+class, shape `(n_queries, n_classes_)`, `-inf` for a class its context
+lacked. The shared layer reads the labels, stratifies the bags by class, and
+averages the groups' probabilities by their members' weights. `class_shuffle`
+asks the model to present the classes in its own order to each member, as
+its classifier does.
+
+Each version the backend classifies with is listed in the class attribute
+`max_classes`, mapped to the number of classes its model takes; a version
+whose package goes further lists in `many_classes` how, `"hierarchical"` or
+`"ecoc"`. A target with more classes than a version takes, and no way
+past, fails before any weights load. A backend without the two hooks
+refuses classes with `NotImplementedError`, also before loading;
+{mod}`lazy.testing` checks both, and that a context of one class loads no
+weights.
+
 ## A skeleton
 
 The module below is a starting point for a model called MyModel, whose
@@ -383,6 +405,8 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -401,6 +425,8 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     def _fit_group(
         self,

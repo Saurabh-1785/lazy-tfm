@@ -30,6 +30,8 @@ FORWARDED = {
     "predict_pit": lambda y: (y,),
     "evaluate": lambda y: (y, "median", GRID),
 }
+# The methods of a classifier alone; test_classification.py runs them.
+CLASS_FORWARDED = ("predict_log_proba", "predict_set")
 
 
 @pytest.fixture(name="regression")
@@ -144,7 +146,7 @@ def test_a_pipeline_can_end_in_a_pipeline(regression, fitted):
     )
 
 
-@pytest.mark.parametrize("method", [*FORWARDED, "score"])
+@pytest.mark.parametrize("method", [*FORWARDED, *CLASS_FORWARDED, "score"])
 def test_a_method_has_the_signature_of_the_models(method):
     """A change to the model's API must reach the pipeline."""
     ours = inspect.signature(getattr(lazy.LazyPipeline, method))
@@ -160,7 +162,12 @@ def test_every_prediction_method_of_a_model_is_forwarded():
         for name in vars(lazy.BaseDensityRegressor)
         if name.startswith("predict") or name in ("score", "evaluate")
     }
-    assert predictions == {*FORWARDED, "predict_distribution", "score"}
+    assert predictions == {
+        *FORWARDED,
+        *CLASS_FORWARDED,
+        "predict_distribution",
+        "score",
+    }
 
 
 class _Weighted(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):

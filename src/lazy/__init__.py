@@ -33,8 +33,9 @@ metrics) are photo-z's.
 The package is laid out as follows.
 
 :mod:`lazy.models`
-    :class:`~lazy.models.lazy_model.LazyModel`, the concrete backends, and the
-    registry they are looked up in.
+    :class:`~lazy.models.lazy_model.LazyModel`, its classifier
+    :class:`~lazy.models.lazy_model.LazyClassifier`, the concrete backends,
+    and the registry they are looked up in.
 :mod:`lazy.pipeline`
     :class:`~lazy.pipeline.LazyPipeline`, a scikit-learn pipeline that keeps
     the density methods of the model at its end.
@@ -122,6 +123,7 @@ from lazy.models import get_estimator
 from lazy.models import GridCoverageWarning
 from lazy.models import is_cached
 from lazy.models import KumoQuantile
+from lazy.models import LazyClassifier
 from lazy.models import LazyEnsembleModel
 from lazy.models import LazyModel
 from lazy.models import LicenseWarning
@@ -162,6 +164,7 @@ __all__ = [
     "GridCoverageWarning",
     "ImportNameWarning",
     "KumoQuantile",
+    "LazyClassifier",
     "LazyEnsembleModel",
     "LazyModel",
     "LazyPipeline",

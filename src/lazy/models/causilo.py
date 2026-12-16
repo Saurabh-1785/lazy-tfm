@@ -238,6 +238,9 @@ class CausiloQuantile(
     ranking_versions = ("v1.5",)
     differentiable_missing = True
     recipes = _RECIPES
+    # Beyond 10 classes, Causilo's classifier runs error-correcting codes.
+    max_classes = dict.fromkeys(_RECIPES, 10)
+    many_classes = dict.fromkeys(_RECIPES, "ecoc")
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
@@ -259,6 +262,8 @@ class CausiloQuantile(
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -277,6 +282,8 @@ class CausiloQuantile(
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
 
     def _device_problem(self, device: str) -> str | None:
         if device.startswith("cuda") and not self.mixed_precision:

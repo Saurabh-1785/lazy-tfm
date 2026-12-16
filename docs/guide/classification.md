@@ -1,0 +1,115 @@
+# Classification
+
+A model that predicts a distribution over numbers can also predict one over
+classes: the class probabilities. LAZY reads a target as classes when its
+values say so, and every model then answers with the probability of each
+class instead of a density.
+
+```{note}
+The shared layer below is in place; each backend's own classifier is being
+added ([#695](https://github.com/biprateep/lazy-tfm/issues/695)). Until a
+backend has one, fitting it on classes raises `NotImplementedError` before
+any weights load, except on a boolean target, which it regresses on as 0 and
+1, as before, with a `FutureWarning`. Pass `task="regression"` to fit numbers
+as numbers.
+```
+
+## When a target is read as classes
+
+The `task` parameter, which every model takes, decides. `"regression"` and
+`"classification"` are taken as given. The default, `"auto"`, reads classes
+only from a target whose type says so:
+
+| Target | Read as |
+| ------ | ------- |
+| Strings or bytes, a pandas categorical (of numbers too), or an `object` array of anything but numbers | Classes, sorted (a categorical keeps its own order) |
+| Strings or bytes that all parse as finite numbers, such as `"1.5"` | Those numbers, with a warning that suggests `task="classification"` |
+| An ordered pandas categorical | Ordered classes (ordinal), in the categories' order |
+| Booleans | Two classes, with a `FutureWarning`, on a model that classifies; until a model does, the regression on 0 and 1 of LAZY 0.7, with a `FutureWarning` that it will change |
+| Integers | Numbers. With at most 20 distinct values in at least 20 times as many rows, a warning suggests `task="classification"` |
+| Floats | Numbers |
+
+Integers stay numbers because a count, an age in years or a redshift bin is
+as often a quantity as a label; the warning names the classifier for the
+cases that are labels. A label missing from the target (`None`, `NaN`)
+raises.
+
+## What a classifier returns
+
+After `fit`, `classes_` holds the labels in the order of every array of
+probabilities, and `task_` the task that was read.
+
+| Method | Returns |
+| ------ | ------- |
+| `predict` | Each row's most probable label. |
+| `predict_proba` | Each class's probability, shape `(n_samples, n_classes)`, in the order of `classes_`. |
+| `predict_log_proba` | Their logarithms. |
+| `predict_distribution` | A {class}`~lazy.distributions.CategoricalDistribution`: the probabilities with their labels, the mode, the entropy, sampling and credible sets; an ordinal one adds the CDF, quantiles and the PIT. |
+| `predict_set` | Each row's credible set, the most probable classes until their probability reaches `coverage`, as a boolean mask of shape `(n_samples, n_classes)`. |
+| `score` | Minus the class CDE loss, {func}`~lazy.metrics.class_cde_loss`, so higher is better. |
+| `evaluate` | The class scores below, as one row of a table. |
+
+The methods that need numbers (`predict_pdf`, `predict_cdf`,
+`predict_quantiles`, `predict_interval`, `predict_pit`) raise `TypeError` on
+a classifier.
+
+A context of one class needs no model: every row is that class with
+probability 1, and no weights load. A model takes a limited number of
+classes, which each backend lists, by version, in its `max_classes`; a
+target with more fails before any weights load, with an error that names the
+backends that take as many.
+
+## Scores
+
+The class CDE loss is the CDE loss (see {doc}`distributions`) under the
+counting measure: $\sum_k p_k^2 - 2 p_y$, which is the Brier score less 1. It
+is the score that ranks models in the same way the density CDE loss does,
+and is minus `score`. {mod}`lazy.metrics` has its companions, each lower
+being better except the accuracies:
+
+| Score | Function | Notes |
+| ----- | -------- | ----- |
+| Class CDE loss | {func}`~lazy.metrics.class_cde_loss` | Brier minus 1. |
+| Brier score | {func}`~lazy.metrics.brier_score` | $\sum_k (p_k - [k = y])^2$, scikit-learn's with `scale_by_half=False`. |
+| Log loss | {func}`~lazy.metrics.log_loss` | The NLL's counterpart, the probability floored at `1e-12`. |
+| Ranked probability score | {func}`~lazy.metrics.ranked_probability_score` | The CRPS's counterpart, for ordered classes only. |
+| Accuracy | {func}`~lazy.metrics.accuracy` | Of the most probable class. |
+| Balanced accuracy | {func}`~lazy.metrics.balanced_accuracy` | The mean of each true class's recall. |
+| Expected calibration error | {func}`~lazy.metrics.expected_calibration_error` | Of the top class, in 15 bins of equal counts. |
+
+{func}`~lazy.metrics.summarize_classes` tabulates them all, and
+{func}`~lazy.metrics.density_scorer` scores a classifier with the
+counterpart of the density score it names. A test label that the context
+never held raises, unless `unseen="floor"` scores it as a class of
+probability 0, with a warning.
+
+## With scikit-learn
+
+{class}`~lazy.models.lazy_model.LazyClassifier` is
+{class}`~lazy.models.lazy_model.LazyModel` with `task="classification"`,
+tagged as a classifier before it is fitted. scikit-learn's tools then treat
+it as one: {func}`~sklearn.model_selection.cross_val_score` splits it in
+stratified folds, and the meta-estimators that need a classifier take it.
+Its `score` is minus the class CDE loss, not the accuracy of scikit-learn's
+classifiers; pass `scoring="accuracy"` for that.
+
+```python
+import lazy
+
+model = lazy.LazyClassifier("tabpfn", n_estimators=4)
+```
+
+## Ensembles of classifiers
+
+A model's ensemble averages its members' probabilities, weighted as it
+weights their densities. A bagged member (`bag_size`) draws its rows
+stratified by class: every bag holds as many classes as it has room for, the
+largest first, and otherwise the classes' shares of the context. Like a model's columns, its classes can be presented in a
+different order to each member: `class_shuffle=True`, the default, lets
+each backend permute the classes per member as its own classifier does, and
+`provenance_` records the setting.
+
+A pool of models, {class}`~lazy.models.ensemble.LazyEnsembleModel`, does not
+classify yet: it raises `NotImplementedError` on a target of classes until
+the fourth pull request of
+[#695](https://github.com/biprateep/lazy-tfm/issues/695).

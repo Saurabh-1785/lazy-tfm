@@ -52,6 +52,8 @@ differs between backends, because the checkpoints do.
 | `device`              | `"auto"` (CUDA, then MPS, if available), `"cuda"`, `"cuda:1"`, `"mps"`, `"cpu"`, or a `torch.device`.                        | `"auto"`  |
 | `progress`            | A progress bar, over the query rows (TabFM: over its in-context stages): `"auto"` shows it on a terminal or in a notebook, `True` always, `False` never. | `"auto"`  |
 | `verbose`             | Print log messages to stdout.                                                                                                        | `False`   |
+| `task`                | `"auto"` reads a target of strings, booleans or a categorical as classes and numbers as numbers; `"regression"` or `"classification"` decides (see {doc}`classification`). | `"auto"`  |
+| `class_shuffle`       | Each member sees the classes in a different order, as the model's own classifier permutes them; recorded in `provenance_`.         | `True`    |
 | `version`             | Which pinned checkpoint (see {func}`lazy.list_versions`); `provenance_` records which one answered.                                  | per model |
 
 The `softmax_temperature`, `mixed_precision` and `outlier_threshold` actually
