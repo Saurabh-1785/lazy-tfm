@@ -2176,6 +2176,9 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
         patience=None,
         architecture=architecture,
         random_state=3,
+        # Every member, as the scenario was written: with one member a
+        # step, Causilo 1.5's network finds no better step than the start.
+        members_per_step=None,
     )
     fitted = _pipeline(model, **reducer.get_params()).fit(X, y)
     tab = fitted[0]
