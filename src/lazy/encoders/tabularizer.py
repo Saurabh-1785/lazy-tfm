@@ -1374,13 +1374,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 if self._reads_items(column)
                 else None
             )
-            moved: tuple[str, ...] = ()
-            if block is not None:
-                encoder, moved = encoder._beside_statistics()  # noqa: SLF001 - the encoders' contract.
-            encoders[column] = encoder
             items = _read(encoder, steps, frame.iloc[:, position])
             for step in steps:
                 items = step.fit_transform(items)
+            moved: tuple[str, ...] = ()
+            if block is not None:
+                encoder, moved = encoder._beside_statistics(items)  # noqa: SLF001 - the encoders' contract.
+            encoders[column] = encoder
             augmentations[column] = steps
             if block is not None:
                 statistics[column] = _seeded(
