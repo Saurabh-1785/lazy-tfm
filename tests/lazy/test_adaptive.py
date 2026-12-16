@@ -5,6 +5,7 @@
 import dataclasses
 import pickle
 import re
+import types
 
 import fakes
 from fakes import causilo as fake_causilo
@@ -1306,14 +1307,19 @@ def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=None,
         reducer=encoders.AdaptiveReducer(
-            module, n_steps=3, learning_rate=1e-2, validate_every=1
+            module,
+            n_steps=3,
+            learning_rate=1e-2,
+            validate_every=1,
+            members_per_step=None,
         ),
         table="reduce",
         statistics=False,
     )
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
-    # Recorded with every row mapped in each pass of training; mapping
-    # only the rows a pass reads moves them by about 1e-2. Machines differ
+    # Recorded with every row mapped, and every member run, in each pass of
+    # training; mapping only the rows a pass reads moves them by about
+    # 1e-2. Machines differ
     # by about 1e-8, through float rounding over the training steps.
     pinned = [
         [-0.14721366611853426, -0.4420775503241127, 0.5087053001240148],
@@ -1419,6 +1425,8 @@ def test_episode_sizes_are_capped_by_the_rows_of_the_split(
         ({"validate_first": 2.5}, TypeError),
         ({"validate_every": 0}, ValueError),
         ({"patience": 0}, ValueError),
+        ({"members_per_step": 0}, ValueError),
+        ({"members_per_step": 1.5}, TypeError),
     ],
 )
 def test_a_size_or_count_that_is_not_a_positive_integer_is_refused(
@@ -1444,6 +1452,74 @@ def test_a_pickle_without_the_later_settings_gets_those_of_its_training():
     )
     assert sklearn_base.clone(restored).get_params() == params
     assert "validate_every=1" in repr(restored)
+
+
+def test_a_pickle_from_before_members_per_step_runs_every_member():
+    reducer = encoders.AdaptiveReducer()
+    del reducer.members_per_step
+    restored = pickle.loads(pickle.dumps(reducer))
+    assert restored.get_params()["members_per_step"] is None
+
+
+def _member_passes(model, data, monkeypatch, **reducer):
+    """The members that each pass of a reducer's training runs.
+
+    Returns:
+        A tuple (training, validation, history): the members of each
+        training pass, a tuple of their indices, or None for every member;
+        those of each validation pass; and the reducer's ``history_``.
+    """
+    X, y = _as_images(data[0]), data[1]
+    passes = []
+    density = _adaptive.differentiable.density
+
+    def recorded(*args, members=None, **kwargs):
+        passes.append(
+            (
+                torch.is_grad_enabled(),
+                None if members is None else tuple(members.tolist()),
+            )
+        )
+        return density(*args, members=members, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_adaptive.differentiable, "density", recorded)
+        history = _pipeline(model, **reducer).fit(X, y)[0].history_
+    return (
+        [members for grad, members in passes if grad],
+        [members for grad, members in passes if not grad],
+        history,
+    )
+
+
+def test_each_training_step_runs_members_drawn_by_the_seed(
+    model, data, monkeypatch
+):
+    training, validation, _ = _member_passes(
+        model, data, monkeypatch, n_steps=9
+    )
+    # One of the model's 2 members per step, by default; every member
+    # for the validation loss.
+    assert len(training) == 10 and set(training) == {(0,), (1,)}
+    assert validation and all(members is None for members in validation)
+    again, _, _ = _member_passes(model, data, monkeypatch, n_steps=9)
+    assert again == training
+
+
+@pytest.mark.parametrize(("n_estimators", "per_step"), [(2, 2), (2, 3), (1, 1)])
+def test_steps_of_every_member_train_as_members_per_step_none(
+    model, data, monkeypatch, n_estimators, per_step
+):
+    model = sklearn_base.clone(model).set_params(n_estimators=n_estimators)
+    every, _, history = _member_passes(
+        model, data, monkeypatch, n_steps=3, members_per_step=None
+    )
+    drawn, _, same = _member_passes(
+        model, data, monkeypatch, n_steps=3, members_per_step=per_step
+    )
+    # No member is drawn, so the steps' episodes are those of None too.
+    assert every == drawn == [None] * 4
+    pd.testing.assert_frame_equal(same, history)
 
 
 def test_a_narrow_output_grid_does_not_narrow_the_training_queries(
@@ -1555,13 +1631,17 @@ def _scripted_training(monkeypatch, losses, floor=None, **settings):
     y = np.zeros(50)
     rng = np.random.default_rng(0)
     parts = reducer.split(len(y), rng)
+    # A backend of one member, whose pass the density above replaces.
+    backend = types.SimpleNamespace(
+        member_groups_=[types.SimpleNamespace(n_members=1)]
+    )
     kept, history, step = encoders._adaptive.train(
         reducer,
         [weight],
         lambda drop, rows: weight * torch.ones(len(rows), 1),
         y,
         parts,
-        None,
+        backend,
         lambda: "network",
         rng,
         None,

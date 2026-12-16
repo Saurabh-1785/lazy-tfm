@@ -102,7 +102,16 @@ When it is true, every step that the backend's package fitted on the fit's
 context is fitted again on the context passed, as a fit on it would fit it:
 `lazy.testing`'s `the_gradient_pass_follows_a_context_that_moves` checks that
 the pass on a context moved nonlinearly gives the means of `predict` of the
-model fitted on it. TabPFN's builds on upstream's `differentiable_input`;
+model fitted on it. It also takes a keyword `members`, the positions in the
+group of the members to run, passed only when some but not all of the
+group's members run, as at an adaptive reducer's training step
+(`members_per_step`); the pass then runs those members alone and combines
+them as it combines the group's, each member counted once, and an adaptive
+reducer refuses a backend whose hook does not take it unless
+`members_per_step=None`. A member keeps its own randomness, such as its
+column order or its seed: `lazy.models._differentiable.member_runs` maps
+members to the runs of a package that runs fewer members than the group
+serves. TabPFN's builds on upstream's `differentiable_input`;
 TabICL's writes upstream's preprocessing in torch, fitting upstream's encoder
 and ensemble generator again on a context that moves, and runs its network's
 training forward, which gives the inference forward's quantiles; LimiX-2's refits

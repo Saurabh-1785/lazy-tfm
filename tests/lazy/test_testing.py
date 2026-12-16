@@ -153,19 +153,15 @@ def test_a_pass_written_before_context_moves_still_serves_a_fixed_context(
         checks["the_gradient_pass_follows_a_context_that_moves"]()
 
 
-def test_an_adaptive_reducer_refuses_a_pass_that_takes_no_context_moves(
-    monkeypatch,
-):
-    pytest.importorskip("torch")
-    fakes.install("limix", monkeypatch)
-    _without_context_moves(monkeypatch)
+def _fit_behind_a_reducer(**reducer):
+    """Fits LimiX's fake, of 2 members, behind an adaptive reducer."""
     rng = np.random.default_rng(0)
     X = pd.DataFrame({"curve": [rng.normal(size=(1, 1, 4)) for _ in range(60)]})
     pipeline = lazy.make_pipeline(
         lazy.Tabularizer(
             {"curve": lazy.image.Pixels(size=1, n_channels=4)},
             n_columns=2,
-            reducer=lazy.encoders.AdaptiveReducer(n_steps=1),
+            reducer=lazy.encoders.AdaptiveReducer(n_steps=1, **reducer),
         ),
         lazy.LazyModel(
             "limix",
@@ -176,7 +172,39 @@ def test_an_adaptive_reducer_refuses_a_pass_that_takes_no_context_moves(
             outlier_threshold=None,
         ),
     )
+    return pipeline.fit(X, rng.normal(size=60))
+
+
+def test_an_adaptive_reducer_refuses_a_pass_that_takes_no_context_moves(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    fakes.install("limix", monkeypatch)
+    _without_context_moves(monkeypatch)
     with pytest.raises(
         ValueError, match="_forward_group takes no context_moves"
     ):
-        pipeline.fit(X, rng.normal(size=60))
+        _fit_behind_a_reducer()
+
+
+def test_a_reducer_runs_some_members_only_of_a_pass_that_takes_members(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    fakes.install("limix", monkeypatch)
+    forward = lazy.LimiXBarDistribution._forward_group
+
+    def without_members(
+        self, handle, X, y, query, group, *, context_moves=False
+    ):
+        """LimiX's pass as a backend wrote it before ``members``."""
+        return forward(
+            self, handle, X, y, query, group, context_moves=context_moves
+        )
+
+    monkeypatch.setattr(
+        lazy.LimiXBarDistribution, "_forward_group", without_members
+    )
+    with pytest.raises(ValueError, match="_forward_group takes no members"):
+        _fit_behind_a_reducer()
+    _fit_behind_a_reducer(members_per_step=None)

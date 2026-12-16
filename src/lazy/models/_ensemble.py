@@ -32,7 +32,14 @@ Typical usage example:
 from __future__ import annotations
 
 import abc
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import (
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 import contextlib
 import functools
 import itertools
@@ -597,6 +604,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         group: _members.MemberGroup,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchDensity:
         """Predicts one group's densities on torch's autograd graph.
 
@@ -625,6 +633,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 ``the_gradient_pass_follows_a_context_that_moves`` checks.
                 It is passed only when true, so a backend written before it
                 still serves a context that does not move.
+            members: The positions in the group of the members to run, in
+                increasing order, or None for every member. The answer is
+                then those members' combination, as the group combines all
+                of its members, and the graph holds those members alone
+                (:func:`lazy.models._differentiable.member_runs`). It is
+                passed only for some of the group's members, so a backend
+                written before it still serves a pass of every member.
 
         Returns:
             The densities of the queries.
@@ -634,7 +649,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ValueError: If the group's recipe is not differentiable.
         """
         # Unused: a backend implements this.
-        del handle, X, y, query, group, context_moves
+        del handle, X, y, query, group, context_moves, members
         raise NotImplementedError(
             f"{type(self).__name__} has no differentiable forward pass"
         )
@@ -679,6 +694,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         group: _members.MemberGroup,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> list[_differentiable.TorchQuantiles]:
         """Predicts each member of one group on torch's autograd graph.
 
@@ -688,13 +704,14 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         arguments are :meth:`_forward_group`'s.
 
         Returns:
-            One density per member of the group, in member order.
+            One density per member run (``members``, or every member of
+            the group), in member order.
 
         Raises:
             NotImplementedError: Unless the backend implements it.
         """
         # Unused: a backend implements this.
-        del handle, X, y, query, group, context_moves
+        del handle, X, y, query, group, context_moves, members
         raise NotImplementedError(
             f"{type(self).__name__} has no differentiable forward pass"
         )
@@ -706,6 +723,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         y: npt.ArrayLike,
         *,
         context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchMixture | _differentiable.TorchQuantiles:
         """The model's densities for ``query``, on torch's autograd graph.
 
@@ -732,6 +750,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 context (:meth:`_forward_group`). A transform or a clip that
                 lazy fitted on that context is a constant on the graph, so
                 it would not follow ``X``: such a fit is then refused.
+            members: The indices in the ensemble of the members to run, or
+                None for every member. The densities are then those of an
+                ensemble of these members alone, pooled as
+                :meth:`predict_distribution` pools every member: a group
+                runs only its members among them (:meth:`_forward_group`),
+                weighted by their number, and a group with none does not
+                run.
 
         Returns:
             The pooled densities, whose :meth:`log_prob` keeps the
@@ -783,9 +808,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 forward_members, context_moves=True
             )
             forward_group = functools.partial(forward_group, context_moves=True)
+        chosen = None if members is None else set(members)
         # Histograms, or quantiles under "quantile_average"; each member's
-        # quantiles under a trim, which spans every member, as predicting.
+        # quantiles under a trim, which spans every member run, as
+        # predicting.
         parts: list[Any] = []
+        # The members each group runs.
+        counts = []
         for handle, group, fitted, clipper in zip(
             self.handles_,
             self.member_groups_,
@@ -793,6 +822,21 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             self.clippers_,
             strict=True,
         ):
+            positions = [
+                position
+                for position, member in enumerate(group.members)
+                if chosen is None or member.index in chosen
+            ]
+            if not positions:
+                continue
+            counts.append(len(positions))
+            # Only for some of the group's members, so that a hook written
+            # before the argument still serves a pass of every member.
+            some = (
+                {"members": positions}
+                if len(positions) < group.n_members
+                else {}
+            )
             rows = slice(None) if group.rows is None else group.rows
             args = (
                 handle,
@@ -802,22 +846,28 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 group,
             )
             if trimmed:
-                members = forward_members(*args)
-                if len(members) != group.n_members:
+                answers = forward_members(*args, **some)
+                if len(answers) != len(positions):
                     raise RuntimeError(
                         f"{type(self).__name__}._forward_members returned "
-                        f"{len(members)} members for a group of "
-                        f"{group.n_members}"
+                        f"{len(answers)} members for {len(positions)}"
                     )
-                parts.extend(members)
+                parts.extend(answers)
             else:
-                parts.append(forward_group(*args))
+                parts.append(forward_group(*args, **some))
+        if not parts:
+            raise ValueError(
+                "members must hold the index of a member of the ensemble,"
+                f" below {sum(g.n_members for g in self.member_groups_)};"
+                f" got {sorted(chosen or ())}"
+            )
         return self._pooled(
             parts,
             _differentiable.TorchQuantiles,
             lambda parts, weights: _differentiable.TorchMixture(
                 tuple(parts), weights
             ),
+            None if chosen is None else np.array(counts, float) / sum(counts),
         )
 
     def _check_differentiable(self, context_moves: bool = False) -> None:
@@ -1635,6 +1685,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         quantiles: type[distributions.QuantileDistribution]
         | type[_differentiable.TorchQuantiles],
         mixture: Callable[[list[Any], _typing.FloatArray], Any],
+        weights: _typing.FloatArray | None = None,
     ) -> Any:
         """Parts pooled as ``member_combination`` says, numpy or torch alike.
 
@@ -1644,6 +1695,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 ``trimmed_average``: ``QuantileDistribution`` or
                 ``TorchQuantiles``.
             mixture: Mixes parts with the groups' weights.
+            weights: Each group's weight, summing to 1, shape (n_parts,),
+                or None for its share of the members
+                (:meth:`_group_weights`). A trim ignores it.
 
         Returns:
             The pooled answer.
@@ -1652,7 +1706,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             return quantiles.trimmed_average(
                 parts, self._member_trim_fraction()
             )
-        weights = self._group_weights()
+        if weights is None:
+            weights = self._group_weights()
         if self.member_combination == "quantile_average":
             return quantiles.average(parts, weights)
         return mixture(parts, weights)

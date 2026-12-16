@@ -1390,6 +1390,37 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
 
 
 @pytest.mark.checkpoint
+def test_a_pass_of_one_member_is_that_member_of_the_whole_on_the_checkpoint():
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(120, 3))
+    y = 2.0 + X[:, 0] + 0.1 * rng.normal(size=120)
+    model = lazy.TabICLQuantile(
+        n_estimators=4,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X[:100], y[:100])
+    args = (torch.tensor(X[100:]), torch.tensor(X[:100]), y[:100])
+    singles = np.array(
+        [
+            model._differentiable_density(*args, members=[m]).locs.numpy()
+            for m in range(4)
+        ]
+    )
+    assert not np.allclose(singles[0], singles[1])
+    # The network runs the members of a pass together, and upstream averages
+    # their quantiles, in float32: to about 2e-6 of the spread.
+    np.testing.assert_allclose(
+        singles.mean(axis=0),
+        model._differentiable_density(*args).locs.numpy(),
+        rtol=0,
+        atol=2e-5 * y.std(),
+    )
+
+
+@pytest.mark.checkpoint
 def test_a_pass_on_a_moved_context_predicts_as_a_fit_on_it_on_the_checkpoint():
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(0)

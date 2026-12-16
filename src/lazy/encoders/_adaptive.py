@@ -75,6 +75,10 @@ LATER_SETTINGS: dict[str, Any] = {
 }
 """The settings added with the networks of full width, at their defaults."""
 
+MEMBER_SETTINGS: dict[str, Any] = {"members_per_step": None}
+"""The setting added with steps through some members, at the value of the
+training before it, which ran every member."""
+
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
     """The settings of a reducer that trains through the model.
@@ -114,6 +118,14 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     prediction's on the same context. The model is
     fitted on, and the validation queries read, the support of the first
     episode.
+
+    Each step runs some of the model's members, drawn at random
+    (``members_per_step``), by default one. The step then lowers the loss
+    of that member's density, or of those members' ensemble, rather than
+    of the model's whole ensemble, which combines every member; a step's
+    memory and time grow with its members, not with the ensemble's. The
+    validation loss, and so the best step and the comparison with the
+    default, read every member.
 
     A model that ranks each value among the support rows' values of its
     column, as TabPFN v3.5 does, trains through its exact ranks, whose
@@ -192,6 +204,13 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             positive integer, or ``None`` for the number that
             ``query_fraction`` gives, which also caps it. The autograd
             graph of a step grows with it.
+        members_per_step: The members of the model's ensemble that each
+            training step runs, a positive integer, or ``None`` for every
+            member. They are drawn anew at each step, without replacement,
+            from the generator of ``random_state``, and combined as the
+            model combines its members; a number of at least the model's
+            members runs every member. The autograd graph of a step, and
+            its time, grow with them.
         block_dropout: The probability that a training step treats an
             item of a row as missing, its embedding and its block of
             statistics together, in [0, 1), so that the network learns to
@@ -221,6 +240,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         query_fraction: float = 0.2,
         support_size: int | None = None,
         query_size: int | None = 256,
+        members_per_step: int | None = 1,
         block_dropout: float = 0.1,
         random_state: int | None = 0,
     ) -> None:
@@ -238,6 +258,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.query_fraction = query_fraction
         self.support_size = support_size
         self.query_size = query_size
+        self.members_per_step = members_per_step
         self.block_dropout = block_dropout
         self.random_state = random_state
 
@@ -254,11 +275,17 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         :data:`LATER_SETTINGS`: its ``"mlp"`` network, a residual on the
         principal components, no longer trains, so a refit trains the
         default design. A module trains as before, by Adam without decay.
+        A pickle from before ``members_per_step`` runs every member at
+        each step (:data:`MEMBER_SETTINGS`), as it trained.
 
         Args:
             state: The pickled ``__dict__``.
         """
-        for name, value in {**FORMER_SETTINGS, **LATER_SETTINGS}.items():
+        for name, value in {
+            **FORMER_SETTINGS,
+            **LATER_SETTINGS,
+            **MEMBER_SETTINGS,
+        }.items():
             state.setdefault(name, value)
         super().__setstate__(state)
 
@@ -317,7 +344,12 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 max_val=1.0,
                 include_boundaries="neither",
             )
-        for name in ("support_size", "query_size", "patience"):
+        for name in (
+            "support_size",
+            "query_size",
+            "patience",
+            "members_per_step",
+        ):
             if getattr(self, name) is not None:
                 validation.check_scalar(
                     getattr(self, name), name, numbers.Integral, min_val=1
@@ -739,9 +771,11 @@ def train(  # noqa: GS030 - scikit-learn's y.
     and the validation queries, before the training pass holds its graph.
     The support's columns are constants of each pass, inside
     :func:`lazy.models._differentiable.constant_context`, so a backend
-    that can encode them once without autograd does. A step whose training
-    loss is not finite makes no update. Validation runs at every step
-    through ``validate_first``, then at each multiple of
+    that can encode them once without autograd does. Each step's training
+    pass runs ``members_per_step`` of the backend's members, drawn from
+    ``rng`` after the step's episode; each validation runs every member. A
+    step whose training loss is not finite makes no update. Validation runs
+    at every step through ``validate_first``, then at each multiple of
     ``validate_every``, and at the last. Training stops after
     ``patience`` validations in a row without a lower validation loss, at
     step ``validate_first`` at the earliest. The optimizer is AdamW with
@@ -758,9 +792,10 @@ def train(  # noqa: GS030 - scikit-learn's y.
         y: Every row's target, shape (n_rows,).
         parts: What :meth:`AdaptiveReducer.split` gives.
         backend: A backend fitted on the support rows, with a
-            differentiable forward pass.
+            differentiable forward pass and its ``member_groups_``.
         snapshot: Gives a copy of the network at its current weights.
-        rng: The generator that draws the episodes.
+        rng: The generator that draws the episodes and the members of
+            each step.
         askable: Whether each row is preferred as a training query, shape
             (n_rows,), or None for no preference: under the NLL, a row
             whose target is outside the model's buckets has no density
@@ -779,12 +814,13 @@ def train(  # noqa: GS030 - scikit-learn's y.
         A tuple (kept, history, step): the snapshot of the step with the
         lowest finite validation loss, or of step 0 if none is finite, or
         ``None`` if it does not improve on ``floor``; the (training,
-        validation) loss of each step run, the validation loss ``NaN``
-        where none ran; and that step.
+        validation) loss of each step run, the training loss that of the
+        step's members, the validation loss ``NaN`` where none ran; and
+        that step.
 
     Raises:
-        ValueError: If the backend refuses the pass, or torch's inference
-            mode is on.
+        ValueError: If the backend refuses the pass, or a pass of some of
+            its members, or torch's inference mode is on.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
@@ -793,11 +829,24 @@ def train(  # noqa: GS030 - scikit-learn's y.
     support, queries, held_out = parts
     pool = np.setdiff1d(np.arange(len(y)), held_out)
     sizes = (len(support), len(queries))
+    n_members = sum(group.n_members for group in backend.member_groups_)
+    per_step = reducer.members_per_step
+    if per_step is not None and per_step < n_members:
+        differentiable.check_member_choice(backend, label)
+    else:
+        per_step = None
 
     def losses(
-        columns: Any, context: _typing.IntArray, rows: _typing.IntArray
+        columns: Any,
+        context: _typing.IntArray,
+        rows: _typing.IntArray,
+        members: _typing.IntArray | None = None,
     ) -> Any:
-        """The loss of each of some rows, whose columns follow the context's."""
+        """The loss of each of some rows, whose columns follow the context's.
+
+        ``members`` are the indices of the model's members to run, or None
+        for every member.
+        """
         # The network moves the context's columns at every step; the
         # gradient reaches it through the queries' columns alone.
         n_context = len(context)
@@ -808,6 +857,7 @@ def train(  # noqa: GS030 - scikit-learn's y.
             columns[:n_context].detach(),
             y[context],
             context_moves=True,
+            members=members,
         )
         if objective == "crps":
             return density.crps(y[rows], grid)
@@ -835,6 +885,11 @@ def train(  # noqa: GS030 - scikit-learn's y.
     with torch.enable_grad(), differentiable.constant_context():
         for step in range(reducer.n_steps + 1):
             episode = _episode(pool, *sizes, rng, askable)
+            members = (
+                None
+                if per_step is None
+                else np.sort(rng.choice(n_members, per_step, replace=False))
+            )
             columns = features(True, np.concatenate(episode))
             if diverged(columns):
                 break
@@ -851,7 +906,7 @@ def train(  # noqa: GS030 - scikit-learn's y.
                         break
                     held_losses = losses(checked, support, held_out)
                     held = float(held_losses.mean())
-            value = losses(columns, *episode).mean()
+            value = losses(columns, *episode, members).mean()
             history.append((float(value.detach()), held))
             if held < best:
                 kept, best, best_step, waited = snapshot(), held, step, 0

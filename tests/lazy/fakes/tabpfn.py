@@ -80,10 +80,15 @@ def _ranks(network, queries, context):
 
 
 class Executor:
-    """Stands in for upstream's inference engine, which holds the network."""
+    """Stands in for upstream's inference engine, which holds the network.
 
-    def __init__(self, models):
+    Its ``ensemble_members`` are the members that :meth:`Regressor.forward`
+    runs, one per config, as upstream's engine holds them.
+    """
+
+    def __init__(self, models, members=()):
         self.models = models
+        self.ensemble_members = list(members)
 
     def _set_models(self, models):
         """Hands the engine its networks, as upstream's unpickling does."""
@@ -201,6 +206,7 @@ class Regressor:
         self.ensemble_configs_, _ = self._initialize_for_differentiable_input(
             X=X, rng=None
         )
+        self.executor_ = Executor(self.models_, self.ensemble_configs_)
         self.context_ = X
         return self
 
@@ -231,7 +237,7 @@ class Regressor:
         signal = signal + _ranks(self.models_[0], X, context)
         centres = torch.linspace(-1.0, 1.0, N_BUCKETS, dtype=X.dtype)
         logits = -4.0 * (centres - signal[:, None]) ** 2
-        members = [logits] * self.kwargs["n_estimators"]
+        members = [logits] * len(self.executor_.ensemble_members)
         borders = self.znorm_space_bardist_.borders.numpy()
         return None, members, [borders] * len(members)
 
