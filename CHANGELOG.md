@@ -10,16 +10,18 @@ change the API.
 ### Added
 
 - `Tabularizer` takes `noise_floor`, `False` by default. With
-  `noise_floor=True`, each source reduced by `"pca"` keeps only the principal
-  components whose eigenvalue on its standardized columns exceeds the
-  Marchenko-Pastur edge $(1 + \sqrt{m / (n - 1)})^2$ of its $m$ columns that
-  vary and $n$ rows, and always its first; the columns it leaves go to the
-  other sources that share the budget, so a narrow table selected by
-  `"corr"` is no longer cut for a wide embedding's noise. A selection,
-  `"pls"` and `"random"` are ranked as without it. `noise_floor_` gives each
-  source it cut, with the number of components above its edge and the edge,
-  and a budget that it leaves short warns, naming them. With it off, the
-  output is unchanged
+  `noise_floor=True`, each embedding of a column of items that shares the
+  budget and is reduced by `"pca"` keeps only the principal components whose
+  eigenvalue on its standardized columns exceeds the Marchenko-Pastur edge
+  $(1 + \sqrt{m / (n - 1)})^2$ of its $m$ columns that vary and $n$ rows,
+  and always its first; the columns it leaves go to the other sources that
+  share the budget, so a narrow table selected by `"corr"` is no longer cut
+  for a wide embedding's noise. The table under any `table`, the blocks of
+  statistics, a source with a budget of its own, `"pls"` and `"random"` are
+  ranked as without it, and sources that fit in the budget pass whole.
+  `noise_floor_` gives each embedding it cut, with the number of components
+  above its edge and the edge; a budget that the floor alone leaves short
+  does not warn. With it off, the output is unchanged
   ([#696](https://github.com/biprateep/lazy-tfm/issues/696)).
 - `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
   files hold, for all 32,926 objects of the Deep Drilling Fields, the 227

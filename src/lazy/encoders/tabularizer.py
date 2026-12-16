@@ -296,11 +296,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     its principal components, as ``reducer`` says. A source has only the
     components that its rows in the context span beyond the rounding of its
     precision, so sources with fewer in all give fewer columns, with a
-    warning. With ``noise_floor=True``, a source cut to its principal
-    components has only those whose eigenvalue, on its standardized
-    columns, exceeds its noise edge ``(1 + sqrt(m / (n - 1)))**2`` for its
-    ``m`` columns that vary and ``n`` rows, and always its first; a
-    selection, ``"pls"`` and ``"random"`` are ranked as without it.
+    warning. With ``noise_floor=True``, an embedding of a column of items
+    that shares the budget and is cut to its principal components has only
+    those whose eigenvalue, on its standardized columns, exceeds its noise
+    edge ``(1 + sqrt(m / (n - 1)))**2`` for its ``m`` columns that vary
+    and ``n`` rows, and always its first. The table, the blocks of
+    statistics, a source with a budget of its own and the sources of
+    ``"pls"`` and ``"random"`` are ranked as without it.
     :doc:`/guide/encoders` gives the equations. Sources that have
     no more than ``n_columns`` columns between them pass unchanged: the
     embeddings with their encoders' names, and the table's columns as
@@ -471,13 +473,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             every source, and only a table that passes unchanged by
             ``columns=None`` passes beside it; to leave a column out, drop
             it from ``X``.
-        noise_floor: Whether each source cut to its principal components
+        noise_floor: Whether each embedding of a column of items that
+            shares the budget and is cut to its principal components
             (``"pca"``) keeps only those above its noise edge, as the
             Marchenko-Pastur law places it for its columns and rows, and
             always its first; the others go to the sources still sharing
             the budget. ``False`` (the default) keeps every component that
-            the rows span. A source that is selected, or cut by ``"pls"``
-            or ``"random"``, is ranked as without it.
+            the rows span. The table, under any ``table``, the blocks of
+            statistics, a source with a budget of its own, and the
+            sources of ``"pls"`` and ``"random"`` are ranked as without
+            it. It acts only when the sources overflow the budget: those
+            that fit in it pass whole. It is a heuristic for the budget of
+            a small context, not a test against noise: the edge's unit is
+            the columns' mean variance, so it cuts real directions when a
+            few dominate, as :doc:`/guide/encoders` shows.
         remainder: What becomes of the columns not in ``columns`` before
             they form the table: ``"passthrough"`` keeps them, ``"drop"``
             drops them, and a transformer transforms them, as in
@@ -521,12 +530,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             unchanged.
         remainder_scale_: Their standard deviation, 1 for a column that
             is constant or has no finite value, of that shape.
-        noise_floor_: The sources whose components ``noise_floor`` cut,
-            keyed as :attr:`methods_`: each value is a pair (k, edge), the
-            number of its principal components whose eigenvalue on its
-            standardized columns exceeds ``edge``, its noise edge, at least
-            1. Its share is at most k. Empty when ``noise_floor`` is
-            ``False``, or it cut none.
+        noise_floor_: The embeddings whose components ``noise_floor``
+            cut, keyed as :attr:`methods_`: each value is a pair (k,
+            edge), the number of its principal components whose
+            eigenvalue on its standardized columns exceeds ``edge``, its
+            noise edge, at least 1. Its share is at most k. Empty when
+            ``noise_floor`` is ``False``, or it cut none. A budget that
+            the floor alone leaves short does not warn; this records it.
         weights_: The factor of each source, in the order of the keys of
             :attr:`methods_`: each column's embedding, then its block of
             statistics if it has one, and the table last if it is one;
@@ -1717,19 +1727,30 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # remainder gives them.
         sizes = [*widths, len(self._rest_names)]
         found: dict[tuple[int, str, int, bool], tuple[Any, ...]] = {}
-        # The sources whose components the noise floor cut, (k, edge) by
-        # place, of the methods of the last ranking.
-        cut: dict[int, tuple[int, float]] = {}
+        # The embeddings whose components the noise floor cut, by place, of
+        # the methods of the last ranking: the components kept, the edge
+        # that stopped them, and the components the rows span.
+        cut: dict[int, tuple[int, float, int]] = {}
 
         def directions(
             index: int, kind: str, cap: int
         ) -> tuple[tuple[Any, Any], _typing.FloatArray]:
             """A source's directions by ``kind``, at most ``cap``, cached.
 
-            The noise floor cuts those of a source cut to its principal
-            components alone, and ``cut`` records it.
+            The noise floor cuts those of an embedding that shares the
+            budget and is cut to its principal components alone, and
+            ``cut`` records it.
             """
-            floored = bool(self.noise_floor) and methods[index] == "pca"
+            # A block of statistics and the table are columns made by hand,
+            # and a budget of its own leaves no column to the others: the
+            # floor leaves them whole.
+            floored = (
+                bool(self.noise_floor)
+                and methods[index] == "pca"
+                and index < len(keys)
+                and keys[index][0] == "items"
+                and index not in plan.own
+            )
             if (index, kind, cap, floored) not in found:
                 rows = rows_of_source[index]
                 # Classes reach "corr" alone; "pls" reads numbers.
@@ -1872,7 +1893,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 "pca" if method == "pls" else method for method in methods
             ]
         labels = [*keys, ("table", None)]
-        fitted["noise_floor_"] = {labels[index]: cut[index] for index in cut}
+        fitted["noise_floor_"] = {
+            labels[index]: (k, edge) for index, (k, edge, _) in cut.items()
+        }
         if "pls" not in methods:
             self._warn_short(*first, starts, pool, budget, plan, cut)
         elif unfilled:
@@ -2104,9 +2127,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         pooled: Sequence[int],
         target: int,
         plan: _Plan,
-        cut: Mapping[int, tuple[int, float]],
+        cut: Mapping[int, tuple[int, float, int]],
     ) -> None:
         """Warns of each budget whose sources span fewer columns than it.
+
+        A budget that the noise floor alone leaves short, whose sources
+        span its columns without it, does not warn: :attr:`noise_floor_`
+        records the cut.
 
         Args:
             kept: The components kept, as positions in ``owners``.
@@ -2116,24 +2143,28 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             pooled: The sources that share ``target``.
             target: The budget they share.
             plan: The plan, whose ``own`` caps the other sources.
-            cut: The sources whose components the noise floor cut, by
-                place: the number above their edge, and the edge.
+            cut: The embeddings whose components the noise floor cut, by
+                place: the number kept, the edge, and the number the rows
+                span.
 
         Warns:
             LazyWarning: If a budget keeps fewer columns than it asks of
-                its sources' columns; it names the sources that the noise
-                floor cut, if it cut one of the budget's.
+                its sources' columns, and would without the noise floor.
         """
         spans = np.diff(starts).tolist()
         got = np.array(owners, dtype=int)[kept]
         labels = self._source_labels()
         # Each budget: its words, the columns it asks, those it keeps.
+        owned = np.array(owners, dtype=int)
+        # The components each budget's sources span without the floor.
+        dropped = {index: spanned - k for index, (k, _, spanned) in cut.items()}
         budgets = [
             (
                 self._budget_words(target, pooled),
                 min(target, sum(spans[index] for index in pooled)),
                 int(np.isin(got, pooled).sum()),
-                [index for index in pooled if index in cut],
+                int(np.isin(owned, pooled).sum())
+                + sum(dropped.get(index, 0) for index in pooled),
             )
         ]
         budgets.extend(
@@ -2141,32 +2172,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 f"the budget of {labels[index]!r}, {cap},",
                 min(cap, spans[index]),
                 int((got == index).sum()),
-                [index] if index in cut else [],
+                int((owned == index).sum()),
             )
             for index, cap in plan.own.items()
         )
         reason = "too few rows or linearly dependent columns"
-        for words, asked, found, floored in budgets:
-            if found >= asked:
-                continue
-            if floored:
-                cuts = "; ".join(
-                    f"{labels[index]!r} has {cut[index][0]} principal"
-                    f" components above its noise edge, {cut[index][1]:.3g}"
-                    for index in floored
-                )
+        for words, asked, found, spanned in budgets:
+            if found < asked and spanned < asked:
                 _warnings.warn(
-                    f"the sources reduced to {words} span only {found}"
-                    " directions in the context above the noise floor"
-                    f" (noise_floor=True), so they keep {found} columns:"
-                    f" {cuts}",
-                    _warnings.LazyWarning,
-                )
-            else:
-                _warnings.warn(
-                    f"the sources reduced to {words} span only {found}"
-                    f" directions in the context, which has {reason}, so"
-                    f" they keep {found} columns",
+                    f"the sources reduced to {words} span only"
+                    f" {min(spanned, asked)} directions in the context,"
+                    f" which has {reason}, so they keep {found} columns",
                     _warnings.LazyWarning,
                 )
 
@@ -2291,7 +2307,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         _typing.FloatArray,
         _typing.FloatArray,
         _typing.FloatArray,
-        tuple[int, float] | None,
+        tuple[int, float, int] | None,
     ]:
         """The directions of one source, and the score that ranks each.
 
@@ -2320,8 +2336,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             shape (width,); the directions as rows, shape (n_directions,
             width); the score of each, shape (n_directions,), by which
             :meth:`_fit_reduction` ranks the directions of all sources;
-            and, if the floor cut some of them, the number kept and the
-            edge, else ``None``.
+            and, if the floor cut some of them, the number kept, the edge
+            that stopped them and the number before the cut, else
+            ``None``.
         """
         factor, total = weight
         seed = 0 if self.random_state is None else self.random_state
@@ -2344,9 +2361,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
             cut = None
             if floor is not None:
-                above, edge = _above_noise(source - mean, variances, floor)
-                if above < len(variances):
-                    cut = (above, edge)
+                # The trace of the covariance, over every component.
+                total_variance = float(np.square(source - mean).sum()) / max(
+                    len(source) - 1, 1
+                )
+                above, edge = _above_noise(
+                    variances, total_variance, floor, len(source)
+                )
+                if edge is not None:
+                    cut = (above, edge, len(variances))
                     directions = directions[:above]
                     variances = variances[:above]
             return mean, directions, variances * factor**2, cut
@@ -3583,35 +3606,43 @@ def _noise_edge(n_varying: int, n_rows: int) -> float:
 
 
 def _above_noise(
-    centred: _typing.FloatArray, variances: _typing.FloatArray, n_varying: int
-) -> tuple[int, float]:
-    """How many principal components of a source lie above its noise edge.
+    variances: _typing.FloatArray,
+    total_variance: float,
+    n_varying: int,
+    n_rows: int,
+) -> tuple[int, float | None]:
+    """How many leading principal components of a source lie above noise.
 
     Each variance is read in units of the mean variance of the source's
-    columns that vary, which makes it an eigenvalue of their correlation
-    matrix when each was standardized on these rows, and is compared with
-    :func:`_noise_edge`. The variances fall, so those above the edge come
-    first.
+    columns that vary, ``total_variance / n_varying``, which makes it an
+    eigenvalue of their correlation matrix when each was standardized on
+    these rows, and is compared with :func:`_noise_edge`. The variances
+    fall, so those above the edge come first.
 
     Args:
-        centred: The source's standardized rows, centred, shape (n_rows,
-            width); a column that does not vary is zero.
-        variances: The variance that each leading principal component
-            explains, falling, shape (n_components,).
+        variances: The variance that each leading principal component of
+            the standardized source explains, falling, shape
+            (n_components,).
+        total_variance: The source's total variance, the trace of its
+            covariance over every component.
         n_varying: The source's columns that vary.
+        n_rows: The rows it is fitted on.
 
     Returns:
-        A tuple (k, edge): the number of components whose eigenvalue
-        exceeds the edge, at least 1, so that a source keeps its first,
-        and at most ``len(variances)``; and the edge.
+        A tuple (k, edge): the number of components above the edge, at
+        least 1, so that a source keeps its first, and at most
+        ``len(variances)``; and the edge, in units of the mean variance,
+        if it cut a component, else ``None``, as with fewer than 2 rows or
+        no column that varies, which keep every component.
     """
-    n_rows = len(centred)
-    edge = _noise_edge(max(n_varying, 1), n_rows)
-    # The total variance over the columns that vary is the trace of their
-    # covariance; each one's mean is then the unit of the eigenvalues.
-    unit = float(np.square(centred).sum()) / (n_rows - 1) / max(n_varying, 1)
-    above = int((variances > edge * unit).sum()) if unit > 0 else 0
-    return min(len(variances), max(1, above)), edge
+    unit = total_variance / max(n_varying, 1)
+    if n_rows < 2 or n_varying < 1 or unit <= 0:
+        return len(variances), None
+    edge = _noise_edge(n_varying, n_rows)
+    above = max(1, int((variances > edge * unit).sum()))
+    if above >= len(variances):
+        return len(variances), None
+    return above, edge
 
 
 # The most folds of the cross-validation that ranks the PLS components.

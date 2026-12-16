@@ -448,8 +448,8 @@ component below it holds only rounding, as would a column constant up to
 rounding if it were scaled to unit variance. A model that ranks its inputs,
 such as TabPFN v3.5, would read that rounding as signal. When the sources
 have fewer components in all than `n_columns`, they keep them all, and fewer
-columns, with a warning. With `noise_floor=True`, a source reduced by PCA
-also leaves out its components below the noise of its width and rows
+columns, with a warning. With `noise_floor=True`, an embedding reduced by
+PCA also leaves out its components below the noise of its width and rows
 ([The noise floor](#the-noise-floor)).
 
 A table that a projection reduces, as with `table="reduce"`, gives columns
@@ -733,8 +733,10 @@ noise, yet each is ranked against the table's. At 200 rows of galaxies, a
 512-column CLIP embedding took 94 to 96 of the 120 columns on three splits,
 and `"corr"` kept 11 of the 13 columns of photometry
 ([#696](https://github.com/biprateep/lazy-tfm/issues/696)).
-`noise_floor=True`, off by default, keeps only the components that stand
-above noise.
+`noise_floor=True`, off by default, cuts each embedding's components at an
+edge that the Marchenko-Pastur law sets for white noise of its width and
+rows. It is a heuristic for sharing the budget of a small context, not a
+test against noise (see [What the edge is](#what-the-edge-is) below).
 
 For $m_k$ independent columns over $n_k$ rows, the eigenvalues of their
 sample correlation matrix fill, as both grow, the Marchenko-Pastur interval,
@@ -755,28 +757,98 @@ $$
 
 the variance it explains in units of the mean variance of the source's
 columns that vary, which makes it an eigenvalue of their correlation matrix;
-the first is always kept. The components below the edge leave the ranking,
-so their columns go to the other sources that share the budget: a selected
-table whose share then covers its columns passes whole. When the sources
-have fewer components above the floor than the budget, they keep them all,
-and fewer columns, with a warning that names the sources cut.
-`noise_floor_` gives, for each source the floor cut, the number of its
-components above its edge and the edge; `methods_` gives the columns it kept.
+the first is always kept. A source of fewer than 2 rows, or with no column
+that varies, keeps every component. The components below the edge leave the
+ranking, so their columns go to the other sources that share the budget: a
+selected table whose share then covers its columns passes whole. When the
+sources have fewer components above the floor than the budget, they keep
+them all, and fewer columns. That shortfall does not warn, as it is what the
+floor is for: `noise_floor_` gives, for each embedding the floor cut, the
+number of its components above its edge and the edge, and `methods_` the
+columns it kept. A budget that its sources would leave short without the
+floor, from too few rows or linearly dependent columns, still warns.
 
-The floor applies to the sources reduced by `"pca"`, a `"pls"` or `"corr"`
-that falls back to PCA included, and so to the default reduction of
-`reducer="mlp"` and its network's width. The other methods are ranked as
-without it:
+#### What the edge is
 
-- **A selection** keeps raw columns by its own rule. Its share is ranked by
-  its principal components, but a narrow table of correlated columns, such as
-  photometry, has few components above its edge, though each column is
-  informative, so the floor would cut the table by its own correlations. So
-  the table, by default selected by `"corr"`, never loses columns to the
-  noise of an embedding, and keeps its own share.
+The edge would separate signal from noise if a source were a few strong
+directions over white noise whose variance is the columns' mean. Neither
+holds for real embeddings:
+
+- **The edge's unit is the mean variance, not the noise's.** When a few
+  directions carry much of the variance, the noise's own variance is
+  smaller, so the edge is too high and cuts real directions. With 200 rows
+  of 512 columns, one dominant direction and a weaker one whose eigenvalue,
+  6.6 in units of the mean variance, is twice the noise's largest, 3.3, the
+  edge of 6.8 cuts the weaker one.
+- **An embedding's spectrum has no bulk of noise.** CLIP's eigenvalues on
+  the MMU galaxies fall smoothly, as about $i^{-1.5}$, so the number of
+  components above an edge depends on how the noise variance is estimated,
+  not on a gap between signal and noise. At 200 rows the mean variance keeps
+  12 components, the median of the spectrum against the Marchenko-Pastur
+  median 57, and an estimate of the noise renewed after each component kept
+  every one, 199.
+- **The components it cuts are reproducible.** On two disjoint sets of 200
+  galaxies, CLIP's 50th component lies 66% in the other set's first 100,
+  against 19% by chance, though the floor keeps only the first 12.
+
+So the floor gives a small context fewer of an embedding's weak directions,
+and the other sources the columns freed. Whether that helps is a question
+of the model and the table, not of noise.
+
+#### When to use it
+
+Try it when a small context shares the budget between a wide embedding and
+narrower sources that carry the signal. On eight MulTaBench regression
+tables, scored by TabPFN on one split, `noise_floor=True` changed the CRPS
+on 256 training rows by:
+
+- **Better** on four tables, over four fits each: mango_mass by 8.9%,
+  wine_vivino_spain by 6.0%, letterboxd_movies by 5.1% and
+  chocolate_bar_ratings by 1.8%. Each change is beyond twice its standard
+  error.
+- **Worse** on amazon_bestseller, by 5.1% over four fits, where it cut the
+  embedding of the product photo from 103 columns to 18. Its weak
+  directions carry information that the other sources do not.
+- **Within 1%** on the other three, in a single fit each.
+
+On the full training sets, five of the eight tables were unchanged: their
+sources fit the budget, or the floor cut nothing they would keep.
+mango_mass, with 364 rows, improved by 15%. The floor helped in two ways:
+
+- **mango_mass and letterboxd_movies:** the columns it freed went to
+  narrower sources, the image statistics and the table.
+- **wine_vivino_spain and chocolate_bar_ratings:** the tables already passed
+  whole, so the floor only made the output narrower, from 120 columns to 47
+  and 66. The model's context had fewer weak directions of text embeddings.
+
+Neither shows that the columns cut were noise. amazon_bestseller lost with
+the same kind of cut, so the floor is off by default.
+
+The floor applies only to the embeddings of the columns of items that share
+the budget and are reduced by `"pca"`, a `"pls"` that falls back to PCA
+included, and so to the default reduction of `reducer="mlp"` and its
+network's width. Every other source is ranked as without it:
+
+- **The table**, under any `table`: selected, as by the default `"corr"`,
+  reduced by `"pca"` or `table="reduce"`, or by PCA when `"corr"` gets no
+  targets. Its columns are made by hand, narrow and often correlated, such
+  as photometry, so it has few components above its edge though each column
+  is informative: the floor would cut it by its own correlations. So the
+  table never loses columns to the noise of an embedding, and keeps its own
+  share. A one-hot category or a missing value read as its column's mean
+  would also make its variances other than a correlation matrix's.
+- **A block of statistics**, columns made by hand likewise.
+- **A source with a budget of its own** (`columns=k`): no other source
+  could take the columns that the floor would free.
 - **`"pls"`** keeps only the directions whose cross-validated $Q^2$ is above
   0, its own test against noise.
 - **`"random"`** draws its directions, so they have no spectrum to cut.
+
+The floor acts only when the sources overflow the budget: sources that fit
+in `n_columns` together, or `n_columns=None`, pass whole, as without it. So
+the output can jump at the budget: an embedding of 60 columns of noise
+passes whole with `n_columns=60`, and is cut to its first component with
+`n_columns=59`.
 
 ### Sources: budgets, methods and weights
 

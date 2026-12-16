@@ -1968,13 +1968,29 @@ def test_the_eigenvalues_are_read_in_units_of_the_mean_column_variance():
     mean, _, variances = tabularizer._principal_components(
         z, 40, np.finfo(float).eps
     )
-    got = tabularizer._above_noise(z - mean, variances, 40)
+    total = float(np.square(z - mean).sum()) / 299
+    got = tabularizer._above_noise(variances, total, 40, 300)
     assert got == (3, tabularizer._noise_edge(40, 300))
-    # Scaling every column by 2 scales the unit too; constant columns,
-    # zero once standardized, count in neither the unit nor the edge.
-    assert tabularizer._above_noise(2 * (z - mean), 4 * variances, 40) == got
-    padded = np.column_stack([z - mean, np.zeros((300, 10))])
-    assert tabularizer._above_noise(padded, variances, 40) == got
+    # Scaling every column by 2 scales the unit too.
+    assert tabularizer._above_noise(4 * variances, 4 * total, 40, 300) == got
+
+
+def test_a_variance_just_above_or_below_the_edge_is_kept_or_cut():
+    # 4 columns, 101 rows: the edge is (1 + sqrt(4 / 100))**2 = 1.44, in
+    # units of the mean variance, 10 / 4 here.
+    unit, edge = 2.5, 1.44
+    assert tabularizer._noise_edge(4, 101) == pytest.approx(edge, abs=1e-15)
+    for second, kept in ((edge * unit * (1 + 1e-9), 2), (edge * unit, 1)):
+        variances = np.array([5.0, second, 0.1])
+        got = tabularizer._above_noise(variances, 10.0, 4, 101)
+        assert got[0] == kept
+
+
+def test_too_few_rows_or_no_varying_column_keeps_every_component():
+    variances = np.array([3.0, 1.0])
+    assert tabularizer._above_noise(variances, 4.0, 3, 1) == (2, None)
+    assert tabularizer._above_noise(variances, 4.0, 0, 50) == (2, None)
+    assert tabularizer._above_noise(variances, 0.0, 3, 50) == (2, None)
 
 
 def test_pure_noise_keeps_only_its_first_component_above_the_floor():
@@ -1984,7 +2000,10 @@ def test_pure_noise_keeps_only_its_first_component_above_the_floor():
     tab = lazy.Tabularizer(
         columns, n_columns=10, remainder="drop", noise_floor=True
     )
-    with pytest.warns(lazy.LazyWarning, match="above the noise floor"):
+    # The floor alone leaves the budget short: noise_floor_ says so, and
+    # no warning does.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.LazyWarning)
         out = tab.fit_transform(X)
     assert out.shape == (400, 1)
     assert tab.methods_ == {("items", "noise"): ("pca", 1)}
@@ -1998,8 +2017,7 @@ def test_a_planted_rank_above_the_floor_keeps_exactly_that_rank():
     tab = lazy.Tabularizer(
         columns, n_columns=20, remainder="drop", noise_floor=True
     )
-    with pytest.warns(lazy.LazyWarning, match="'planted' has 5 principal"):
-        tab.fit(X)
+    tab.fit(X)
     assert tab.methods_ == {("items", "planted"): ("pca", 5)}
     assert tab.noise_floor_[("items", "planted")][0] == 5
     # Without the floor, its noise fills the budget.
@@ -2032,27 +2050,58 @@ def test_the_floor_gives_a_tables_columns_back_from_an_embeddings_noise():
     assert list(on.noise_floor_) == [("items", "image")]
 
 
-def test_the_floor_cuts_neither_pls_nor_random_directions_but_pcas_fallback():
-    rows = _spiked(100, 30, 2, seed=5)
-    columns, X = _embedded(planted=rows)
-    noise = np.random.default_rng(6).normal(size=100)
-    y = rows[:, 0] + 0.1 * noise
-    for reducer in ("pls", "random"):
-        params = {"n_columns": 8, "reducer": reducer, "random_state": 0}
-        off = lazy.Tabularizer(columns, **params)
-        on = lazy.Tabularizer(columns, noise_floor=True, **params)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", lazy.LazyWarning)
-            expected = off.fit_transform(X, y)
-            got = on.fit_transform(X, y)
-        pd.testing.assert_frame_equal(got, expected, check_exact=True)
-        assert on.noise_floor_ == {}
-    # A target that nothing predicts leaves "pls" no column, and PCA,
-    # which reduces in its place, is cut at the floor.
-    on = lazy.Tabularizer(columns, n_columns=8, reducer="pls", noise_floor=True)
-    with pytest.warns(lazy.LazyWarning, match="reduced by 'pca' instead"):
-        on.fit(X, noise)
-    assert on.methods_ == {("items", "planted"): ("pca", 2)}
+@pytest.mark.parametrize("method", ["random", "pls"])
+def test_a_mixed_pool_floors_only_the_pca_embeddings(method):
+    # Embeddings of "pca" beside an embedding of another method, a block
+    # of statistics of images and a table reduced by PCA: every source is
+    # ranked by its principal components' variance, and the embeddings of
+    # "pca" alone are cut at the floor.
+    rng = np.random.default_rng(9)
+    n_rows = 200
+    planted = _spiked(n_rows, 60, 2, seed=10)
+    other = _spiked(n_rows, 40, 2, seed=11)
+    columns, X = _embedded(planted=planted, other=other)
+    columns["other"] = lazy.Source(columns["other"], method=method)
+    columns["cutout"] = "image_pixels"
+    X["cutout"] = [rng.uniform(size=(6, 6, 3)) for _ in range(n_rows)]
+    X = X.join(pd.DataFrame(rng.normal(size=(n_rows, 8))).add_prefix("t"))
+    y = planted[:, 0] + other[:, 0] + rng.normal(size=n_rows)
+    params = {"n_columns": 60, "table": "reduce", "random_state": 0}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        off = lazy.Tabularizer(columns, **params).fit(X, y)
+        on = lazy.Tabularizer(columns, noise_floor=True, **params).fit(X, y)
+    assert {method for method, _ in on.methods_.values()} >= {"pca", method}
+    assert set(on.noise_floor_) == {("items", "planted"), ("items", "cutout")}
+    assert on.methods_["items", "planted"] == ("pca", 2)
+    assert off.methods_["items", "planted"][1] > 2
+    # The sources left whole share the columns freed.
+    for key in (("statistics", "cutout"), ("table", None)):
+        assert on.methods_[key][1] >= off.methods_[key][1]
+
+
+def test_a_source_with_a_budget_of_its_own_is_not_floored():
+    columns, X = _embedded(
+        noise=_spiked(200, 60, 0, seed=12), shared=_spiked(200, 40, 3, 13)
+    )
+    columns["noise"] = lazy.Source(columns["noise"], columns=8)
+    tab = lazy.Tabularizer(
+        columns, n_columns=20, remainder="drop", noise_floor=True
+    ).fit(X)
+    assert tab.methods_["items", "noise"] == ("pca", 8)
+    assert list(tab.noise_floor_) == [("items", "shared")]
+
+
+def test_a_rank_deficient_budget_warns_with_the_floor_on_too(table):
+    tab = lazy.Tabularizer(
+        {"curve": _ThreeDirections()},
+        n_columns=6,
+        remainder="drop",
+        noise_floor=True,
+    )
+    with pytest.warns(lazy.LazyWarning, match="span only 3 directions"):
+        out = tab.fit_transform(table)
+    assert out.shape[1] <= 3
 
 
 def test_without_the_floor_or_with_one_that_cuts_nothing_the_output_is_same(
