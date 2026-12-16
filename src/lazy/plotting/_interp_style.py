@@ -54,6 +54,7 @@ __all__ = [
     "RANK",
     "RC_PARAMS",
     "SEQUENTIAL",
+    "metric_color",
 ]
 
 RC_PARAMS: dict[mpl_typing.RcKeyType, Any] = {
@@ -101,6 +102,33 @@ METRIC_COLORS = dict(
     zip(("cde_loss", "crps", "nll", "mean"), CATEGORICAL[:4], strict=True)
 )
 """The colour of each metric of :data:`lazy.interp.METRICS`."""
+
+_CLASS_METRIC_COLORS = {
+    "brier": CATEGORICAL[0],
+    "rps": CATEGORICAL[1],
+    "log_loss": CATEGORICAL[2],
+    "p_true": CATEGORICAL[3],
+}
+
+
+def metric_color(name: str) -> str:
+    """The colour assigned to a regression or classification metric.
+
+    Args:
+        name: Metric name (a regression metric, class metric, or
+            ``"p:<label>"``).
+
+    Returns:
+        Hex colour string from :data:`CATEGORICAL`.
+    """
+    if name in METRIC_COLORS:
+        return METRIC_COLORS[name]
+    if name in _CLASS_METRIC_COLORS:
+        return _CLASS_METRIC_COLORS[name]
+    if name.startswith("p:"):
+        return CATEGORICAL[3]
+    return CATEGORICAL[0]
+
 
 MODALITY_COLORS = dict(
     zip(("tabular", "image", "text", "time"), CATEGORICAL[4:], strict=True)

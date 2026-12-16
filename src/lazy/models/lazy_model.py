@@ -167,8 +167,34 @@ class LazyModel(base.BaseDensityRegressor):
 
     def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
         # The backend gets the codes, as classes whatever their type; this
-        # wrapper keeps the labels.
-        self._fit_backend(X, y, {"task": "classification"})
+        # wrapper keeps the labels and applies any non-"context" class_prior.
+        params: dict[str, Any] = {"task": "classification"}
+        if "class_prior" in self._build().get_params(deep=False):
+            params["class_prior"] = "context"
+        self._fit_class_prior = getattr(self, "class_prior", "context")
+        self._fit_backend(X, y, params)
+
+    @property
+    def provenance_(self) -> dict[str, Any]:
+        """The fitted backend's ``provenance_``, with wrapper overrides.
+
+        Raises:
+            AttributeError: If unfitted or the backend sets no
+                ``provenance_``.
+        """
+        state = self.__dict__
+        if "estimator_" not in state or not hasattr(
+            state["estimator_"], "provenance_"
+        ):
+            raise AttributeError(
+                f"neither {type(self).__name__} nor its backend has provenance_"
+            )
+        provenance = dict(state["estimator_"].provenance_)
+        if self._classifies():
+            provenance["class_prior"] = state.get(
+                "_fit_class_prior", getattr(self, "class_prior", "context")
+            )
+        return provenance
 
     def _fit_backend(
         self,

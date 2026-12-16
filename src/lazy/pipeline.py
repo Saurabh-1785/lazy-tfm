@@ -37,7 +37,9 @@ step.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import inspect
 from typing import Any
+import warnings
 
 import numpy as np
 import numpy.typing as npt
@@ -156,7 +158,13 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             if getattr(step, "trains_through_model", False)
         ]
         if not trained:
+            y = _aligned_targets(self.steps, X, y)
             return super().fit(X, y, **params)
+        if _resolves_to_classes(self.steps[-1][1], y):
+            raise NotImplementedError(
+                "training a step through a classifier needs the "
+                f"differentiable class pass ({base._ISSUE})"  # noqa: SLF001 - package-internal issue link.
+            )
         # As the model checks it, before any training.
         targets = _inputs.check_target(y, len(X))
         model = self.steps[-1]
@@ -284,7 +292,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         X: _Features,
         method: str = _warnings.POINT_DEFAULT,
         y_grid: grid_lib.GridLike = None,
-    ) -> _typing.FloatArray:
+    ) -> npt.NDArray[Any]:
         """One value per row, reducing each density by ``method``.
 
         Args:
@@ -296,7 +304,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 default.
 
         Returns:
-            Point estimates, shape (n_samples,).
+            Point estimates, shape (n_samples,). A classifier returns labels
+            of ``classes_``.
 
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
@@ -418,7 +427,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         self,
         X: _Features,
         quantiles: npt.ArrayLike = (0.16, 0.5, 0.84),
-    ) -> _typing.FloatArray:
+    ) -> npt.NDArray[Any]:
         """Quantiles of each row's native distribution.
 
         Args:
@@ -427,7 +436,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 shape (k,).
 
         Returns:
-            The value at each level, shape (n_samples, k).
+            The value or label at each level, shape (n_samples, k).
 
         Raises:
             ValueError: If ``X`` has no rows, or ``quantiles`` is not a
@@ -440,7 +449,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     @metaestimators.available_if(_last_step_has("predict_interval"))
     def predict_interval(  # noqa: GS030 - scikit-learn's X, y.
         self, X: _Features, coverage: float = 0.95
-    ) -> _typing.FloatArray:
+    ) -> npt.NDArray[Any]:
         """The central interval holding ``coverage`` of each row's probability.
 
         Args:
@@ -460,13 +469,19 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
 
     @metaestimators.available_if(_last_step_has("predict_pit"))
     def predict_pit(  # noqa: GS030 - scikit-learn's X, y.
-        self, X: _Features, y: npt.ArrayLike
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        *,
+        random_state: int | np.random.Generator | None = 0,
     ) -> _typing.FloatArray:
         """Each row's probability integral transform, ``F_i(y_i)``.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y: Finite target values, shape (n_samples,).
+            y: Finite target values or ordinal class labels, shape
+                (n_samples,).
+            random_state: Seed or NumPy generator for ordinal discrete PIT.
 
         Returns:
             The PIT values, within [0, 1], shape (n_samples,).
@@ -474,7 +489,13 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].predict_pit(self._features(X), y)
+        last = self.steps[-1][1]
+        features = self._features(X)
+        if isinstance(last, (base.BaseDensityRegressor, LazyPipeline)) or (
+            "random_state" in inspect.signature(last.predict_pit).parameters
+        ):
+            return last.predict_pit(features, y, random_state=random_state)
+        return last.predict_pit(features, y)
 
     @metaestimators.available_if(_last_step_has("evaluate"))
     def evaluate(  # noqa: GS030 - scikit-learn's X, y.
@@ -558,6 +579,69 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         return self.steps[-1][1]._row_scores(  # noqa: SLF001 - delegate.
             self._features(X), y, y_grid, names
         )
+
+
+def _final_model(estimator: Any) -> Any:
+    """The final estimator behind any nested :class:`LazyPipeline`."""
+    while isinstance(estimator, LazyPipeline):
+        estimator = estimator.steps[-1][1]
+    return estimator
+
+
+def _resolves_to_classes(estimator: Any, y: Any) -> bool:
+    """Whether ``estimator`` would fit ``y`` as classes, without warning."""
+    end = _final_model(estimator)
+    if not isinstance(end, base.BaseDensityRegressor) or y is None:
+        return False
+    requested = end._requested_task()  # noqa: SLF001 - package-internal contract.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", (_warnings.LazyWarning, FutureWarning))
+        resolved = _inputs.resolve_task(
+            requested,
+            y,
+            takes_task=end._takes_task(),  # noqa: SLF001 - package-internal contract.
+        )
+    if requested == "auto" and _inputs.is_boolean(y):
+        return bool(end._has_class_head())  # noqa: SLF001 - package-internal contract.
+    return resolved == "classification"
+
+
+def _aligned_targets(  # noqa: GS030 - scikit-learn's X, y.
+    steps: Sequence[tuple[str, Any]], X: _Features, y: Any
+) -> Any:
+    """Marks explicit-classifier integer targets as categorical for Tabularizer.
+
+    When the final model sets ``task="classification"`` (such as
+    ``LazyClassifier``) and an earlier step is a ``Tabularizer`` (which reads
+    integers as numbers unless wrapped), encoding valid 1-D targets as a pandas
+    ``Categorical`` preserves exact class labels while making ``table="corr"``
+    use categorical association rather than rank correlation.
+    """
+    if y is None or _inputs.are_classes(y):
+        return y
+    has_tabularizer = any(
+        hasattr(step, "_table_owners")
+        for _, step in steps[:-1]
+        if step is not None and step != "passthrough"
+    )
+    if not has_tabularizer:
+        return y
+    end = _final_model(steps[-1][1])
+    if (
+        not isinstance(end, base.BaseDensityRegressor)
+        or end._requested_task() != "classification"  # noqa: SLF001 - package-internal contract.
+    ):
+        return y
+    try:
+        n_rows = len(X)
+        encoded = _inputs.encode_classes(y, n_rows, warn=False)
+    except (ValueError, TypeError):
+        return y
+    return pd.Categorical.from_codes(
+        encoded.codes,
+        categories=pd.Index(encoded.classes),
+        ordered=encoded.ordered,
+    )
 
 
 def make_pipeline(

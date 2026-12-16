@@ -866,3 +866,194 @@ def test_own_precision_gives_each_device_torchs_default_type():
         for device in _ensemble._TORCH_AUTOCAST_TYPES
     }
     assert defaults == _ensemble._TORCH_AUTOCAST_TYPES
+
+
+# -- classification pools ----------------------------------------------------
+
+
+@pytest.fixture
+def class_data():
+    rng = np.random.default_rng(14)
+    X = rng.normal(size=(150, 3))
+    y = np.where(
+        X[:, 0] > 0.45, "high", np.where(X[:, 0] < -0.45, "low", "mid")
+    )
+    return X[:120], y[:120], X[120:], y[120:]
+
+
+def test_class_pools_match_closed_form_weights():
+    classes = np.array(["a", "b", "c"], dtype=object)
+    p1 = np.array([[0.2, 0.5, 0.3], [0.7, 0.2, 0.1]])
+    p2 = np.array([[0.6, 0.1, 0.3], [0.2, 0.5, 0.3]])
+    parts = [
+        distributions.CategoricalDistribution(p1, classes),
+        distributions.CategoricalDistribution(p2, classes),
+    ]
+    weights = np.array([0.25, 0.75])
+
+    linear = ensemble._pool_classes(parts, weights, "linear", classes, False)
+    np.testing.assert_allclose(
+        linear, 0.25 * p1 + 0.75 * p2, rtol=0, atol=1e-14
+    )
+
+    geom = ensemble._pool_classes(parts, weights, "geometric", classes, False)
+    expected = (p1**0.25) * (p2**0.75)
+    expected /= expected.sum(axis=1, keepdims=True)
+    np.testing.assert_allclose(geom, expected, rtol=0, atol=1e-14)
+
+    zero_p1 = np.array([[0.0, 0.8, 0.2]])
+    zero_p2 = np.array([[0.5, 0.5, 0.0]])
+    floored = ensemble._pool_classes(
+        [
+            distributions.CategoricalDistribution(zero_p1, classes),
+            distributions.CategoricalDistribution(zero_p2, classes),
+        ],
+        np.array([0.5, 0.5]),
+        "geometric",
+        classes,
+        False,
+    )
+    assert np.isfinite(floored).all()
+    assert floored.shape == (1, 3)
+    np.testing.assert_allclose(floored.sum(axis=1), 1.0, rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("pooling", ["geometric", "linear"])
+def test_ensemble_classifies_and_records_provenance(
+    standin_backends, class_data, pooling
+):
+    X_train, y_train, X_test, y_test = class_data
+    model = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling=pooling, chunk_size=7
+    ).fit(X_train, y_train)
+    assert model.task_ == "classification"
+    assert model.n_classes_ == 3
+    assert list(model.classes_) == ["high", "low", "mid"]
+    probs = model.predict_proba(X_test)
+    assert probs.shape == (len(X_test), 3)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, rtol=0, atol=1e-12)
+    dist = model.predict_distribution(X_test)
+    assert isinstance(dist, distributions.CategoricalDistribution)
+    whole = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling=pooling, chunk_size=0
+    ).fit(X_train, y_train)
+    np.testing.assert_allclose(
+        probs, whole.predict_proba(X_test), rtol=0, atol=1e-14
+    )
+    assert np.isfinite(model.score(X_test, y_test))
+    table = model.evaluate(X_test, y_test)
+    assert table["model"].iloc[0] == model.name_
+    assert model.provenance_["task"] == "classification"
+    assert model.provenance_["pooling"] == pooling
+    assert "pool_grid" not in model.provenance_
+    if pooling == "geometric":
+        assert model.provenance_["log_floor"] == ensemble.LOG_FLOOR
+    again = pickle.loads(pickle.dumps(model))
+    np.testing.assert_array_equal(again.predict_proba(X_test), probs)
+
+
+def test_ensemble_refuses_quantile_pooling_for_classes(
+    standin_backends, class_data
+):
+    X_train, y_train, _, _ = class_data
+    model = lazy.LazyEnsembleModel(["tabpfn", "tabicl"], pooling="quantile")
+    with pytest.raises(
+        ValueError, match="use pooling='geometric' or pooling='linear'"
+    ):
+        model.fit(X_train, y_train)
+    ordered = pd.Categorical(
+        y_train, categories=["low", "mid", "high"], ordered=True
+    )
+    with pytest.raises(ValueError, match="equals pooling='linear'"):
+        model.fit(X_train, ordered)
+
+    linear_ord = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling="linear"
+    ).fit(X_train, ordered)
+    assert linear_ord.ordered_ is True
+    assert linear_ord.predict_quantiles(X_train[:5], [0.5]).shape == (5, 1)
+
+
+def test_ensemble_handles_single_class_without_loading(
+    standin_backends, class_data, monkeypatch
+):
+    X_train, _, X_test, _ = class_data
+
+    def fail_load(self):
+        raise AssertionError("checkpoint loaded")
+
+    monkeypatch.setattr(standins._KNNStandIn, "_load_checkpoint", fail_load)
+    model = lazy.LazyEnsembleModel(["tabpfn", "tabicl"]).fit(
+        X_train, ["only"] * len(X_train)
+    )
+    assert model.n_classes_ == 1
+    np.testing.assert_array_equal(
+        model.predict_proba(X_test), np.ones((len(X_test), 1))
+    )
+    assert (model.predict(X_test) == "only").all()
+
+
+def test_ensemble_propagates_and_checks_member_tasks(
+    standin_backends, class_data, data
+):
+    X_train, y_train, _, _ = class_data
+    y_int = np.searchsorted(["high", "low", "mid"], y_train)
+    clf_pool = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], task="classification"
+    ).fit(X_train, y_int)
+    assert clf_pool.task_ == "classification"
+    assert [m.task_ for m in clf_pool.estimators_] == ["classification"] * 2
+
+    with pytest.raises(ValueError, match="conflicts with classification"):
+        lazy.LazyEnsembleModel(
+            [lazy.LazyModel("tabpfn", task="regression"), "tabicl"]
+        ).fit(X_train, y_train)
+
+    X_reg, y_reg = data
+    with pytest.raises(ValueError, match="conflicts with regression"):
+        lazy.LazyEnsembleModel([lazy.LazyClassifier("tabpfn"), "tabicl"]).fit(
+            X_reg, y_reg
+        )
+
+    assert (
+        lazy.LazyEnsembleModel([standins.HistogramStandIn()])._has_class_head()
+        is True
+    )
+    assert (
+        lazy.LazyEnsembleModel(
+            [standins.GaussianDummy(), standins.HistogramStandIn()]
+        )._has_class_head()
+        is False
+    )
+
+
+def test_real_ensemble_detects_missing_member_class_head():
+    assert (
+        lazy.LazyEnsembleModel(["tabpfn", "tabicl"])._has_class_head() is True
+    )
+    assert (
+        lazy.LazyEnsembleModel(
+            [lazy.LazyModel("tabpfn", version="v3"), "tabicl"]
+        )._has_class_head()
+        is False
+    )
+
+
+def test_ensemble_pools_classifying_pipelines(standin_backends, items):
+    frame, y_reg = items
+    y_cls = np.where(y_reg > np.median(y_reg), "above", "below")
+    model = lazy.LazyEnsembleModel([_encoded(2), _encoded(4)]).fit(frame, y_cls)
+    assert model.task_ == "classification"
+    probs = model.predict_proba(frame.iloc[:5])
+    assert probs.shape == (5, 2)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, rtol=0, atol=1e-12)
+
+
+def test_an_old_ensemble_pickle_loads_with_auto_task(gaussian_data):
+    state = _fit_gaussians("linear", gaussian_data).__getstate__()
+    state.pop("task", None)
+    state.pop("task_", None)
+    old = ensemble.LazyEnsembleModel.__new__(ensemble.LazyEnsembleModel)
+    old.__setstate__(state)
+    assert old.task == "auto"
+    assert old.task_ == "regression"

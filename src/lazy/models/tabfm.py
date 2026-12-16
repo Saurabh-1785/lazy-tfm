@@ -446,6 +446,9 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             to 10 classes (``max_classes``).
         class_shuffle: TabFM's cyclic shifts of the classes per member
             (``class_shift=True`` upstream; ``False`` when False).
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a
+            sequence of weights matching ``classes_``.
 
     Attributes:
         grid_: The resolved default output grid.
@@ -532,6 +535,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         verbose: bool = False,
         task: str = "auto",
         class_shuffle: bool = True,
+        class_prior: Any = "context",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -558,6 +562,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
         self.verbose = verbose
         self.task = task
         self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
 
     # -- the per-backend interface -------------------------------------------
 

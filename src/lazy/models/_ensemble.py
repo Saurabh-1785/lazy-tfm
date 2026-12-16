@@ -55,6 +55,7 @@ import numpy.typing as npt
 import pandas as pd
 from sklearn.utils import validation
 
+from lazy import _calibration
 from lazy import _compat
 from lazy import _typing
 from lazy import _warnings
@@ -105,6 +106,7 @@ UNIFORM_PARAMS: tuple[str, ...] = (
     "verbose",
     "task",
     "class_shuffle",
+    "class_prior",
 )
 """The parameters every backend's constructor must take, keyword-only."""
 
@@ -127,6 +129,7 @@ UNIFORM_DEFAULTS: dict[str, Any] = {
     "verbose": False,
     "task": "auto",
     "class_shuffle": True,
+    "class_prior": "context",
 }
 """Every uniform parameter's default, the same on every backend; ``version``
 alone is per backend, because the checkpoints are.
@@ -496,6 +499,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     verbose: bool
     task: str
     class_shuffle: bool
+    class_prior: Any
     # Set by fit; declared for the type checker only.
     provenance_: dict[str, Any]
 
@@ -1378,6 +1382,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 "version": self.version,
                 "task": "classification",
                 "n_classes": 1,
+                "class_prior": self.class_prior,
             }
             return
         self._fit_groups(X, y, fell_back, self._fit_class_group, strata=y)
@@ -1387,6 +1392,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             "task": "classification",
             "n_classes": self.n_classes_,
             "class_shuffle": self.class_shuffle,
+            "class_prior": self.class_prior,
         }
 
     def _start_fit(self) -> bool:
@@ -1591,6 +1597,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             raise ValueError(
                 f"class_shuffle must be a bool: {self.class_shuffle=}"
             )
+        _calibration.check_class_prior_spec(self.class_prior)
         _transforms.parse(self.transforms)
         _members.resolve_count(self.bag_size, 1, "bag_size")
         _members.resolve_count(self.max_features, 1, "max_features")

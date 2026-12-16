@@ -144,6 +144,24 @@ change the API.
   and caches sample attention inputs on the context for `kv_cache=True`. Only
   TabPFN v2 to v3 still refuse classes until their classifier checkpoints are
   pinned.
+- Ordinal classification, classifier pools and pipelines, classifier
+  interpretability, post-fit calibration, label-shift adaptation and
+  split-conformal sets
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)):
+  `CategoricalDistribution.interval` and `BaseDensityRegressor` ordinal
+  methods (`predict(method="median")`, `predict_quantiles`,
+  `predict_interval`, `predict_cdf`, seeded `predict_pit`);
+  `LazyEnsembleModel` classification via `"geometric"` and `"linear"`
+  simplex pooling (refusing `"quantile"`), member `task` propagation, and
+  `LazyPipeline` classification support; `lazy.interp` and plotting support
+  for classifiers across `"cde_loss"`, `"brier"`, `"log_loss"`, `"rps"`,
+  `"p_true"`, and `"p:<label>"` on `"shapley"`, `"loco"`, `"permutation"`,
+  `buildup`, and context `"loo"`; uniform `class_prior="context"` across all
+  backends, wrappers and ensembles; and `lazy.calibration` with
+  `CalibratedClassifier` (`from_fitted`, `calibrate` via `"temperature"`,
+  `"bcts"` or `"vector"`, `adapt` via MLLS EM
+  [#300](https://github.com/biprateep/lazy-tfm/issues/300), and LAC/APS
+  split-conformal sets).
 
 - `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
   files hold, for all 32,926 objects of the Deep Drilling Fields, the 227

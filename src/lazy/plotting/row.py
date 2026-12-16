@@ -252,9 +252,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     modalities = dict(explanation.modalities or {})
     members = _groups(groups, top.feature_names, sources, modalities)
     summary = _summary(members, values)
-    colour = _interp_style.METRIC_COLORS.get(
-        chosen.name, _interp_style.CATEGORICAL[0]
-    )
+    colour = _interp_style.metric_color(chosen.name)
     words = _figures.MOVES[chosen.directed]
     labels = {
         str(group): f"{group} ({count} column{'s' if count > 1 else ''})"
@@ -319,7 +317,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     truth = (
         ""
         if explanation.y is None
-        else f" (true value {explanation.y[row]:.3g})"
+        else f" (true value {interp._format_target(explanation.y[row])})"  # noqa: SLF001 - package-internal formatter.
     )
     _figures.suptitle(
         figure,

@@ -308,6 +308,9 @@ class TabICLQuantile(
         task: ``"auto"``, ``"regression"`` or ``"classification"``.
         class_shuffle: TabICL's shifts of the classes per member
             (``class_shuffle_method="shift"``; ``"none"`` when False).
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a
+            sequence of weights matching ``classes_``.
 
     Attributes:
         grid_: The resolved default output grid.
@@ -388,6 +391,7 @@ class TabICLQuantile(
         verbose: bool = False,
         task: str = "auto",
         class_shuffle: bool = True,
+        class_prior: Any = "context",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -408,6 +412,7 @@ class TabICLQuantile(
         self.verbose = verbose
         self.task = task
         self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
 
     def _after_fit(self) -> None:
         self._expose_regressor()

@@ -120,6 +120,13 @@ clipped to the pooling grid (since the ends of a
 bar distribution reach far into the tails), and answers with a
 {class}`~lazy.distributions.QuantileDistribution` that lies within the grid.
 
+On classes (`task="classification"` or class targets), members must agree on
+the class labels `classes_` and their ordering. No pooling grid is used:
+`"geometric"` pools normalized class probabilities in log space (floored at
+$10^{-10} / K$) and `"linear"` averages them on the simplex, while
+`"quantile"` is refused (for ordered classes, averaging CDFs equals
+`"linear"`). `class_prior` applies post-pooling by Bayes' rule.
+
 ## Results on DC1
 
 Runs on the DC1 photometric redshift benchmark show that pooling different

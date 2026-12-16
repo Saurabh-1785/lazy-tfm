@@ -50,6 +50,7 @@ from sklearn import base as sklearn_base
 from sklearn import utils as sklearn_utils
 
 from lazy import _arrays
+from lazy import _calibration
 from lazy import _inputs
 from lazy import _typing
 from lazy import _warnings
@@ -191,6 +192,17 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         device: The device given to every member whose own ``device`` is
             still its default (``"auto"``); a member given another value
             keeps it. A pipeline passes it to its model only.
+        task: What the pool predicts: ``"auto"`` (the default, from the
+            target as :func:`lazy._inputs.resolve_task` reads it),
+            ``"regression"``, or ``"classification"``. On classes,
+            ``"geometric"`` and ``"linear"`` pool the members' class
+            probabilities directly on the simplex, and ``"quantile"`` is
+            refused. Member models with ``task="auto"`` are fitted with
+            the pool's resolved classification task.
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a 1-D
+            sequence of weights matching ``classes_``. Applied post-pooling
+            by Bayes' rule.
 
     Attributes:
         estimators_: The fitted members, a list, in the order of
@@ -236,6 +248,8 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         categorical_features: Any = "from_dtype",
         random_state: int | None = 0,
         device: str = "auto",
+        task: _inputs.Task = "auto",
+        class_prior: Any = "context",
     ):
         self.models = models
         self.pooling = pooling
@@ -246,6 +260,8 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         self.categorical_features = categorical_features
         self.random_state = random_state
         self.device = device
+        self.task = task
+        self.class_prior = class_prior
 
     # -- naming ------------------------------------------------------------
 
@@ -330,15 +346,46 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
 
     # -- fitting -----------------------------------------------------------
 
+    def _has_class_head(self) -> bool:
+        """Whether every member in ``models`` classifies."""
+        items = _as_items(self.models)
+        if not items:
+            return True
+        for item in items:
+            if isinstance(item, str):
+                cls = registry.ESTIMATORS.get(item)
+                if cls is None or not cls()._has_class_head():  # noqa: SLF001 - package-internal contract.
+                    return False
+                continue
+            end = _model(item)
+            if not isinstance(end, base.BaseDensityRegressor):
+                return False
+            if (
+                isinstance(end, lazy_model.LazyModel)
+                and end.model not in registry.ESTIMATORS
+            ):
+                return False
+            if not end._has_class_head():  # noqa: SLF001 - package-internal contract.
+                return False
+        return True
+
     def _fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         pooling = _check_pooling(self.pooling)
         _check_options(self.pool_bins, self.chunk_size)
+        _calibration.check_class_prior_spec(self.class_prior)
         named = _check_models(self.models)
         weights = _arrays.normalized_weights(self.weights, len(named))
         members = [
             (name, _configure(item, self.random_state, self.device, index))
             for index, (name, item) in enumerate(named)
         ]
+        for name, member in members:
+            if _model(member)._requested_task() == "classification":  # noqa: SLF001 - package-internal contract.
+                raise ValueError(
+                    f"member {name!r} has task='classification', which "
+                    "conflicts with regression; set task='classification' on "
+                    f"{type(self).__name__} too"
+                )
         _warn_if_small(len(X), int(np.count_nonzero(weights)))
         # Before any member fits, so that a column that only a pipeline can
         # read fails at once.
@@ -373,23 +420,89 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             )
         self.provenance_ = self._provenance(members)
 
+    def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
+        pooling = _check_pooling(self.pooling)
+        if pooling == "quantile":
+            note = (
+                "; for ordered classes averaging the class CDFs equals "
+                "pooling='linear'"
+                if self.ordered_
+                else "; use pooling='geometric' or pooling='linear'"
+            )
+            raise ValueError(
+                f"pooling='quantile' is not defined for classification{note}"
+            )
+        _check_options(self.pool_bins, self.chunk_size)
+        named = _check_models(self.models)
+        weights = _arrays.normalized_weights(self.weights, len(named))
+        members = [
+            (name, _configure(item, self.random_state, self.device, index))
+            for index, (name, item) in enumerate(named)
+        ]
+        for name, member in members:
+            end = _model(member)
+            requested = end._requested_task()  # noqa: SLF001 - package-internal contract.
+            if requested == "regression":
+                raise ValueError(
+                    f"member {name!r} has task='regression', which conflicts "
+                    "with classification"
+                )
+            if requested == "auto" and "task" in end.get_params(deep=False):
+                end.set_params(task="classification")
+            if (
+                not _calibration.is_context_prior(self.class_prior)
+                and isinstance(end, base.BaseDensityRegressor)
+                and not _calibration.is_context_prior(
+                    getattr(end, "class_prior", "context")
+                )
+            ):
+                raise ValueError(
+                    f"member {name!r} sets class_prior, which conflicts with "
+                    f"pooling under {type(self).__name__}'s class_prior; keep "
+                    "member class_prior='context'"
+                )
+        _warn_if_small(len(X), int(np.count_nonzero(weights)))
+        contexts = self._member_features(X, [m for _, m in members])
+        labels = pd.Categorical.from_codes(
+            y, categories=pd.Index(self.classes_), ordered=self.ordered_
+        )
+        for (_, member), context in zip(members, contexts, strict=True):
+            if "categorical_features" in member.get_params(deep=False):
+                member.set_params(categorical_features=self.is_categorical_)
+            member.fit(context, labels)
+        self.estimators_ = [member for _, member in members]
+        self.named_estimators_ = sklearn_utils.Bunch(**dict(members))
+        self.weights_ = weights
+        self.pooling_ = pooling
+        self.provenance_ = self._provenance(members)
+
     def _provenance(self, members: list[tuple[str, Any]]) -> dict[str, Any]:
         """What answered, for ``provenance_``."""
-        grid = self.native_grid_
         names = [name for name, _ in members]
         recipe: dict[str, Any] = {
             "pooling": self.pooling_,
             "weights": dict(zip(names, self.weights_.tolist(), strict=True)),
-            "pool_grid": {
-                "y_min": grid.y_min,
-                "y_max": grid.y_max,
-                "n_bins": grid.n_bins,
-                "bin_width": float(grid.widths[0]),
-            },
             "members": {
                 name: getattr(member, "provenance_", None)
                 for name, member in members
             },
+        }
+        if self._classifies():
+            recipe["task"] = "classification"
+            recipe["n_classes"] = self.n_classes_
+            recipe["ordered"] = self.ordered_
+            recipe["class_prior"] = self.class_prior
+            if self.n_classes_ == 1:
+                recipe["constant_class"] = self.classes_[0]
+            if self.pooling_ == "geometric" and self.n_classes_ > 1:
+                recipe["log_floor"] = LOG_FLOOR
+            return recipe
+        grid = self.native_grid_
+        recipe["pool_grid"] = {
+            "y_min": grid.y_min,
+            "y_max": grid.y_max,
+            "n_bins": grid.n_bins,
+            "bin_width": float(grid.widths[0]),
         }
         if hasattr(self, "constant_target_"):
             recipe["constant_target"] = self.constant_target_
@@ -410,6 +523,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         """
         # Pickles from before ``weights`` existed hold equal weights.
         state.setdefault("weights", None)
+        state.setdefault("class_prior", "context")
         super().__setstate__(state)
         if "provenance_" in state:
             self.provenance_ = {
@@ -427,6 +541,28 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         return super()._default_grid()
 
     # -- predicting --------------------------------------------------------
+
+    def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
+        size = int(self.chunk_size) or len(X)
+        chunks = []
+        for start in range(0, len(X), size):
+            queries = self._member_features(
+                X.iloc[start : start + size], self.estimators_
+            )
+            parts = (
+                member.predict_distribution(query)
+                for member, query in zip(self.estimators_, queries, strict=True)
+            )
+            chunks.append(
+                _pool_classes(
+                    parts,
+                    self.weights_,
+                    self.pooling_,
+                    self.classes_,
+                    self.ordered_,
+                )
+            )
+        return np.concatenate(chunks)
 
     def _predict_distribution(
         self, X: pd.DataFrame
@@ -786,6 +922,62 @@ def _pool(
     pooled = np.exp(log_pool, out=log_pool)
     pooled *= grid.widths
     return distributions.HistogramDistribution(edges, pooled)
+
+
+def _checked_member_proba(
+    part: Any, classes: npt.NDArray[Any], ordered: bool
+) -> _typing.FloatArray:
+    """Checks one member's class distribution and returns its probabilities."""
+    if not isinstance(part, distributions.CategoricalDistribution):
+        raise RuntimeError(
+            "a classifying pool expected CategoricalDistribution from every "
+            f"member, got {type(part).__name__}"
+        )
+    if part.ordered != ordered or not np.array_equal(part.classes, classes):
+        raise ValueError(
+            "every member of a classifying pool must share classes_ and "
+            "ordered_: "
+            f"{(list(part.classes), part.ordered)} "
+            f"!= {(list(classes), ordered)}"
+        )
+    return part.probabilities
+
+
+def _pool_classes(
+    parts: Iterable[Any],
+    weights: _typing.FloatArray,
+    pooling: Pooling,
+    classes: npt.NDArray[Any],
+    ordered: bool,
+) -> _typing.FloatArray:
+    """Pools members' class probabilities on the K-simplex.
+
+    Args:
+        parts: One :class:`~lazy.distributions.CategoricalDistribution` per
+            member, all sharing ``classes`` and ``ordered``.
+        weights: Member weights, shape (n_members,), summing to one.
+        pooling: ``"geometric"`` (normalized weighted log-pool, floored at
+            ``LOG_FLOOR / n_classes``) or ``"linear"`` (weighted mixture).
+        classes: The pool's ``classes_``.
+        ordered: Whether the pool's classes are ordered.
+
+    Returns:
+        Pooled probabilities, shape (n_rows, n_classes).
+    """
+    checked = functools.partial(
+        _checked_member_proba, classes=classes, ordered=ordered
+    )
+    if pooling == "linear":
+        return _pooled_sum(weights, map(checked, parts))
+    floor = LOG_FLOOR / classes.size
+
+    def log_probs(part: Any) -> _typing.FloatArray:
+        return np.log(np.maximum(checked(part), floor))
+
+    log_pool = _pooled_sum(weights, map(log_probs, parts))
+    log_pool -= np.max(log_pool, axis=1, keepdims=True)
+    pooled = np.exp(log_pool, out=log_pool)
+    return pooled / pooled.sum(axis=1, keepdims=True)
 
 
 def _pooled_sum(

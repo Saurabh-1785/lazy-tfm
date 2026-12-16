@@ -80,6 +80,15 @@ every feature set: the fitted model's grid by default, or `y_grid`
 prediction. `explanation.metrics` records each metric's name, units and whether
 it has a direction.
 
+For classifiers, `metric` takes names from {data}`lazy.interp.CLASS_METRICS`
+(`"cde_loss"`, `"brier"`, `"log_loss"`, and `"rps"` for ordered classes) or
+predicted probabilities from {data}`lazy.interp.CLASS_PREDICTIONS`
+(`"p_true"`, or `"p:<label>"` for a single class). Removal methods
+(`"shapley"`, `"loco"`, `"permutation"`), {func}`~lazy.interp.buildup`, and
+{func}`~lazy.interp.explain_context` with `"loo"` all support classifiers;
+gradient methods raise `NotImplementedError` until the differentiable class
+pass arrives.
+
 `explanation.importance()` averages the attributions over the explained rows,
 one column per metric. `signed=False` averages their absolute values instead,
 for every metric: contributions to a prediction such as the mean cancel over

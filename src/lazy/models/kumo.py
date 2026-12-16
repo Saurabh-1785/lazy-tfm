@@ -251,6 +251,9 @@ class KumoQuantile(
         task: ``"auto"``, ``"regression"`` or ``"classification"``.
         class_shuffle: Whether each member shifts the class codes
             (``ShuffleCategories(method="shift")`` upstream).
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a
+            sequence of weights matching ``classes_``.
 
     Attributes:
         grid_: The resolved default output grid.
@@ -333,6 +336,7 @@ class KumoQuantile(
         verbose: bool = False,
         task: str = "auto",
         class_shuffle: bool = True,
+        class_prior: Any = "context",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -353,6 +357,7 @@ class KumoQuantile(
         self.verbose = verbose
         self.task = task
         self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
 
     def _import_backend(self) -> types.ModuleType:
         # Another package installs as sdm too, so the import alone proves

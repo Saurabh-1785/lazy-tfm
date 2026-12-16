@@ -50,6 +50,7 @@ import pandas as pd
 from scipy import stats
 
 from lazy import _inputs
+from lazy import base as lazy_base
 from lazy import interp
 from lazy.plotting import _figures
 from lazy.plotting import _interp_style
@@ -746,7 +747,7 @@ def _series(
         values,
         width=stops - starts,
         align="edge",
-        color=_interp_style.METRIC_COLORS[metric.name],
+        color=_interp_style.metric_color(metric.name),
         linewidth=0,
     )
     if own is not None:
@@ -805,7 +806,7 @@ def _ranked(
         ax,
         values[top],
         samples[:, top],
-        _interp_style.METRIC_COLORS[metric.name],
+        _interp_style.metric_color(metric.name),
         kind=kind,
         highlight=highlight,
         shades=[None] * len(top) if grey else None,
@@ -1050,7 +1051,7 @@ def _bars(
         ax,
         values,
         samples,
-        _interp_style.METRIC_COLORS[metric.name],
+        _interp_style.metric_color(metric.name),
         kind=kind,
         highlight=highlight,
         error=error,
@@ -1877,6 +1878,12 @@ def plot_buildup(
             is not one of its values, or ``ax`` does not hold one axes
             more than the metrics.
     """
+    if buildup.grid is None:
+        raise TypeError(
+            "plot_buildup draws continuous densities on a grid, which "
+            "classifiers do not have; class probabilities per step are in "
+            "buildup.densities and buildup.classes"
+        )
     # The metrics are chosen as Explanation.importance chooses them.
     positions = interp._metric_positions(  # noqa: SLF001 - see above.
         buildup.metrics, metric
@@ -1965,6 +1972,8 @@ def _ridges(
         labels: The label of each step.
         overlap: ``overlap`` of :func:`plot_buildup`.
     """
+    if buildup.grid is None:
+        raise TypeError("plot_buildup needs a continuous grid")
     x = buildup.grid.centers
     densities = buildup.densities
     peak = float(densities.max()) or 1.0
@@ -2065,7 +2074,7 @@ def _sidebar(
         bases[1:],
         changes,
         height=_STEP_BAR,
-        color=_interp_style.METRIC_COLORS[metric.name],
+        color=_interp_style.metric_color(metric.name),
         zorder=3,
     )
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
@@ -2260,6 +2269,30 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         if isinstance(X, pd.DataFrame)
         else np.asarray(X)[row : row + 1]
     )
+    final = explanation.y is not None and _inputs.are_classes(explanation.y)
+    class_metric = any(
+        one.name in ("brier", "log_loss", "rps", "p_true")
+        or one.name.startswith("p:")
+        for one in explanation.metrics
+    )
+    end = model
+    while hasattr(end, "steps"):
+        end = end.steps[-1][1]
+    requested = (
+        end._requested_task() == "classification"  # noqa: SLF001 - package-internal task check.
+        if isinstance(end, lazy_base.BaseDensityRegressor)
+        else False
+    )
+    if explanation.grid is None and (
+        final
+        or class_metric
+        or requested
+        or getattr(end, "task_", None) == "classification"
+    ):
+        raise TypeError(
+            "plot_context_density draws continuous densities on a grid, which "
+            "classifiers do not have; use explanation.as_explanation().plot()"
+        )
     truth = float(explanation.y[row])
     grid = explanation.grid
     if grid is None:
