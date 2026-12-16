@@ -1148,10 +1148,12 @@ may have any number of channels. A file is read as 8-bit values with 1 (grey),
 bits, such as a 16-bit or floating-point TIFF, which keeps its values and is
 read with one channel. Every image of a column has `n_channels` channels, and
 every pixel is finite, except in an image with no finite pixel, which is a
-missing item. By default, `n_channels=None`, `fit` takes the number from the
-first image that is not missing, as the default block of statistics does:
-1 for an array of two dimensions or a grey file, the length of the last axis
-for an array of three, and 3 for any other file, which reads as RGB. Set
+missing item. By default, `n_channels=None`, each image is read with its own
+channels, as {class}`lazy.image.Pretrained` reads it: an 8-bit file or
+Pillow image as RGB, grey included, a file of one channel of more than 8
+bits as one channel, and an array as it is, 1 channel for two dimensions and
+the length of the last axis for three. `fit` takes the number of the first
+image that is not missing, and an image of another number is refused. Set
 `n_channels` to read every file in one mode, such as `n_channels=1` for grey.
 
 {class}`lazy.image.Statistics` gives 8 columns per channel: the mean, the
@@ -1201,18 +1203,22 @@ lazy.Tabularizer({"cutout": encoder})
 - **Items.** `modality` says what the module reads: `"image"` (the default),
   `"time"` or `"text"`. An image is read as its array, with any number of
   bands, such as five bands of fluxes, with no stretch and no resizing.
+  `preprocess` maps a batch to the module's input, and `output` picks the
+  embedding from its output; the class's reference gives their defaults.
 - **Gaps.** A value of a series that is not finite is a gap. With
   `missing="interpolate"`, the default, the module reads the series with
   each gap filled linearly between the nearest finite values before and after
   it in its channel, and with an end held at the nearest finite value, as
   {func}`numpy.interp` fills it. Training and the gradient read the same
   filled series: a filled value is a fixed linear function of its finite
-  neighbours, so its attribution goes to them. `missing="refuse"` raises an
-  error at a gap instead. An image must have finite pixels, whatever
-  `missing` says, since a fill along one axis would depend on the image's
+  neighbours, so its attribution goes to them. A series of which a channel
+  has no finite value, such as a light curve with no observation in one
+  passband, has nothing to fill that channel from: it is a missing item,
+  with a row of `NaN`, which `fit` and training pass over, and `transform`
+  warns once of how many it found. `missing="refuse"` raises an error at
+  any gap instead. An image must have finite pixels, whatever `missing`
+  says, since a fill along one axis would depend on the image's
   orientation.
-  `preprocess` maps a batch to the module's input, and `output` picks the
-  embedding from its output; the class's reference gives their defaults.
 - **Gradients.** If `preprocess`, the module and `output` are written in
   torch, a gradient reaches the pixels or the values of a series, and
   {func}`lazy.interp.explain` attributes them. Otherwise the encoder is a

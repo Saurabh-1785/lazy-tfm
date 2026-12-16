@@ -86,11 +86,8 @@ class _ImageEncoder(_base.BaseEncoder):
 
         Args:
             X: One column of images. With ``n_channels=None``, the first
-                image that is not missing sets ``n_channels_``: 1 for an
-                array of two dimensions or a grey file or Pillow image, the
-                length of the last axis for an array of three, and 3 for
-                any other file or Pillow image, such as one of a palette,
-                which reads as RGB; 3 if every image is missing.
+                image that is not missing sets ``n_channels_``
+                (:func:`_inferred_channels`); 3 if every image is missing.
             y: Ignored; scikit-learn passes it.
 
         Returns:
@@ -99,7 +96,8 @@ class _ImageEncoder(_base.BaseEncoder):
         Raises:
             TypeError: If ``X`` is not a column of items.
             ValueError: If a parameter is not valid, or ``X`` has more than
-                one column.
+                one column; with ``n_channels=None``, if the first image is
+                not a file, a Pillow image or a channels-last array.
         """
         channels = self.n_channels
         if channels is None:
@@ -111,13 +109,7 @@ class _ImageEncoder(_base.BaseEncoder):
                 ),
                 None,
             )
-            # An array of another shape is refused at transform, which says
-            # how an image is read.
-            readable = first is not None and (
-                isinstance(first, (str, os.PathLike, Image.Image))
-                or len(_shape(first)) in (2, 3)
-            )
-            channels = _channels(first) if readable else 3
+            channels = 3 if first is None else _inferred_channels(first)
         self.n_channels_ = channels
         super().fit(X, y)
         return self
@@ -188,20 +180,20 @@ class _ImageEncoder(_base.BaseEncoder):
         return items
 
     def _converted(self, image: Image.Image) -> Image.Image:
-        """A Pillow image in the mode of the number of channels.
+        """A Pillow image in the mode of ``n_channels``.
 
         An image of one band of more than 8 bits (16-bit integers, 32-bit
-        integers or floats) keeps its values. Before ``fit`` sets the
-        number, with ``n_channels=None``, a grey image is read as grey, and
-        any other, a palette's included, as RGB.
+        integers or floats) keeps its values. With ``n_channels=None``, any
+        other is read as RGB, whatever its mode or the other images', as
+        :class:`Pretrained` reads it.
 
         Raises:
-            ValueError: If the number of channels is not 1, 3 or 4, or the
-                image has more than 8 bits and the number is not 1.
+            ValueError: If ``n_channels`` is not 1, 3 or 4, or the image has
+                more than 8 bits and ``n_channels`` is not 1.
         """
-        channels = self._count()
+        channels = self.n_channels
         if channels is None:
-            channels = _channels(image)
+            return image if _is_deep(image) else image.convert("RGB")
         if channels not in _MODES:
             raise ValueError(
                 f"an image file has 1, 3 or 4 channels: n_channels={channels}"
@@ -226,8 +218,10 @@ class _ImageEncoder(_base.BaseEncoder):
             items: The column's images: files, Pillow images or arrays of
                 shape (height, width) or (height, width, channels). Without
                 ``n_channels`` beside it, the first image not missing sets
-                the block's, as :meth:`fit` reads it with
-                ``n_channels=None``.
+                the block's: 1 for an array of two dimensions or a file or
+                Pillow image of one band, the length of the last axis for
+                an array of three, and 3 for a file or Pillow image of more
+                bands, which reads as RGB.
 
         Returns:
             The encoder, its ``n_channels`` set; as it was if every image
@@ -296,10 +290,43 @@ def _channels(item: Any) -> int:
         with Image.open(item) as image:
             return _channels(image)
     if isinstance(item, Image.Image):
-        # Grey, with or without alpha, at any depth; a palette is colour.
-        return 1 if Image.getmodebase(item.mode) == "L" else 3
+        return 1 if len(item.getbands()) == 1 else 3
     shape = _shape(item)
     return 1 if len(shape) == 2 else int(shape[-1])
+
+
+def _inferred_channels(item: Any) -> int:
+    """The channels that ``n_channels=None`` reads of an image.
+
+    Each image's own: 1 for a file or a Pillow image of one band of more
+    than 8 bits, which keeps its values, and 3 for any other, which reads
+    as RGB, as :class:`Pretrained` reads it; 1 for an array of two
+    dimensions, and the length of the last axis for an array of three.
+
+    Args:
+        item: An image, not missing.
+
+    Returns:
+        The number of channels; 3 for an array of another number of
+        dimensions, which ``transform`` refuses, saying how an image is
+        read.
+
+    Raises:
+        ValueError: If it is an array of three dimensions that looks like
+            (channels, height, width) (:func:`_check_layout`).
+    """
+    if isinstance(item, (str, os.PathLike)):
+        with Image.open(item) as image:
+            return _inferred_channels(image)
+    if isinstance(item, Image.Image):
+        return 1 if _is_deep(item) else 3
+    shape = _shape(item)
+    if len(shape) == 2:
+        return 1
+    if len(shape) == 3:
+        _check_layout(item)
+        return int(shape[-1])
+    return 3
 
 
 def _shape(item: Any) -> tuple[int, ...]:
@@ -371,11 +398,12 @@ class Statistics(_ImageEncoder):
 
     Attributes:
         n_channels: The number of channels of every image; ``None`` (the
-            default) for that of the first image that ``fit`` gets that is
-            not missing: 1 for an array of two dimensions or a grey file or
-            Pillow image, the length of the last axis for an array of
-            three, and 3 for any other file or Pillow image, which reads as
-            RGB; 3 if every image is missing.
+            default) for each image's own: 1 for an array of two
+            dimensions, the length of the last axis for an array of three,
+            1 for a file or a Pillow image of one band of more than 8 bits,
+            and 3 for any other file or Pillow image, which reads as RGB,
+            grey too. ``fit`` takes the number of the first image that is
+            not missing; 3 if every image is missing.
         batch_size: The most images encoded in one batch.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
@@ -467,11 +495,12 @@ class Pixels(_ImageEncoder):
     Attributes:
         size: The number of output pixels along each side.
         n_channels: The number of channels of every image; ``None`` (the
-            default) for that of the first image that ``fit`` gets that is
-            not missing: 1 for an array of two dimensions or a grey file or
-            Pillow image, the length of the last axis for an array of
-            three, and 3 for any other file or Pillow image, which reads as
-            RGB; 3 if every image is missing.
+            default) for each image's own: 1 for an array of two
+            dimensions, the length of the last axis for an array of three,
+            1 for a file or a Pillow image of one band of more than 8 bits,
+            and 3 for any other file or Pillow image, which reads as RGB,
+            grey too. ``fit`` takes the number of the first image that is
+            not missing; 3 if every image is missing.
         batch_size: The most images encoded in one batch.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
@@ -1455,7 +1484,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
         """The pixels that the framing ``"crop"`` reads, if not all.
 
         Args:
-            shape: The images' shape, (height, width) or (height, width, 3).
+            shape: The images' shape, (height, width) or (height, width,
+                bands).
 
         Returns:
             The (start, stop) of the rows and of the columns whose pixels
@@ -1689,8 +1719,21 @@ class Pretrained(_pretrained.PretrainedEncoder):
         return getattr(result, recipe.output)
 
     def _read_item(self, item: Any) -> Any:
-        """A file or a Pillow image as an array: RGB, or a deep band."""
-        return _read(item, _rgb)
+        """An image as an augmentation takes it: RGB, or a deep band.
+
+        A file or a Pillow image becomes an array; an 8-bit array of four
+        channels loses its alpha, as :func:`_native` drops it, so that an
+        augmentation that makes it float does not make the alpha a band.
+        """
+        read = _read(item, _rgb)
+        shape = _shape(read)
+        if (
+            len(shape) == 3
+            and shape[2] == 4
+            and getattr(read, "dtype", None) == np.uint8
+        ):
+            return read[:, :, :3]
+        return read
 
     def _item_bytes(self, item: Any) -> bytes:
         """The content of an image: of the file for a path, else its RGB."""
@@ -1828,6 +1871,7 @@ def _native(item: Any) -> tuple[npt.NDArray[Any], bool]:
             "an image for a pretrained network has the shape (height,"
             f" width) or (height, width, bands); got {array.shape}"
         )
+    _check_layout(array)  # Refuses (bands, height, width).
     deep = array.dtype != np.uint8
     _finite(array)
     return array.astype(float) if deep else array, deep
@@ -1993,8 +2037,8 @@ def _stacks(items: list[Any]) -> Iterator[tuple[list[int], Any, bool]]:
     Yields:
         Tuples (rows, images, deep): the positions of the images in
         ``items``; the images as they are read (:func:`_native`), a torch
-        tensor of shape (n, height, width) or (n, height, width, 3) on the
-        CPU, ``uint8`` for 8-bit images and float64 otherwise, of at most
+        tensor of shape (n, height, width) or (n, height, width, bands) on
+        the CPU, ``uint8`` for 8-bit images and float64 otherwise, of at most
         :data:`_STACK_BYTES` in float64 but for one image; and whether they
         are not 8-bit.
     """

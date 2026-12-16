@@ -268,6 +268,11 @@ def _gappy():
     return list(series)
 
 
+def _unobserved():
+    """A series of two channels, the second with no finite value."""
+    return np.stack([np.arange(5.0), np.full(5, np.nan)], axis=1)
+
+
 def _interp(series):
     """Each channel of a series with its gaps filled by numpy.interp."""
     columns = series.reshape(len(series), -1)
@@ -362,8 +367,10 @@ def test_supervised_training_reads_series_with_gaps():
     [
         ({"missing": "refuse"}, _gappy(), "missing='refuse' reads finite"),
         ({"missing": "drop"}, _gappy(), "missing must be one of"),
-        # A channel with no finite value has nothing to fill its gaps from.
-        ({}, [np.stack([np.ones(5), np.full(5, np.nan)], axis=1)], "has none"),
+        # A series with a channel of no finite value is missing, so fit
+        # finds no item to set the width; under "refuse", it is refused.
+        ({}, [_unobserved()], "with a channel of no finite value"),
+        ({"missing": "refuse"}, [_unobserved()], "missing='refuse' reads"),
     ],
 )
 def test_a_series_network_refuses_gaps_it_cannot_or_may_not_fill(
@@ -374,6 +381,55 @@ def test_a_series_network_refuses_gaps_it_cannot_or_may_not_fill(
     )
     with pytest.raises(ValueError, match=message):
         encoder.fit(items)
+
+
+def test_a_series_with_an_unobserved_channel_is_missing_with_a_warning():
+    observed = [np.stack([np.arange(5.0), -np.arange(5.0)], axis=1)] * 2
+    items = [_unobserved(), observed[0], _unobserved(), observed[1]]
+    seen = []
+
+    def record(network, items, y, random_state):
+        del network, y, random_state  # Unused: it records the items.
+        seen.extend(items)
+
+    encoder = lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu", train=record
+    )
+    with pytest.warns(lazy.LazyWarning) as caught:
+        rows = encoder.fit(items, [0.0, 1.0, 2.0, 3.0]).transform(items)
+    assert len(caught) == 1
+    assert "to 2 of 4 series" in str(caught[0].message)
+    assert "missing='refuse'" in str(caught[0].message)
+    assert encoder.width_ == 10  # From the first observed series.
+    assert len(seen) == 2  # The trainer gets the observed ones alone.
+    assert np.isnan(rows[[0, 2]]).all()
+    np.testing.assert_array_equal(rows[[1, 3]], encoder.transform(observed))
+
+
+def test_a_series_with_an_unobserved_channel_is_refused_by_the_fill():
+    """forward, called directly, cannot gather from a channel of no value."""
+    with pytest.raises(ValueError, match="a channel of a series has none"):
+        _network._interpolated(torch.from_numpy(_unobserved()[None]))
+    encoder = lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu"
+    ).fit([np.ones((5, 2))])
+    with pytest.raises(ValueError, match="a channel of a series has none"):
+        encoder.forward(torch.from_numpy(_unobserved()[None]))
+
+
+def test_a_pickle_from_before_missing_reads_its_series_as_before():
+    series = [np.arange(12.0), np.arange(12.0) ** 2]
+    encoder = lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu"
+    ).fit(series)
+    state = encoder.__getstate__()
+    del state["missing"]  # It did not exist before.
+    old = lazy.encoders.Network.__new__(lazy.encoders.Network)
+    old.__setstate__(state)
+    assert old.missing == "interpolate"
+    np.testing.assert_array_equal(
+        old.transform(series), encoder.transform(series)
+    )
 
 
 def test_missing_enters_the_cache_key_but_at_interpolate():

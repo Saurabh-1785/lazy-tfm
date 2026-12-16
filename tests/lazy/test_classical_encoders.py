@@ -250,7 +250,7 @@ def _palette():
         (np.ones((5, 4, 1)), 1),
         (np.ones((5, 4, 4)), 4),
         (np.ones((5, 4, 5)), 5),
-        (Image.new("L", (4, 5)), 1),
+        (Image.new("L", (4, 5)), 3),
         (Image.new("I;16", (4, 5)), 1),
         (Image.new("RGBA", (4, 5)), 3),
         (_palette(), 3),
@@ -269,6 +269,40 @@ def test_without_n_channels_the_first_image_sets_them(encoder, first, channels):
     assert list(inferred.get_feature_names_out()) == list(
         given.get_feature_names_out()
     )
+
+
+def _image_files(tmp_path):
+    """A grey and an RGB file, of the same grey, in a column of three."""
+    grey, rgb = tmp_path / "grey.png", tmp_path / "rgb.png"
+    values = np.arange(48, dtype=np.uint8).reshape(6, 8) * 5
+    Image.fromarray(values, "L").save(grey)
+    Image.fromarray(np.repeat(values[:, :, None], 3, axis=2)).save(rgb)
+    return [grey, rgb, rgb]
+
+
+@pytest.mark.parametrize("augmented", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_without_n_channels_8_bit_files_read_as_rgb_in_any_order(
+    tmp_path, augmented, reverse
+):
+    files = _image_files(tmp_path)
+    files = files[::-1] if reverse else files
+    frame = pd.DataFrame({"x": files})
+    rows = {}
+    for channels in (None, 3):
+        steps = [lazy.augment.Dihedral()] if augmented else []
+        encoder = lazy.image.Statistics(n_channels=channels)
+        tabularizer = lazy.Tabularizer({"x": [*steps, encoder]}, n_columns=None)
+        rows[channels] = tabularizer.fit_transform(frame)
+    # As main's default, n_channels=3, read them.
+    assert rows[None].shape == (3, 24)
+    np.testing.assert_array_equal(rows[None], rows[3])
+
+
+@pytest.mark.parametrize("encoder", [lazy.image.Statistics, lazy.image.Pixels])
+def test_without_n_channels_a_channels_first_array_is_refused(encoder):
+    with pytest.raises(ValueError, match="looks like"):
+        encoder().fit([np.ones((3, 32, 32))])
 
 
 def test_an_image_unlike_the_first_says_how_to_set_n_channels():

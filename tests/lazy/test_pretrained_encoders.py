@@ -1020,6 +1020,8 @@ def test_the_bands_warning_comes_once_per_call_and_only_at_auto(
         ({"bands": "rgb"}, [np.ones((4, 4, 4))], "bands='rgb' reads an image"),
         ({"bands": "rgb"}, [np.ones((4, 4))], "of 3 bands as RGB; got an"),
         ({"bands": "grey"}, [np.ones((4, 4, 3))], "bands must be one of"),
+        ({}, [np.ones((3, 32, 32))], r"looks like \(channels, height"),
+        ({"bands": "each"}, [np.ones((4, 32, 32))], "move its channels last"),
     ],
 )
 def test_bands_it_cannot_read_are_refused_at_fit(
@@ -1071,6 +1073,34 @@ def test_bands_enter_the_cache_key_but_at_auto(fakes, tmp_path):
     assert len(calls) == passes
     # Each band is a pass of its own image: 4 of them per image.
     assert calls[-1][0][0] == 4 * len(images)
+
+
+def test_a_channels_first_image_after_fit_is_refused(fakes):
+    encoder = _encoder("image:dinov2-with-registers-small")
+    encoder.fit([np.ones((32, 32, 3))])
+    with pytest.raises(ValueError, match="move its channels last"):
+        encoder.transform([np.ones((3, 32, 32))])
+
+
+def test_an_8_bit_rgba_image_loses_its_alpha_before_an_augmentation(fakes):
+    rng = np.random.default_rng(27)
+    rgba = [rng.integers(0, 256, (6, 5, 4), dtype=np.uint8) for _ in range(3)]
+    rgb = [image[:, :, :3] for image in rgba]
+    rows = []
+    for images in (rgba, rgb):
+        encoder = lazy.image.Pretrained(device="cpu", cache=False)
+        tabularizer = lazy.Tabularizer(
+            {"cutout": [lazy.augment.Rescale(), encoder]},
+            n_columns=None,
+            table="reduce",
+            statistics=False,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            table = pd.DataFrame({"cutout": images})
+            rows.append(tabularizer.fit_transform(table).to_numpy())
+        assert not [w for w in caught if "bands" in str(w.message)]
+    np.testing.assert_array_equal(rows[0], rows[1])
 
 
 def test_a_pickle_from_before_bands_reads_its_images_as_before(fakes):

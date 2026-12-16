@@ -31,9 +31,14 @@ change the API.
   channel, an end holding the nearest finite value, as `numpy.interp` fills
   it; `fit`, a trainer such as `Supervised`, and the gradient read the
   filled series, and a filled value's attribution goes to its finite
-  neighbours. `"refuse"` raises the error that every gap raised before. A
-  channel with no finite value is refused, and an image must still have
-  finite pixels. `missing` enters the cache's key but at `"interpolate"`
+  neighbours. At `"interpolate"`, a series of which a channel has no finite
+  value, such as a light curve with no observation in one passband, is a
+  missing item, with a row of `NaN`, since nothing fills that channel;
+  `fit` and its training pass over it, and `transform` warns once of how
+  many it found. `"refuse"` raises the error that every gap raised before.
+  An image must still have finite pixels. `missing` enters the cache's key
+  but at `"interpolate"`, and a `Network` pickled before `missing` existed
+  loads with `"interpolate"`
   ([#700](https://github.com/biprateep/lazy-tfm/issues/700)).
 - The `encoders` extra installs torchvision (`>=0.24.1`, built for torch
   2.9.1), which transformers' image networks import. A torchvision built
@@ -340,20 +345,26 @@ change the API.
 ### Changed
 
 - `image.Statistics` and `image.Pixels` default to `n_channels=None`, which
-  `fit` sets, as `n_channels_`, from the first image that is not missing: 1
-  for an array of two dimensions or a grey file or Pillow image, the length
-  of the last axis for an array of three, and 3 for any other file or Pillow
-  image, which reads as RGB. A grey file, which the former default of 3 read
-  as RGB, now gives one channel's columns rather than three equal ones; a
-  grey array or an array of 4 or more channels, which it refused, is now
-  read; an error for an image of another number says how to set
-  `n_channels`. The default block of statistics of a Tabularizer reads a
-  palette image as RGB, no longer as grey
+  reads each image with its own channels, as `image.Pretrained` reads it:
+  an 8-bit file or Pillow image as RGB, grey included, as the former
+  default of 3 read it, a file of one channel of more than 8 bits as one
+  channel, and an array as it is, 1 channel for two dimensions and the
+  length of the last axis for three. `fit` sets `n_channels_` from the first
+  image that is not missing. A grey array or an array of 4 or more
+  channels, which the former default refused, is now read; an array that
+  looks like (channels, height, width) is still refused, and an image of
+  another number of channels than the first raises an error that says how
+  to set `n_channels`
   ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
 - `image.Pretrained` no longer refuses an image of 2, 4 or more bands, other
   than an 8-bit array of 4, which is RGBA (see Added), and warns of a grey
-  image at `bands="auto"`, whose embedding is unchanged. Its forward takes
-  images with the number of bands of those `fit` got
+  image at `bands="auto"`, whose embedding is unchanged. An array that looks
+  like (bands, height, width) is refused, and an 8-bit RGBA array loses its
+  alpha before an augmentation too, so that one that makes it float, such
+  as `Rescale`, does not make the alpha a band. Its forward takes a tensor
+  whose bands give the columns of the images `fit` got: at `"auto"`, a
+  tensor of one band and one of 3 give the same columns, so either is taken
+  when `fit` got either
   ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
 - `encoders.Network` of series reads a series with gaps, by default by
   interpolation, where it raised an error; `missing="refuse"` keeps the
