@@ -14,7 +14,9 @@ change the API.
   takes `task="auto"`, which reads a target of strings, bytes, a pandas
   categorical or an `object` array of labels as classes (an ordered
   categorical as ordinal classes) and leaves numbers as numbers, warning
-  when integers have at most 20 values in at least 20 times as many rows;
+  when integers have at most 20 values in at least 20 times as many rows,
+  and when strings or bytes all parse as finite numbers, which stay a
+  regression on those numbers, as before;
   `"regression"` and `"classification"` decide. A classifier stores
   `classes_`, `n_classes_`, `ordered_` and `task_`; `predict` returns
   labels, `predict_proba` each class's probability in the order of
@@ -38,8 +40,8 @@ change the API.
   so that a target with more fails before any weights load, naming the
   backends that take as many. `class_shuffle=True`, a new uniform
   parameter, lets each member permute the classes as the model's own
-  classifier does. No backend classifies yet: until its own classifier is
-  added, each raises `NotImplementedError` before loading on a target of
+  classifier does. Until a backend's own classifier is
+  added (see the next entry for the first), it raises `NotImplementedError` before loading on a target of
   classes, and regresses on a boolean one as before (see Changed).
   `lazy.testing` checks the class contract, and a `Checkpoint` records the
   `task` its weights serve.
@@ -59,14 +61,24 @@ change the API.
   still refuse classes before loading, and the error names the versions
   that classify. `load_dataset("plasticc_ddf_classes")`
   is PLAsTiCC's 32,926 Deep Drilling Field objects, galactic ones too, with
-  their class, `true_target`, one of 18, as a label; the parsed cache that
-  it shares with `"plasticc_ddf"` is rebuilt once, at version 2, and
-  `"plasticc_ddf"` loads the same table as before. The encoder benchmark
+  their class, `true_target`, one of 18, as a label, and the default
+  table's columns; it reads the table of `raw=True`. The encoder benchmark
   scores a dataset of classes with the log loss, the Brier score, the
   accuracy, the balanced accuracy, the ECE, the RPS of ordered classes and
   the number of classes, in new columns after the others with a `task`
   column, on stratified folds and cuts; a regression's rows are as before,
   with `task` set to `regression`.
+
+- `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
+  files hold, for all 32,926 objects of the Deep Drilling Fields, the 227
+  galactic ones included: `object_id`, every column of the metadata, the
+  class `true_target` and the other truth columns among them, and for each
+  band the times, fluxes, flux errors and detection flags of its points, as
+  `mjd_<band>`, `flux_<band>`, `flux_err_<band>` and `detected_bool_<band>`.
+  The target `true_z` is `NaN` for a galactic object. The first raw load
+  parses the files again and caches a second table, 280 MB; the default
+  table is unchanged
+  ([#688](https://github.com/biprateep/lazy-tfm/issues/688)).
 
 - `Tabularizer` takes `table="keep"`, which reduces only the columns of items
   and passes the table unchanged: the embeddings alone share the `n_columns`
@@ -362,7 +374,39 @@ change the API.
 - A backend's constructor takes two more uniform parameters, `task` and
   `class_shuffle`, so a backend in a package of its own must add them to
   register ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
-
+- A pandas categorical target is classes, even when its categories are
+  numbers; before, it was a regression on those numbers. Pass
+  `task="regression"`, or cast the target to float, to keep the regression
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)).
+- `lazy.interp.explain` and `explain_context`, on a pipeline whose
+  `Tabularizer` kept a trained adaptive network, take a different context
+  for the methods that keep the fitted pipeline: the gradient methods and
+  `exact=False` need the rows of `Tabularizer.context_rows_`, on which the
+  model is now fitted, and refuse the whole context, with an error that
+  names those rows. The methods that refit the pipeline still take the
+  whole context, and now fit the steps after the trained reducer and the
+  model on the rows that its new network leaves, at a stage
+  (`at="tabularizer"`) too. At a stage of an ensemble whose members'
+  reducers have other `random_state`s, and so leave other rows, the rest
+  is fitted on the rows that every member leaves, with a warning that gives
+  their share; the error of a method that keeps such a fitted ensemble says
+  that no one context is every member's. The default seeding gives every
+  member's reducer the same `random_state`
+  ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
+- An item that is entirely missing is a missing item, as `None` is, for
+  every encoder: an array, list or tuple of any shape that is empty or has no
+  finite value, such as a time series or an image of `NaN`. It gets a row of
+  `NaN`, augmentations pass it unchanged, an image encoder's `fit` skips it,
+  and an attribution gives its values nothing. `lazy.time.Statistics`,
+  `Spectrum` and `Pretrained` raised an error for the whole column for such
+  a series, and the image encoders for such an image. An item is read as
+  `np.asarray(item, dtype=float)` reads it, so a list of `None` or `pd.NA`,
+  a pandas Series or a nullable float array of missing values is one too;
+  a masked array is read without its mask. An item with some finite values
+  follows its encoder's rules as before: an image with some `NaN` is still
+  refused, and an item of the wrong shape still raises. A string, even an
+  empty one, is a text
+  ([#689](https://github.com/biprateep/lazy-tfm/issues/689)).
 - The `Tabularizer`'s defaults are now `table="corr"` and
   `statistics=True`: the table's own columns are selected, raw, by their
   association with the targets' ranks, in place of being reduced by
@@ -654,6 +698,35 @@ change the API.
 
 ### Fixed
 
+- The adaptive reducer no longer fits the columns of its context rows to
+  their own targets. Each step drew its training queries and its support
+  rows from the same rows, so every support row was a training query in
+  other steps, and the model learned to trust columns fitted to its own
+  context's targets; the validation and the final model read those rows
+  as their context too. The rows are now split once into support rows,
+  training queries and validation queries, apart for the whole training:
+  `query_fraction` is the share of the rows that are training queries, of
+  which each step draws `query_size`, never support rows, and
+  `support_size` caps the draw of each step from the support rows, and the
+  support that the validation reads. The validation queries are split in
+  two halves: one chooses the network's best step, which `history_`'s
+  validation loss is of, and the other decides whether it beats the
+  default, which `default_loss_` is of. The network's model reads the
+  support rows there, and the default's the support rows and a draw of the
+  training queries, as many as keep the ratio of their contexts when
+  deployed, `n / (n - n_queries)`, also when `support_size` caps the
+  support; the draw has its own generator, spawned from `random_state`. A
+  network kept after a step of training has its model read every row but
+  the training queries as its context, which the new
+  `Tabularizer.context_rows_` lists; a kept default's reads every row, as
+  before, and so does a network kept at step 0, which read no target. Under
+  the NLL, a step draws only training queries whose target is inside the
+  model's buckets where any are, so that a few far targets no longer make
+  every step's loss infinite. A trained reducer's outputs change for the
+  same inputs and seed, and a context needs at least 4 validation queries
+  for `network="mlp"`, 2 of which decide, and 1 for a module; a pipeline
+  pickled before `context_rows_` existed has none, and its model read every
+  row ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
 - TabICL returns the page-locked host memory of its copies between the GPU
   and the host after each fit and prediction, and clears the staging buffers
   upstream keeps on the shared network, so a second model no longer starts

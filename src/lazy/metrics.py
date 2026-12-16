@@ -1258,7 +1258,9 @@ Unseen: TypeAlias = Literal["raise", "floor"]
 UNSEEN: tuple[str, ...] = ("raise", "floor")
 """The accepted values of ``unseen``: ``"raise"`` refuses such a label, and
 ``"floor"`` scores it as a class of probability 0, with a warning (the log
-loss at :data:`NLL_DENSITY_FLOOR`)."""
+loss at :data:`NLL_DENSITY_FLOOR`; the RPS, which needs the label's rank
+among the classes, is NaN). A missing label (None or NaN) is refused
+either way."""
 
 CLASS_SCORES: tuple[str, ...] = ("cde_loss", "brier", "log_loss", "rps")
 """The proper scores of class probabilities, each lower-is-better.
@@ -1534,8 +1536,10 @@ def expected_calibration_error(
     """How far the top class's probability is from its accuracy; lower wins.
 
     The objects are sorted by the probability of their most probable class
-    and split into ``n_bins`` bins of equal count (sizes differing by at
-    most one, the larger first, as :func:`numpy.array_split` splits). In
+    and split into at most ``n_bins`` bins of about equal count: each edge
+    of :func:`numpy.array_split`'s equal split moves down to the first
+    object of its probability, so that objects of equal probability share
+    a bin, and the error does not depend on the order of the rows. In
     each bin the mean of that probability is compared with the share of
     its objects whose most probable class is the true one:
     ``sum_b (n_b / n) |accuracy_b - confidence_b|``.
@@ -1641,10 +1645,18 @@ def _calibration_error(
     confidence = probabilities[np.arange(len(top)), top]
     correct = (top == codes).astype(np.float64)
     order = np.argsort(confidence, kind="stable")
+    ranked = confidence[order]
+    n_rows = len(order)
+    # array_split's edges, each moved to the start of its run of ties.
+    size, extra = divmod(n_rows, min(n_bins, n_rows))
+    edges = np.arange(1, min(n_bins, n_rows)) * size + np.minimum(
+        np.arange(1, min(n_bins, n_rows)), extra
+    )
+    edges = np.unique(np.searchsorted(ranked, ranked[edges], side="left"))
     error = 0.0
-    for rows in np.array_split(order, min(n_bins, len(order))):
+    for rows in np.split(order, edges[edges > 0]):
         error += len(rows) * abs(correct[rows].mean() - confidence[rows].mean())
-    return error / len(order)
+    return error / n_rows
 
 
 def _class_terms(
@@ -1661,8 +1673,8 @@ def _class_terms(
             array, or a torch tensor whose autograd graph the terms keep.
         codes: Each row's true class, in [0, K), or -1 for one outside
             the classes, shape (n,).
-        names: Names of :data:`CLASS_SCORES`; ``rps`` needs every code in
-            [0, K).
+        names: Names of :data:`CLASS_SCORES`; ``rps`` is NaN for a code
+            of -1.
         floor: The log loss's probability floor.
 
     Returns:
@@ -1686,12 +1698,10 @@ def _class_terms(
         elif name == "log_loss":
             terms[name] = -xp.log(_arrays.clip(p_true, floor))
         elif name == "rps":
-            if not seen.all():
-                raise ValueError(
-                    "the RPS needs every label among the ordered classes"
-                )
             below = xp.cumulative_sum(probabilities - truth, axis=1)
-            terms[name] = xp.sum(below[:, :-1] ** 2, axis=1)
+            # An unseen label has no rank among the classes: NaN.
+            rankless = _arrays.constant(np.where(seen, 0.0, np.nan), p_true)
+            terms[name] = xp.sum(below[:, :-1] ** 2, axis=1) + rankless
         else:
             raise ValueError(f"unknown class score {name!r}")
     return terms
@@ -1756,6 +1766,11 @@ def _class_rows(
             f"classes must label the {p.shape[1]} columns: {labels.shape=}"
         )
     values = np.asarray(_inputs.class_values(y_true, len(p)))
+    if pd.isna(values).any():
+        raise ValueError(
+            "y contains missing labels (None or NaN); a label must be one "
+            "of the classes"
+        )
     codes = pd.Index(labels, dtype=object).get_indexer(
         pd.Index(values, dtype=object)
     )

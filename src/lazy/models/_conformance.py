@@ -288,6 +288,11 @@ def _class_problems(
             )
         if version not in cls.max_classes:
             found.append(f"many_classes[{version!r}] needs a max_classes")
+    if not (
+        isinstance(cls.unconfirmed_classes, frozenset)
+        and cls.unconfirmed_classes <= set(cls.max_classes)
+    ):
+        found.append("unconfirmed_classes must be a frozenset of max_classes")
     hooks = [
         overrides(cls, hook)
         for hook in ("_fit_class_group", "_predict_class_group")

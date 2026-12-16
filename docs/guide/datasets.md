@@ -250,10 +250,10 @@ model = lazy.make_pipeline(
 
 The loader drops every column that gives away the answer or is not an
 observation: the other `true_*` columns, the spectroscopic redshift
-`hostgal_specz`, the distance modulus `distmod`, the class `target`, the
-true fluxes `tflux_*`, `ddf_bool`, `libid_cadence` and `object_id`. The
-fluxes' errors and detection flags are left out too. The dataset has no
-train/test split of its own.
+`hostgal_specz`, the distance modulus `distmod`, the class `true_target`, the
+true fluxes `tflux_*`, `ddf_bool`, `target`, `libid_cadence` and `object_id`.
+The times of the fluxes, their errors and their detection flags are left out
+too. The dataset has no train/test split of its own.
 
 `"plasticc_ddf_classes"` is the same file's objects for classification: all
 32,926, the galactic ones too, with the same 11 features, and the target
@@ -264,11 +264,11 @@ file holds 18 classes, from 15,986 objects of class `"42"` to 2 of class
 classes, it needs a model that takes as many, such as TabPFN v3.5 or
 TabICL's hierarchy. A rare class may fall in a test fold and not in its
 training rows; {func}`~lazy.metrics.summarize_classes` scores such a label
-with `unseen="floor"`.
+with `unseen="floor"`. It reads the table of `raw=True` (below), parsing it
+on first use.
 
 The two files total 306 MB. The first load downloads them and parses them,
-which takes about 10 seconds; it caches the parsed table, 90 MB, beside them
-for both datasets,
+which takes about 10 seconds; it caches the parsed table, 89 MB, beside them,
 and later loads read it in under a second. The data are licensed CC BY 4.0. If
 you use them, cite the PLAsTiCC team et al. 2018, *The Photometric LSST
 Astronomical Time-series Classification Challenge (PLAsTiCC): Data set*,
@@ -276,6 +276,55 @@ arXiv:1810.00001, and Kessler et al. 2019, *Models and Simulations for the
 Photometric LSST Astronomical Time Series Classification Challenge
 (PLAsTiCC)*, PASP 131, 094501. Hložek et al. 2023, ApJS 267, 25, report the
 challenge's results.
+
+### The raw light curves
+
+`load_dataset("plasticc_ddf", raw=True)` returns everything the two files
+hold, for all 32,926 DDF objects, the 227 galactic ones included. It is the
+data to build a task from, such as a classification by `true_target` or a
+resampling of each band onto an even grid; it is not a table that a model
+reads as it is. One row is one object, in order of `object_id`. The target is
+still `true_z`, which is `NaN` for a galactic object, whose simulated redshift
+is 0 in the file. `modalities` maps the six `flux_<band>` columns to `"time"`,
+as in the default table.
+
+The columns of numbers are every column of the metadata but `true_z`, in the
+file's order; the columns marked as truth are the simulation's, which a
+benchmark must not read as features:
+
+| Column | Type | What it holds |
+|---|---|---|
+| `object_id` | int64 | The object's id in PLAsTiCC |
+| `ra`, `decl` | float64 | The position, in degrees |
+| `ddf_bool` | int64 | 1: the object is in a Deep Drilling Field |
+| `hostgal_specz` | float64 | The host galaxy's spectroscopic redshift; -9 where there is none |
+| `hostgal_photoz`, `hostgal_photoz_err` | float64 | The host galaxy's photometric redshift and its error; 0 for a galactic object |
+| `distmod` | float64 | The distance modulus from `hostgal_photoz`; -9 for a galactic object |
+| `mwebv` | float64 | The Milky Way's reddening E(B-V) towards the object |
+| `target` | int64 | The class as the challenge blinded it: 0 for every object |
+| `true_target` | int64 | Truth: the class, a code of Kessler et al. 2019, Table 1 |
+| `true_submodel` | int64 | Truth: the model of the class that simulated the object |
+| `true_distmod`, `true_lensdmu`, `true_vpec`, `true_rv`, `true_av` | float64 | Truth: the distance modulus, its lensing shift, the peculiar velocity in km/s, and the host's dust R_V and A_V |
+| `true_peakmjd` | float64 | Truth: the time of the peak, as an MJD |
+| `libid_cadence` | int64 | The simulation's cadence library entry |
+| `tflux_u` to `tflux_y` | float64 | Truth: a true flux in each band; 0 but for the galactic classes and AGN (88) |
+
+Four columns per band of `ugrizy` follow, 24 in all, each cell a 1-D array
+of the band's points in order of time. They are grouped by field, then by band:
+`mjd_u` to `mjd_y`, then `flux_u` to `flux_y`, `flux_err_u` to `flux_err_y`
+and `detected_bool_u` to `detected_bool_y`.
+
+| Column | Type | What it holds |
+|---|---|---|
+| `mjd_<band>` | float64 | The time of each observation, as an MJD (days) |
+| `flux_<band>` | float64 | The flux, in the FLUXCAL units of PLAsTiCC; as in the default table |
+| `flux_err_<band>` | float64 | The flux's error, in the same units |
+| `detected_bool_<band>` | bool | PLAsTiCC's flag of a detection in the difference image |
+
+The extragalactic rows hold the default table's features, fluxes and
+targets exactly. The first raw load parses both files, which takes about 13
+seconds, and caches the parsed table, 280 MB, beside them; later loads read it
+in about a second.
 
 ## The chirp
 

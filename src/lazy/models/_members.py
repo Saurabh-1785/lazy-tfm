@@ -256,7 +256,7 @@ def draw_bags(
     rng = np.random.default_rng(seed)
     if strata is not None and bag_rows < n_rows:
         rows = [np.flatnonzero(strata == k) for k in range(strata.max() + 1)]
-        counts = stratum_counts(np.array([r.size for r in rows]), bag_rows)
+        sizes = np.array([r.size for r in rows])
     bags = []
     for _ in range(n_members):
         if bag_rows >= n_rows:
@@ -269,7 +269,11 @@ def draw_bags(
                     np.concatenate(
                         [
                             rng.choice(stratum, count, replace=False)
-                            for stratum, count in zip(rows, counts, strict=True)
+                            for stratum, count in zip(
+                                rows,
+                                stratum_counts(sizes, bag_rows, rng),
+                                strict=True,
+                            )
                         ]
                     )
                 )
@@ -277,35 +281,40 @@ def draw_bags(
     return bags
 
 
-def stratum_counts(sizes: _typing.IntArray, bag_rows: int) -> _typing.IntArray:
+def stratum_counts(
+    sizes: _typing.IntArray, bag_rows: int, rng: np.random.Generator
+) -> _typing.IntArray:
     """How many rows a stratified bag draws from each stratum.
 
-    Each stratum's share of the bag follows its share of the context, by
-    largest remainder (Hamilton's method; ties to the first stratum). While
-    the bag has room for one row of each, a stratum whose share rounds to
-    none gets one, taken from the stratum its share most over-serves. So
-    every class is in every bag that can hold them all, and the classes'
-    shares otherwise follow the context's.
+    First, ``min(bag_rows, n_strata)`` strata get one row each: the
+    largest, ties broken at random. The rest of the bag goes where those
+    rows leave each stratum short of its share of the context,
+    ``bag_rows * sizes / sizes.sum()``, by largest remainder (Hamilton's
+    method; ties to the first stratum). So a bag holds as many classes as
+    it has room for, and the classes' shares otherwise follow the
+    context's.
 
     Args:
         sizes: Each stratum's rows, positive, shape (n_strata,).
         bag_rows: Rows per bag, at most ``sizes.sum()``.
+        rng: Breaks ties between strata of one size.
 
     Returns:
         The rows drawn from each stratum, at most its size, summing to
         ``bag_rows``, shape (n_strata,).
     """
-    quota = bag_rows * sizes / sizes.sum()
-    counts = np.floor(quota).astype(sizes.dtype)
-    # Quotas never exceed sizes, so neither do their floors.
-    short = bag_rows - counts.sum()
-    counts[np.argsort(counts - quota, kind="stable")[:short]] += 1
-    if bag_rows >= sizes.size:
-        for empty in np.flatnonzero(counts == 0):
-            spare = np.flatnonzero(counts > 1)
-            giver = spare[np.argmax((counts - quota)[spare])]
-            counts[giver] -= 1
-            counts[empty] = 1
+    first = np.lexsort((rng.permutation(sizes.size), -sizes))
+    counts = np.zeros_like(sizes)
+    counts[first[: min(bag_rows, sizes.size)]] = 1
+    # Short of the share; it sums to at least the rows left to give.
+    need = np.maximum(bag_rows * sizes / sizes.sum() - counts, 0.0)
+    rest = bag_rows - counts.sum()
+    if rest:
+        share = rest * need / need.sum()
+        extra = np.floor(share).astype(sizes.dtype)
+        short = rest - extra.sum()
+        extra[np.argsort(extra - share, kind="stable")[:short]] += 1
+        counts += extra
     return counts
 
 

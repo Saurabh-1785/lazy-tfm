@@ -249,8 +249,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     of queries. Besides returning it, a fit may set fitted attributes of its
     own, lower ``kv_cache_`` to the mode that actually ran and add keys to
     ``provenance_``, but it may not change the planned members, their rows or
-    their seeds. :meth:`_check_backend_params` may likewise record the backend's
-    own resolved parameters.
+    their seeds. :meth:`_check_backend_params` and
+    :meth:`_check_regression_params` may likewise record the backend's own
+    resolved parameters.
 
     Every answer of :meth:`_predict_group` is checked to be a distribution of
     the kind ``native_output`` declares with one row per query, and each row
@@ -421,6 +422,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ``"hierarchical"`` or ``"ecoc"`` (``MANY_CLASSES``), as its
             package does it; a version that is not a key refuses more
             classes, before anything loads.
+        unconfirmed_classes: The versions whose ``max_classes`` is
+            provisional, until their classifier checkpoints are pinned;
+            the limit's error says so.
     """
 
     display_name: ClassVar[str] = ""
@@ -458,6 +462,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     outlier_threshold_key: ClassVar[str | None] = None
     max_classes: ClassVar[Mapping[str, int]] = {}
     many_classes: ClassVar[Mapping[str, str]] = {}
+    unconfirmed_classes: ClassVar[frozenset[str]] = frozenset()
 
     # Set by each backend's __init__; declared for the type checker only.
     version: str
@@ -508,11 +513,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         )
 
     def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
-        """Prepares a fit; runs once the backend's package is imported.
+        """Prepares a regression; runs once the backend's package is imported.
 
         It runs before any parameter is validated, so it may set what
-        :meth:`_check_backend_params` reads (TabFM clips the context targets
-        to its bins' support here). The default does nothing.
+        :meth:`_check_regression_params` reads (TabFM clips the context
+        targets to its bins' support here). The default does nothing.
 
         Args:
             X: The whole context, shape (n_rows, n_features).
@@ -542,8 +547,17 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         """Validates the backend's own parameters; raises ValueError.
 
         Runs after the uniform parameters are validated and before the
-        checkpoint loads. It may record the backend's resolved parameters as
-        fitted attributes (TabFM fixes its bins and inference path here).
+        checkpoint loads, for either task. It may record the backend's
+        resolved parameters as fitted attributes.
+        """
+        return
+
+    def _check_regression_params(self) -> None:
+        """Resolves what only a regression needs, after the parameters.
+
+        Runs right after :meth:`_check_backend_params`, in a regression
+        alone, once :meth:`_before_fit` has seen the targets (TabFM fixes
+        its bins and inference path here).
         """
         return
 
@@ -1302,6 +1316,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         """
         self._check_uniform_params()
         self._check_backend_params()
+        if not self._classifies():
+            self._check_regression_params()
         _progress.check_progress(self.progress)
         self.random_state_ = _resolve_seed(self.random_state)
         return self._resolve_device()
@@ -1424,10 +1440,18 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             or self.version in (self.many_classes)
         ):
             return
+        caveat = (
+            " (unconfirmed until its classifier checkpoint is pinned)"
+            if self.version in self.unconfirmed_classes
+            else ""
+        )
+        alternatives = _class_alternatives(
+            n_classes, self.backend, self.version
+        )
         raise ValueError(
             f"{self.display_name} {self.version} takes at most {limit} "
-            f"classes, and this target has {n_classes}. "
-            f"{_class_alternatives(n_classes, self.backend)}"
+            f"classes{caveat}, and this target has {n_classes}. "
+            f"{alternatives}"
         )
 
     def _fit_constant(self, value: float, n_rows: int) -> None:
@@ -2267,12 +2291,18 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             print(f"[{type(self).__name__}] {message}", flush=True)
 
 
-def _class_alternatives(n_classes: int, backend: str | None) -> str:
+def _class_alternatives(
+    n_classes: int, backend: str | None, version: str
+) -> str:
     """The registered backends that take ``n_classes`` classes, as a sentence.
+
+    Those that classify now come apart from those whose classifiers #695
+    adds; a limit that is not confirmed says so.
 
     Args:
         n_classes: The number of classes.
-        backend: The backend that refused them, left out.
+        backend: The backend that refused them.
+        version: Its version, left out; its other versions are named.
 
     Returns:
         The sentence, which names each one's versions and how it goes past
@@ -2281,24 +2311,66 @@ def _class_alternatives(n_classes: int, backend: str | None) -> str:
     # Imported here: the registry imports every backend, hence this.
     from lazy.models import registry  # noqa: PLC0415
 
-    found = []
+    ready: list[str] = []
+    planned: list[str] = []
     for name, cls in sorted(registry.ESTIMATORS.items()):
-        limits = getattr(cls, "max_classes", {})
+        limits = {
+            v: k
+            for v, k in getattr(cls, "max_classes", {}).items()
+            if not (name == backend and v == version)
+        }
         ways = getattr(cls, "many_classes", {})
-        if name == backend:
-            continue
-        native = [v for v, k in sorted(limits.items()) if k >= n_classes]
-        beyond = sorted({ways[v] for v in limits if v in ways})
-        if native:
-            most = max(limits[v] for v in native)
-            found.append(f"{name} at {' or '.join(native)} (up to {most})")
-        elif beyond:
-            found.append(
-                f"{name} ({' or '.join(beyond).replace('ecoc', 'ECOC')})"
+        unconfirmed: frozenset[str] = getattr(
+            cls, "unconfirmed_classes", frozenset()
+        )
+        hook = ContextEnsembleEstimator._fit_class_group  # noqa: SLF001 - its hook.
+        heads = cls._fit_class_group is not hook
+        # Each version classifies, or will, on its own.
+        now = {
+            v
+            for v in limits
+            if heads and cls(version=v)._has_class_head()  # noqa: SLF001 - its own hook.
+        }
+        for classifies in (True, False):
+            versions = {
+                v: k for v, k in limits.items() if (v in now) is classifies
+            }
+            native = [v for v, k in sorted(versions.items()) if k >= n_classes]
+            beyond = sorted({ways[v] for v in versions if v in ways})
+            if native:
+                most = max(versions[v] for v in native)
+                caveat = (
+                    ", unconfirmed" if set(native) <= set(unconfirmed) else ""
+                )
+                entry = (
+                    f"{name} at {' or '.join(native)} (up to {most}{caveat})"
+                )
+            elif beyond:
+                entry = (
+                    f"{name} ({' or '.join(beyond).replace('ecoc', 'ECOC')})"
+                )
+            else:
+                continue
+            (ready if classifies else planned).append(entry)
+    sentences = []
+    if ready:
+        sentences.append(
+            f"Backends that take {n_classes} classes: {'; '.join(ready)}."
+        )
+    if planned:
+        lead = (
+            "These will too"
+            if ready
+            else (
+                f"No backend that takes {n_classes} classes classifies yet; "
+                "these will"
             )
-    if not found:
-        return "No registered backend takes that many."
-    return f"Backends that take {n_classes} classes: {'; '.join(found)}."
+        )
+        sentences.append(
+            f"{lead} once their classifiers are added ({base._ISSUE}): "  # noqa: SLF001 - lazy's own.
+            f"{'; '.join(planned)}."
+        )
+    return " ".join(sentences) or "No registered backend takes that many."
 
 
 def import_extra(

@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import inspect
-from typing import Any
+from typing import Any, ClassVar
 
 import pandas as pd
 from sklearn import base as sklearn_base
@@ -138,8 +138,15 @@ class LazyModel(base.BaseDensityRegressor):
         version = self.get_params().get("version")
         return f"{self.model}:{version}" if version else str(self.model)
 
+    # Parameters the repr leaves out at these values, beside the backend's
+    # defaults.
+    _repr_defaults: ClassVar[dict[str, Any]] = {}
+
     def __repr__(self) -> str:
-        defaults = _backend_defaults(self.model) or {}
+        defaults = {
+            **(_backend_defaults(self.model) or {}),
+            **self._repr_defaults,
+        }
         params = {
             k: v
             for k, v in sorted(self._params.items())
@@ -148,7 +155,10 @@ class LazyModel(base.BaseDensityRegressor):
         if self.y_grid is not None:
             params = {"y_grid": self.y_grid, **params}
         inner = ", ".join(f"{k}={v!r}" for k, v in params.items())
-        return f"LazyModel({self.model!r}{', ' + inner if inner else ''})"
+        return (
+            f"{type(self).__name__}({self.model!r}"
+            f"{', ' + inner if inner else ''})"
+        )
 
     # -- delegation --------------------------------------------------------
 
@@ -458,6 +468,9 @@ class LazyClassifier(sklearn_base.ClassifierMixin, LazyModel):
         super().__init__(
             model, y_grid=y_grid, **{"task": "classification", **params}
         )
+
+    # The repr leaves out the task a classifier always has.
+    _repr_defaults: ClassVar[dict[str, Any]] = {"task": "classification"}
 
     def __sklearn_tags__(self) -> sklearn_base.Tags:
         """scikit-learn's tags: a classifier that accepts NaN features.

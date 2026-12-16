@@ -51,7 +51,8 @@ only from a target whose type says so:
 
 | Target | Read as |
 | ------ | ------- |
-| Strings or bytes, a pandas categorical, or an `object` array of anything but numbers | Classes, sorted (a categorical keeps its own order) |
+| Strings or bytes, a pandas categorical (of numbers too), or an `object` array of anything but numbers | Classes, sorted (a categorical keeps its own order) |
+| Strings or bytes that all parse as finite numbers, such as `"1.5"` | Those numbers, with a warning that suggests `task="classification"` |
 | An ordered pandas categorical | Ordered classes (ordinal), in the categories' order |
 | Booleans | Two classes, with a `FutureWarning`, on a model that classifies; until a model does, the regression on 0 and 1 of LAZY 0.7, with a `FutureWarning` that it will change |
 | Integers | Numbers. With at most 20 distinct values in at least 20 times as many rows, a warning suggests `task="classification"` |
@@ -77,8 +78,9 @@ probabilities, and `task_` the task that was read.
 | `score` | Minus the class CDE loss, {func}`~lazy.metrics.class_cde_loss`, so higher is better. |
 | `evaluate` | The class scores below, as one row of a table. |
 
-The methods that need numbers (`predict_pdf`, `predict_quantiles`,
-`predict_interval`, `pit`) raise `TypeError` on a classifier.
+The methods that need numbers (`predict_pdf`, `predict_cdf`,
+`predict_quantiles`, `predict_interval`, `predict_pit`) raise `TypeError` on
+a classifier.
 
 A context of one class needs no model: every row is that class with
 probability 1, and no weights load. A model takes a limited number of
@@ -128,10 +130,15 @@ model = lazy.LazyClassifier("tabpfn", n_estimators=4)
 
 ## Ensembles of classifiers
 
-An ensemble averages its members' probabilities, weighted as it weights their
-densities. A bagged member (`bag_size`) draws its rows stratified by class,
-so that every bag holds every class it has room for, in the shares of the
-context. Like a model's columns, its classes can be presented in a
+A model's ensemble averages its members' probabilities, weighted as it
+weights their densities. A bagged member (`bag_size`) draws its rows
+stratified by class: every bag holds as many classes as it has room for, the
+largest first, and otherwise the classes' shares of the context. Like a model's columns, its classes can be presented in a
 different order to each member: `class_shuffle=True`, the default, lets
 each backend permute the classes per member as its own classifier does, and
 `provenance_` records the setting.
+
+A pool of models, {class}`~lazy.models.ensemble.LazyEnsembleModel`, does not
+classify yet: it raises `NotImplementedError` on a target of classes until
+the fourth pull request of
+[#695](https://github.com/biprateep/lazy-tfm/issues/695).

@@ -36,6 +36,7 @@ Typical usage example:
 from collections.abc import Sequence
 import numbers
 from typing import Any, Literal, NamedTuple, TypeAlias
+import warnings
 
 import numpy as np
 import numpy.typing as npt
@@ -386,6 +387,10 @@ Task: TypeAlias = Literal["auto", "regression", "classification"]
 TASKS: tuple[str, ...] = ("auto", "regression", "classification")
 """The accepted values of ``task``."""
 
+_MISSING_CLASSES = (
+    "y contains missing classes (None or NaN); every row needs a label"
+)
+
 CLASS_LIKE_VALUES = 20
 """The most distinct values an integer target may have to look like classes.
 
@@ -452,21 +457,25 @@ def are_classes(y: Any) -> bool:
 
 
 def resolve_task(
-    task: object, y: Any
+    task: object, y: Any, *, takes_task: bool = True
 ) -> Literal["regression", "classification"]:
     """The task a fit runs: ``task``, or under ``"auto"`` what ``y`` holds.
 
     Under ``"auto"``, targets are classes exactly when :func:`are_classes`
-    says so; a boolean target is two classes, and the model decides
+    says so, except labels that all parse as finite numbers (strings or
+    bytes such as ``"1.5"``), which stay a regression, with a
+    :class:`~lazy.LazyWarning`; a pandas categorical is classes, numbers
+    or not. A boolean target is two classes, and the model decides
     whether it can read them as such (:func:`is_boolean`). An integer
-    target stays a regression, with a
-    :class:`~lazy.LazyWarning` when it looks like classes: at most
-    :data:`CLASS_LIKE_VALUES` distinct values, which are at most
-    :data:`CLASS_LIKE_FRACTION` of its rows.
+    target stays a regression, with a :class:`~lazy.LazyWarning` when it
+    looks like classes: at most :data:`CLASS_LIKE_VALUES` distinct values,
+    which are at most :data:`CLASS_LIKE_FRACTION` of its rows.
 
     Args:
         task: The model's ``task`` parameter, one of :data:`TASKS`.
         y: The targets given to ``fit``.
+        takes_task: Whether the model has a ``task`` parameter, which the
+            warnings then advise; without one, they advise a cast of ``y``.
 
     Returns:
         ``"regression"`` or ``"classification"``.
@@ -482,7 +491,24 @@ def resolve_task(
         return "regression"  # check_target names the missing target.
     dtype = _target_dtype(y)
     if are_classes(y):
-        return "classification"
+        if (
+            isinstance(dtype, pd.CategoricalDtype)
+            or is_boolean(y)
+            or not _all_numbers(y)
+        ):
+            return "classification"
+        advice = (
+            "Pass task='classification' to read them as labels, or "
+            "task='regression' to silence this warning."
+            if takes_task
+            else "Cast y to float to silence this warning."
+        )
+        _warnings.warn(
+            "y holds text that all parses as numbers, so it is read as a "
+            f"regression target on those numbers. {advice}",
+            _warnings.LazyWarning,
+        )
+        return "regression"
     if pd.api.types.is_integer_dtype(dtype):
         values = np.asarray(y)
         n_values = np.unique(values[~pd.isna(values)]).size
@@ -490,15 +516,32 @@ def resolve_task(
             n_values <= CLASS_LIKE_VALUES
             and n_values <= CLASS_LIKE_FRACTION * values.size
         ):
+            advice = (
+                "Pass task='classification', or use lazy.LazyClassifier, to "
+                "read it as classes, or task='regression' to silence this "
+                "warning."
+                if takes_task
+                else "Cast y to float to silence this warning."
+            )
             _warnings.warn(
                 f"y holds integers with only {n_values} distinct values in "
                 f"{values.size} rows, so it may be classes; it is read as a "
-                "regression target. Pass task='classification', or use "
-                "lazy.LazyClassifier, to read it as classes, or "
-                "task='regression' to silence this warning.",
+                f"regression target. {advice}",
                 _warnings.LazyWarning,
             )
     return "regression"
+
+
+def _all_numbers(y: Any) -> bool:
+    """Whether every target parses as a finite number, as a regression's do."""
+    with warnings.catch_warnings():
+        # A column vector's warning comes from the fit that reads it.
+        warnings.simplefilter("ignore", exceptions.DataConversionWarning)
+        try:
+            values = as_target(y)
+        except (TypeError, ValueError):
+            return False
+    return bool(np.isfinite(values).all())
 
 
 def is_boolean(y: Any) -> bool:
@@ -587,14 +630,14 @@ def encode_classes(y: Any, n_rows: int, *, warn: bool = True) -> ClassTarget:
     values = class_values(y, n_rows, warn=warn)
     if isinstance(values, pd.Categorical):
         if (values.codes < 0).any():
-            raise ValueError("y contains missing classes")
+            raise ValueError(_MISSING_CLASSES)
         present = np.unique(values.codes)
         labels = np.asarray(values.categories)[present]
         codes = np.searchsorted(present, values.codes).astype(np.intp)
         return ClassTarget(codes, labels, bool(values.ordered))
     codes, uniques = pd.factorize(values)
     if (codes < 0).any():
-        raise ValueError("y contains missing classes")
+        raise ValueError(_MISSING_CLASSES)
     first = np.asarray(values)[_first_rows(codes, len(uniques))]
     order = np.array(
         sorted(

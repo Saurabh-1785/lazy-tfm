@@ -493,13 +493,17 @@ def test_the_class_recipes_are_what_the_checkpoints_store(version):
     assert tabpfn.TabPFNBarDistribution.max_classes[version] == 160
 
 
+def _refuse(*args, **kwargs):
+    """Stands in for loading, which a refusal must not reach."""
+    raise AssertionError("loaded")
+
+
 def test_a_tabpfn_version_without_a_classifier_names_those_with_one(
     monkeypatch,
 ):
-    def refuse(*args, **kwargs):
-        raise AssertionError("loaded")
-
-    monkeypatch.setattr(tabpfn.TabPFNBarDistribution, "_import_backend", refuse)
+    monkeypatch.setattr(
+        tabpfn.TabPFNBarDistribution, "_import_backend", _refuse
+    )
     X = np.random.default_rng(0).normal(size=(30, 2))
     with pytest.raises(
         NotImplementedError,
@@ -508,3 +512,17 @@ def test_a_tabpfn_version_without_a_classifier_names_those_with_one(
         lazy.TabPFNBarDistribution(version="v3").fit(
             X, np.array(["a", "b", "c"] * 10)
         )
+
+
+def test_the_class_limit_error_splits_a_backends_versions_by_classifier(
+    monkeypatch,
+):
+    """A version without a classifier is listed with those still to come."""
+    from lazy.models import _ensemble  # noqa: PLC0415 - only here.
+
+    monkeypatch.setitem(tabpfn.TabPFNBarDistribution.max_classes, "v3", 20)
+    found = _ensemble._class_alternatives(15, "limix", "v2")
+    ready, _, planned = found.partition("These will too")
+    assert "tabpfn at v3.5 or v3.5-fast (up to 160)" in ready
+    assert "tabpfn at v3 (up to 20, unconfirmed)" in planned
+    assert "v3 " not in ready.replace("v3.5", "")
