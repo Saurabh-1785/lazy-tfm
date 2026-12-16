@@ -74,8 +74,10 @@ class BaseEncoder(
     row. ``transform``
     returns float64 embeddings, shape (n, n_features_out). A missing item
     (a scalar that :func:`pandas.isna` knows, such as ``None``, ``NaN`` or
-    ``pd.NA``) gets a row of ``NaN``, which the models read as missing
-    features, and is never passed to a subclass.
+    ``pd.NA``, or a one-dimensional sequence of numbers with no finite
+    value, such as a time series of ``NaN``) gets a row of ``NaN``, which
+    the models read as missing features, and is never passed to a
+    subclass.
 
     An encoder is frozen: an item's embedding does not depend on the items
     that the encoder was fitted on, and ``fit`` only validates, unless a
@@ -826,5 +828,23 @@ def positive_integer(name: str, value: object) -> int:
 
 
 def _is_missing(item: Any) -> bool:
-    """Whether an item is a scalar that pandas reads as missing."""
-    return pd.api.types.is_scalar(item) and bool(pd.isna(item))
+    """Whether an item is missing.
+
+    An item is missing if it is a scalar that pandas reads as missing, or a
+    one-dimensional array, list or tuple of numbers none of which is
+    finite, such as a time series of ``NaN`` or an empty one. An item of
+    more dimensions, such as an image, is never missing for its values.
+    """
+    if pd.api.types.is_scalar(item):
+        return bool(pd.isna(item))
+    if isinstance(item, (list, tuple)):
+        try:
+            item = np.asarray(item)
+        except ValueError:  # Ragged, so no sequence of numbers.
+            return False
+    return (
+        isinstance(item, np.ndarray)
+        and item.ndim == 1
+        and item.dtype.kind in "biufc"
+        and not np.isfinite(item).any()
+    )

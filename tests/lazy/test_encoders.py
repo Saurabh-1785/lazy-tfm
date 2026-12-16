@@ -118,6 +118,17 @@ def test_a_missing_item_gets_nan_and_never_reaches_the_encoder():
     assert encoder.batches_ == [["lazy", "context"]]
 
 
+def test_a_sequence_with_no_finite_value_is_a_missing_item():
+    rows = np.arange(12.0).reshape(3, 4)
+    rows[1] = np.nan
+    lists = [[np.nan, np.inf], [], (np.nan,), [1.0, 2.0]]
+    for items, missing in ((rows, [0, 1, 0]), (lists, [1, 1, 1, 0])):
+        encoder = _Series().fit(items)
+        embeddings = encoder.transform(items)
+        np.testing.assert_array_equal(np.isnan(embeddings[:, 0]), missing)
+        assert len(encoder.batches_[0]) == len(missing) - sum(missing)
+
+
 def test_a_row_does_not_depend_on_its_batch():
     whole, encoder = _encoded(TEXTS)
     by_two, batched = _encoded(TEXTS, batch_size=2)

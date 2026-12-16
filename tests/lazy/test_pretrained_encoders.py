@@ -183,8 +183,19 @@ def test_chronos_pools_the_observed_tokens_of_the_last_values(
     assert rows[2, -3] == pytest.approx(expected)
     names = encoder.get_feature_names_out()
     assert list(names[-2:]) == ["time_pretrained_mean", "time_pretrained_scale"]
-    with pytest.raises(ValueError, match="no finite value"):
-        encoder.transform([[np.nan, np.inf]])
+
+
+@pytest.mark.parametrize(
+    "key", [key for key in MODELS if key.values[0].startswith("time:")]
+)
+def test_a_series_with_no_finite_value_is_a_missing_item(fakes, key):
+    series = [np.arange(5.0), [np.nan, np.inf], np.arange(3.0)]
+    encoder = _encoder(key)
+    rows = encoder.fit_transform(series)
+    assert np.isnan(rows[1]).all()
+    np.testing.assert_array_equal(
+        rows, encoder.transform([series[0], None, series[2]])
+    )
 
 
 @pytest.mark.parametrize(

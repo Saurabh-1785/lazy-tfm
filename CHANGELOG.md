@@ -294,6 +294,14 @@ change the API.
 
 ### Changed
 
+- A time series with no finite value, such as one of `NaN` or an empty one,
+  is a missing item, as `None` is: every encoder gives it a row of `NaN`,
+  augmentations pass it unchanged, and an attribution gives its values
+  nothing, where `lazy.time.Statistics`, `Spectrum` and `Pretrained` raised
+  an error for the whole column. This holds for any one-dimensional
+  sequence of numbers, such as the input of a `lazy.encoders.Network`; an
+  image of `NaN` is still refused, as an image with one `NaN` is
+  ([#689](https://github.com/biprateep/lazy-tfm/issues/689)).
 - The `Tabularizer`'s defaults are now `table="corr"` and
   `statistics=True`: the table's own columns are selected, raw, by their
   association with the targets' ranks, in place of being reduced by

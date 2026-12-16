@@ -19,8 +19,9 @@ low, median, high = model.predict_quantiles(new_table, [0.16, 0.5, 0.84]).T
 An encoder is frozen: an item's row does not depend on the items that the
 encoder was fitted on, and `fit` only checks its input, unless a parameter
 asks otherwise, as `stretch="context"` of {class}`lazy.image.Pretrained` does.
-A missing item (`None` or `NaN`) gets a row of `NaN`, which the models read as
-missing features.
+A missing item (`None` or `NaN`, or a time series or other one-dimensional
+sequence of numbers with no finite value) gets a row of `NaN`, which the models
+read as missing features.
 
 An encoder that scales an item by the item's own statistics gives that scale
 as columns of its own, so that the model still reads what the scaling
@@ -1051,8 +1052,9 @@ The classical encoders are baselines that need no download, and work offline.
 
 A time series is a row of a numeric array, or a sequence of numbers of any
 length. Values that are not finite are dropped, and the rest is read as evenly
-sampled. We write $x_1, \dots, x_n$ for the values that remain, $m$ for their
-mean and $s$ for their standard deviation.
+sampled. A series with no finite value, such as a band with no observation in a
+window, is a missing item, as `None` is. We write $x_1, \dots, x_n$ for the
+values that remain, $m$ for their mean and $s$ for their standard deviation.
 
 {class}`lazy.time.Statistics` gives 13 columns:
 

@@ -107,14 +107,23 @@ def test_values_that_are_not_finite_are_dropped_from_a_series():
         )
 
 
-@pytest.mark.parametrize(
-    ("item", "message"),
-    [([[1.0, 2.0]], "one-dimensional"), ([np.nan, np.inf], "no finite value")],
-)
-def test_what_is_no_time_series_is_refused(item, message):
+def test_a_series_of_two_dimensions_is_refused():
     for encoder in (lazy.time.Statistics(), lazy.time.Spectrum()):
-        with pytest.raises(ValueError, match=message):
-            encoder.fit_transform([item, [1.0]])
+        with pytest.raises(ValueError, match="one-dimensional"):
+            encoder.fit_transform([[[1.0, 2.0]], [1.0]])
+
+
+@pytest.mark.parametrize(
+    "gone", [[np.nan, np.inf], np.full(4, np.nan), np.array([])]
+)
+def test_a_series_with_no_finite_value_is_a_missing_item(gone):
+    series = [np.arange(5.0), gone, [3.0, 1.0, 2.0]]
+    for encoder in (lazy.time.Statistics(), lazy.time.Spectrum()):
+        rows = encoder.fit_transform(series)
+        assert np.isnan(rows[1]).all()
+        np.testing.assert_array_equal(
+            rows, encoder.transform([series[0], None, series[2]])
+        )
 
 
 @pytest.mark.parametrize("length", [64, 100, 1000])
