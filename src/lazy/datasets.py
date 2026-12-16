@@ -1476,7 +1476,8 @@ class Dataset:
             categorical columns keep the pandas ``category`` dtype, and those
             with a natural order (the cut, color and clarity of diamonds) are
             ordered from worst to best.
-        y: The target, shape (n_rows,), as float64.
+        y: The target, shape (n_rows,): as float64, or the labels of a
+            dataset of classes.
         target: The name of the target column at the source.
         description: What the dataset is, in one line.
         source: Where it comes from: ``"OpenML <data_id>"``,
@@ -1494,7 +1495,7 @@ class Dataset:
 
     name: str
     X: pd.DataFrame
-    y: _typing.FloatArray
+    y: npt.NDArray[Any]
     target: str
     description: str
     source: str
@@ -1536,6 +1537,9 @@ class _Entry:
         options: The keywords of :func:`load_dataset` that it takes beyond
             the common ones.
         has_split: Whether it has a train/test split of its own.
+        task: ``"classification"`` for a target of classes, whose labels
+            :func:`load_dataset` keeps; ``"regression"`` for numbers, which
+            it gives as float64.
         parser: The ARFF parser :func:`sklearn.datasets.fetch_openml` uses.
             ``"liac-arff"`` for a dataset with integer-valued nominal
             columns, whose categories pandas 3.1 reads as integers, which
@@ -1561,6 +1565,7 @@ class _Entry:
     zenodo: int | None = None
     options: frozenset[str] = frozenset()
     has_split: bool = False
+    task: Literal["regression", "classification"] = "regression"
 
     @property
     def source(self) -> str:
@@ -1750,6 +1755,24 @@ _REGISTRY: dict[str, _Entry] = {
             " Kessler et al. 2019, PASP 131, 094501"
         ),
         zenodo=_plasticc.RECORD,
+    ),
+    # Every object of the same file, galactic ones too, with its class.
+    "plasticc_ddf_classes": _Entry(
+        data_id=None,
+        target=_plasticc.CLASS_TARGET,
+        n_rows=32_926,
+        n_features=11,
+        description=(
+            "PLAsTiCC simulated LSST light curves in the Deep Drilling"
+            " Fields, with their classes"
+        ),
+        license="CC BY 4.0",
+        citation=(
+            "The PLAsTiCC team et al. 2018, arXiv:1810.00001;"
+            " Kessler et al. 2019, PASP 131, 094501"
+        ),
+        zenodo=_plasticc.RECORD,
+        task="classification",
     ),
     # The defaults of _make_chirp: 1,000 points, gaps included.
     "chirp": _Entry(
@@ -1950,6 +1973,10 @@ def load_dataset(
     band's fluxes in order of time, which :mod:`lazy.time` encoders read;
     :attr:`Dataset.modalities` maps them to ``"time"``. The two files
     (306 MB) are parsed once, and the parsed table is cached beside them.
+    ``"plasticc_ddf_classes"`` is every object of the same file, the 227
+    galactic ones too, with the target ``true_target``: the code of the
+    model it was simulated from, one of 18, as a string (``"90"`` for a
+    type Ia supernova), so that a model classifies it.
 
     The other datasets but DC1, PLAsTiCC and the chirp are OpenML datasets
     pinned to their ids, fetched with :func:`sklearn.datasets.fetch_openml`
@@ -2049,13 +2076,14 @@ def load_dataset(
             (pd.DataFrame({"x": x_test[:, 0]}), y_test),
         ]
     elif entry.zenodo == _plasticc.RECORD:
-        X, y, modalities = _plasticc.load(
+        X, labels, modalities = _plasticc.load(
             _resolve_home(data_home),
             lambda filename: _checked_file(
                 filename, _plasticc.URL + filename, data_home, name
             ),
+            entry.target,
         )
-        parts = [(X, y)]
+        parts = [(X, labels)]
     elif entry.data_id is None:
         catalogs = (
             fetch_dc1(data_home=data_home, split=True)
@@ -2068,7 +2096,8 @@ def load_dataset(
         ]
     else:
         parts = [_fetch_openml(entry, data_home)]
-    parts = [(X, np.asarray(y, dtype=np.float64)) for X, y in parts]
+    if entry.task == "regression":
+        parts = [(X, np.asarray(y, dtype=np.float64)) for X, y in parts]
     if not split:
         parts = [
             (

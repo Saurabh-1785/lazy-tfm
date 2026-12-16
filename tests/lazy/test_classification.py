@@ -121,18 +121,31 @@ def test_booleans_are_classes_with_a_future_warning_on_a_classifier(
     assert model.predict(X_test).dtype == bool
 
 
-FAKED = ("kumo", "limix", "tabfm", "tabicl", "tabpfn")
+# Backends, and a version, that do not classify yet, on their fakes.
+FAKED = (
+    ("kumo", {}),
+    ("limix", {}),
+    ("tabfm", {}),
+    ("tabpfn", {"version": "v3"}),
+)
 
 
-@pytest.mark.parametrize("name", FAKED)
+@pytest.mark.parametrize(
+    ("name", "params"), FAKED, ids=[name for name, _ in FAKED]
+)
 def test_booleans_regress_as_before_on_a_backend_that_cannot_classify(
-    name, monkeypatch
+    name, params, monkeypatch
 ):
     pytest.importorskip("torch")
     fakes.install(name, monkeypatch)
     rng = np.random.default_rng(2)
     X, X_test = rng.normal(size=(120, 2)), rng.normal(size=(20, 2))
-    settings = {**fakes.settings(name), "device": "cpu", "progress": False}
+    settings = {
+        **fakes.settings(name),
+        **params,
+        "device": "cpu",
+        "progress": False,
+    }
     cls = registry.ESTIMATORS[name]
     with pytest.warns(FutureWarning, match="supports classification"):
         model = cls(**settings).fit(X, X[:, 0] > 0)
@@ -577,17 +590,29 @@ def test_the_limit_names_the_backends_that_go_further():
     assert "tabfm" not in message
 
 
-@pytest.mark.parametrize("name", sorted(registry.ESTIMATORS))
-def test_a_real_backend_refuses_classes_before_loading(name, monkeypatch):
+_REFUSING = [
+    (name, {})
+    for name, cls in sorted(registry.ESTIMATORS.items())
+    if not cls()._has_class_head()
+] + [("tabpfn", {"version": "v3"})]
+"""Backends, and versions, without a class head yet."""
+
+
+@pytest.mark.parametrize(
+    ("name", "params"), _REFUSING, ids=[name for name, _ in _REFUSING]
+)
+def test_a_real_backend_refuses_classes_before_loading(
+    name, params, monkeypatch
+):
     cls = registry.ESTIMATORS[name]
 
     monkeypatch.setattr(cls, "_load_checkpoint", _refuse)
     monkeypatch.setattr(cls, "_import_backend", _refuse)
     X = np.random.default_rng(0).normal(size=(30, 2))
     with pytest.raises(NotImplementedError, match="issues/695"):
-        cls().fit(X, np.array(["a", "b", "c"] * 10))
+        cls(**params).fit(X, np.array(["a", "b", "c"] * 10))
     with pytest.raises(NotImplementedError, match="issues/695"):
-        cls(task="classification").fit(X, np.arange(30) % 2 == 0)
+        cls(**params, task="classification").fit(X, np.arange(30) % 2 == 0)
 
 
 @pytest.mark.parametrize("name", sorted(registry.ESTIMATORS))
@@ -697,10 +722,15 @@ def test_cross_val_score_splits_a_lazy_classifier_by_class(
 
 
 def test_every_pinned_checkpoint_keeps_its_key_and_task():
+    both = {"tabpfn:v3.5", "tabpfn:v3.5-fast"}
     for key, spec in _hub.CHECKPOINTS.items():
-        assert spec.task == "regression"
         assert spec.key == key
-        assert ":" in key and not key.endswith(":classifier")
+        if spec.task == "classification":
+            assert key.endswith(":classifier")
+            assert f"{spec.backend}:{spec.version}" in _hub.CHECKPOINTS
+        else:
+            assert spec.task == ("both" if key in both else "regression")
+            assert key == f"{spec.backend}:{spec.version}"
 
 
 def test_a_classifier_checkpoint_is_filed_apart_from_its_regressor():

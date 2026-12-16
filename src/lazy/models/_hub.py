@@ -729,6 +729,30 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="optional",
             cpu="yes",
         ),
+        # TabICL's classifier: a file of its own beside the regressor, at the
+        # same revision (sha256 bdc7dbd5e4ff21f8f0456fcf90c6b7cd
+        # f72dbea960f2d05b19bec19f9b3d4ed0).
+        Checkpoint(
+            backend="tabicl",
+            version="v2",
+            repo_id="jingang/TabICL",
+            package="tabicl",
+            commercial_use=True,
+            filename="tabicl-classifier-v2-20260212.ckpt",
+            revision="4dcd344ece2c00be9e831fdd35bed57b5ad83e19",
+            license_note=(
+                "TabICL is released under BSD-3-Clause; see "
+                "https://huggingface.co/jingang/TabICL."
+            ),
+            size_note="~110 MB. Ten classes natively, more by a hierarchy.",
+            display_name="TabICLv2",
+            parameters=27_552_258,
+            size_bytes=110_368_038,
+            license_name="BSD-3-Clause",
+            gpu="optional",
+            cpu="yes",
+            task="classification",
+        ),
         # The TabPFN family. Every filename below names "the default" of its
         # release, which is a moving name -- the repository is free to replace
         # the file a later release calls that -- so the revision is what
@@ -841,6 +865,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="recommended",
             cpu="no",
+            task="both",
         ),
         Checkpoint(
             backend="tabpfn",
@@ -864,6 +889,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="optional",
             cpu="≤5,000 rows",
+            task="both",
         ),
     )
 }

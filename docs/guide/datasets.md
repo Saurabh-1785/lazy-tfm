@@ -39,6 +39,7 @@ datasets.list_datasets()
 | `year` | 515,345 | 90 | `year` | Release years of songs from their audio timbre | [OpenML 44027](https://www.openml.org/d/44027) | CC BY 4.0 |
 | `dc1` | 434,476 | 12 | `redshift` | LSST DESC photo-z Data Challenge 1 galaxy photometry | [Zenodo 10975874](https://zenodo.org/records/10975874) | CC BY 4.0 |
 | `plasticc_ddf` | 32,699 | 11 | `true_z` | PLAsTiCC simulated LSST light curves of extragalactic objects in the Deep Drilling Fields | [Zenodo 2539456](https://zenodo.org/records/2539456) | CC BY 4.0 |
+| `plasticc_ddf_classes` | 32,926 | 11 | `true_target` | PLAsTiCC simulated LSST light curves in the Deep Drilling Fields, with their classes | [Zenodo 2539456](https://zenodo.org/records/2539456) | CC BY 4.0 |
 | `chirp` | 1,000 | 1 | `y` | A noisy chirp with chunks cut out, generated on the spot | Generated | MIT |
 
 Every dataset except DC1, PLAsTiCC and the chirp comes from
@@ -254,8 +255,20 @@ true fluxes `tflux_*`, `ddf_bool`, `libid_cadence` and `object_id`. The
 fluxes' errors and detection flags are left out too. The dataset has no
 train/test split of its own.
 
+`"plasticc_ddf_classes"` is the same file's objects for classification: all
+32,926, the galactic ones too, with the same 11 features, and the target
+`true_target`, the code of the model each object was simulated from, as a
+string, so that a model reads it as classes (see {doc}`classification`). The
+file holds 18 classes, from 15,986 objects of class `"42"` to 2 of class
+`"64"`; Kessler et al. 2019 name the model of each code. With more than ten
+classes, it needs a model that takes as many, such as TabPFN v3.5 or
+TabICL's hierarchy. A rare class may fall in a test fold and not in its
+training rows; {func}`~lazy.metrics.summarize_classes` scores such a label
+with `unseen="floor"`.
+
 The two files total 306 MB. The first load downloads them and parses them,
-which takes about 10 seconds; it caches the parsed table, 89 MB, beside them,
+which takes about 10 seconds; it caches the parsed table, 90 MB, beside them
+for both datasets,
 and later loads read it in under a second. The data are licensed CC BY 4.0. If
 you use them, cite the PLAsTiCC team et al. 2018, *The Photometric LSST
 Astronomical Time-series Classification Challenge (PLAsTiCC): Data set*,

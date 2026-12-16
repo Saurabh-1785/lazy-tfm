@@ -44,6 +44,30 @@ change the API.
   `lazy.testing` checks the class contract, and a `Checkpoint` records the
   `task` its weights serve.
 
+- TabICL and TabPFN v3.5 classify
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)), each through
+  its upstream classifier at upstream's recipe, so that `predict_proba`
+  matches upstream's with the same members, seed and rows. TabICL v2
+  averages its members' logits and takes a softmax at temperature 0.9
+  (`softmax_temperature` sets it), shifts the classes cyclically per member,
+  and past ten classes predicts with upstream's hierarchy, without the
+  key/value cache; it loads the classifier's own checkpoint,
+  `tabicl:v2:classifier` (BSD-3-Clause, 110 MB). TabPFN v3.5 and v3.5-fast
+  classify with the network they regress with, through its head of 160
+  classes, averaging their members' probabilities and permuting the classes
+  per member; their checkpoints now record `task="both"`. TabPFN v2 to v3
+  still refuse classes before loading, and the error names the versions
+  that classify. `load_dataset("plasticc_ddf_classes")`
+  is PLAsTiCC's 32,926 Deep Drilling Field objects, galactic ones too, with
+  their class, `true_target`, one of 18, as a label; the parsed cache that
+  it shares with `"plasticc_ddf"` is rebuilt once, at version 2, and
+  `"plasticc_ddf"` loads the same table as before. The encoder benchmark
+  scores a dataset of classes with the log loss, the Brier score, the
+  accuracy, the balanced accuracy, the ECE, the RPS of ordered classes and
+  the number of classes, in new columns after the others with a `task`
+  column, on stratified folds and cuts; a regression's rows are as before,
+  with `task` set to `regression`.
+
 - `Tabularizer` takes `table="keep"`, which reduces only the columns of items
   and passes the table unchanged: the embeddings alone share the `n_columns`
   columns, and the table's columns follow them as `remainder` gives them,

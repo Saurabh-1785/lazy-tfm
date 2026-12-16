@@ -14,6 +14,7 @@ import os
 import numpy as np
 import pytest
 
+from lazy import _inputs as lazy_inputs
 from lazy import _plasticc
 from lazy import datasets
 
@@ -29,6 +30,8 @@ HEADER = (
 # Objects 7 and 30 are extragalactic, 13 galactic, and 99 outside the
 # Deep Drilling Fields, so not in the file of light curves.
 TRUE_Z = {30: 1.25, 13: 0.0, 7: 0.5, 99: 0.8}
+# Their classes: a type Ia supernova, an eclipsing binary, a type II.
+TRUE_TARGET = {30: 90, 13: 16, 7: 42, 99: 6}
 COLUMNS = [
     "hostgal_photoz",
     "hostgal_photoz_err",
@@ -77,7 +80,7 @@ def _metadata():
             "41.112",
             " 0.019",
             " 0",
-            " 42",
+            f"{TRUE_TARGET[object_id]:>3}",
             "1",
             f"{z:5.3f}",
             *["1.0"] * 5,  # true_distmod to true_av
@@ -130,6 +133,30 @@ def test_the_extragalactic_objects_load_without_the_truth_columns(zenodo):
     assert dataset.X.shape[1] == row["n_features"]
     assert (dataset.source, dataset.url) == (row["source"], row["url"])
     assert row["source"] == "Zenodo 2539456"
+
+
+def test_the_class_dataset_keeps_every_object_and_its_class_as_a_label(
+    zenodo,
+):
+    dataset = datasets.load_dataset("plasticc_ddf_classes")
+    assert list(dataset.X.columns) == COLUMNS
+    assert dataset.target == "true_target"
+    # The galactic object 13 too; 99 has no light curves in the file.
+    np.testing.assert_array_equal(dataset.y, ["42", "16", "90"])
+    np.testing.assert_array_equal(dataset.X["ra"], [7.5, 13.5, 30.5])
+    assert lazy_inputs.are_classes(dataset.y)
+    regression = datasets.load_dataset("plasticc_ddf")
+    rows = [0, 2]
+    for column in COLUMNS:
+        for a, b in zip(
+            dataset.X[column].iloc[rows], regression.X[column], strict=True
+        ):
+            np.testing.assert_array_equal(a, b)
+    # One parse serves both.
+    assert len(zenodo) == 2
+    assert len(list(datasets.data_home().glob("plasticc_ddf-*"))) == 1
+    row = datasets.list_datasets().loc["plasticc_ddf_classes"]
+    assert dataset.X.shape[1] == row["n_features"]
 
 
 def test_each_flux_column_holds_its_bands_fluxes_in_order_of_time(zenodo):
