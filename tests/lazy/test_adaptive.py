@@ -994,14 +994,45 @@ def test_a_modules_own_error_of_a_right_width_is_raised_as_it_is(data):
         tab.fit(X)
 
 
-def test_a_refit_at_a_stage_trains_the_reducer_through_the_model(model, data):
+def test_a_refit_at_a_stage_trains_the_reducer_through_the_model(
+    model, data, beaten
+):
     X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
     pipe = _pipeline(model, n_steps=30, learning_rate=1e-2)
     fitted = sklearn_base.clone(pipe).fit(X, y)
-    assert fitted[0].best_step_ > 0
-    _, stage, context, _ = _stages.cut(pipe, "tabularizer", X_test, X, y, True)
-    np.testing.assert_allclose(context, fitted[0].transform(X))
+    assert fitted[0].best_step_ > 0 and fitted[0].kept_ == "network"
+    _, stage, context, _, rows = _stages.cut(
+        pipe, "tabularizer", X_test, X, y, True
+    )
+    # The rest is fitted on the rows that the network leaves the model, as
+    # the pipeline's fit fits its model: not the training queries.
+    np.testing.assert_array_equal(rows, fitted[0].context_rows_)
+    assert len(rows) < len(y)
+    np.testing.assert_allclose(context, fitted[0].transform(X).iloc[rows])
     np.testing.assert_allclose(stage, fitted[0].transform(X_test))
+
+
+def test_a_refit_of_an_ensemble_fits_the_rest_on_the_rows_every_member_leaves(
+    model, data, beaten
+):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    members = [
+        _pipeline(model, n_steps=30, learning_rate=1e-2, random_state=seed)
+        for seed in (0, 1)
+    ]
+    ensemble = lazy.LazyEnsembleModel(members)
+    _, _, context, _, rows = _stages.cut(
+        ensemble, "tabularizer", X_test, X, y, True
+    )
+    # Each member's network trains on its own queries; the rest reads the
+    # rows that every member's model reads.
+    held = [
+        sklearn_base.clone(member).fit(X, y)[0].context_rows_
+        for member in members
+    ]
+    assert all(len(one) < len(y) for one in held)
+    np.testing.assert_array_equal(rows, np.intersect1d(*held))
+    assert len(context) == len(rows)
 
 
 def test_a_model_with_a_transform_fitted_on_the_context_is_refused(
@@ -1440,9 +1471,11 @@ def test_no_row_is_both_a_support_row_and_a_training_query_in_any_steps(
     assert not queries & supports
 
 
-@pytest.mark.parametrize("kept", ["network", "default"])
-def test_a_kept_networks_model_reads_every_row_but_the_training_queries(
-    model, data, monkeypatch, kept
+@pytest.mark.parametrize(
+    ("kept", "n_steps"), [("network", 2), ("network", 0), ("default", 2)]
+)
+def test_a_trained_networks_model_reads_every_row_but_the_training_queries(
+    model, data, monkeypatch, kept, n_steps
 ):
     X, y = _as_images(data[0]), data[1]
     monkeypatch.setattr(
@@ -1456,19 +1489,51 @@ def test_a_kept_networks_model_reads_every_row_but_the_training_queries(
         return fit(self, X, y, *args, **kwargs)
 
     monkeypatch.setattr(type(model), "fit", recorded)
-    reducer = encoders.AdaptiveReducer(n_steps=2, random_state=5)
+    reducer = encoders.AdaptiveReducer(
+        n_steps=n_steps, learning_rate=1e-2, random_state=5
+    )
     fitted = _pipeline(model, **reducer.get_params()).fit(X, y)
     tab = fitted[0]
-    assert tab.kept_ == kept
+    assert tab.kept_ == kept and (tab.best_step_ > 0) == bool(n_steps)
     queries = reducer.split(len(y), np.random.default_rng(5))[1]
+    # A network kept at step 0 read no target, so the model reads every row.
     expected = (
         np.setdiff1d(np.arange(len(y)), queries)
-        if kept == "network"
+        if kept == "network" and n_steps
         else np.arange(len(y))
     )
     # The last fit is the pipeline's model's.
     np.testing.assert_array_equal(contexts[-1], y[expected])
     np.testing.assert_array_equal(tab.context_rows_, expected)
+
+
+class _ArrayStep(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
+    """A step trained through the model, whose table is an array.
+
+    Its training leaves the model every row but the first.
+    """
+
+    trains_through_model = True
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+        return np.asarray(X, dtype=np.float64)
+
+    def _fit_through(self, X, y, later, model):
+        self.context_rows_ = np.arange(1, len(y))
+        return self.transform(X)
+
+
+def test_a_trained_step_whose_table_is_an_array_leaves_the_model_its_rows(
+    model,
+):
+    rng = np.random.default_rng(0)
+    X, y = rng.normal(size=(30, 2)), rng.normal(size=30)
+    fitted = lazy.make_pipeline(_ArrayStep(), sklearn_base.clone(model))
+    fitted.fit(X, y)
+    assert fitted[-1].n_context_ == 29
 
 
 @pytest.mark.parametrize(
@@ -1540,17 +1605,43 @@ def test_a_narrow_output_grid_does_not_narrow_the_training_queries(
     assert outside.any()
 
 
-def test_an_episode_has_its_queries_when_too_few_rows_are_preferred():
+def test_an_episode_draws_only_preferred_queries_if_any_are():
     rng = np.random.default_rng(0)
     askable = np.zeros(50, dtype=bool)
     askable[[3, 7, 40]] = True
-    support, queries = encoders._adaptive._episode(
+    episode = encoders._adaptive._episode
+    support, queries = episode(
         np.arange(30, 50), np.arange(30), 10, 5, rng, askable
     )
-    assert len(support) == 10 and len(queries) == 5
-    assert set(support) <= set(range(30, 50)) and max(queries) < 30
-    # The preferred training queries are drawn first.
-    assert {3, 7} <= set(queries)
+    assert len(support) == 10 and set(support) <= set(range(30, 50))
+    # Of the training queries, 3 and 7 alone are preferred.
+    np.testing.assert_array_equal(queries, [3, 7])
+    # With none preferred, the others are drawn.
+    _, queries = episode(
+        np.arange(30, 50), np.arange(8, 30), 10, 5, rng, askable
+    )
+    assert len(queries) == 5 and set(queries) <= set(range(8, 30))
+
+
+def test_a_few_far_targets_among_the_queries_leave_every_step_finite(
+    model, monkeypatch
+):
+    # A context of 120 rows, 4 of whose targets lie far above the others.
+    # 24 training queries, fewer than query_size: a step would draw them
+    # all, those outside the buckets of the support's targets too, whose
+    # NLL is infinite, and no step would update.
+    rng = np.random.default_rng(0)
+    curves = rng.normal(size=(120, 6))
+    X = pd.DataFrame(
+        {
+            "curve": [curve.reshape(1, 1, 6) for curve in curves],
+            "number": rng.normal(size=120),
+        }
+    )
+    y = np.sin(2.0 * curves[:, 0]) + curves[:, 1] ** 2
+    y[rng.choice(120, 4, replace=False)] += 30.0
+    fitted = _pipeline(model, n_steps=10, random_state=0).fit(X, y)
+    assert np.isfinite(fitted[0].history_["train_nll"]).all()
 
 
 def test_validation_runs_at_each_first_step_then_every_few_and_at_the_last(
@@ -1690,14 +1781,22 @@ def test_the_keep_decision_reads_validation_queries_that_did_not_choose(
     assert not np.intersect1d(parts[2], parts[3]).size
 
 
-def test_a_split_with_too_few_validation_queries_to_halve_is_refused():
+def test_an_mlp_split_with_fewer_than_2_deciding_queries_is_refused():
     reducer = encoders.AdaptiveReducer()
-    # 7 rows hold 1 validation query, 8 rows 2: one to choose, one to decide.
-    with pytest.raises(ValueError, match="the validation queries two"):
-        reducer.split(7, np.random.default_rng(0))
-    parts = reducer.split(8, np.random.default_rng(0))
-    assert [len(part) for part in parts] == [4, 2, 1, 1]
-    assert sorted(np.concatenate(parts)) == list(range(8))
+    # 17 rows hold 3 validation queries, of which 1 would decide, and could
+    # never pass the test of one standard error; 18 rows hold 4.
+    with pytest.raises(ValueError, match="the validation queries need 4"):
+        reducer.split(17, np.random.default_rng(0))
+    parts = reducer.split(18, np.random.default_rng(0))
+    assert [len(part) for part in parts] == [10, 4, 2, 2]
+    assert sorted(np.concatenate(parts)) == list(range(18))
+
+
+def test_a_modules_split_needs_one_validation_query_and_none_that_decides():
+    # A module is compared with no default: 7 rows, 1 validation query.
+    module = encoders.AdaptiveReducer(torch.nn.Linear(2, 1))
+    parts = module.split(7, np.random.default_rng(0))
+    assert [len(part) for part in parts] == [5, 1, 1, 0]
 
 
 def test_a_network_must_beat_the_default_by_more_than_the_noise():
@@ -1818,9 +1917,10 @@ def test_the_defaults_loss_is_of_a_default_fitted_without_the_validation_rows(
     monkeypatch, data, backend, objective, expected, method
 ):
     # default_loss_ is the CRPS or the NLL of the model's predictions of
-    # the validation rows that decide, fitted on the support rows, both
-    # mapped by a default fitted on the rows that are not validation
-    # queries: "pls" reads no validation query's target.
+    # the validation rows that decide, fitted on the support rows and the
+    # training queries, which a kept default's model reads, all mapped by a
+    # default fitted on the rows that are not validation queries: "pls"
+    # reads no validation query's target.
     model = fakes.install(backend, monkeypatch)(
         n_estimators=2, device="cpu", progress=False, **DIFFERENTIABLE
     )
@@ -1842,15 +1942,18 @@ def test_the_defaults_loss_is_of_a_default_fitted_without_the_validation_rows(
     )
     fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
     assert fitted[0].kept_ == "default"
-    support, _, choosing, deciding = reducer.split(
+    support, queries, choosing, deciding = reducer.split(
         len(y), np.random.default_rng(reducer.random_state)
     )
     fitting = np.setdiff1d(np.arange(len(y)), [*choosing, *deciding])
     # Outside a pipeline, the Tabularizer fits its default alone.
     apart = sklearn_base.clone(tab).fit(X.iloc[fitting], y[fitting])
-    oracle = _predicted_loss(
-        model, apart.transform(X), y, support, deciding, expected
-    )
+    columns = apart.transform(X)
+    reads = np.union1d(support, queries)
+    # The CRPS is on the grid of the model fitted on the support rows, on
+    # which the network's is.
+    grid = sklearn_base.clone(model).fit(columns.iloc[support], y[support]).grid
+    oracle = _predicted_loss(model, columns, y, reads, deciding, expected, grid)
     np.testing.assert_allclose(fitted[0].default_loss_, oracle, rtol=1e-10)
     # A default fitted on every row, the validation rows too, is another.
     whole = sklearn_base.clone(tab).fit(X, y)
@@ -1870,6 +1973,15 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
     # model whose steps are fitted on its columns, as a fit on them fits
     # them. The fake TabICL's predict runs on the same member views as its
     # pass, and Causilo runs upstream's own code on a random network.
+    validations = []
+    density = encoders._adaptive.differentiable.density
+
+    def recorded(backend, label, query, context, y_context, **kwargs):
+        if not torch.is_grad_enabled():
+            validations.append((context.numpy(), query.numpy()))
+        return density(backend, label, query, context, y_context, **kwargs)
+
+    monkeypatch.setattr(encoders._adaptive.differentiable, "density", recorded)
     if backend == "tabicl":
         model = fakes.install("tabicl", monkeypatch, from_views=True)(
             n_estimators=4, device="cpu", progress=False
@@ -1899,11 +2011,24 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
             "none",
             "power",
         ]
-    support, _, choosing, _ = reducer.split(
+    support, _, choosing, deciding = reducer.split(
         len(y), np.random.default_rng(reducer.random_state)
     )
+    # The columns that the best step's validation read: its context, then
+    # the validation queries, those that choose first. Every step is
+    # validated, so the k-th validation is step k's.
+    context, queries = validations[tab.best_step_]
+    columns = tab.transform(X).to_numpy(copy=True)
+    held = np.concatenate([choosing, deciding])
+    # transform maps them again, by numpy: to float rounding.
+    np.testing.assert_allclose(context, columns[support], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(queries, columns[held], rtol=0, atol=1e-12)
+    # The oracle reads the bits the pass read: Causilo 1.5 orders the
+    # columns by the bytes of their first values, so a context that differs
+    # by a unit in the last place may order them otherwise.
+    columns[support], columns[held] = context, queries
     oracle = _predicted_loss(
-        model, tab.transform(X), y, support, choosing, "crps"
+        model, pd.DataFrame(columns), y, support, choosing, "crps"
     )
     # Float rounding: 1e-9 of the loss here. TabICL's powers left as they
     # were fitted at step 0 are 0.2% to 0.3% too low.
@@ -1912,7 +2037,7 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
     )
 
 
-def _predicted_loss(model, columns, y, support, held, objective):
+def _predicted_loss(model, columns, y, support, held, objective, grid=None):
     """The loss of the model's predictions of some rows, fitted on others.
 
     Args:
@@ -1922,6 +2047,7 @@ def _predicted_loss(model, columns, y, support, held, objective):
         support: The rows the model is fitted on.
         held: The rows it predicts.
         objective: ``"crps"`` or ``"nll"``.
+        grid: The grid of the CRPS; ``None`` for the fitted model's.
 
     Returns:
         The mean loss, of the model's predicted distributions.
@@ -1929,9 +2055,8 @@ def _predicted_loss(model, columns, y, support, held, objective):
     alone = sklearn_base.clone(model).fit(columns.iloc[support], y[support])
     distribution = alone.predict_distribution(columns.iloc[held])
     if objective == "crps":
-        return lazy.metrics.crps(
-            y[held], alone.grid, distribution.on_grid(alone.grid)
-        )
+        grid = alone.grid if grid is None else grid
+        return lazy.metrics.crps(y[held], grid, distribution.on_grid(grid))
     return -np.log(np.diagonal(distribution.pdf(y[held]))).mean()
 
 

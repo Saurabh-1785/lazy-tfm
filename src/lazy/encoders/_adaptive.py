@@ -75,12 +75,6 @@ LATER_SETTINGS: dict[str, Any] = {
 }
 """The settings added with the networks of full width, at their defaults."""
 
-Split = tuple[
-    _typing.IntArray, _typing.IntArray, _typing.IntArray, _typing.IntArray
-]
-"""What :meth:`AdaptiveReducer.split` gives: the support rows, the training
-queries, and the validation queries that choose and that decide."""
-
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
     """The settings of a reducer that trains through the model.
@@ -108,10 +102,12 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     Tabularizer keeps the network's best step only if its loss is lower
     than the default's by more than one standard error of their difference
     over the other half of the validation queries, which did not choose the
-    step, the default fitted again without the validation queries;
-    otherwise it keeps the default. A module starts as it is given, and its
-    best step is kept, as step 0 is the module itself: every validation
-    query chooses its step.
+    step; otherwise it keeps the default. Each is scored with the context
+    it would be deployed with: the network's model reads the support rows,
+    and the default's the support rows and the training queries, the
+    default fitted again without the validation queries. A module starts
+    as it is given, and its best step is kept, as step 0 is the module
+    itself: every validation query chooses its step.
 
     The training is episodic, as a network is trained in mini-batches:
     each step draws its own training queries (``query_size``) from the
@@ -124,10 +120,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     that can encode the support once without autograd does. A step's
     memory is then about a prediction's on the same context. The model is
     fitted on, and the validation queries read, one draw of support rows,
-    the same at each validation. When the network is kept, the pipeline's
-    model reads the support rows and the validation queries as its
-    context, not the training queries
-    (:attr:`~lazy.encoders.Tabularizer.context_rows_`).
+    the same at each validation. When the network of a step after 0 is
+    kept, the pipeline's model reads the support rows and the validation
+    queries as its context, not the training queries
+    (:attr:`~lazy.encoders.tabularizer.Tabularizer.context_rows_`).
 
     A model that ranks each value among the support rows' values of its
     column, as TabPFN v3.5 does, trains through its exact ranks, whose
@@ -191,8 +187,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             there has an infinite NLL and would stop the step's update;
             its CRPS is finite everywhere.
         validation_fraction: The share of the context's rows held out as
-            validation queries, in (0, 1): half of them choose the best
-            step, and the other half decide whether it beats the default.
+            validation queries, in (0, 1). For ``"mlp"``, half of them
+            choose the best step and the other half decide whether it
+            beats the default, so it needs 4 of them; every one chooses a
+            module's step.
         query_fraction: The share of the context's rows that are training
             queries, in (0, 1), never support rows. The two fractions sum
             to less than 1; the other rows are the support rows.
@@ -375,12 +373,19 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             return str(self.objective)
         return "crps" if backend.native_output == "quantiles" else "nll"
 
-    def split(self, n_rows: int, rng: np.random.Generator) -> Split:
+    def split(
+        self, n_rows: int, rng: np.random.Generator
+    ) -> tuple[
+        _typing.IntArray, _typing.IntArray, _typing.IntArray, _typing.IntArray
+    ]:
         """Splits the context's rows once, for the whole training.
 
         The training queries are ``query_fraction`` of the rows, the
-        validation queries ``validation_fraction`` of them, in two halves,
-        and the support rows the rest. No row is in two parts, so a row
+        validation queries ``validation_fraction`` of them, and the support
+        rows the rest. For ``"mlp"``, the validation queries are split in
+        two halves, those that choose the best step and those that decide
+        whether it beats the default; a module, which is compared with no
+        default, has none that decide. No row is in two parts, so a row
         whose columns the training fits to its target is never a support
         row.
 
@@ -396,22 +401,29 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             each step draws ``query_size``; the validation queries that
             choose the network's best step, and those that decide whether
             it beats the default, the second half, smaller by one row if
-            they are odd.
+            they are odd, or none for a module.
 
         Raises:
-            ValueError: If a part would have no row.
+            ValueError: If a part would have no row, or, for ``"mlp"``,
+                fewer than 2 validation queries would decide: with fewer,
+                the network could never be kept.
         """
         n_held = round(self.validation_fraction * n_rows)
         n_queries = round(self.query_fraction * n_rows)
         n_support = n_rows - n_held - n_queries
-        n_deciding = n_held // 2
-        if min(n_held - n_deciding, n_deciding, n_queries, n_support) < 1:
+        module = is_module(self.network)
+        n_deciding = 0 if module else n_held // 2
+        if min(n_held, n_queries, n_support) < 1 or (
+            not module and n_deciding < 2
+        ):
             raise ValueError(
                 f"X has {n_rows} rows, which validation_fraction and"
                 f" query_fraction split into {n_support} support rows,"
                 f" {n_queries} training queries and {n_held} validation"
-                " queries; each part needs a row, and the validation"
-                " queries two"
+                " queries; each part needs a row, and for network='mlp'"
+                " the validation queries need 4, half of which decide"
+                " whether the network beats the default by more than"
+                " their standard error"
             )
         if self.support_size is not None:
             n_support = min(n_support, self.support_size)
@@ -731,11 +743,12 @@ def _episode(
         queries: The training queries to draw from, row positions, apart
             from ``supports``.
         n_support: The support rows to draw.
-        n_queries: The training queries to draw.
+        n_queries: The most training queries to draw.
         rng: The generator that draws them.
         askable: Whether each row is preferred as a query, shape
-            (n_rows,); the other queries are drawn only when too few are
-            preferred. ``None`` prefers every row.
+            (n_rows,): if any of ``queries`` is, only those are drawn, at
+            most as many as there are; else ``n_queries`` of the others.
+            ``None`` prefers every row.
 
     Returns:
         A tuple (support, queries) of sorted row positions, of
@@ -743,8 +756,10 @@ def _episode(
     """
     support = rng.permutation(supports)[:n_support]
     order = rng.permutation(queries)
-    if askable is not None:
-        order = order[np.argsort(~askable[order], kind="stable")]
+    if askable is not None and askable[order].any():
+        # Under the NLL, a query outside the buckets has an infinite loss,
+        # which would stop the step's update.
+        order = order[askable[order]]
     return np.sort(support), np.sort(order[:n_queries])
 
 
@@ -753,7 +768,9 @@ def train(  # noqa: GS030 - scikit-learn's y.
     weights: list[Any],
     features: Callable[[bool, _typing.IntArray], Any],
     y: _typing.FloatArray,
-    parts: Split,
+    parts: tuple[
+        _typing.IntArray, _typing.IntArray, _typing.IntArray, _typing.IntArray
+    ],
     backend: Any,
     snapshot: Callable[[], Any],
     rng: np.random.Generator,

@@ -537,16 +537,23 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             mean loss of the validation queries that decide whether the
             network is kept, which ``history_`` does not hold, in its
             units, the default fitted again without the validation
-            queries; ``NaN`` for a module, which is compared with no
+            queries, and its model reading the support rows and the
+            training queries, as a kept default's reads them; ``NaN`` for
+            a module, which is compared with no
             default, and for a default that cannot be fitted again so,
             which is then kept with no network trained and no row of
             ``history_``.
         context_rows_: Set with ``history_``: the positions of the rows of
             the context that the pipeline's model reads as its context,
-            sorted: every row if the default is kept; else every row but
-            the training queries, whose columns the network was fitted to
-            their own targets. :func:`lazy.interp.explain` takes these
-            rows as ``X_context`` and ``y_context``.
+            sorted: every row if the default is kept, or the network at
+            step 0, which read no target; else every row but the training
+            queries, whose columns the network was fitted to their own
+            targets. A method of :func:`lazy.interp.explain` that keeps
+            the fitted pipeline, a gradient method or ``exact=False``,
+            takes these rows as ``X_context`` and ``y_context``; one that
+            refits it takes the whole context, which its refit splits
+            again. A Tabularizer pickled before this attribute has none,
+            and its pipeline's model read every row.
         remainder_: The fitted transformer of the other columns, or
             ``remainder`` itself for ``"passthrough"`` and ``"drop"``.
         modalities_: The modality of each column of items, such as
@@ -1445,7 +1452,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         trained before :attr:`kept_` kept its network, which then started
         from the principal components, and compared it with no default:
         ``kept_`` is ``"network"`` and ``default_loss_`` ``NaN``. Its
-        reduction keeps that network.
+        reduction keeps that network. One trained before
+        :attr:`context_rows_` has none: its pipeline's model read every row
+        of the context, which a refit no longer does for a kept network.
 
         Args:
             state: The pickled ``__dict__``.
@@ -2686,10 +2695,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             training.train(False)
         self.default_loss_ = math.nan if floor is None else float(floor.mean())
         self.kept_ = "default" if found is None else "network"
-        # A kept network fitted the training queries' columns to their own
-        # targets, so the model reads the other rows alone.
+        # A network kept after a step was fitted to the training queries'
+        # targets, so the model reads the other rows alone; step 0 read no
+        # target.
+        trained = found is not None and self.best_step_ > 0
         self.context_rows_ = np.setdiff1d(
-            np.arange(len(y)), [] if found is None else parts[1]
+            np.arange(len(y)), parts[1] if trained else []
         )
         if found is not None:
             self._map = found
@@ -2737,23 +2748,31 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         X: Any,
         context: tuple[list[_typing.FloatArray], _typing.FloatArray, Any],
         y: _typing.FloatArray,
-        parts: _adaptive.Split,
+        parts: tuple[
+            _typing.IntArray,
+            _typing.IntArray,
+            _typing.IntArray,
+            _typing.IntArray,
+        ],
         later: Sequence[Any],
         model: Any,
         scoring: tuple[str, Any],
     ) -> _typing.FloatArray | None:
         """The default reduction's loss of each validation query that decides.
 
-        The default is scored out of sample: a copy of it is fitted on
-        the rows that are not validation queries, as ``fit`` fits it;
-        clones of the later steps are fitted on its table of those rows,
-        and a clone of the model on its support rows. The model's
-        prediction of each validation query that decides whether the
-        network is kept is scored as the training scores the network's
-        (:func:`lazy.encoders._adaptive.scored`). So no target of a
-        validation query reaches the default, through ``"pls"`` or
-        ``"corr"`` either, and the model reads the columns that the default
-        selects, a category too, as ``predict`` gives them.
+        The default is scored out of sample, with the context it would
+        be deployed with: a copy of it is fitted on the rows that are not
+        validation queries, as ``fit`` fits it; clones of the later steps
+        are fitted on its table of those rows, and a clone of the model on
+        its support rows and its training queries, which the model of a
+        kept default reads, where a kept network's reads no training
+        query. The model's prediction of each validation query that
+        decides whether the network is kept is scored as the training
+        scores the network's (:func:`lazy.encoders._adaptive.scored`). So
+        no target of a validation query reaches the default, through
+        ``"pls"`` or ``"corr"`` either, and the model reads the columns
+        that the default selects, a category too, as ``predict`` gives
+        them.
 
         Args:
             X: The context, as :meth:`_fit_through` takes it.
@@ -2773,7 +2792,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             validation queries, as when they hold one item of a column.
         """
         blocks, others, rest = context
-        support, _, _, deciding = parts
+        support, queries, _, deciding = parts
         fitting = np.setdiff1d(np.arange(len(y)), np.concatenate(parts[2:]))
         copied = copy.copy(self)
         failed: ValueError | None = None
@@ -2807,9 +2826,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 _rows_of(table, fitting), y[fitting]
             )
             table = refitted.transform(table)
-        scorer = sklearn_base.clone(model).fit(
-            _rows_of(table, support), y[support]
-        )
+        reads = np.union1d(support, queries)
+        scorer = sklearn_base.clone(model).fit(_rows_of(table, reads), y[reads])
         return _adaptive.scored(
             scorer.predict_distribution(_rows_of(table, deciding)),
             y[deciding],

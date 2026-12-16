@@ -907,6 +907,19 @@ def test_a_frozen_shapley_run_never_fits_the_tabularizer(
     assert model[0].network_ is network
 
 
+def test_the_whole_context_behind_a_trained_network_is_refused_naming_its_rows(
+    backend, images, beaten
+):
+    X_context, y_context, X, y = images
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    assert model[0].best_step_ > 0
+    # The model was fitted on the rows of context_rows_, not on every row.
+    with pytest.raises(ValueError, match="rows of its context_rows_"):
+        _explain(model, images, method="loco", exact=False)
+
+
 def test_a_mixing_reducers_absent_column_goes_in_as_missing(
     backend, images, beaten
 ):
@@ -943,6 +956,22 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(
             explanation.values[..., position],
             explanation.full_values - expected,
         )
+
+
+def test_a_refit_after_a_trained_reducer_takes_the_whole_context(
+    backend, images, beaten
+):
+    X_context, y_context, X, y = images
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    # The refit trains the reducer again on the whole context, and fits
+    # the rest on the rows that its network leaves the model.
+    explanation = _explain(
+        model, images, method="loco", at="tabularizer", exact=True
+    )
+    assert explanation.exact is True
+    assert np.isfinite(explanation.values).all()
 
 
 def test_a_mixing_reducer_finds_its_sources_without_column_names(

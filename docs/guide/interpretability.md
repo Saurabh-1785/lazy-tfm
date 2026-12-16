@@ -26,6 +26,15 @@ The rows to explain should not be rows of the context. A model recognizes its
 context rows and predicts their targets whatever the features, so every
 feature would look less important than it is.
 
+A pipeline whose `Tabularizer` kept a trained adaptive network (see
+{doc}`adapter`) fitted its model on the rows of the context that
+`context_rows_` lists, not on the training queries. A method that keeps the
+fitted pipeline, a gradient method or one with `exact=False`, needs the
+context its model was fitted on, so give it those rows,
+`X_train.iloc[model[0].context_rows_]` and `y_train[model[0].context_rows_]`.
+A method that refits the pipeline takes the whole context: its refit trains
+the network again and fits the rest on the rows that the new network leaves.
+
 ## What is attributed
 
 A point prediction hides the features that change only the spread of a
@@ -158,7 +167,8 @@ mixes every input column: a column of items as missing items, a tabular
 column as `NaN`. A
 reduced column stays while a source column it reads is present, even where
 the absent ones leave it the same in every row. The pipeline must then be
-fitted on `X_context`. This default holds where each step keeps every output
+fitted on `X_context` (the rows of `context_rows_` behind a trained adaptive
+network). This default holds where each step keeps every output
 column on one source column: a `Tabularizer` whose `remainder` is not a
 transformer, and scikit-learn's scalers and `OrdinalEncoder`. A step of your
 own opts in with a `keeps_sources` attribute that is `True`, a promise that
@@ -216,7 +226,8 @@ correlated.
 The two gradient methods keep the fitted model, and take the derivatives of a
 metric $s$ of row $x$ in its features through the model's forward pass.
 Neither refits; both need the context the model was fitted on, as `X_context`
-and `y_context`. They check it: the pass's means must match `predict`'s to
+and `y_context` (the rows of `context_rows_` behind a trained adaptive
+network). They check it: the pass's means must match `predict`'s to
 1e-3 of the targets' scale (their standard deviation plus their absolute
 mean). For a model in mixed precision on a GPU, its pass and `predict` round
 along different paths, and the check allows 8 unit roundoffs of its type:

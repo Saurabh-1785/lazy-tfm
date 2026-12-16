@@ -294,6 +294,16 @@ change the API.
 
 ### Changed
 
+- `lazy.interp.explain` and `explain_context`, on a pipeline whose
+  `Tabularizer` kept a trained adaptive network, take a different context
+  for the methods that keep the fitted pipeline: the gradient methods and
+  `exact=False` need the rows of `Tabularizer.context_rows_`, on which the
+  model is now fitted, and refuse the whole context, with an error that
+  names those rows. The methods that refit the pipeline still take the
+  whole context, and now fit the steps after the trained reducer and the
+  model on the rows that its new network leaves, at a stage
+  (`at="tabularizer"`) and in an ensemble's members too
+  ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
 - The `Tabularizer`'s defaults are now `table="corr"` and
   `statistics=True`: the table's own columns are selected, raw, by their
   association with the targets' ranks, in place of being reduced by
@@ -598,13 +608,20 @@ change the API.
   support that the validation reads. The validation queries are split in
   two halves: one chooses the network's best step, which `history_`'s
   validation loss is of, and the other decides whether it beats the
-  default, which `default_loss_` is of. A kept network's model reads every
-  row but the training queries as its context, which the new
-  `Tabularizer.context_rows_` lists, and which `lazy.interp.explain` takes
-  as `X_context`; a kept default's reads every row, as before. A trained
-  reducer's outputs change for the same inputs and seed, and a context
-  needs at least 2 validation queries
-  ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
+  default, which `default_loss_` is of. Each side is scored with the
+  context it would be deployed with: the network's model reads the support
+  rows, and the default's the support rows and the training queries. A
+  network kept after a step of training has its model read every row but
+  the training queries as its context, which the new
+  `Tabularizer.context_rows_` lists; a kept default's reads every row, as
+  before, and so does a network kept at step 0, which read no target. Under
+  the NLL, a step draws only training queries whose target is inside the
+  model's buckets where any are, so that a few far targets no longer make
+  every step's loss infinite. A trained reducer's outputs change for the
+  same inputs and seed, and a context needs at least 4 validation queries
+  for `network="mlp"`, 2 of which decide, and 1 for a module; a pipeline
+  pickled before `context_rows_` existed has none, and its model read every
+  row ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
 - TabICL returns the page-locked host memory of its copies between the GPU
   and the host after each fit and prediction, and clears the staging buffers
   upstream keeps on the shared network, so a second model no longer starts

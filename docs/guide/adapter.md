@@ -38,11 +38,14 @@ A scikit-learn step is fitted before the model and never sees it. So the
 training is part of {meth}`LazyPipeline.fit <lazy.pipeline.LazyPipeline.fit>`:
 it fits every step but the model, trains the reducer through the model, then
 fits the later steps again and the model on the trained reducer's columns. If
-the network is kept, the model's context is every row but the training queries,
-whose columns the network was fitted to (see "Training" below);
-`model[0].context_rows_` holds the positions of the rows it reads, which
-{func}`~lazy.interp.explain` takes as its context. A Tabularizer fitted on its
-own, outside a `LazyPipeline`, gives the default reduction.
+the network is kept after a step of training, the model's context is every row
+but the training queries, whose columns the network was fitted to (see
+"Training" below); `model[0].context_rows_` holds the positions of the rows it
+reads. A method of {func}`~lazy.interp.explain` that uses the fitted pipeline,
+a gradient method or one with `exact=False`, takes those rows as its context;
+one that refits the pipeline, `"shapley"` or `"loco"` by default, takes the
+whole context, which its refit splits again. A Tabularizer fitted on its own,
+outside a `LazyPipeline`, gives the default reduction.
 
 ## What the network reads
 
@@ -128,8 +131,9 @@ The default that the network is compared with is fitted again, on the rows
 that are not validation queries (see "Training" below), so that a method that
 reads the targets, `"pls"` or `"corr"`, reads none of theirs: the comparison is
 out of sample for both. The later steps of the pipeline are fitted again on
-its columns of those rows, and the model on its columns of the support rows;
-the model then predicts the validation queries that decide whether the network
+its columns of those rows, and the model on its columns of the support rows and
+the training queries, the context that the model of a kept default reads but
+for the validation queries; the model then predicts the validation queries that decide whether the network
 is kept as `predict` would, so a column
 that the default selects raw reaches it as it is, a category too. This refit
 costs one fit of the reduction, on fewer rows than the first, and one fit and
@@ -255,8 +259,9 @@ Letterboxd table, a reducer's training peaks at 2.0 GiB of GPU memory, against
 off.
 
 Each size is capped by its part's rows, and `None` sets no other cap. Under the
-NLL, a step's training queries are, where enough are, rows whose
-target is inside the buckets of the model fitted for the training. A step whose
+NLL, a step's training queries are, where any are, rows whose target is
+inside the buckets of the model fitted for the training, at most as many as
+there are. A step whose
 loss is still infinite, since each support moves the buckets a little, makes no
 update. Under the CRPS, every row's loss is finite, and no row is preferred.
 The gradient of $L_Q$ passes through the forward of each step between the
@@ -279,7 +284,9 @@ on which the model is fitted for the training.
 
 The validation queries are split in two halves: $V_1$, which chooses the
 network's best step, and $V_2$, which decides whether the network beats the
-default. The best step is the lowest of many validations on $V_1$, so its loss
+default. So a context needs at least 4 validation queries, 2 in $V_2$, for
+`"mlp"`, and `fit` refuses a smaller one; a module, which has no floor, needs
+1. The best step is the lowest of many validations on $V_1$, so its loss
 there is lower than on new rows; on $V_2$, which chose nothing, it is not.
 
 Validation runs at each step from 0 through `validate_first` (20 by default),
@@ -293,9 +300,11 @@ the defaults, a training whose $L_V$ never falls below step 0's stops at step
 step as its best. If the best step is the last of `n_steps`, $L_V$ was still
 falling, and `fit` warns that the training may not have converged.
 
-The default reduction's loss on $V_2$, $L_V^0$, given the same support rows,
-both mapped by the default fitted again without the validation queries, is the
-floor. It is the loss of the model's predicted
+The default reduction's loss on $V_2$, $L_V^0$, is the floor. Each side is
+scored with the context it would be deployed with: the network's model reads
+the support rows, and the default's the support rows and the training queries,
+which the model of a kept default reads too, all mapped by the default fitted
+again without the validation queries. It is the loss of the model's predicted
 distributions, the NLL or the CRPS on the model's grid, as for the network;
 the model's differentiable pass gives the network's densities, and `predict`
 the default's. The pass is told that its context moves, and fits again on
@@ -308,7 +317,10 @@ standard deviation (`lazy.testing`'s
 `the_gradient_pass_follows_a_context_that_moves`), and that the network's best
 loss is what `predict` scores on its columns, to a relative 1e-6 for TabICL's
 fake and Causilo's two versions on a random network, and to 1e-5 on TabICL's
-checkpoint. A backend whose pass cannot be told that its context moves is
+checkpoint. For Causilo 1.5 that is on the columns that the pass read, which
+`transform` gives to 1e-12: Causilo 1.5 orders the columns by the bytes of
+their first values, so a change in the last bit of one can reorder them and
+move the prediction by far more. A backend whose pass cannot be told that its context moves is
 refused. Let $d_v$ be the network's loss of validation query $v \in V_2$, at
 its best step, less the default's. The Tabularizer keeps the network if
 
@@ -318,9 +330,8 @@ $$
 
 where $\bar d$ is the mean of the $d_v$ and $s_d$ their standard deviation:
 the network must be better by more than one standard error of the difference.
-If a loss is infinite, the network is kept if its mean loss is lower. With
-fewer than 2 queries in $V_2$ there is no standard error, and the default is
-kept. Otherwise the default is kept, so with `reducer="mlp"` the reducer is
+If a loss is infinite, the network is kept if its mean loss is lower.
+Otherwise the default is kept, so with `reducer="mlp"` the reducer is
 never worse than the default on $V_2$, up to that margin. `history_` holds
 $L_Q$ at each step run and $L_V$ on $V_1$ where it ran (`NaN` elsewhere), in
 the columns `train_nll` and `validation_nll`, or `train_crps` and
@@ -333,8 +344,10 @@ kept, step 0 is the module as given, and all of $V$ chooses its step.
 
 A kept network's model reads, as its context, the support rows and the
 validation queries, whose columns the network was never fitted to, and not the
-training queries; a kept default's reads every row. With the defaults, that is
-80% of the rows.
+training queries; a kept default's reads every row, as does a network kept at
+step 0, which read no target. With the defaults, a trained network's model
+reads 80% of the rows. A pipeline fitted before `context_rows_` existed has
+none, and its model read every row.
 
 ## Cost and limits
 

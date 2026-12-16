@@ -1285,7 +1285,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     its mean; a reduced column is dropped only when every source column
     it reads is absent. No
     reducer trains, and the model is the one the caller fitted, so
-    ``model`` must be fitted on ``X_context``. ``exact=True`` fits a clone
+    ``model`` must be fitted on ``X_context``: behind a ``Tabularizer``
+    that kept a trained network, on the rows of its ``context_rows_``.
+    ``exact=True`` fits a clone
     of the whole pipeline on the columns present, so a step that selects
     columns by name or position cannot refit, and an error says so. With no
     feature present, the model fits on a column of standard normal noise,
@@ -1377,8 +1379,12 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         y: Their finite true targets, shape (n_rows,).
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``: the one to refit on for ``"shapley"`` and
-            ``"loco"``, and the one ``model`` was fitted on for the
-            gradient methods and for ``exact=False`` on a pipeline.
+            ``"loco"``, and the one ``model``'s last step was fitted on for
+            the gradient methods and for ``exact=False`` on a pipeline.
+            Behind a ``Tabularizer`` that kept a trained network, that is
+            the rows of its ``context_rows_``; a refit takes the whole
+            context, and fits the rest on the rows that its own training
+            leaves.
         y_context: Its finite targets, shape (n_context,).
         metric: What to attribute, one name of :data:`METRICS` or a list
             of them: a score of :data:`lazy.metrics.DENSITY_SCORES`, as
@@ -1505,7 +1511,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         method,
         attributed,
         y,
-        y_context,
+        prepared.y_context,
         y_grid,
         n_permutations=n_permutations,
         n_repeats=n_repeats,
@@ -1562,6 +1568,8 @@ class _Prepared:
         named: Whether the caller named the columns; see :func:`_table`.
         X_context: The context at the stage, as the cut gives it, or as
             given for a gradient method; :func:`_context` checks it.
+        y_context: Its targets, those of the rows that the cut keeps, or
+            as given.
         described: The stage's columns, described; empty for a gradient
             method.
         expansions: The checked ``expand``.
@@ -1575,6 +1583,7 @@ class _Prepared:
     X: pd.DataFrame
     named: bool
     X_context: Any
+    y_context: npt.ArrayLike | None
     described: list[_granularity.Described]
     expansions: Mapping[str, Any]
     at: str | None
@@ -1617,7 +1626,7 @@ def _prepare(
     exact = _check_exact(exact, method, model, at)
     described: list[_granularity.Described] = []
     if method not in _GRADIENT_METHODS:
-        model, X, X_context, described = _stages.cut(
+        model, X, X_context, described, rows = _stages.cut(
             model,
             at,
             X,
@@ -1625,9 +1634,24 @@ def _prepare(
             y_context,
             refit=method != "permutation" and exact is not False,
         )
+        if rows is not None:
+            # The rest is fitted on the rows that a trained reducer leaves
+            # the model, as the pipeline's fit fits it.
+            y_context = np.asarray(y_context)[rows]
+            if labels.context is not None:
+                labels = labels._replace(context=labels.context.take(rows))
     X, named = _frame(X)
     return _Prepared(
-        model, X, named, X_context, described, expansions, at, exact, labels
+        model,
+        X,
+        named,
+        X_context,
+        y_context,
+        described,
+        expansions,
+        at,
+        exact,
+        labels,
     )
 
 
@@ -1989,7 +2013,8 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     context and the rows go through them once, and each fit is a clone of
     the model at the end alone, on the steps' output without ``r``, which
     for an in-context model only stores the context. ``model`` must then
-    be fitted on ``X_context``, and the values leave out how the steps
+    be fitted on ``X_context``, the rows of ``context_rows_`` behind a
+    kept trained network, and the values leave out how the steps
     depend on ``r``. ``exact=True`` fits a clone of the whole pipeline,
     its steps included, each time.
     A model that bags its context rows (``bag_size``) draws other bags
@@ -2330,7 +2355,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         row, "row", numbers.Integral, min_val=0, max_val=len(prepared.X) - 1
     )
     run = _checked_run(
-        prepared, model, "shapley", attributed, y, y_context, y_grid
+        prepared, model, "shapley", attributed, y, prepared.y_context, y_grid
     )
     grid = run.grid
     # A run of "shapley" always has a context; the cast narrows its type.
@@ -3751,7 +3776,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         end.predict_distribution(
             _table(queries_full, named_out, labels.rows)
         ).mean(),
-        "; pass exact=True to refit the whole pipeline",
+        "; pass exact=True to refit the whole pipeline" + _rows_remedy(model),
         _rounding(end),
     )
 
@@ -3990,7 +4015,8 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             y_context,
             distribution.mean()[:_QUERY_BUDGET],
             model.predict_distribution(queries[:_QUERY_BUDGET]).mean(),
-            "; pass exact=True to refit the whole pipeline",
+            "; pass exact=True to refit the whole pipeline"
+            + _rows_remedy(model),
             _rounding(model),
         )
     values = np.empty((*full.shape, len(chosen)))
@@ -4293,7 +4319,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     base = np.empty_like(full)
     distribution = model.predict_distribution(queries)
     predicted = distribution.mean()
-    remedy, rounding = _precision_remedy(model), _rounding(model)
+    remedy = _precision_remedy(model) + _rows_remedy(model)
+    rounding = _rounding(model)
     exact = None
     if ranked:
         # The model's own metrics, which the smoothed ones depart from;
@@ -4842,7 +4869,8 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     values = np.zeros((len(attributed), len(y), n_context))
     full = np.empty((len(attributed), len(y)))
     predicted = model.predict_distribution(queries).mean()
-    remedy, rounding = _precision_remedy(model), _rounding(model)
+    remedy = _precision_remedy(model) + _rows_remedy(model)
+    rounding = _rounding(model)
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
         for start in range(0, len(y), _QUERY_BUDGET):
@@ -4910,6 +4938,41 @@ def _precision_remedy(model: Any) -> str:
         "; the model predicts in mixed precision, whose rounding can exceed"
         " this check: fit it with mixed_precision=False"
     )
+
+
+def _rows_remedy(model: Any) -> str:
+    """What a context error suggests for a model behind a kept network.
+
+    A pipeline whose adaptive reducer kept its network fits its model on
+    the rows of the context that the ``Tabularizer``'s ``context_rows_``
+    lists, not on every row.
+
+    Args:
+        model: The fitted model, a pipeline, or an ensemble of them.
+
+    Returns:
+        The suggestion, from ``"; "``, or ``""`` if no ``Tabularizer`` of
+        the model kept its network.
+    """
+    members = (
+        model.estimators_
+        if isinstance(model, ensemble.LazyEnsembleModel)
+        else [model]
+    )
+    for member in members:
+        if not isinstance(member, pipeline.LazyPipeline):
+            continue
+        for _, step in _paths._flattened(member)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
+            if (
+                isinstance(step, tabularizer_lib.Tabularizer)
+                and getattr(step, "kept_", None) == "network"
+            ):
+                return (
+                    "; a Tabularizer that kept its network fitted the model"
+                    " on the rows of its context_rows_ alone, so give"
+                    " X_context and y_context of those rows"
+                )
+    return ""
 
 
 def _rounding(model: Any) -> float:
