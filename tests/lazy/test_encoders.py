@@ -118,6 +118,12 @@ def test_a_missing_item_gets_nan_and_never_reaches_the_encoder():
     assert encoder.batches_ == [["lazy", "context"]]
 
 
+def test_a_string_is_never_missing_but_an_empty_list_is():
+    embeddings, encoder = _encoded(["lazy", "", [], (np.nan,)])
+    np.testing.assert_array_equal(np.isnan(embeddings[:, 0]), [0, 0, 1, 1])
+    assert encoder.batches_ == [["lazy", ""]]
+
+
 def test_a_sequence_with_no_finite_value_is_a_missing_item():
     rows = np.arange(12.0).reshape(3, 4)
     rows[1] = np.nan

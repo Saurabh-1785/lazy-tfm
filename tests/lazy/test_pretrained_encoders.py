@@ -651,7 +651,9 @@ def test_the_context_stretch_takes_the_percentiles_of_the_contexts_pixels(
     fluxes = [
         generator.lognormal(size=shape) for shape in ((8, 8, 3), (6, 10, 3))
     ]
-    items = [*fluxes, np.zeros((4, 4, 3), dtype=np.uint8), None]
+    # An image of NaN is missing, as None is, and sets no bound.
+    nan = np.full((4, 4, 3), np.nan)
+    items = [*fluxes, np.zeros((4, 4, 3), dtype=np.uint8), None, nan]
     encoder = _encoder("image:dinov2-with-registers-small", stretch="context")
     encoder.fit(items)
     pooled = np.concatenate([flux.reshape(-1, 3) for flux in fluxes])

@@ -294,13 +294,19 @@ change the API.
 
 ### Changed
 
-- A time series with no finite value, such as one of `NaN` or an empty one,
-  is a missing item, as `None` is: every encoder gives it a row of `NaN`,
-  augmentations pass it unchanged, and an attribution gives its values
-  nothing, where `lazy.time.Statistics`, `Spectrum` and `Pretrained` raised
-  an error for the whole column. This holds for any one-dimensional
-  sequence of numbers, such as the input of a `lazy.encoders.Network`; an
-  image of `NaN` is still refused, as an image with one `NaN` is
+- An item that is entirely missing is a missing item, as `None` is, for
+  every encoder: an array, list or tuple of any shape that is empty or has no
+  finite value, such as a time series or an image of `NaN`. It gets a row of
+  `NaN`, augmentations pass it unchanged, an image encoder's `fit` skips it,
+  and an attribution gives its values nothing. `lazy.time.Statistics`,
+  `Spectrum` and `Pretrained` raised an error for the whole column for such
+  a series, and the image encoders for such an image. An item is read as
+  `np.asarray(item, dtype=float)` reads it, so a list of `None` or `pd.NA`,
+  a pandas Series or a nullable float array of missing values is one too;
+  a masked array is read without its mask. An item with some finite values
+  follows its encoder's rules as before: an image with some `NaN` is still
+  refused, and an item of the wrong shape still raises. A string, even an
+  empty one, is a text
   ([#689](https://github.com/biprateep/lazy-tfm/issues/689)).
 - The `Tabularizer`'s defaults are now `table="corr"` and
   `statistics=True`: the table's own columns are selected, raw, by their

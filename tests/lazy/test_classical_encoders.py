@@ -3,6 +3,7 @@
 """The classical encoders of time series, images and text."""
 
 import numpy as np
+import pandas as pd
 from PIL import Image
 import pytest
 from scipy import stats
@@ -107,6 +108,14 @@ def test_values_that_are_not_finite_are_dropped_from_a_series():
         )
 
 
+def test_a_masked_series_is_read_without_its_mask_so_is_not_missing():
+    masked = np.ma.array([1.0, 2.0], mask=[True, True])
+    encoder = lazy.time.Statistics()
+    np.testing.assert_array_equal(
+        encoder.fit_transform([masked]), encoder.transform([[1.0, 2.0]])
+    )
+
+
 def test_a_series_of_two_dimensions_is_refused():
     for encoder in (lazy.time.Statistics(), lazy.time.Spectrum()):
         with pytest.raises(ValueError, match="one-dimensional"):
@@ -114,7 +123,17 @@ def test_a_series_of_two_dimensions_is_refused():
 
 
 @pytest.mark.parametrize(
-    "gone", [[np.nan, np.inf], np.full(4, np.nan), np.array([])]
+    "gone",
+    [
+        [np.nan, np.inf],
+        np.full(4, np.nan),
+        np.array([]),
+        [None, None],
+        pd.Series([np.nan] * 3),
+        np.array([np.nan, np.nan], dtype=object),
+        pd.array([pd.NA, pd.NA], dtype="Float64"),
+        [pd.NA, pd.NA],
+    ],
 )
 def test_a_series_with_no_finite_value_is_a_missing_item(gone):
     series = [np.arange(5.0), gone, [3.0, 1.0, 2.0]]
@@ -268,14 +287,41 @@ def test_a_file_is_cached_by_its_content_not_by_its_path(tmp_path):
     [
         (np.ones((4, 4)), {}, "as n_channels says"),
         (np.ones((4, 4, 3, 1)), {}, "as n_channels says"),
-        (np.ones((0, 4, 3)), {}, "must have pixels"),
-        (np.full((4, 4, 3), np.nan), {}, "all of them finite"),
+        (
+            np.where(np.eye(4)[..., None], np.nan, np.ones((4, 4, 3))),
+            {},
+            "all of them finite",
+        ),
         (Image.new("RGB", (4, 4)), {"n_channels": 2}, "1, 3 or 4 channels"),
     ],
 )
 def test_what_is_no_image_of_n_channels_is_refused(image, params, message):
     with pytest.raises(ValueError, match=message):
         lazy.image.Pixels(**params).fit_transform([image])
+
+
+@pytest.mark.parametrize("encoder", [lazy.image.Statistics, lazy.image.Pixels])
+@pytest.mark.parametrize(
+    "gone", [np.full((4, 4, 3), np.nan), np.ones((0, 4, 3)), np.array([])]
+)
+def test_an_image_with_no_finite_value_is_a_missing_item(encoder, gone):
+    image = np.random.default_rng(0).random((4, 4, 3))
+    rows = encoder().fit_transform([image, gone])
+    assert np.isnan(rows[1]).all()
+    np.testing.assert_array_equal(rows, encoder().fit_transform([image, None]))
+
+
+def test_an_image_of_the_wrong_shape_is_refused_though_it_has_no_value():
+    with pytest.raises(ValueError, match="as n_channels says"):
+        lazy.image.Pixels().fit_transform([np.ones(5)])
+
+
+@pytest.mark.parametrize("encoder", [lazy.text.Statistics, lazy.text.Hashing])
+def test_an_empty_list_is_a_missing_text_and_an_empty_string_a_text(encoder):
+    rows = encoder().fit_transform(["abc", [], ""])
+    np.testing.assert_array_equal(np.isnan(rows).all(axis=1), [0, 1, 0])
+    with pytest.raises(TypeError, match="must be a str"):
+        encoder().fit_transform(["abc", [1.0]])
 
 
 def test_the_text_statistics_count_characters_and_words():
