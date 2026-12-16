@@ -96,6 +96,9 @@ encoders = [
     # The pretrained encoders of lazy.text, lazy.image and lazy.time; their
     # weights are fetched from Hugging Face on first use.
     "torch>=2.9.1",
+    # transformers' image processors import it, CLIP's among them. Each
+    # release is built for one release of torch; 0.24.1 for torch 2.9.1.
+    "torchvision>=0.24.1",
     "transformers>=5.24.0,<5.25",
     "chronos-forecasting>=2.3.2,<2.4",
     "timm>=1.0.31,<1.1", # Zoobot's network, through transformers' timm wrapper

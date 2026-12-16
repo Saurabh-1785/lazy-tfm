@@ -264,7 +264,9 @@ class BaseEncoder(
                 " _output_columns, which they set"
             )
 
-    def _beside_statistics(self) -> tuple[BaseEncoder, tuple[str, ...]]:
+    def _beside_statistics(
+        self, items: Any
+    ) -> tuple[BaseEncoder, tuple[str, ...]]:
         """The encoder as a Tabularizer runs it beside a block of statistics.
 
         A :class:`~lazy.Tabularizer` calls it on its own unfitted copy of
@@ -273,11 +275,16 @@ class BaseEncoder(
         to its embedding by default may leave some of them, its last
         columns, to the block.
 
+        Args:
+            items: The column's items that the encoder reads, after its
+                augmentations, which may set how many columns move.
+
         Returns:
             A tuple (encoder, moved): the encoder to run, itself by default;
             and the names in the block of its last columns that join it,
             none by default.
         """
+        del items  # Unused: by default, no column moves.
         return self, ()
 
     def _as_block_beside(self, encoder: BaseEncoder, items: Any) -> BaseEncoder:

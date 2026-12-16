@@ -1566,9 +1566,9 @@ def test_a_block_beside_no_n_channels_takes_the_first_images(first, bands):
     items = [None, np.full((4, 4, 5), np.nan), first, np.zeros((4, 4, 3))]
     block = lazy.image.Statistics()._as_block_beside(beside, items)
     assert block.n_channels == bands
-    assert (
-        lazy.image.Statistics()._as_block_beside(beside, [None]).n_channels == 3
-    )
+    # With every image missing, the block reads RGB.
+    alone = lazy.image.Statistics()._as_block_beside(beside, [None])
+    assert alone.fit([None]).n_channels_ == 3
 
 
 def test_the_tabularizers_statistics_reach_columns_of_images_alone(images):

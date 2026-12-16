@@ -1,8 +1,11 @@
 """Tests of lazy.encoders.Network, an encoder from a user's torch module."""
 
 import functools
+import json
 
+import fakes as backend_fakes
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
 
@@ -242,6 +245,198 @@ def test_what_a_network_cannot_read_is_refused(options, items, error, message):
     options = {"module": _cnn(bands=1), "device": "cpu", **options}
     with pytest.raises(error, match=message):
         lazy.encoders.Network(**options).fit(items)
+
+
+class _Float64Identity(torch.nn.Module):
+    """The series itself, in float64, which its buffer sets."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("one", torch.ones((), dtype=torch.float64))
+
+    def forward(self, series):
+        return series * self.one
+
+
+def _gappy():
+    """Series of one length with gaps inside, at both ends and inf."""
+    series = np.random.default_rng(5).normal(size=(3, 12)).cumsum(axis=1)
+    series[0, [3, 4, 5, 9]] = np.nan
+    series[1, [0, 1, 11]] = np.nan
+    series[1, 6] = np.inf
+    series[2, 7] = -np.inf
+    return list(series)
+
+
+def _interp(series):
+    """Each channel of a series with its gaps filled by numpy.interp."""
+    columns = series.reshape(len(series), -1)
+    t = np.arange(len(series))
+    filled = [
+        np.interp(t, t[np.isfinite(c)], c[np.isfinite(c)]) for c in columns.T
+    ]
+    return np.stack(filled, axis=1).reshape(series.shape)
+
+
+def test_a_series_gap_is_filled_as_numpy_interp_fills_it():
+    gappy = _gappy()
+    # A series of two channels, each with gaps of its own.
+    two = np.stack([gappy[0], gappy[1]], axis=1)
+    for items in (gappy, [two, two[::-1]]):
+        encoder = lazy.encoders.Network(
+            _Float64Identity(), modality="time", device="cpu"
+        )
+        rows = encoder.fit_transform(items)
+        expected = np.stack([_interp(item).ravel() for item in items])
+        np.testing.assert_allclose(rows, expected, rtol=1e-14, atol=1e-14)
+        # The finite values are kept as they are.
+        finite = np.isfinite(np.stack([item.ravel() for item in items]))
+        np.testing.assert_array_equal(rows[finite], expected[finite])
+
+
+def test_the_gradient_of_a_filled_value_goes_to_its_finite_neighbours():
+    gappy = _gappy()
+    module = torch.nn.Linear(12, 3).double()
+    encoder = lazy.encoders.Network(module, modality="time", device="cpu")
+    encoder.fit(gappy)
+    stacked = encoder._stacked(gappy)
+    gaps = ~np.isfinite(np.stack(gappy))
+    # The gaps are NaN in the gradient's input, infinite values included.
+    np.testing.assert_array_equal(np.isnan(stacked), gaps)
+    tensor = torch.tensor(stacked, requires_grad=True)
+    forward = encoder.forward(tensor)
+    np.testing.assert_allclose(
+        forward.detach().numpy(), encoder.transform(gappy), rtol=1e-13
+    )
+    weights = torch.tensor([0.3, -1.2, 2.0], dtype=torch.float64)
+    (forward * weights).sum().backward()
+    gradient = tensor.grad.numpy()
+    assert np.isfinite(gradient).all()
+    assert (gradient[gaps] == 0).all()
+
+    # Central differences in the finite values, through transform.
+    def objective(series):
+        return encoder.transform(series) @ weights.numpy()
+
+    step = 1e-4
+    for row, column in zip(*np.nonzero(~gaps), strict=True):
+        up, down = np.stack(gappy), np.stack(gappy)
+        up[row, column] += step
+        down[row, column] -= step
+        difference = (objective(up)[row] - objective(down)[row]) / (2 * step)
+        np.testing.assert_allclose(
+            gradient[row, column], difference, rtol=1e-8, atol=1e-10
+        )
+
+
+def test_a_trainer_gets_the_series_with_its_gaps_filled():
+    seen = []
+
+    def record(network, items, y, random_state):
+        seen.extend(items)
+
+    gappy = _gappy()
+    lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu", train=record
+    ).fit(gappy, [0.0, 1.0, 2.0])
+    np.testing.assert_allclose(
+        np.stack(seen), np.stack([_interp(item) for item in gappy]), rtol=1e-14
+    )
+
+
+def test_supervised_training_reads_series_with_gaps():
+    gappy = _gappy() * 4
+    y = np.random.default_rng(6).normal(size=len(gappy))
+    encoder = lazy.encoders.Network(
+        torch.nn.Linear(12, 2).double(),
+        modality="time",
+        device="cpu",
+        train=lazy.encoders.Supervised(epochs=2),
+        random_state=0,
+    )
+    assert np.isfinite(encoder.fit_transform(gappy, y)).all()
+
+
+@pytest.mark.parametrize(
+    ("options", "items", "message"),
+    [
+        ({"missing": "refuse"}, _gappy(), "missing='refuse' reads finite"),
+        ({"missing": "drop"}, _gappy(), "missing must be one of"),
+        # A channel with no finite value has nothing to fill its gaps from.
+        ({}, [np.stack([np.ones(5), np.full(5, np.nan)], axis=1)], "has none"),
+    ],
+)
+def test_a_series_network_refuses_gaps_it_cannot_or_may_not_fill(
+    options, items, message
+):
+    encoder = lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu", **options
+    )
+    with pytest.raises(ValueError, match=message):
+        encoder.fit(items)
+
+
+def test_missing_enters_the_cache_key_but_at_interpolate():
+    """A cache filed before ``missing`` existed stays valid by default."""
+    series = [np.arange(12.0)]
+
+    def identity(**options):
+        encoder = lazy.encoders.Network(
+            _Float64Identity(), modality="time", device="cpu", **options
+        )
+        return json.loads(encoder.fit(series)._cache_identity())
+
+    default = identity()
+    assert "missing" not in default[-1]
+    assert identity(missing="refuse")[-1] == {
+        **default[-1],
+        "missing": "refuse",
+    }
+
+
+def test_integrated_gradients_give_a_series_gap_nothing_and_add_up(
+    monkeypatch,
+):
+    generator = np.random.default_rng(8)
+    curves = generator.normal(size=(30, 16)).cumsum(axis=1)
+    curves[::3, 4] = np.nan
+    curves[1::3, [0, 15]] = np.nan
+    X = pd.DataFrame({"curve": list(curves)})
+    y = np.nanmean(curves, axis=1)
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    )
+    encoder = lazy.encoders.Network(
+        torch.nn.Linear(16, 3).double(), modality="time", device="cpu"
+    )
+    tab = lazy.Tabularizer({"curve": encoder}, n_columns=3, remainder="drop")
+    model = lazy.make_pipeline(tab, backend).fit(X[:24], y[:24])
+    explanation = lazy.interp.explain(
+        model,
+        X[24:],
+        y[24:],
+        X[:24],
+        y[:24],
+        method="integrated_gradients",
+        n_steps=128,
+    )
+    assert explanation.barriers == ()
+    values = explanation.item_values["curve"]
+    assert values.shape == (1, 6, 16)
+    assert (values[:, np.isnan(curves[24:])] == 0).all()
+    assert np.isfinite(values).all()
+    # Completeness: a right Riemann sum of 128 steps is within 5% of the
+    # largest gain.
+    gained = explanation.full_values - explanation.base_values
+    np.testing.assert_allclose(
+        explanation.values.sum(axis=-1),
+        gained,
+        atol=0.05 * np.abs(gained).max(),
+    )
 
 
 def test_a_clone_shares_the_module_which_fit_copies():

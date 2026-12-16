@@ -9,6 +9,41 @@ change the API.
 
 ### Added
 
+- `image.Pretrained` reads an image of any number of bands. An image of 3
+  bands is read as RGB, as before; an image of any other number, such as a
+  cutout of 4 or 5 bands of fluxes, has each band embedded alone, as a grey
+  image, and its embeddings joined in band order: `n_bands` times the
+  network's columns, named `band0_0` onwards, and one column per band for
+  each appended statistic. A grey image, of one band, is so read as before,
+  to the bit. `bands="auto"`, the default, does this and warns, once per
+  call of `transform`, of the images not read as RGB; `bands="each"` embeds
+  every band alone, 3 included, and `bands="rgb"` refuses an image of any
+  other number than 3. Each band embedded alone has its own gradient. Every
+  image of a column gives one number of columns. `bands` enters the
+  cache's key but at `"auto"`, so the caches filed before stay valid, and an
+  `image.Pretrained` pickled before `bands` existed loads with `"auto"`.
+  Beside a Tabularizer's block of statistics, the columns that join the
+  block are one per band
+  ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
+- `encoders.Network` takes `missing`. With `"interpolate"`, the default, a
+  value of a series that is not finite is a gap that the module reads filled
+  linearly between the nearest finite values before and after it in its
+  channel, an end holding the nearest finite value, as `numpy.interp` fills
+  it; `fit`, a trainer such as `Supervised`, and the gradient read the
+  filled series, and a filled value's attribution goes to its finite
+  neighbours. `"refuse"` raises the error that every gap raised before. A
+  channel with no finite value is refused, and an image must still have
+  finite pixels. `missing` enters the cache's key but at `"interpolate"`
+  ([#700](https://github.com/biprateep/lazy-tfm/issues/700)).
+- The `encoders` extra installs torchvision (`>=0.24.1`, built for torch
+  2.9.1), which transformers' image networks import. A torchvision built
+  for another torch, which transformers reported only as `Could not import
+  module 'CLIPVisionModelWithProjection'`, now makes `image.Pretrained`
+  raise an `ImportError` that names the installed torchvision and torch
+  and says to install the torchvision built for that torch; the
+  installation page lists the pairs
+  ([#698](https://github.com/biprateep/lazy-tfm/issues/698)).
+
 - `load_dataset("plasticc_ddf", raw=True)` returns everything PLAsTiCC's two
   files hold, for all 32,926 objects of the Deep Drilling Fields, the 227
   galactic ones included: `object_id`, every column of the metadata, the
@@ -304,6 +339,25 @@ change the API.
 
 ### Changed
 
+- `image.Statistics` and `image.Pixels` default to `n_channels=None`, which
+  `fit` sets, as `n_channels_`, from the first image that is not missing: 1
+  for an array of two dimensions or a grey file or Pillow image, the length
+  of the last axis for an array of three, and 3 for any other file or Pillow
+  image, which reads as RGB. A grey file, which the former default of 3 read
+  as RGB, now gives one channel's columns rather than three equal ones; a
+  grey array or an array of 4 or more channels, which it refused, is now
+  read; an error for an image of another number says how to set
+  `n_channels`. The default block of statistics of a Tabularizer reads a
+  palette image as RGB, no longer as grey
+  ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
+- `image.Pretrained` no longer refuses an image of 2, 4 or more bands, other
+  than an 8-bit array of 4, which is RGBA (see Added), and warns of a grey
+  image at `bands="auto"`, whose embedding is unchanged. Its forward takes
+  images with the number of bands of those `fit` got
+  ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
+- `encoders.Network` of series reads a series with gaps, by default by
+  interpolation, where it raised an error; `missing="refuse"` keeps the
+  error ([#700](https://github.com/biprateep/lazy-tfm/issues/700)).
 - An item that is entirely missing is a missing item, as `None` is, for
   every encoder: an array, list or tuple of any shape that is empty or has no
   finite value, such as a time series or an image of `NaN`. It gets a row of
