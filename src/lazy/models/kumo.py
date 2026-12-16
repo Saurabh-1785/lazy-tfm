@@ -645,7 +645,26 @@ class KumoQuantile(
                 )
                 cache = network._cache  # noqa: SLF001 - upstream's cache.
 
-        first_pass = [True] * len(contexts)
+        runs = _differentiable.member_runs(
+            members, len(contexts), group.n_members
+        )
+        gen_states: dict[int, Any] = {}
+        if cache is None and runs:
+            n_ecoc = (
+                int(present.size)
+                if int(present.size) > network.ecoc.max_classes
+                else 0
+            )
+            last = max(runs)
+            wanted = set(runs)
+            with torch.no_grad():
+                for k in range(last + 1):
+                    if k in wanted:
+                        gen_states[k] = generator.get_state()
+                    if n_ecoc and k < last:
+                        network.ecoc._draw_codebook(  # noqa: SLF001 - sdm ECOC.
+                            n_ecoc, generator.device, generator
+                        )
 
         def run(k: int, X: Any, query: Any, gen_state: Any) -> Any:
             """Member ``k``'s raw logits, made from ``X`` and ``query``."""
@@ -658,14 +677,12 @@ class KumoQuantile(
                     (contexts[k], queries[k]), features, strict=True
                 )
             )
-            local_gen = torch.Generator(
-                device=gen_state.device
-                if hasattr(gen_state, "device")
-                else generator.device
-            )
-            local_gen.set_state(gen_state)
+            local_gen = None
+            if gen_state is not None:
+                local_gen = torch.Generator(device=generator.device)
+                local_gen.set_state(gen_state)
             with self._autocast():
-                out = _run_member(
+                return _run_member(
                     network,
                     context,
                     member_query,
@@ -673,17 +690,10 @@ class KumoQuantile(
                     None if cache is None else cache["kwargs"],
                     local_gen,
                 )
-            if first_pass[k]:
-                generator.set_state(local_gen.get_state())
-                first_pass[k] = False
-            return out
 
-        runs = _differentiable.member_runs(
-            members, len(contexts), group.n_members
-        )
         outs = [
             checkpoint.checkpoint(
-                run, k, X, query, generator.get_state(), use_reentrant=False
+                run, k, X, query, gen_states.get(k), use_reentrant=False
             )
             for k in runs
         ]

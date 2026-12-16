@@ -1125,16 +1125,21 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     "LAZY's ECOC classification (class_extension='ecoc') yet "
                     "(#695)"
                 )
+        if hasattr(self, "constant_target_"):
+            raise ValueError(
+                "a differentiable forward pass needs a target that is not "
+                "constant"
+            )
+        if self._classifies() and self.n_classes_ == 1:
+            raise ValueError(
+                "a differentiable forward pass needs more than one class"
+            )
         none = self.native_transforms.get("none")
         advice = (
             "fit with transforms=('none',) and outlier_threshold=None, on "
             "numeric columns"
         )
-        if hasattr(self, "constant_target_"):
-            problem = "a target that is not constant"
-        elif self._classifies() and self.n_classes_ == 1:
-            problem = "more than one class"
-        elif not self._differentiates_own_recipe() and (
+        if not self._differentiates_own_recipe() and (
             (
                 self.outlier_threshold_ is not None
                 and self.native_outlier_clipping
@@ -2320,9 +2325,14 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     )
                 task_log_probs.append(log_probs)
             decoded = _ecoc.decode(codebook, limit, task_log_probs)
-            shifted = decoded - decoded.max(axis=1, keepdims=True)
-            probs = np.exp(shifted)
-            combined += weight * (probs / probs.sum(axis=1, keepdims=True))
+            top = decoded.max(axis=1, keepdims=True)
+            finite = np.isfinite(top)
+            safe_top = np.where(finite, top, 0.0)
+            probs = np.where(finite, np.exp(decoded - safe_top), 0.0)
+            totals = probs.sum(axis=1, keepdims=True)
+            positive = finite & (totals > 0.0)
+            safe_totals = np.where(positive, totals, 1.0)
+            combined += weight * np.where(positive, probs / safe_totals, 0.0)
         return combined
 
     def _predict_distribution(

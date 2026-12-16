@@ -930,18 +930,98 @@ def _check_the_class_gradient_pass_matches_predict(
         "the log-likelihood of the class pass is not finite",
     )
     log_likelihood.sum().backward()
-    for label, grad in (("query", query.grad), ("context", context.grad)):
+    _require_finite_non_zero_grads(
+        ("query", query.grad), ("context", context.grad)
+    )
+    n_members = sum(group.n_members for group in model.member_groups_)
+    if n_members >= 2:
+        pair_probs: list[npt.NDArray[np.float64]] = []
+        for member in (0, n_members - 1):
+            q_m = torch.tensor(X_test, requires_grad=True)
+            c_m = torch.tensor(X, requires_grad=True)
+            dist_m = _require_categorical(
+                model._differentiable_density(  # noqa: SLF001
+                    q_m, c_m, labels, members=[member]
+                )
+            )
+            dist_m.log_prob(codes).sum().backward()
+            _require_finite_non_zero_grads(
+                (f"member {member} query", q_m.grad),
+                (f"member {member} context", c_m.grad),
+            )
+            pair_probs.append(
+                np.asarray(
+                    dist_m.probabilities().detach().cpu().numpy(),
+                    dtype=np.float64,
+                )
+            )
+        dist_all = _require_categorical(
+            model._differentiable_density(  # noqa: SLF001
+                torch.tensor(X_test),
+                torch.tensor(X),
+                labels,
+                members=list(range(n_members)),
+            )
+        )
+        np.testing.assert_allclose(
+            np.asarray(
+                dist_all.probabilities().detach().cpu().numpy(),
+                dtype=np.float64,
+            ),
+            before,
+            rtol=0,
+            atol=1e-4,
+            err_msg="the class pass of all members is not predict_proba",
+        )
+        if len(model.member_groups_) >= 2:
+            dist_pair = _require_categorical(
+                model._differentiable_density(  # noqa: SLF001
+                    torch.tensor(X_test),
+                    torch.tensor(X),
+                    labels,
+                    members=[0, n_members - 1],
+                )
+            )
+            expected: npt.NDArray[np.float64] = (
+                pair_probs[0] + pair_probs[1]
+            ) * 0.5
+            np.testing.assert_allclose(
+                np.asarray(
+                    dist_pair.probabilities().detach().cpu().numpy(),
+                    dtype=np.float64,
+                ),
+                expected,
+                rtol=0,
+                atol=1e-4,
+                err_msg="the class pass of two groups is not their mixture",
+            )
+    np.testing.assert_array_equal(
+        model.predict_proba(X_test),
+        before,
+        err_msg="predict_proba changed after the differentiable class pass",
+    )
+
+
+def _require_categorical(dist: Any) -> _differentiable.TorchCategorical:
+    """Narrows a differentiable pass output to ``TorchCategorical``."""
+    if not isinstance(dist, _differentiable.TorchCategorical):
+        raise AssertionError(
+            f"expected TorchCategorical, got {type(dist).__name__}"
+        )
+    return dist
+
+
+def _require_finite_non_zero_grads(
+    *grads: tuple[str, Any],
+) -> None:
+    """Checks that each gradient tensor is present, finite and non-zero."""
+    for label, grad in grads:
         _require(
             grad is not None
             and bool(grad.isfinite().all())
             and bool(grad.abs().sum() > 0),
             f"the {label} gradients are missing, not finite, or all zero",
         )
-    np.testing.assert_array_equal(
-        model.predict_proba(X_test),
-        before,
-        err_msg="predict_proba changed after the differentiable class pass",
-    )
 
 
 def _check_explain_gives_gradients(

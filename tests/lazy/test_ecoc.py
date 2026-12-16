@@ -5,6 +5,7 @@
 import copy
 import math
 import pickle
+import warnings
 
 import numpy as np
 import pytest
@@ -291,3 +292,71 @@ def test_deepcopy_unfitted_estimator_keeps_ecoc_state_absent():
     assert "_ecoc_slots_" not in vars(copied)
     with pytest.raises(sklearn_exceptions.NotFittedError):
         sklearn_validation.check_is_fitted(copied)
+
+
+def _disjoint_inf_predictor(bad_handles):
+    """Returns finite per-task logits that yield all -inf after ECOC decode."""
+
+    def _predict(self, handle, features):
+        del self
+        out = np.zeros((len(features), 3), dtype=np.float64)
+        if handle in bad_handles:
+            out[0] = [-np.inf, -np.inf, 0.0]
+        return out
+
+    return _predict
+
+
+def test_ecoc_all_neg_inf_decoded_row_warns_nothing_and_guards(monkeypatch):
+    rng = np.random.default_rng(11)
+    X = rng.normal(size=(24, 3))
+    y = np.array(["a", "b", "c", "d"] * 6)
+    X_test = rng.normal(size=(2, 3))
+    codebook = np.array([[0, 1, 2, 2], [2, 2, 0, 1]])
+    version = standins.HistogramStandIn().version
+    monkeypatch.setattr(standins.HistogramStandIn, "max_classes", {version: 3})
+    monkeypatch.setattr(
+        standins.HistogramStandIn, "supports_native_bagging", False
+    )
+
+    single = standins.HistogramStandIn(
+        n_estimators=1,
+        class_extension="ecoc",
+        random_state=0,
+        progress=False,
+    ).fit(X, y)
+    single._ecoc_codebook_ = codebook
+    single._ecoc_slots_ = [[("handle", 0), ("handle", 1)]]
+    single.handles_ = [0, 1]
+    monkeypatch.setattr(
+        standins.HistogramStandIn,
+        "_predict_class_group",
+        _disjoint_inf_predictor({0, 1}),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(RuntimeError, match="0 in every class"):
+            single.predict_proba(X_test)
+    assert not caught
+
+    bagged = standins.HistogramStandIn(
+        n_estimators=2,
+        bag_size=12,
+        class_extension="ecoc",
+        random_state=0,
+        progress=False,
+    ).fit(X, y)
+    assert len(bagged.member_groups_) == 2
+    bagged._ecoc_codebook_ = codebook
+    bagged._ecoc_slots_ = [
+        [("handle", 0), ("handle", 1)],
+        [("handle", 2), ("handle", 3)],
+    ]
+    bagged.handles_ = [0, 1, 2, 3]
+    with warnings.catch_warnings(record=True) as caught_bag:
+        warnings.simplefilter("error", RuntimeWarning)
+        probs = bagged.predict_proba(X_test)
+    assert not caught_bag
+    assert np.isfinite(probs).all()
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(probs[0], [0.25, 0.25, 0.25, 0.25], atol=1e-12)

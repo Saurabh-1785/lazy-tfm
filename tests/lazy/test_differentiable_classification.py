@@ -123,10 +123,11 @@ def test_ensemble_differentiable_classification_guards(monkeypatch, tmp_path):
     single = lazy.TabFMHistogram(
         n_estimators=1, transforms=("none",), outlier_threshold=None
     ).fit(X, ["only"] * len(X))
-    with pytest.raises(ValueError, match="more than one class"):
+    with pytest.raises(ValueError, match="more than one class") as single_err:
         single._differentiable_density(
             torch.tensor(X_test), torch.tensor(X), ["only"] * len(X)
         )
+    assert "transforms=" not in str(single_err.value)
 
     # Opt-in LAZY ECOC (when n_classes > max_classes) refuses citing #695.
     X_ecoc, y_ecoc, X_ecoc_test, _ = _class_data(n_rows=51, n_classes=17)
@@ -449,10 +450,12 @@ def test_upstream_many_class_differentiable_contracts(monkeypatch, tmp_path):
             torch.tensor(X_test), torch.tensor(X), y
         )
 
-    # Kumo upstream ECOC (>10 classes) IS differentiable with parity & grads.
+    # Kumo upstream ECOC (>10 classes) IS differentiable with parity & grads,
+    # including uncached/moving-context member subsets (members=[0], [1]).
     pytest.importorskip("sdm")
     (tmp_path / "kumo").mkdir()
     tiny_classifiers.install_kumo(monkeypatch, tmp_path / "kumo")
+    cached_member_one = None
     for cache in (False, True):
         m_kumo = lazy.KumoQuantile(
             version="v1-small",
@@ -473,6 +476,38 @@ def test_upstream_many_class_differentiable_contracts(monkeypatch, tmp_path):
             bool(query.grad.isfinite().all())
             and float(query.grad.abs().sum()) > 0
         )
+        member_logs = []
+        for member in (0, 1):
+            q_m = torch.tensor(X_test, requires_grad=True)
+            c_m = torch.tensor(X, requires_grad=True)
+            dist_m = m_kumo._differentiable_density(
+                q_m,
+                c_m,
+                y,
+                context_moves=not cache,
+                members=[member],
+            )
+            dist_m.log_prob(codes).sum().backward()
+            assert (
+                bool(q_m.grad.isfinite().all())
+                and float(q_m.grad.abs().sum()) > 0
+            )
+            assert (
+                bool(c_m.grad.isfinite().all())
+                and float(c_m.grad.abs().sum()) > 0
+            )
+            member_logs.append(dist_m.log_probabilities.detach())
+        log_pooled = torch.softmax(0.5 * (member_logs[0] + member_logs[1]), -1)
+        np.testing.assert_allclose(
+            log_pooled.numpy(), before, rtol=0, atol=1e-4
+        )
+        p_member_one = torch.softmax(member_logs[1], -1).numpy()
+        if cached_member_one is None:
+            cached_member_one = p_member_one
+        else:
+            np.testing.assert_allclose(
+                cached_member_one, p_member_one, rtol=0, atol=1e-4
+            )
 
 
 def test_tabicl_repr_cache_differentiable_parity(monkeypatch, tmp_path):
