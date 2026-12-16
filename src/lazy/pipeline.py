@@ -24,11 +24,14 @@ with ``memory``, and the ``<step>__<parameter>`` names a search uses.
 ``fit`` adds one thing to scikit-learn's. A step that must train through
 the model after it, which a scikit-learn step never sees, declares
 ``trains_through_model`` and implements ``_fit_through(X, y, later,
-model)``. :meth:`LazyPipeline.fit` fits the steps, calls the hook on the
-context as the step takes it, then fits the later steps again and the
-model on what the trained step gives. Unless ``fit`` is given parameters,
-the model is fitted only then, not also before the training. The adaptive
-reducer of :class:`~lazy.encoders.Tabularizer` is such a step.
+model)``, which gives its table of every row of ``X``, a DataFrame, and may
+set ``context_rows_``, the positions of the rows that the model may read
+as its context. :meth:`LazyPipeline.fit` fits the steps, calls the hook on
+the context as the step takes it, then fits the later steps again and the
+model on what the trained step gives of those rows. Unless ``fit`` is given
+parameters, the model is fitted only then, not also before the training.
+The adaptive reducer of :class:`~lazy.encoders.Tabularizer` is such a
+step.
 """
 
 from __future__ import annotations
@@ -104,7 +107,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
 
         If a step trains through the model, ``y`` is checked first, and,
         unless ``params`` are given, the model is fitted once, after the
-        training, on what the trained step gives.
+        training, on what the trained step gives of the rows it leaves the
+        model as its context (a Tabularizer's ``context_rows_``).
 
         Args:
             X: Features as the first step takes them, n_samples rows.
@@ -142,18 +146,25 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 super().fit(X, y, **params)
             finally:
                 self.steps[-1] = model
+            # The rows that the model reads as its context.
+            rows = np.arange(len(targets))
             for index in trained:
+                step = self.steps[index][1]
                 later = [
                     inner
                     for _, inner in self.steps[index + 1 : -1]
                     if inner is not None and inner != "passthrough"
                 ]
-                table = self.steps[index][1]._fit_through(  # noqa: SLF001 - the hook of such a step.
+                table = step._fit_through(  # noqa: SLF001 - the hook of such a step.
                     self._through(X, index), targets, later, model[1]
                 )
+                rows = np.intersect1d(
+                    rows, getattr(step, "context_rows_", rows)
+                )
+                table = table.iloc[rows]
                 for inner in later:
-                    table = inner.fit_transform(table, targets)
-            model[1].fit(table, targets)
+                    table = inner.fit_transform(table, targets[rows])
+            model[1].fit(table, targets[rows])
         except Exception:
             # A failed fit leaves the pipeline unfitted: the steps from the
             # first trained one on are replaced by unfitted copies.

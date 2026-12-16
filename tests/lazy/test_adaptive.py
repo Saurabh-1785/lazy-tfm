@@ -115,11 +115,13 @@ def test_each_architecture_trains_and_reduces_to_the_defaults_width(
         if separate
         else ["embedding__z0", "embedding__z1", "embedding__z2"]
     )
-    # The model was fitted again on what the trained network gives.
+    # The model was fitted again on what the trained network gives of the
+    # rows that are not training queries.
+    rows = tab.context_rows_
     np.testing.assert_allclose(
         fitted.predict(X_test[:5], method="mode"),
         sklearn_base.clone(model)
-        .fit(tab.transform(X), y)
+        .fit(tab.transform(X).iloc[rows], y[rows])
         .predict(out[:5], method="mode"),
     )
 
@@ -412,7 +414,7 @@ def test_a_default_that_cannot_be_fitted_without_the_validation_rows_is_kept(
 ):
     X, y = _as_images(data[0]), data[1]
     reducer = encoders.AdaptiveReducer(n_steps=2, random_state=0)
-    _, _, held = reducer.split(len(y), np.random.default_rng(0))
+    held = np.concatenate(reducer.split(len(y), np.random.default_rng(0))[2:])
     # Two rows have a second item: one is a validation query, so the rows
     # that the default is fitted on again hold one.
     other = [None] * len(y)
@@ -602,11 +604,13 @@ def test_training_keeps_the_step_with_the_lowest_validation_nll(model, data):
     # The fake reads the mean of the new columns, so training finds the
     # target's nonlinear function of the values.
     assert nll[fitted[0].best_step_] < nll[0] - 0.3
-    # The model was fitted again on what the trained reducer gives.
+    # The model was fitted again on what the trained reducer gives of the
+    # rows that it leaves the model.
+    rows = fitted[0].context_rows_
     np.testing.assert_allclose(
         fitted.predict(X[:5], method="mode"),
         sklearn_base.clone(model)
-        .fit(fitted[0].transform(X), y)
+        .fit(fitted[0].transform(X).iloc[rows], y[rows])
         .predict(fitted[0].transform(X[:5]), method="mode"),
     )
 
@@ -679,8 +683,9 @@ def test_a_gradient_method_passes_the_trained_reducer(model, data):
     X, y, X_test, y_test = data
     X, X_test = _as_images(X), _as_images(X_test)
     fitted = _pipeline(model, n_steps=2).fit(X, y)
+    rows = fitted[0].context_rows_
     explanation = interp.explain(
-        fitted, X_test[:4], y_test[:4], X, y, method="gradient"
+        fitted, X_test[:4], y_test[:4], X.iloc[rows], y[rows], method="gradient"
     )
     assert explanation.feature_names == ("curve", "number")
     assert explanation.item_values["curve"].shape == (1, 4, 1, 1, 6)
@@ -1185,10 +1190,12 @@ def test_tabicls_best_loss_behind_a_trained_reducer_is_what_predict_scores(
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     tab = fitted[0]
     assert tab.kept_ == "network" and tab.best_step_ > 0
-    support, _, held = reducer.split(
+    support, _, choosing, _ = reducer.split(
         len(y), np.random.default_rng(reducer.random_state)
     )
-    oracle = _predicted_loss(model, tab.transform(X), y, support, held, "crps")
+    oracle = _predicted_loss(
+        model, tab.transform(X), y, support, choosing, "crps"
+    )
     # Upstream's cache and shared column embeddings round in float32
     # (test_tabicl's checkpoint tests), and so do the powers.
     np.testing.assert_allclose(
@@ -1316,8 +1323,8 @@ def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
     # only the rows a pass reads moves them by about 1e-2. Machines differ
     # by about 1e-8, through float rounding over the training steps.
     pinned = [
-        [-0.14721366611853426, -0.4420775503241127, 0.5087053001240148],
-        [-0.14495791363654875, 0.2591597473791045, -0.15681050782230327],
+        [-0.2517290135105605, -0.49043962786189904, 0.45734075680872627],
+        [-0.25009927231178025, 0.21109147671615452, -0.35132547486828264],
     ]
     np.testing.assert_allclose(
         fitted[0].transform(X_test[:2]).iloc[:, :3], pinned, rtol=1e-5
@@ -1400,14 +1407,68 @@ def test_episode_sizes_are_capped_by_the_rows_of_the_split(
 ):
     X, y = _as_images(data[0]), data[1]
     passes = _recorded_passes(monkeypatch)
-    # The defaults, 1024 and 256, on 120 rows: 24 validation queries, then
-    # 24 training queries (query_fraction) and the other 72 as support.
+    # The defaults, no cap and 256, on 120 rows: 24 validation queries,
+    # then 24 training queries (query_fraction) and the other 72 as support.
     _pipeline(model, n_steps=3).fit(X, y)
     training = [p for p in passes if p[0]]
-    assert all(len(c) == 72 and 0 < n <= 24 for _, c, n in training)
-    # Every row that is not a validation query may be in each step, so a
-    # step differs from another in which rows are queries.
-    assert len({c for _, c, _ in training}) == 4
+    assert all(len(c) == 72 and n == 24 for _, c, n in training)
+    # Each step reads every support row and every training query.
+    assert len({c for _, c, _ in training}) == 1
+
+
+def test_no_row_is_both_a_support_row_and_a_training_query_in_any_steps(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    passes = _recorded_passes(monkeypatch)
+    drawn = []
+    episode = encoders._adaptive._episode
+
+    def recorded(*args, **kwargs):
+        drawn.append(episode(*args, **kwargs))
+        return drawn[-1]
+
+    monkeypatch.setattr(encoders._adaptive, "_episode", recorded)
+    # Small episodes, so that the steps draw different rows.
+    _pipeline(
+        model, n_steps=6, support_size=30, query_size=8, patience=None
+    ).fit(X, y)
+    queries = set(np.round(y[np.concatenate([q for _, q in drawn])], 12))
+    # The support of every pass, of training and of validation.
+    supports = set().union(*(c for _, c, _ in passes))
+    assert len(queries) > 8 and len(supports) > 30
+    assert not queries & supports
+
+
+@pytest.mark.parametrize("kept", ["network", "default"])
+def test_a_kept_networks_model_reads_every_row_but_the_training_queries(
+    model, data, monkeypatch, kept
+):
+    X, y = _as_images(data[0]), data[1]
+    monkeypatch.setattr(
+        _adaptive, "improves", lambda losses, floor: kept == "network"
+    )
+    fit = type(model).fit
+    contexts = []
+
+    def recorded(self, X, y, *args, **kwargs):
+        contexts.append(np.asarray(y))
+        return fit(self, X, y, *args, **kwargs)
+
+    monkeypatch.setattr(type(model), "fit", recorded)
+    reducer = encoders.AdaptiveReducer(n_steps=2, random_state=5)
+    fitted = _pipeline(model, **reducer.get_params()).fit(X, y)
+    tab = fitted[0]
+    assert tab.kept_ == kept
+    queries = reducer.split(len(y), np.random.default_rng(5))[1]
+    expected = (
+        np.setdiff1d(np.arange(len(y)), queries)
+        if kept == "network"
+        else np.arange(len(y))
+    )
+    # The last fit is the pipeline's model's.
+    np.testing.assert_array_equal(contexts[-1], y[expected])
+    np.testing.assert_array_equal(tab.context_rows_, expected)
 
 
 @pytest.mark.parametrize(
@@ -1482,14 +1543,14 @@ def test_a_narrow_output_grid_does_not_narrow_the_training_queries(
 def test_an_episode_has_its_queries_when_too_few_rows_are_preferred():
     rng = np.random.default_rng(0)
     askable = np.zeros(50, dtype=bool)
-    askable[[3, 7]] = True
+    askable[[3, 7, 40]] = True
     support, queries = encoders._adaptive._episode(
-        np.arange(50), 30, 5, rng, askable
+        np.arange(30, 50), np.arange(30), 10, 5, rng, askable
     )
-    assert len(support) == 30 and len(queries) == 5
-    assert not np.intersect1d(support, queries).size
-    # The preferred rows that the support leaves are queries.
-    assert set(np.setdiff1d([3, 7], support)) <= set(queries)
+    assert len(support) == 10 and len(queries) == 5
+    assert set(support) <= set(range(30, 50)) and max(queries) < 30
+    # The preferred training queries are drawn first.
+    assert {3, 7} <= set(queries)
 
 
 def test_validation_runs_at_each_first_step_then_every_few_and_at_the_last(
@@ -1508,7 +1569,7 @@ def test_training_stops_after_patience_validations_without_a_lower_nll(
     model, data
 ):
     X, y = _as_images(data[0]), data[1]
-    # A step this large only worsens the validation NLL.
+    # A step this large mostly worsens the validation NLL.
     worse = _pipeline(
         model,
         n_steps=30,
@@ -1517,8 +1578,8 @@ def test_training_stops_after_patience_validations_without_a_lower_nll(
         validate_every=1,
         patience=2,
     ).fit(X, y)
-    assert worse[0].best_step_ == 0
-    assert len(worse[0].history_) == 3
+    # Every step is validated: training stops 2 steps after its best.
+    assert len(worse[0].history_) == worse[0].best_step_ + 3 < 31
 
 
 def _scripted_training(monkeypatch, losses, floor=None, **settings):
@@ -1582,6 +1643,61 @@ def test_the_network_is_kept_only_if_its_best_beats_the_defaults_loss(
     # The network's loss is lowest at step 3, 0.5.
     losses = [1.0, 0.9, 0.8, 0.5] + [0.6 + 0.01 * k for k in range(200)]
     assert _scripted_training(monkeypatch, losses, floor) == (kept, 3)
+
+
+def test_the_keep_decision_reads_validation_queries_that_did_not_choose(
+    monkeypatch,
+):
+    reducer = encoders.AdaptiveReducer(n_steps=0)
+    y = np.arange(50.0)
+    rng = np.random.default_rng(0)
+    parts = reducer.split(len(y), rng)
+    choosing = y[parts[2]]
+
+    class Density:
+        """The loss of a validation query that chooses is 0, else 1."""
+
+        def log_prob(self, targets):
+            return -torch.as_tensor(
+                ~np.isin(targets, choosing), dtype=torch.float64
+            )
+
+    monkeypatch.setattr(
+        encoders._adaptive.differentiable,
+        "density",
+        lambda *args, **kwargs: Density(),
+    )
+    weight = torch.ones(1, dtype=torch.float64, requires_grad=True)
+    kept, history, step = encoders._adaptive.train(
+        reducer,
+        [weight],
+        lambda drop, rows: weight * torch.ones(len(rows), 1),
+        y,
+        parts,
+        None,
+        lambda: "network",
+        rng,
+        None,
+        "nll",
+        None,
+        False,
+        np.full(len(parts[3]), 0.5),
+    )
+    # The step is chosen at a loss of 0, but on the queries that decide,
+    # the network's loss, 1, is above the default's, 0.5.
+    assert (history[0][1], step, kept) == (0.0, 0, None)
+    assert len(parts[2]) == len(parts[3]) == 5
+    assert not np.intersect1d(parts[2], parts[3]).size
+
+
+def test_a_split_with_too_few_validation_queries_to_halve_is_refused():
+    reducer = encoders.AdaptiveReducer()
+    # 7 rows hold 1 validation query, 8 rows 2: one to choose, one to decide.
+    with pytest.raises(ValueError, match="the validation queries two"):
+        reducer.split(7, np.random.default_rng(0))
+    parts = reducer.split(8, np.random.default_rng(0))
+    assert [len(part) for part in parts] == [4, 2, 1, 1]
+    assert sorted(np.concatenate(parts)) == list(range(8))
 
 
 def test_a_network_must_beat_the_default_by_more_than_the_noise():
@@ -1702,9 +1818,9 @@ def test_the_defaults_loss_is_of_a_default_fitted_without_the_validation_rows(
     monkeypatch, data, backend, objective, expected, method
 ):
     # default_loss_ is the CRPS or the NLL of the model's predictions of
-    # the validation rows, fitted on the support rows, both mapped by a
-    # default fitted on the rows that are not validation queries: "pls"
-    # reads no validation query's target.
+    # the validation rows that decide, fitted on the support rows, both
+    # mapped by a default fitted on the rows that are not validation
+    # queries: "pls" reads no validation query's target.
     model = fakes.install(backend, monkeypatch)(
         n_estimators=2, device="cpu", progress=False, **DIFFERENTIABLE
     )
@@ -1726,14 +1842,14 @@ def test_the_defaults_loss_is_of_a_default_fitted_without_the_validation_rows(
     )
     fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, y)
     assert fitted[0].kept_ == "default"
-    support, _, held = reducer.split(
+    support, _, choosing, deciding = reducer.split(
         len(y), np.random.default_rng(reducer.random_state)
     )
-    fitting = np.setdiff1d(np.arange(len(y)), held)
+    fitting = np.setdiff1d(np.arange(len(y)), [*choosing, *deciding])
     # Outside a pipeline, the Tabularizer fits its default alone.
     apart = sklearn_base.clone(tab).fit(X.iloc[fitting], y[fitting])
     oracle = _predicted_loss(
-        model, apart.transform(X), y, support, held, expected
+        model, apart.transform(X), y, support, deciding, expected
     )
     np.testing.assert_allclose(fitted[0].default_loss_, oracle, rtol=1e-10)
     # A default fitted on every row, the validation rows too, is another.
@@ -1783,10 +1899,12 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
             "none",
             "power",
         ]
-    support, _, held = reducer.split(
+    support, _, choosing, _ = reducer.split(
         len(y), np.random.default_rng(reducer.random_state)
     )
-    oracle = _predicted_loss(model, tab.transform(X), y, support, held, "crps")
+    oracle = _predicted_loss(
+        model, tab.transform(X), y, support, choosing, "crps"
+    )
     # Float rounding: 1e-9 of the loss here. TabICL's powers left as they
     # were fitted at step 0 are 0.2% to 0.3% too low.
     np.testing.assert_allclose(
@@ -1818,23 +1936,25 @@ def _predicted_loss(model, columns, y, support, held, objective):
 
 
 def _validation_loss(model, columns, y, reducer, objective):
-    """The loss of the validation rows, the model fitted on the support.
+    """The loss of the validation rows that choose, given the support.
 
     Args:
         model: The pipeline's model, unfitted: a backend or a LazyModel.
         columns: The features of every row, as the model reads them.
         y: The targets of the rows.
         reducer: The settings of the ``AdaptiveReducer``, which split the
-            rows.
+            rows; every validation row chooses the step of a module.
         objective: ``"crps"`` or ``"nll"``.
 
     Returns:
         The mean loss, of the model's differentiable density.
     """
     settings = encoders.AdaptiveReducer(**reducer)
-    support, _, held = settings.split(
+    support, _, held, deciding = settings.split(
         len(y), np.random.default_rng(settings.random_state)
     )
+    if _adaptive.is_module(settings.network):
+        held = np.sort(np.concatenate([held, deciding]))
     columns = np.asarray(columns, dtype=np.float64)
     alone = sklearn_base.clone(model).fit(columns[support], y[support])
     # A LazyModel's backend holds the pass.

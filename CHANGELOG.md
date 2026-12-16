@@ -585,6 +585,26 @@ change the API.
 
 ### Fixed
 
+- The adaptive reducer no longer fits the columns of its context rows to
+  their own targets. Each step drew its training queries and its support
+  rows from the same rows, so every support row was a training query in
+  other steps, and the model learned to trust columns fitted to its own
+  context's targets; the validation and the final model read those rows
+  as their context too. The rows are now split once into support rows,
+  training queries and validation queries, apart for the whole training:
+  `query_fraction` is the share of the rows that are training queries, of
+  which each step draws `query_size`, never support rows, and
+  `support_size` caps the draw of each step from the support rows, and the
+  support that the validation reads. The validation queries are split in
+  two halves: one chooses the network's best step, which `history_`'s
+  validation loss is of, and the other decides whether it beats the
+  default, which `default_loss_` is of. A kept network's model reads every
+  row but the training queries as its context, which the new
+  `Tabularizer.context_rows_` lists, and which `lazy.interp.explain` takes
+  as `X_context`; a kept default's reads every row, as before. A trained
+  reducer's outputs change for the same inputs and seed, and a context
+  needs at least 2 validation queries
+  ([#687](https://github.com/biprateep/lazy-tfm/issues/687)).
 - TabICL returns the page-locked host memory of its copies between the GPU
   and the host after each fit and prediction, and clears the staging buffers
   upstream keeps on the shared network, so a second model no longer starts

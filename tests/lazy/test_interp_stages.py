@@ -914,7 +914,10 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(
     reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
     model = _tabularized(backend, n_columns=2, reducer=reducer)
     model.fit(X_context, y_context)
-    explanation = _explain(model, images, method="loco")
+    # The model reads every row but the network's training queries.
+    rows = model[0].context_rows_
+    X_context, y_context = X_context.iloc[rows], y_context[rows]
+    explanation = _explain(model, (X_context, y_context, X, y), method="loco")
     assert explanation.feature_names == ("number", "cutout")
     tab = model[0]
 
@@ -957,8 +960,9 @@ def test_a_mixing_reducer_finds_its_sources_without_column_names(
         reducer=lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2),
     )
     model = lazy.make_pipeline(tab, backend()).fit(X_context, y_context)
+    rows = model[0].context_rows_
     explanation = interp.explain(
-        model, X, y, X_context, y_context, method="loco"
+        model, X, y, X_context.iloc[rows], y_context[rows], method="loco"
     )
     # Each column, named x0 and x1, is set missing when it is left out.
     assert explanation.exact is False
