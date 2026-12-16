@@ -60,6 +60,7 @@ import functools
 import importlib
 import io
 import itertools
+import math
 import os
 import pathlib
 import pickle
@@ -996,6 +997,111 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         )
         return distributions.HistogramDistribution(borders, masses)
 
+    def _forward_class_group(
+        self,
+        handle: Any,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        del context_moves
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        full = torch.full(
+            (len(query), self._group_n_classes()),
+            -math.inf,
+            dtype=torch.float64,
+        )
+        present, local_y = np.unique(y, return_inverse=True)
+        if present.size < 2:
+            full[:, int(present[0])] = 0.0
+            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        (config,) = handle.inference_config_.PREPROCESS_TRANSFORMS
+        if X.shape[1] > config.max_features_per_estimator:
+            raise ValueError(
+                "a differentiable forward pass needs at most "
+                f"{config.max_features_per_estimator} features per member, "
+                "which TabPFN would otherwise subsample; group "
+                f"{group.index} has {X.shape[1]}"
+            )
+        tabpfn = self._import_backend()
+        _install_observed_znorm()
+        classifier = tabpfn.TabPFNClassifier(
+            **{
+                **handle.get_params(),
+                "model_path": self._model_specs(tabpfn),
+                "differentiable_input": True,
+                "fit_mode": "fit_preprocessors",
+            }
+        )
+        configs = _differentiable_members(handle.ensemble_configs_)
+        initialize = classifier._initialize_for_differentiable_input  # noqa: SLF001 - upstream's.
+        n_present = int(present.size)
+
+        def with_members(
+            X: Any, y: Any, rng: Any
+        ) -> tuple[list[Any], Any, Any]:
+            """Upstream's set-up, with the plain fit's members."""
+            _, X, y = initialize(X=X, y=y, rng=rng)
+            classifier.n_estimators_ = len(configs)
+            classifier.n_classes_ = n_present
+            classifier.classes_ = torch.arange(n_present)
+            return configs, X, y
+
+        classifier._initialize_for_differentiable_input = with_members  # noqa: SLF001 - upstream's.
+        device = torch.device(self.device_)
+        X_step, query_step = _raw_steps(handle.ensemble_configs_, X, query)
+        classifier.fit_with_differentiable_input(
+            X_step.to(device, torch.float32),
+            torch.as_tensor(local_y, dtype=torch.long, device=device),
+        )
+        if members is not None:
+            engine = classifier.executor_
+            engine.ensemble_members = [
+                engine.ensemble_members[run]
+                for run in _differentiable.member_runs(
+                    members, len(engine.ensemble_members), group.n_members
+                )
+            ]
+            classifier.n_estimators_ = len(engine.ensemble_members)
+        _differentiable.frozen(*classifier.models_)
+        n_points = _differentiable.rank_smoothing()
+        smoothing = (
+            None
+            if n_points is None or not self._ranks_queries()
+            else (len(X_step), len(query_step), n_points)
+        )
+        chunk = None
+        if self._caches_context(X_step):
+            chunk = (
+                int(self.chunk_size)
+                if smoothing is None and self.chunk_size
+                else max(len(query_step), 1)
+            )
+        with (
+            _soft_query_ranks(smoothing),
+            _cached_context(classifier.models_, chunk),
+        ):
+            raw = classifier.forward(
+                query_step.to(device, torch.float32),
+                use_inference_mode=True,
+                return_raw_logits=True,
+            )
+        temperature = self._temperature()
+        full[:, np.asarray(present, dtype=np.intp)] = (
+            _differentiable.mean_of_softmaxes(
+                [
+                    (member.cpu().double() / temperature).log_softmax(-1)
+                    for member in raw
+                ]
+            )
+        )
+        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+
     def _forward_group(
         self,
         handle: Any,
@@ -1178,10 +1284,16 @@ def _differentiable_members(configs: list[Any]) -> list[Any]:
             ),
             add_fingerprint_feature=False,
             outlier_removal_std=None,
-            target_transform=(
-                None
-                if config.target_transform is None
-                else _TorchTarget(base.clone(config.target_transform))
+            **(
+                {
+                    "target_transform": (
+                        None
+                        if config.target_transform is None
+                        else _TorchTarget(base.clone(config.target_transform))
+                    )
+                }
+                if hasattr(config, "target_transform")
+                else {}
             ),
         )
         for config in configs

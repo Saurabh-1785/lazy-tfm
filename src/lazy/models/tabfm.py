@@ -930,6 +930,35 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             parts, np.full(len(parts), 1 / len(parts))
         )
 
+    def _forward_class_group(
+        self,
+        handle: Any,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        # Unused: the classifier fits again on X and y, moved or not.
+        del handle, context_moves
+        model = self._network()
+        _differentiable.frozen(model)
+        log_probabilities = self._log_class_probabilities(
+            model,
+            group,
+            X,
+            y,
+            self._group_n_classes(),
+            query,
+            group.seed,
+            members,
+        )
+        return _differentiable.TorchCategorical(
+            log_probabilities, ordered=self.ordered_
+        )
+
     def _differentiates_own_recipe(self) -> bool:
         # TabFM's own norm methods here are "none" and "power" alone
         # (native_transforms), which the pass runs with its clip and column

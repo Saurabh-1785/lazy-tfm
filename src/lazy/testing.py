@@ -681,6 +681,8 @@ def _check_the_gradient_pass_matches_predict(
     # The pass that lazy.interp's gradient methods run.
     before = _means(model, X_test)
     density = model._differentiable_density(query, context, y)  # noqa: SLF001
+    if isinstance(density, _differentiable.TorchCategorical):
+        raise AssertionError("a regressor predicted classes")
     np.testing.assert_allclose(
         density.mean().detach().numpy(), before, rtol=0, atol=1e-4 * y.std()
     )
@@ -733,6 +735,8 @@ def _check_the_gradient_pass_reads_missing_values(
             " differentiable_missing"
         )
     density = model._differentiable_density(query, context, y)  # noqa: SLF001
+    if isinstance(density, _differentiable.TorchCategorical):
+        raise AssertionError("a regressor predicted classes")
     np.testing.assert_allclose(
         density.mean().detach().numpy(),
         _means(model, X_test),
@@ -773,6 +777,8 @@ def _check_the_gradient_pass_follows_a_context_that_moves(
     density = model._differentiable_density(  # noqa: SLF001
         torch.tensor(X_test), torch.tensor(moved), y, context_moves=True
     )
+    if isinstance(density, _differentiable.TorchCategorical):
+        raise AssertionError("a regressor predicted classes")
     # The pass's float32 arithmetic in torch against predict's: on lazy's
     # checkpoints on a CPU, at most 2.6e-6 of std(y) here (LimiX), and 1.4e-6
     # on the fit's own context (TabPFN, the_gradient_pass_matches_predict).
@@ -859,6 +865,85 @@ def _check_the_gradient_pass_runs_the_members_it_is_given(
     )
 
 
+def _class_differentiable_fit(
+    name: str,
+    params: Mapping[str, Any],
+    X: npt.NDArray[np.float64] | None = None,
+    labels: npt.ArrayLike | None = None,
+) -> _ensemble.ContextEnsembleEstimator:
+    """Classifier fit whose forward pass is differentiable; skips otherwise."""
+    cls = registry.ESTIMATORS[name]
+    if not _conformance.overrides(cls, "_forward_class_group"):
+        raise unittest.SkipTest(
+            f"{name} has no differentiable classification pass"
+        )
+    instance = cls(**_settings(params))
+    if not instance._has_class_head():
+        raise unittest.SkipTest(f"{name} {instance.version} has no class head")
+    try:
+        import torch  # noqa: F401, PLC0415 - only to skip without it.
+    except ImportError:
+        raise unittest.SkipTest("torch is not installed") from None
+    plain: dict[str, Any] = {"transforms": ("none",), "outlier_threshold": None}
+    y_fit = _labels() if labels is None else labels
+    overrides = {**plain, **params, "kv_cache": False}
+    model = _installed(name)(**_settings(overrides))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", _ensemble.PerformanceWarning)
+        model.fit(_data()[0] if X is None else X, y_fit)
+    if not isinstance(model, _ensemble.ContextEnsembleEstimator):
+        raise AssertionError(f"{name} is not a ContextEnsembleEstimator")
+    if plain.keys() & params.keys() and not model._differentiates_own_recipe():  # noqa: SLF001
+        model = _class_fit(name, params, y_fit, kv_cache=False, **plain)
+    versions = model.differentiable_versions
+    if versions is not None and model.version not in versions:
+        raise unittest.SkipTest(
+            f"{name} {model.version} has no differentiable forward pass"
+        )
+    return model
+
+
+def _check_the_class_gradient_pass_matches_predict(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """Differentiable class pass agrees with ``predict_proba`` with grads."""
+    model = _class_differentiable_fit(name, params)
+    import torch  # noqa: PLC0415 - optional; the fit checked it is installed.
+
+    X, _, X_test, _ = _data()
+    labels = _labels()
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    before = model.predict_proba(X_test)
+    dist = model._differentiable_density(query, context, labels)  # noqa: SLF001
+    if not isinstance(dist, _differentiable.TorchCategorical):
+        raise AssertionError(
+            f"expected TorchCategorical, got {type(dist).__name__}"
+        )
+    np.testing.assert_allclose(
+        dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+    )
+    codes = np.arange(len(X_test)) % len(model.classes_)
+    log_likelihood = dist.log_prob(codes)
+    _require(
+        bool(log_likelihood.isfinite().all()),
+        "the log-likelihood of the class pass is not finite",
+    )
+    log_likelihood.sum().backward()
+    for label, grad in (("query", query.grad), ("context", context.grad)):
+        _require(
+            grad is not None
+            and bool(grad.isfinite().all())
+            and bool(grad.abs().sum() > 0),
+            f"the {label} gradients are missing, not finite, or all zero",
+        )
+    np.testing.assert_array_equal(
+        model.predict_proba(X_test),
+        before,
+        err_msg="predict_proba changed after the differentiable class pass",
+    )
+
+
 def _check_explain_gives_gradients(
     name: str, params: Mapping[str, Any]
 ) -> None:
@@ -897,6 +982,7 @@ _CHECKS: tuple[_Check, ...] = (
     _check_the_gradient_pass_reads_missing_values,
     _check_the_gradient_pass_follows_a_context_that_moves,
     _check_the_gradient_pass_runs_the_members_it_is_given,
+    _check_the_class_gradient_pass_matches_predict,
     _check_explain_gives_gradients,
 )
 """Every check, in the order :func:`backend_checks` lists them."""

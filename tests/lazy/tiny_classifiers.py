@@ -75,6 +75,7 @@ def install_tabicl(monkeypatch, folder):
     model = pytest.importorskip("tabicl._model.tabicl")
     torch.manual_seed(0)
     network = model.TabICL(**TABICL)
+    _seed_parameters(torch, network)
     path = folder / "tabicl-classifier-v2-20260212.ckpt"
     torch.save({"config": TABICL, "state_dict": network.state_dict()}, path)
     no_download_but(monkeypatch, path)
@@ -224,6 +225,11 @@ def install_tabfm(monkeypatch, folder):
     model = pytest.importorskip("tabfm.src.pytorch.model")
     torch.manual_seed(0)
     network = model.TabFM(embed_dim=8, max_classes=10, is_classifier=True)
+    _seed_parameters(torch, network)
+    with torch.no_grad():
+        gen = torch.Generator().manual_seed(0)
+        network.cell_embedder.fourier_frequencies.normal_(generator=gen)
+        network.cell_embedder.fourier_frequencies_cat.normal_(generator=gen)
     network.eval()
     path = folder / "tabfm-tiny"
     path.mkdir(parents=True, exist_ok=True)
@@ -417,6 +423,7 @@ def install_tabpfn(monkeypatch, folder):
     )
     torch.manual_seed(0)
     network = architecture.get_architecture(config).eval()
+    _seed_parameters(torch, network)
     recipe = {
         **tabpfn._RECIPES["v3.5"],
         **tabpfn._CLASS_RECIPES["v3.5"],

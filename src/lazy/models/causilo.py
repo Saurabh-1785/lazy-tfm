@@ -64,6 +64,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import math
 import pathlib
 import threading
 from typing import Any
@@ -460,6 +461,123 @@ class CausiloQuantile(
             _quantile_head.quantile_levels(self.n_quantiles_), quantiles
         )
 
+    def _check_differentiable(self, context_moves: bool = False) -> None:
+        if (
+            self._classifies()
+            and self.n_classes_ > self.max_classes[self.version]
+            and not self._uses_lazy_ecoc()
+        ):
+            raise NotImplementedError(
+                "Causilo upstream ECOC (more than "
+                f"{self.max_classes[self.version]} classes) exposes no logits "
+                "and has no differentiable forward pass yet (#695)"
+            )
+        super()._check_differentiable(context_moves)
+
+    def _forward_class_group(
+        self,
+        handle: _CausiloGroup,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        import torch  # noqa: PLC0415 - torch comes with the extra.
+
+        full = torch.full(
+            (len(query), self._group_n_classes()),
+            -math.inf,
+            dtype=torch.float64,
+        )
+        present = np.unique(y)
+        if handle.constant_class is not None or present.size < 2:
+            c = (
+                handle.constant_class
+                if handle.constant_class is not None
+                else int(present[0])
+            )
+            full[:, c] = 0.0
+            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        release = self._release()
+        network = self._network()
+        _differentiable.frozen(network)
+        forward = _forward_v1_0 if release == "1.0" else _forward_v1_5
+        n_points = _differentiable.rank_smoothing()
+        cached = self._caches_context(X)
+        with _locks.network_lock(network):
+            dataset = (
+                _refitted_dataset(
+                    handle,
+                    X,
+                    y,
+                    class_shuffle=self.class_shuffle,
+                    release=release,
+                )
+                if context_moves
+                else _dataset(handle.regressor)
+            )
+            plan = getattr(dataset, "ensemble", None)
+            if release == "1.0":
+                all_members = dataset.members_by_normalization()
+                targets_np = np.stack(
+                    [dataset.targets_for(m) for m in all_members]
+                )
+                class_orders: list[Any] = [m.class_order for m in all_members]
+            else:
+                targets_np = dataset.targets_for(slice(None))
+                perms = dataset.ensemble.class_permutations
+                class_orders = [perms[i] for i in range(len(perms))]
+            targets = torch.as_tensor(
+                targets_np, dtype=torch.float32, device=self.device_
+            )
+            runs: list[int] | None = None
+            ran = None
+            inverse: Any = None
+            if members is not None:
+                n_runs = (
+                    len(class_orders)
+                    if plan is None
+                    else len(plan.feature_signs)
+                )
+                runs = _differentiable.member_runs(
+                    members, n_runs, group.n_members
+                )
+                ran, inverse = np.unique(runs, return_inverse=True)
+            out = forward(
+                network,
+                dataset,
+                (X, query, targets),
+                cached=cached,
+                n_points=n_points if self._ranks_queries() else None,
+                runs=None if ran is None else ran.tolist(),
+                num_classes=(
+                    int(dataset.num_classes) if release == "1.5" else 0
+                ),
+            )
+            if ran is not None:
+                out = out[torch.as_tensor(inverse, device=out.device)]
+            orders = (
+                class_orders
+                if runs is None
+                else [class_orders[run] for run in runs]
+            )
+        aligned = []
+        n_present = int(present.size)
+        for member_out, order in zip(out, orders, strict=True):
+            cols = (
+                slice(None, n_present)
+                if order is None
+                else torch.as_tensor(order, device=member_out.device)
+            )
+            aligned.append(member_out[:, cols].cpu().double())
+        logits = torch.stack(aligned, dim=0).mean(dim=0)
+        classes = np.asarray(handle.regressor.classes_, dtype=np.intp)
+        full[:, classes] = logits
+        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+
     def _forward_group(
         self,
         handle: _CausiloGroup,
@@ -723,7 +841,14 @@ def _dataset(regressor: Any) -> Any:
     return regressor._engine.state.dataset  # noqa: SLF001 - upstream's.
 
 
-def _refitted_dataset(handle: _CausiloGroup, X: Any, y: Any) -> Any:
+def _refitted_dataset(
+    handle: _CausiloGroup,
+    X: Any,
+    y: Any,
+    *,
+    class_shuffle: bool = True,
+    release: str = "1.0",
+) -> Any:
     """Upstream's ``PreparedDataset`` of a group, fitted on another context.
 
     Upstream's own preparation of a fit's context (its engine's
@@ -738,6 +863,8 @@ def _refitted_dataset(handle: _CausiloGroup, X: Any, y: Any) -> Any:
         X: The context features, a torch tensor of shape (n_rows,
             n_features).
         y: Their targets, shape (n_rows,).
+        class_shuffle: Whether members keep upstream class permutations.
+        release: Upstream release (``"1.0"`` or ``"1.5"``).
 
     Returns:
         The ``PreparedDataset``.
@@ -752,7 +879,38 @@ def _refitted_dataset(handle: _CausiloGroup, X: Any, y: Any) -> Any:
     state = engine.prepare_state(
         _table(values, handle.categorical), y, sample_count=None, **options
     )
-    return state.dataset
+    dataset = state.dataset
+    if not class_shuffle:
+        dataset = _dataset_without_class_shuffles(dataset, release)
+    return dataset
+
+
+def _dataset_without_class_shuffles(dataset: Any, release: str) -> Any:
+    """Returns a copy of ``dataset`` with identity class permutations."""
+    if release == "1.5":
+        ensemble = dataset.ensemble
+        perms = ensemble.class_permutations
+        if perms is None:
+            return dataset
+        identity = np.broadcast_to(
+            np.arange(perms.shape[1], dtype=perms.dtype), perms.shape
+        ).copy()
+        return dataclasses.replace(
+            dataset,
+            ensemble=dataclasses.replace(ensemble, class_permutations=identity),
+        )
+    members = tuple(
+        dataclasses.replace(
+            member,
+            class_order=(
+                None
+                if member.class_order is None
+                else tuple(range(len(member.class_order)))
+            ),
+        )
+        for member in dataset.members
+    )
+    return dataclasses.replace(dataset, members=members)
 
 
 def _combined(members: Any, signs: Any, trim: int) -> Any:
@@ -812,6 +970,7 @@ def _forward_v1_0(
     cached: bool,
     n_points: int | None,
     runs: Sequence[int] | None = None,
+    num_classes: int = 0,
 ) -> Any:
     """Causilo 1.0's members on the graph: their views and its network.
 
@@ -833,20 +992,22 @@ def _forward_v1_0(
         dataset: The group's fitted ``PreparedDataset``.
         tables: A tuple (context, query, targets): the context features, a
             torch tensor of shape (n_rows, n_features); the query features,
-            shape (n_queries, n_features); and the standardized targets, a
-            float32 tensor of shape (1, n_rows).
+            shape (n_queries, n_features); and the standardized targets or
+            class codes, a float32 tensor of shape (1, n_rows) or
+            (n_members, n_rows).
         cached: Whether to encode the context once, without autograd.
         n_points: Unused: 1.0's network ranks no cell, and its Gaussian
             ranks of a query interpolate linearly (:func:`_rank_view`).
         runs: The positions of the members to run, in upstream's order,
             or None for every member.
+        num_classes: Unused in 1.0 (accepted for shared signature).
 
     Returns:
-        Each member's raw quantiles, unsorted, a float32 tensor of shape
-        (n_members, n_queries, n_quantiles), the members in upstream's
+        Each member's raw outputs, a float32 tensor of shape
+        (n_members, n_queries, width), the members in upstream's
         order, or those at ``runs``.
     """
-    del n_points  # Unused: see above.
+    del n_points, num_classes  # Unused: see above.
     from causilo.v1_0.execution import runner  # noqa: PLC0415
     import torch  # noqa: PLC0415 - torch comes with the extra.
     from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
@@ -874,7 +1035,10 @@ def _forward_v1_0(
             for member in plan
         ]
     )
-    labels = targets.expand(len(plan), -1)
+    if targets.shape[0] > 1:
+        labels = targets if runs is None else targets[runs]
+    else:
+        labels = targets.expand(len(plan), -1)
     model = runner.ModelRunner(network)
     graph = _GraphPass(len(X), len(query), None)
 
@@ -911,6 +1075,7 @@ def _forward_v1_5(
     cached: bool,
     n_points: int | None,
     runs: Sequence[int] | None = None,
+    num_classes: int = 0,
 ) -> Any:
     """Causilo 1.5's members on the graph: their views and its network.
 
@@ -918,15 +1083,15 @@ def _forward_v1_5(
     views its members read (:func:`_views_v1_5`). As upstream's
     ``signed_views`` and ``targets_for`` make them, each member reads its
     view in float32 with the signs of its plan on the columns, and the
-    targets with its sign. Upstream's ``ModelRunner`` runs the network on
-    the members, :data:`_MEMBER_BATCH` at a time, as its ``predict`` does
-    on a CPU, through upstream's direct path; inside, :func:`_graph_pass`
-    keeps autograd on and smooths the ranks of the query cells if asked. A
-    constant context goes into upstream's cache without autograd, as at
-    fit, one batch's cache at a time, on the device. Each batch is
-    checkpointed: the backward pass runs it again, inside a pass of the
-    same budget, rather than keep its activations, so the graph holds one
-    batch's at a time.
+    targets with its sign or class permutation. Upstream's ``ModelRunner``
+    runs the network on the members, :data:`_MEMBER_BATCH` at a time, as its
+    ``predict`` does on a CPU, through upstream's direct path; inside,
+    :func:`_graph_pass` keeps autograd on and smooths the ranks of the query
+    cells if asked. A constant context goes into upstream's cache without
+    autograd, as at fit, one batch's cache at a time, on the device. Each
+    batch is checkpointed: the backward pass runs it again, inside a pass
+    of the same budget, rather than keep its activations, so the graph holds
+    one batch's at a time.
     Under an explicit ``transforms`` upstream's plan is one member: the
     identity view, with no sign flips.
 
@@ -941,10 +1106,11 @@ def _forward_v1_5(
             exact ranks.
         runs: The positions of the members to run, in the plan's order,
             or None for every member.
+        num_classes: Native class count (0 for regression).
 
     Returns:
-        Each member's raw quantiles, unsorted, a float32 tensor of shape
-        (n_members, n_queries, n_quantiles), the members in the plan's
+        Each member's raw quantiles or class logits, a float32 tensor of
+        shape (n_members, n_queries, width), the members in the plan's
         order, or those at ``runs``.
     """
     from causilo.v1_5.execution import runner  # noqa: PLC0415
@@ -962,15 +1128,13 @@ def _forward_v1_5(
             dataset.view_count,
         )
     ]
-    feature_views, feature_signs, target_signs = (
-        plan.feature_views,
-        plan.feature_signs,
-        plan.target_signs,
-    )
+    feature_views, feature_signs = plan.feature_views, plan.feature_signs
+    target_signs = plan.target_signs
     if runs is not None:
         feature_views = [feature_views[run] for run in runs]
         feature_signs = np.asarray(feature_signs)[runs]
-        target_signs = np.asarray(target_signs)[runs]
+        if target_signs is not None:
+            target_signs = np.asarray(target_signs)[runs]
     signs = torch.as_tensor(feature_signs, device=targets.device)
     members = torch.stack(
         [
@@ -978,9 +1142,12 @@ def _forward_v1_5(
             for view, sign in zip(feature_views, signs, strict=True)
         ]
     )
-    targets = targets * torch.as_tensor(
-        target_signs, device=targets.device
-    ).unsqueeze(1)
+    if num_classes > 0:
+        targets = targets if runs is None else targets[runs]
+    else:
+        targets = targets * torch.as_tensor(
+            target_signs, device=targets.device
+        ).unsqueeze(1)
     model = runner.ModelRunner(network, targets.device)
     graph = _GraphPass(len(X), len(query), n_points)
 
@@ -997,16 +1164,19 @@ def _forward_v1_5(
                 # build_cache may keep a cache on the host on CUDA, which
                 # predict_cached streams through reused buffers.
                 cache = model._build_cache_direct(  # noqa: SLF001 - upstream's.
-                    tables[:, : len(X)], labels, num_classes=0, weights=None
+                    tables[:, : len(X)],
+                    labels,
+                    num_classes=num_classes,
+                    weights=None,
                 )
             with _graph_pass(graph):
                 rows = model._encode_cached_rows(tables[:, len(X) :], cache)  # noqa: SLF001 - upstream's.
                 return model.prediction.predict_cached(
-                    rows, cache.prediction, num_classes=0
+                    rows, cache.prediction, num_classes=num_classes
                 )
         with _graph_pass(graph):
             return model._predict_direct(  # noqa: SLF001 - upstream's.
-                tables, labels, num_classes=0, weights=None
+                tables, labels, num_classes=num_classes, weights=None
             )
 
     # The backward pass runs each batch again, inside the pass as here,

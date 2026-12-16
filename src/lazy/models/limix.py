@@ -48,6 +48,7 @@ from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 from importlib import util
+import math
 import pathlib
 import types
 from typing import Any
@@ -507,6 +508,85 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         edges = _bucket_edges(self.borders_, handle["mean"], handle["std"])
         return distributions.HistogramDistribution(edges, masses)
 
+    def _forward_class_group(
+        self,
+        handle: Any,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        del context_moves
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        full = torch.full(
+            (len(query), self._group_n_classes()),
+            -math.inf,
+            dtype=torch.float64,
+        )
+        present, local_y = np.unique(y, return_inverse=True)
+        if present.size < 2:
+            full[:, int(present[0])] = 0.0
+            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        temperature = self._temperature()
+        network = self._network()
+        _differentiable.frozen(network)
+        # Scale identically to _fit_class_group (_cls_scaled) in float32,
+        # keeping the computation on the CPU autograd graph.
+        context, scaled_query = _cls_scaled_torch(
+            X.cpu().double(), query.cpu().double()
+        )
+        values = context.detach().numpy()
+        cached = self._caches_context(X) and _limix_stream.cache_supported(
+            network
+        )
+        entries = handle["members"]
+        permutations = (
+            [entry["permutation"] for entry in entries]
+            if len(present) == len(handle["present"])
+            else _class_permutations(
+                group.n_members,
+                len(present),
+                group.seed,
+                shuffle=self.class_shuffle,
+            )
+        )
+        log_probabilities = []
+        for run in _differentiable.member_runs(
+            members, len(entries), group.n_members
+        ):
+            entry = entries[run]
+            fitted = entry["pipeline"]
+            pipeline = _limix_preprocess.MemberPipeline(
+                fitted.token, fitted.seeds, shuffle=fitted.shuffle
+            ).fit(values)
+            member_context, member_query = pipeline.forward(
+                context, scaled_query
+            )
+            permutation = permutations[run]
+            target = permutation[local_y].astype(np.float32)
+            forward = self._graph_forward(
+                entry, member_context, target, cached=cached
+            )
+            logits = forward(
+                network,
+                member_context,
+                target,
+                member_query,
+                seed=entry["member"].seed,
+                mixed_precision=self.mixed_precision_,
+                task="classification",
+            )[:, : len(present)]
+            scaled = logits.cpu().double() / temperature
+            log_probabilities.append(
+                scaled[..., permutation].log_softmax(dim=-1)
+            )
+        full[:, present] = _differentiable.mean_of_softmaxes(log_probabilities)
+        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+
     def _forward_group(
         self,
         handle: Any,
@@ -579,7 +659,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self,
         entry: dict[str, Any],
         x: Any,
-        y: _typing.FloatArray,
+        y: npt.NDArray[np.floating[Any]],
         *,
         cached: bool,
     ) -> Callable[..., Any]:
@@ -605,7 +685,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         )
 
     def _fitted_cache(
-        self, entry: dict[str, Any], x: Any, y: _typing.FloatArray
+        self, entry: dict[str, Any], x: Any, y: npt.NDArray[np.floating[Any]]
     ) -> list[Any] | None:
         """The member's cache from fit, if the pass gives it fit's context.
 
@@ -624,7 +704,11 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             return None
         same = (
             x.shape == member.x.shape
-            and np.array_equal(x.detach().numpy(), member.x, equal_nan=True)
+            and np.array_equal(
+                x.detach().numpy().astype(member.x.dtype),
+                member.x,
+                equal_nan=True,
+            )
             and np.array_equal(y, member.y)
         )
         return entry["cache"] if same else None
@@ -940,6 +1024,51 @@ def _cls_scaled(
         if transform is not None:
             scaled[:, finite_col] = transform(values[:, finite_col])
     return (scaler, finite_col), np.asarray(scaled, dtype=np.float32)
+
+
+def _cls_scaled_torch(context: Any, query: Any) -> tuple[Any, Any]:
+    """Differentiable twin of :func:`_cls_scaled` in float32 via CPU float64.
+
+    Matches :func:`_cls_scaled` on every finite column (skipping all-NaN
+    columns and pinning constant-column divisors to 1.0) while preserving
+    exact gradients through both tables.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    present_ctx = ~context.isnan()
+    finite_col = present_ctx.any(dim=0)
+    if not bool(finite_col.any()):
+        return context.float().double(), query.float().double()
+    cols = torch.nonzero(finite_col, as_tuple=True)[0]
+    c_sub = context[:, cols]
+    q_sub = query[:, cols]
+    c_mask = present_ctx[:, cols]
+    q_mask = ~q_sub.isnan()
+    col_min = torch.where(c_mask, c_sub, torch.inf).min(dim=0).values
+    col_max = torch.where(c_mask, c_sub, -torch.inf).max(dim=0).values
+    spread = col_max - col_min
+    scale = torch.where(spread == 0, torch.ones_like(spread), spread)
+    fitted_state, _ = _cls_scaled(None, context.detach().numpy())
+    scaler, _ = fitted_state
+    if scaler is not None:
+        expected_range = np.where(
+            scaler.data_range_ == 0.0, 1.0, scaler.data_range_
+        )
+        col_min = _differentiable.pinned(scaler.data_min_, col_min)
+        scale = _differentiable.pinned(expected_range, scale)
+    scaled_c = torch.where(
+        c_mask, (torch.where(c_mask, c_sub, 0.0) - col_min) / scale, torch.nan
+    )
+    scaled_q = torch.where(
+        q_mask, (torch.where(q_mask, q_sub, 0.0) - col_min) / scale, torch.nan
+    )
+    if bool(finite_col.all()):
+        return scaled_c.float().double(), scaled_q.float().double()
+    out_c = torch.full_like(context, torch.nan)
+    out_q = torch.full_like(query, torch.nan)
+    out_c[:, cols] = scaled_c
+    out_q[:, cols] = scaled_q
+    return out_c.float().double(), out_q.float().double()
 
 
 def _free_device_memory(network: Any) -> int | None:

@@ -53,6 +53,7 @@ import threading
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 
 from lazy import _typing
 from lazy.models import _limix_source
@@ -260,11 +261,12 @@ def forward(
 def forward_graph(
     network: Any,
     x_context: Any,
-    y: _typing.FloatArray,
+    y: npt.NDArray[np.floating[Any]],
     x_query: Any,
     *,
     seed: int,
     mixed_precision: bool,
+    task: str = "regression",
 ) -> Any:
     """:func:`forward`, on torch's autograd graph.
 
@@ -277,15 +279,17 @@ def forward_graph(
         network: The loaded network.
         x_context: Preprocessed context features, a torch tensor of shape
             (n_rows, n_features).
-        y: The context's standardized targets, shape (n_rows,).
+        y: The context's standardized targets or class codes, shape
+            (n_rows,).
         x_query: Preprocessed query features, a torch tensor of shape
             (n_queries, n_features).
         seed: The member's seed.
         mixed_precision: Run under autocast (CUDA only).
+        task: ``"regression"`` or ``"classification"``.
 
     Returns:
-        Logits over the network's buckets, a torch tensor of shape
-        (n_queries, n_buckets) that keeps the features' gradients.
+        Logits over the network's buckets or classes, a torch tensor of
+        shape (n_queries, width) that keeps the features' gradients.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
     from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
@@ -296,7 +300,7 @@ def forward_graph(
 
     def logits(rows: Any) -> Any:
         """The queries' logits, from the context and queries stacked."""
-        return _reg_output(network, rows, targets, seed)[0]
+        return _task_output(network, rows, targets, seed, task=task)[0]
 
     with _autocast(device, mixed_precision=mixed_precision):
         return checkpoint.checkpoint(logits, x, use_reentrant=False)
@@ -305,12 +309,13 @@ def forward_graph(
 def forward_graph_cached(
     network: Any,
     x_context: Any,
-    y: _typing.FloatArray,
+    y: npt.NDArray[np.floating[Any]],
     x_query: Any,
     *,
     seed: int,
     mixed_precision: bool,
     cache: list[Any] | None = None,
+    task: str = "regression",
 ) -> Any:
     """:func:`forward_graph`, the context prefilled once without autograd.
 
@@ -331,17 +336,19 @@ def forward_graph_cached(
         network: The loaded network.
         x_context: Preprocessed context features, a torch tensor of shape
             (n_rows, n_features).
-        y: The context's standardized targets, shape (n_rows,).
+        y: The context's standardized targets or class codes, shape
+            (n_rows,).
         x_query: Preprocessed query features, a torch tensor of shape
             (n_queries, n_features).
         seed: The member's seed.
         mixed_precision: Run under autocast (CUDA only).
         cache: What :func:`prefill` returned for this context, targets and
             seed, or None to build it.
+        task: ``"regression"`` or ``"classification"``.
 
     Returns:
-        Logits over the network's buckets, a torch tensor of shape
-        (n_queries, n_buckets) that keeps the queries' gradients.
+        Logits over the network's buckets or classes, a torch tensor of
+        shape (n_queries, width) that keeps the queries' gradients.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
     from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
@@ -351,13 +358,17 @@ def forward_graph_cached(
         device, torch.float32
     )
     targets = _tensor(y, device)
-    encoded = functools.partial(_query_tokens, network, targets, seed)
+    encoded = functools.partial(
+        _query_tokens, network, targets, seed, task=task
+    )
     forward_pass = [True]
 
     def logits(rows: Any) -> Any:
         """The queries' logits against a cache of the context."""
         built = _LazyCache(
-            functools.partial(_prefilled, network, targets, seed, rows)
+            functools.partial(
+                _prefilled, network, targets, seed, rows, task=task
+            )
         )
         # Tensors pass positionally, which the outer checkpoint discards.
         hidden, feature_mask, y_type = checkpoint.checkpoint(
@@ -370,6 +381,7 @@ def forward_graph_cached(
             y_type,
             built if cache is None else cache,
             checkpointed=True,
+            task=task,
         )[0]
         if forward_pass[0]:
             # The recomputation keeps its cache for the layers' own.
@@ -383,22 +395,37 @@ def forward_graph_cached(
 
 
 def _query_tokens(
-    network: Any, targets: Any, seed: int, rows: Any
+    network: Any,
+    targets: Any,
+    seed: int,
+    rows: Any,
+    *,
+    task: str = "regression",
 ) -> tuple[Any, Any, Any]:
     """The query rows of :func:`_encode_rows`, the context's rows first."""
     return _query_rows(
-        len(targets), *_encode_rows(network, rows, targets, seed)
+        len(targets),
+        *_encode_rows(network, rows, targets, seed, task=task),
     )
 
 
-def _prefilled(network: Any, targets: Any, seed: int, rows: Any) -> list[Any]:
+def _prefilled(
+    network: Any,
+    targets: Any,
+    seed: int,
+    rows: Any,
+    *,
+    task: str = "regression",
+) -> list[Any]:
     """:func:`_context_cache` of the context's rows, without autograd."""
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
     with torch.no_grad():
         return _context_cache(
             network,
-            *_encode_rows(network, rows[: len(targets)], targets, seed),
+            *_encode_rows(
+                network, rows[: len(targets)], targets, seed, task=task
+            ),
         )
 
 
@@ -752,7 +779,7 @@ def _add_embeddings(project: Any, x: Any, *, generator: Any = None) -> Any:
     return x
 
 
-def _tensor(values: _typing.FloatArray, device: Any) -> Any:
+def _tensor(values: npt.NDArray[np.floating[Any]], device: Any) -> Any:
     """A float32 tensor on ``device``."""
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 

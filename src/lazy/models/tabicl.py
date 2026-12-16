@@ -985,6 +985,118 @@ class TabICLQuantile(
             quantile_levels(self.n_quantiles_), quantiles
         )
 
+    def _check_differentiable(self, context_moves: bool = False) -> None:
+        if (
+            self._classifies()
+            and self.n_classes_ > self.max_classes[self.version]
+            and not self._uses_lazy_ecoc()
+        ):
+            raise NotImplementedError(
+                "TabICL hierarchical classification (more than "
+                f"{self.max_classes[self.version]} classes) has no "
+                "differentiable forward pass yet (#695)"
+            )
+        super()._check_differentiable(context_moves)
+
+    def _forward_class_group(
+        self,
+        handle: _RegressorGroup,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        del group  # Unused: the handle holds the group's classifiers.
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        full = torch.full(
+            (len(query), self._group_n_classes()),
+            -math.inf,
+            dtype=torch.float64,
+        )
+        present, local_y = np.unique(y, return_inverse=True)
+        if present.size < 2:
+            full[:, int(present[0])] = 0.0
+            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        cached = self._caches_context(X)
+        n_present = int(present.size)
+        run_weights = _runs(handle, members)
+        total_weight = sum(weight for _, weight in run_weights if weight)
+        pooled: Any = 0.0
+        for classifier, (runs, weight) in zip(
+            handle.regressors, run_weights, strict=True
+        ):
+            if not weight:
+                continue
+            self._attach_network(classifier)
+            generator = (
+                _refitted(classifier, X)
+                if context_moves
+                else classifier.ensemble_generator_
+            )
+            views = _differentiable.ensemble_views(
+                generator, X, query, generator.unique_filter_.features_to_keep_
+            )
+            features = _differentiable.ensemble_members(views, generator)
+            patterns: list[Any] = []
+            for configs in generator.ensemble_configs_.values():
+                patterns.extend(pattern for _, pattern in configs)
+            y_members = torch.as_tensor(
+                np.stack([np.asarray(p)[local_y] for p in patterns]),
+                dtype=torch.float32,
+                device=self.device_,
+            )
+            chosen_patterns = patterns
+            inverse: Any = None
+            if runs is not None:
+                ran, inverse = np.unique(runs, return_inverse=True)
+                features = features[ran]
+                y_members = y_members[ran]
+                chosen_patterns = [patterns[r] for r in runs]
+            features = features.to(self.device_)
+            cache_mode = (
+                "kv"
+                if classifier.kv_cache is True
+                else str(classifier.kv_cache)
+            )
+            with _lending(classifier):
+                model = classifier.model_
+                _differentiable.frozen(model)
+                with torch.autocast(
+                    torch.device(self.device_).type,
+                    dtype=torch.float16,
+                    enabled=self.mixed_precision_,
+                ):
+                    if cached:
+                        out = _cached_forward(
+                            model,
+                            features,
+                            y_members,
+                            cache_mode=cache_mode,
+                            return_logits=True,
+                            inference_config=classifier.inference_config_,
+                        )
+                    else:
+                        out = _training_forward(model, features, y_members)[
+                            ..., :n_present
+                        ]
+            if inverse is not None:
+                out = out[torch.as_tensor(inverse, device=out.device)]
+            avg: Any = 0.0
+            for member_out, pattern in zip(
+                out.float(), chosen_patterns, strict=True
+            ):
+                avg = avg + member_out[..., pattern]
+            avg = avg / len(chosen_patterns)
+            pooled = pooled + (weight / total_weight) * avg.cpu().double()
+        full[:, np.asarray(present, dtype=np.intp)] = (
+            pooled / self._temperature()
+        )
+        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+
     def _forward_group(
         self,
         handle: _RegressorGroup,
@@ -1065,7 +1177,9 @@ class TabICLQuantile(
             handle.regressors for handle in self.handles_
         )
         return all(
-            set(regressor.ensemble_generator_.ensemble_configs_)
+            not hasattr(regressor, "root_")
+            and hasattr(regressor, "ensemble_generator_")
+            and set(regressor.ensemble_generator_.ensemble_configs_)
             <= {"none", "power"}
             for regressor in regressors
         )
@@ -1845,17 +1959,16 @@ def _training_forward(model: Any, members: Any, y_train: Any) -> Any:
         model: Upstream's network, frozen.
         members: The members' context rows then query rows, shape
             (n_members, n_rows + n_queries, n_kept).
-        y_train: The context's standardized targets, shape (n_rows,).
+        y_train: The context's standardized targets or class codes, shape
+            (n_rows,) or (n_members, n_rows).
 
     Returns:
-        The queries' raw outputs, shape (n_members, n_queries,
-        n_quantiles).
+        The queries' raw outputs, shape (n_members, n_queries, width).
     """
+    y_batch = y_train.expand(len(members), -1) if y_train.ndim == 1 else y_train
     model.train()
     try:
-        return model._train_forward(  # noqa: SLF001 - upstream's.
-            members, y_train.expand(len(members), -1)
-        )
+        return model._train_forward(members, y_batch)  # noqa: SLF001 - upstream's.
     finally:
         model.eval()
 
@@ -1879,7 +1992,15 @@ class _DirectInference:
         return forward_fn(**inputs)
 
 
-def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
+def _cached_forward(
+    model: Any,
+    members: Any,
+    y_train: Any,
+    *,
+    cache_mode: str = "kv",
+    return_logits: bool = False,
+    inference_config: Any = None,
+) -> Any:
     """The queries' outputs against a cache of the context, on the graph.
 
     :class:`_DirectInference` takes the place of every module's manager for
@@ -1895,29 +2016,44 @@ def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
         model: Upstream's network, frozen, in evaluation mode.
         members: The members' context rows then query rows, shape
             (n_members, n_rows + n_queries, n_kept).
-        y_train: The context's standardized targets, shape (n_rows,).
+        y_train: The context's standardized targets or class codes, shape
+            (n_rows,) or (n_members, n_rows).
+        cache_mode: ``"kv"`` or ``"repr"``.
+        return_logits: Forwarded to ``forward_with_cache`` when classifying.
+        inference_config: Optional upstream ``InferenceConfig``.
 
     Returns:
-        The queries' raw outputs, shape (n_members, n_queries,
-        n_quantiles).
+        The queries' raw outputs, shape (n_members, n_queries, width).
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    n_context = len(y_train)
+    n_context = y_train.shape[-1]
+    y_batch = y_train.expand(len(members), -1) if y_train.ndim == 1 else y_train
     parts = [part for part in model.modules() if hasattr(part, "inference_mgr")]
     managers = [part.inference_mgr for part in parts]
     for part in parts:
         part.inference_mgr = _DirectInference()
+    kwargs: dict[str, Any] = (
+        {}
+        if inference_config is None
+        else {"inference_config": inference_config}
+    )
+    if return_logits:
+        kwargs["return_logits"] = True
     try:
         with torch.no_grad():
             model.forward_with_cache(
                 X_train=members[:, :n_context],
-                y_train=y_train.expand(len(members), -1),
+                y_train=y_batch,
                 store_cache=True,
-                cache_mode="kv",
+                cache_mode=cache_mode,
+                **kwargs,
             )
         return model.forward_with_cache(
-            X_test=members[:, n_context:], use_cache=True, store_cache=False
+            X_test=members[:, n_context:],
+            use_cache=True,
+            store_cache=False,
+            **kwargs,
         )
     finally:
         for part, manager in zip(parts, managers, strict=True):

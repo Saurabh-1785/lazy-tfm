@@ -58,6 +58,7 @@ from sklearn.utils import validation
 
 from lazy import _calibration
 from lazy import _compat
+from lazy import _inputs
 from lazy import _typing
 from lazy import _warnings
 from lazy import base
@@ -840,6 +841,41 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             f"{type(self).__name__} has no differentiable forward pass"
         )
 
+    def _forward_class_group(
+        self,
+        handle: Any,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        """Predicts one group's class distribution on torch's autograd graph.
+
+        Args:
+            handle: What :meth:`_fit_class_group` returned for the group.
+            X: Prepared context features on the graph, shape (n_rows, p).
+            y: Integer class codes in ``[0, n_classes_)``, shape (n_rows,).
+            query: Prepared query features on the graph, shape (n_queries, p).
+            group: The group's member specification.
+            context_moves: Whether ``X`` differs from the context at fit.
+            members: Zero-based positions within ``group`` to run, or None.
+
+        Returns:
+            Log-probabilities or logits over all ``n_classes_`` columns as
+            a :class:`~lazy.models._differentiable.TorchCategorical`, with
+            ``-inf`` in classes absent from the group.
+
+        Raises:
+            NotImplementedError: Unless the backend implements it.
+        """
+        del handle, X, y, query, group, context_moves, members
+        raise NotImplementedError(
+            f"{type(self).__name__} has no differentiable classification pass"
+        )
+
     def _differentiable_density(
         self,
         query: Any,
@@ -848,7 +884,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         *,
         context_moves: bool = False,
         members: Sequence[int] | None = None,
-    ) -> _differentiable.TorchMixture | _differentiable.TorchQuantiles:
+    ) -> _differentiable.TorchDistribution:
         """The model's densities for ``query``, on torch's autograd graph.
 
         Every group runs on ``X`` and ``y`` through
@@ -901,8 +937,18 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         chosen = None if members is None else self._chosen_members(members)
         with own_precision():
             self._restore_caches()
-        y = np.asarray(y, dtype=np.float64)
-        shapes = (tuple(query.shape[1:]), tuple(X.shape), y.shape)
+        classifies = self._classifies()
+        if classifies:
+            targets: Any = _inputs.label_codes(
+                y, self.classes_, n_rows=self.n_context_, warn=False
+            )
+            if np.ndim(y) != 1 and (np.ndim(y) != 2 or np.shape(y)[1] != 1):
+                raise ValueError(
+                    f"y must have one class per row; got shape {np.shape(y)}"
+                )
+        else:
+            targets = np.asarray(y, dtype=np.float64)
+        shapes = (tuple(query.shape[1:]), tuple(X.shape), targets.shape)
         expected = (
             (self.n_features_in_,),
             (self.n_context_, self.n_features_in_),
@@ -924,9 +970,14 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     f"{name} must have no NaN: {type(self).__name__}'s"
                     " differentiable pass has no rule for a missing value"
                 )
-        trimmed = self.member_combination == "quantile_trimmed_average"
+        trimmed = (
+            not classifies
+            and self.member_combination == "quantile_trimmed_average"
+        )
         forward_members: Callable[..., Any] = self._forward_members
-        forward_group: Callable[..., Any] = self._forward_group
+        forward_group: Callable[..., Any] = (
+            self._forward_class_group if classifies else self._forward_group
+        )
         if context_moves:
             # Only then, so that a hook written before the argument still
             # serves a context that does not move.
@@ -934,9 +985,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 forward_members, context_moves=True
             )
             forward_group = functools.partial(forward_group, context_moves=True)
-        # Histograms, or quantiles under "quantile_average"; each member's
-        # quantiles under a trim, which spans every member run, as
-        # predicting.
+        # Histograms, quantiles, or categoricals; each member's quantiles
+        # under a trim, which spans every member run, as predicting.
         parts: list[Any] = []
         # The members each group runs.
         counts = []
@@ -966,7 +1016,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             args = (
                 handle,
                 self._prepare(X[rows], group, fitted, clipper),
-                y[rows],
+                targets[rows],
                 self._prepare(query, group, fitted, clipper),
                 group,
             )
@@ -980,13 +1030,25 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 parts.extend(answers)
             else:
                 parts.append(forward_group(*args, **some))
+        weights = (
+            None if chosen is None else np.array(counts, float) / sum(counts)
+        )
+        if classifies:
+            pool_weights = self._group_weights() if weights is None else weights
+            pooled = _differentiable.TorchCategorical.mixture(
+                parts, pool_weights, ordered=self.ordered_
+            )
+            prior_weights = getattr(self, "class_prior_weights_", None)
+            if prior_weights is not None:
+                return pooled.reweighted(prior_weights)
+            return pooled
         return self._pooled(
             parts,
             _differentiable.TorchQuantiles,
             lambda parts, weights: _differentiable.TorchMixture(
                 tuple(parts), weights
             ),
-            None if chosen is None else np.array(counts, float) / sum(counts),
+            weights,
         )
 
     def _chosen_members(self, members: Sequence[int]) -> set[int]:
@@ -1050,6 +1112,19 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"{self.display_name} {self.version} has no differentiable "
                 f"forward pass; its versions with one: {', '.join(versions)}"
             )
+        if self._classifies():
+            cls_hook = ContextEnsembleEstimator._forward_class_group
+            if type(self)._forward_class_group is cls_hook:  # noqa: SLF001
+                raise NotImplementedError(
+                    f"{type(self).__name__} has no differentiable "
+                    "classification pass"
+                )
+            if self._uses_lazy_ecoc():
+                raise NotImplementedError(
+                    f"{type(self).__name__} has no differentiable pass for "
+                    "LAZY's ECOC classification (class_extension='ecoc') yet "
+                    "(#695)"
+                )
         none = self.native_transforms.get("none")
         advice = (
             "fit with transforms=('none',) and outlier_threshold=None, on "
@@ -1057,6 +1132,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         )
         if hasattr(self, "constant_target_"):
             problem = "a target that is not constant"
+        elif self._classifies() and self.n_classes_ == 1:
+            problem = "more than one class"
         elif not self._differentiates_own_recipe() and (
             (
                 self.outlier_threshold_ is not None

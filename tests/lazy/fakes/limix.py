@@ -153,13 +153,22 @@ def _logits(network, member, queries, **kwargs):
     return fakes.bucket_logits(signal, network._reg_borders.values.size - 1)
 
 
-def _logits_graph(network, x_context, y, x_query, *, seed, mixed_precision):
+def _logits_graph(
+    network,
+    x_context,
+    y,
+    x_query,
+    *,
+    seed,
+    mixed_precision,
+    task="regression",
+):
     """:func:`_logits` on torch's graph, for the same features.
 
     A missing value is skipped as :func:`fakes.response` skips it, and no
     ``NaN`` reaches the arithmetic, so its gradient is 0.
     """
-    del y, seed, mixed_precision  # Unused, as in _logits.
+    del seed, mixed_precision  # Unused, as in _logits.
     import torch  # noqa: PLC0415 - optional extra.
 
     place = torch.as_tensor(_place(x_query.shape[1]), dtype=x_query.dtype)
@@ -169,6 +178,29 @@ def _logits_graph(network, x_context, y, x_query, *, seed, mixed_precision):
     deviation = torch.where(present, x_context, centre) - centre
     spread = (deviation.square().sum() / present.sum()).sqrt()
     spread = torch.where(spread > 0, spread, 1.0)
+    if task == "classification":
+        ctx_obs = ~x_context.isnan()
+        ctx_count = ctx_obs.sum(dim=1)
+        ctx_mean = torch.where(ctx_obs, x_context, 0.0).sum(
+            dim=1
+        ) / ctx_count.clamp(min=1)
+        ctx_sig = torch.tanh(
+            torch.where(ctx_count > 0, (ctx_mean - centre) / spread, 0.0)
+        )
+        q_obs = ~x_query.isnan()
+        q_count = q_obs.sum(dim=1)
+        q_mean = torch.where(q_obs, x_query, 0.0).sum(dim=1) / q_count.clamp(
+            min=1
+        )
+        q_sig = torch.tanh(
+            torch.where(q_count > 0, (q_mean - centre) / spread, 0.0)
+        )
+        codes = np.asarray(y, dtype=int)
+        logits = torch.full((len(x_query), 10), -30.0, dtype=torch.float32)
+        for code in np.unique(codes):
+            mean = ctx_sig[codes == code].mean()
+            logits[:, int(code)] = (-4.0 * (q_sig - mean) ** 2).float()
+        return logits
     observed = ~x_query.isnan()
     count = observed.sum(dim=1)
     mean = torch.where(observed, x_query, 0.0).sum(dim=1) / count.clamp(min=1)
