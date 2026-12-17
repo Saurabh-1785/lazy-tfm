@@ -2521,6 +2521,9 @@ def test_each_buildup_metric_gets_a_sidebar_of_bars_in_its_colour(data, model):
     ):
         assert sidebar.get_title(loc="left") == metric.label
         assert isinstance(sidebar.xaxis.get_major_locator(), ticker.MaxNLocator)
+        low, high = sidebar.get_xlim()
+        visible = [tick for tick in sidebar.get_xticks() if low <= tick <= high]
+        assert len(visible) <= 3
         np.testing.assert_allclose(
             [bar.get_width() for bar in sidebar.patches], np.diff(scores)
         )

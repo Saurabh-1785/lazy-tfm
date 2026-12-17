@@ -2115,7 +2115,7 @@ def _sidebar(
     if log:
         _figures.decade_ticks(ax, linthresh)
     else:
-        ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=4))
+        ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=2, min_n_ticks=2))
     # The units go on a line of their own, since a sidebar is narrow.
     ax.set_xlabel(
         f"change\n({metric.units})" + ("\n(symlog)" if log else ""),
