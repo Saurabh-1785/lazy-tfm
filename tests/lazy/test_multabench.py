@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""MulTaBench's regression datasets, loaded through lazy.datasets.
+"""MulTaBench datasets loaded through lazy.datasets.
 
 A fake Hub serves a small table and a shard of images in place of each
 repository, so the loader runs offline; it needs pyarrow to write the
@@ -12,6 +12,7 @@ import hashlib
 import os
 import pathlib
 import sys
+import warnings
 import zipfile
 
 import numpy as np
@@ -19,6 +20,8 @@ import pandas as pd
 from PIL import Image
 import pytest
 
+import lazy
+from lazy import _inputs
 from lazy import _multabench
 from lazy import datasets
 
@@ -53,10 +56,79 @@ SPLIT_DIGESTS = {
 """The first 16 hex digits of the SHA-256 of each split's training rows,
 -1, then its test rows, as int64, from multabench 0.2.1, by (rows, size)."""
 
+CLASS_SPLIT_DIGESTS = {
+    "balanced_300": (
+        np.tile(["a", "b", "c"], 100),
+        "10k",
+        (
+            "dd8504b1038a87c1",
+            "969538f1bdfefcb7",
+            "e9777994ad4d4c2f",
+            "90c6ce530c226ecb",
+            "5a0b82e7c0d4f0ea",
+            "55bdf299f4f555b1",
+        ),
+    ),
+    "capped_31k": (
+        np.array(["a"] * 20_000 + ["b"] * 10_950 + ["c"] * 50),
+        "10k",
+        (
+            "db8ce3b812cd3ff6",
+            "8537a53c5e34760f",
+            "45cacd6454e4b954",
+            "c19a3f8d4d27e166",
+            "7b811ae24d758773",
+            "04dd36ffe896ce20",
+        ),
+    ),
+    "capped_31k_full": (
+        np.array(["a"] * 20_000 + ["b"] * 10_950 + ["c"] * 50),
+        "full",
+        (
+            "d829f304fc81c64c",
+            "ab22fc0c0ef235b7",
+            "5a86168d402dbcb6",
+            "a5f8412f73808bcd",
+            "16b24e34a2f98da0",
+            "e064e34b835763f1",
+        ),
+    ),
+    "rare_cv_fallback": (
+        np.array(["a"] * 15 + ["b"] * 13 + ["c"] * 2),
+        "10k",
+        (
+            "398d58a1a7835ccc",
+            "d2c20f7982009a2b",
+            "06441f5dfc70bc3e",
+            "2177ebe482f2c6c6",
+            "4147bd3ec1b8a7a4",
+            "7905f0cc0c520ac5",
+        ),
+    ),
+    "rare_cap_fallback": (
+        np.array(["a"] * 25_000 + ["b"] * 5_997 + ["c"] * 3),
+        "10k",
+        (
+            "d9ce391fac564511",
+            "f2c2edb1104f4a43",
+            "083594ac9a3cc97b",
+            "70ab0379ed1069d1",
+            "803b63547bb18585",
+            "bfc3d3d91e1f8933",
+        ),
+    ),
+}
+"""Stratified and rare-class fallback digests from multabench 0.2.1."""
+
 
 def _frame(table):
     """A small table with the dataset's target and image column."""
     rng = np.random.default_rng(0)
+    target = (
+        pd.array(["a", "b", "c"] * (N_ROWS // 3), dtype="string")
+        if table.task == "classification"
+        else rng.normal(size=N_ROWS)
+    )
     frame = pd.DataFrame(
         {
             "notes": pd.array(
@@ -65,7 +137,7 @@ def _frame(table):
             ),
             "kind": pd.Categorical(["a", "b"] * (N_ROWS // 2)),
             "count": rng.integers(0, 9, N_ROWS),
-            table.target: rng.normal(size=N_ROWS),
+            table.target: target,
         }
     )
     if table.image_column is not None:
@@ -175,6 +247,15 @@ def test_the_split_is_multabenchs(n_rows, size):
         assert hashlib.sha256(rows.tobytes()).hexdigest()[:16] == expected
 
 
+@pytest.mark.parametrize("case", sorted(CLASS_SPLIT_DIGESTS))
+def test_the_classification_split_is_multabenchs(case):
+    labels, size, digests = CLASS_SPLIT_DIGESTS[case]
+    for fold, expected in enumerate(digests):
+        train, test = _multabench.split(len(labels), fold, size, y=labels)
+        rows = np.concatenate([train, [-1], test]).astype(np.int64)
+        assert hashlib.sha256(rows.tobytes()).hexdigest()[:16] == expected
+
+
 @pytest.mark.parametrize(
     ("options", "message"),
     [
@@ -212,17 +293,99 @@ def test_without_pyarrow_the_extra_is_named(monkeypatch, tmp_path):
         datasets.load_dataset("multabench_book_price", data_home=tmp_path)
 
 
-def test_every_regression_dataset_is_listed_with_its_source():
+def test_every_dataset_is_listed_with_its_source():
     table = datasets.list_datasets()
     names = [n for n in table.index if n.startswith("multabench_")]
-    assert len(names) == 40
+    assert len(names) == 80
+    assert table.loc[names, "task"].value_counts().to_dict() == {
+        "regression": 40,
+        "classification": 40,
+    }
     images = [n for n in names if "image" in table.loc[n, "description"]]
-    assert len(images) == 20
+    assert len(images) == 40
     for name in names:
         pinned = _multabench.DATASETS[name.removeprefix("multabench_")]
         assert len(pinned.revision) == 40
         assert table.loc[name, "url"].endswith(f"multabench/{pinned.repo}")
         assert pinned.source in table.loc[name, "license"]
+        if pinned.task == "classification":
+            assert pinned.n_classes is not None and pinned.n_classes >= 2
+        else:
+            assert pinned.n_classes is None
+
+
+def test_classification_parquet_strips_ordered_and_unused_categories(
+    hub, monkeypatch
+):
+    imdb = _multabench.DATASETS["imdb_genre"]
+    frame = pd.DataFrame(
+        {
+            "notes": [f"row {i}" for i in range(N_ROWS)],
+            imdb.target: pd.Series(
+                pd.Categorical(
+                    ["a", "b", "c"] * (N_ROWS // 3),
+                    categories=["c", "b", "a", "unused"],
+                    ordered=True,
+                )
+            ),
+        }
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_frame", lambda table: frame)
+    dataset = datasets.load_dataset("multabench_imdb_genre", images=False)
+    assert hub[0]["filename"] == "data.parquet"
+    assert isinstance(dataset.y, pd.Categorical)
+    assert not dataset.y.ordered
+    assert set(dataset.y.categories) == {"a", "b", "c"}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert _inputs.resolve_task("auto", dataset.y) == "classification"
+    assert not caught
+
+
+def test_classification_split_handles_small_remainders_nans_and_empty():
+    rows = np.arange(5050)
+    y_many = np.repeat(np.arange(100), 51)[:5050]
+    kept = _multabench._cap(rows, 5000, 42, y=y_many)
+    assert len(kept) == 5000
+
+    y_nan = np.array(["a", np.nan] * (N_ROWS // 2), dtype=object)
+    train, test = _multabench.split(N_ROWS, 0, "10k", y=y_nan)
+    assert len(train) + len(test) == N_ROWS
+
+    assert _multabench._class_stats(np.array([], dtype=object)) == (0, 0)
+
+
+def test_classification_datasets_load_categorical_and_split(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "home"))
+    chexpert = _multabench.DATASETS["chexpert"]
+    fake_y = pd.Series([-1.0, 0.0, 1.0] * (N_ROWS // 3), name=chexpert.target)
+    monkeypatch.setattr(
+        _multabench,
+        "_read",
+        lambda table, folder: pd.DataFrame(
+            {"notes": ["x"] * N_ROWS, table.target: fake_y}
+        ),
+    )
+    dataset = datasets.load_dataset("multabench_chexpert", images=False)
+    assert dataset.task == "classification"
+    assert isinstance(dataset.y, pd.Categorical)
+    assert not dataset.y.ordered
+    assert list(dataset.y.categories) == [-1.0, 0.0, 1.0]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert _inputs.resolve_task("auto", dataset.y) == "classification"
+    assert not caught
+
+    train, test = datasets.load_dataset(
+        "multabench_chexpert", images=False, split=True, fold=2
+    )
+    rows = _multabench.split(N_ROWS, 2, "10k", y=dataset.y)
+    assert train.X.index.tolist() == rows[0].tolist()
+    assert test.X.index.tolist() == rows[1].tolist()
+    assert isinstance(train.y, pd.Categorical) and not train.y.ordered
 
 
 @pytest.mark.skipif(
@@ -233,7 +396,45 @@ def test_the_real_data_loads_as_multabench_states():
     dataset = datasets.load_dataset("multabench_chocolate_bar_ratings")
     row = datasets.list_datasets().loc["multabench_chocolate_bar_ratings"]
     assert dataset.X.shape == (row["n_rows"], row["n_features"])
+    assert dataset.task == row["task"] == "regression"
     assert set(dataset.modalities.values()) == {"text"}
+
+    cls = datasets.load_dataset("multabench_imdb_genre")
+    cls_row = datasets.list_datasets().loc["multabench_imdb_genre"]
+    assert cls.X.shape == (cls_row["n_rows"], cls_row["n_features"])
+    assert cls.task == cls_row["task"] == "classification"
+    assert isinstance(cls.y, pd.Categorical) and not cls.y.ordered
+    assert len(cls.y.categories) == _multabench.DATASETS["imdb_genre"].n_classes
+    assert len(cls.y.unique()) == len(cls.y.categories)
+    train, test = datasets.load_dataset("multabench_imdb_genre", split=True)
+    assert len(train) + len(test) == cls_row["n_rows"]
+
+
+@pytest.mark.checkpoint
+@pytest.mark.skipif(
+    os.environ.get("LAZY_RUN_NETWORK_TESTS") != "1",
+    reason="set LAZY_RUN_NETWORK_TESTS=1 to run tests that download data",
+)
+def test_a_real_multabench_classifier_fits_with_auto_task():
+    train, test = datasets.load_dataset("multabench_imdb_genre", split=True)
+    tab = lazy.Tabularizer({col: "text_statistics" for col in train.modalities})
+    pipe = lazy.make_pipeline(
+        tab,
+        lazy.LazyModel(
+            "tabpfn",
+            version="v3.5-fast",
+            n_estimators=2,
+            device="cpu",
+            progress=False,
+            random_state=0,
+        ),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pipe.fit(train.X, train.y)
+    assert not caught
+    assert pipe.named_steps["lazymodel"].task_ == "classification"
+    assert pipe.predict_proba(test.X[:16]).shape == (16, 2)
 
 
 def test_shards_without_an_images_folder_are_reported(hub, monkeypatch):

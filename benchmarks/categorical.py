@@ -40,7 +40,11 @@ DATASETS = (
     "bike_sharing",
     "kings_county",
     "wine_quality",
-    *(f"multabench_{name}" for name in sorted(_multabench.DATASETS)),
+    *(
+        f"multabench_{name}"
+        for name in sorted(_multabench.DATASETS)
+        if _multabench.DATASETS[name].task == "regression"
+    ),
 )
 """lazy's datasets with categorical columns. diamonds is left out: its
 categorical columns are ordered, so every arm reads them as codes."""

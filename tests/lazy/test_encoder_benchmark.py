@@ -263,7 +263,11 @@ def _classes_table(name, data_home, images):
     )
     # 60, 24 and 6 rows.
     y = np.repeat(np.array(["common", "middling", "rare"]), [60, 24, 6])
-    return X, rng.permutation(y), {"notes": "text"}
+    return (
+        X,
+        pd.Categorical(rng.permutation(y), ordered=False),
+        {"notes": "text"},
+    )
 
 
 def test_a_table_of_classes_gets_class_scores_on_stratified_folds(
@@ -388,6 +392,13 @@ def test_every_class_survives_a_small_training_cut_of_every_fold(benchmark):
         assert len(train) == 1000
         assert set(y[train]) == set(PLASTICC_CLASSES), fold
         assert len(test) == 5000
+
+
+def test_float_labeled_categorical_target_resolves_to_classification(
+    benchmark,
+):
+    assert benchmark._task(pd.Categorical([-1.0, 0.0, 1.0])) == "classification"
+    assert "plasticc_ddf_classes" in benchmark.DATASETS
 
 
 def _load_common():
