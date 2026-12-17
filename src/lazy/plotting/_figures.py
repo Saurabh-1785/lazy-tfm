@@ -420,6 +420,19 @@ def quiet_colorbar(bar: typing.Any, size: str) -> None:
     )
 
 
+def compact_linear_ticks(ax: mpl_axes.Axes, *, nbins: int = 2) -> None:
+    """Limits linear x-ticks on narrow bar panels and uses scientific offsets.
+
+    Args:
+        ax: The axes of the panel.
+        nbins: Maximum number of intervals between ticks.
+    """
+    ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=nbins, min_n_ticks=2))
+    formatter = ticker.ScalarFormatter(useMathText=True)
+    formatter.set_powerlimits((-2, 3))
+    ax.xaxis.set_major_formatter(formatter)
+
+
 def split_bars(
     ax: mpl_axes.Axes,
     positions: npt.NDArray[np.float64],

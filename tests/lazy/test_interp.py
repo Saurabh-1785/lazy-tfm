@@ -2520,7 +2520,7 @@ def test_each_buildup_metric_gets_a_sidebar_of_bars_in_its_colour(data, model):
         built.metrics, drawn.axes[1:], built.scores, strict=True
     ):
         assert sidebar.get_title(loc="left") == metric.label
-        assert isinstance(sidebar.xaxis.get_major_locator(), ticker.MaxNLocator)
+        assert type(sidebar.xaxis.get_major_locator()) is ticker.MaxNLocator
         low, high = sidebar.get_xlim()
         visible = [tick for tick in sidebar.get_xticks() if low <= tick <= high]
         assert len(visible) <= 3
@@ -2530,6 +2530,26 @@ def test_each_buildup_metric_gets_a_sidebar_of_bars_in_its_colour(data, model):
         assert {
             colors.to_hex(bar.get_facecolor()) for bar in sidebar.patches
         } == {_interp_style.METRIC_COLORS[metric.name]}
+
+    # Small 4-decimal changes still render compactly without colliding labels.
+    small = dataclasses.replace(
+        built,
+        scores=np.array([[1.0, 0.99985, 0.99972, 0.99970]] * len(metrics)),
+    )
+    small_plot = small.plot()
+    small_plot.figure.canvas.draw()
+    renderer = small_plot.figure.canvas.get_renderer()
+    for sidebar in small_plot.axes[1:]:
+        low, high = sidebar.get_xlim()
+        boxes = [
+            tick.label1.get_window_extent(renderer)
+            for tick in sidebar.xaxis.get_major_ticks()
+            if low <= tick.get_loc() <= high and tick.label1.get_text()
+        ]
+        assert len(boxes) <= 3
+        for left, right in zip(boxes, boxes[1:], strict=False):
+            assert left.x1 < right.x0
+    plt.close(small_plot.figure)
 
 
 def test_the_buildup_plot_names_the_units_the_stage_and_the_order(data, model):

@@ -214,11 +214,29 @@ def test_a_column_with_no_values_below_it_draws_its_item_alone():
     assert "use a gradient method" not in barrier_title
 
 
-def test_narrow_bar_panel_limits_linear_ticks_to_at_most_four_bins():
-    drawn = plotting.plot_row(_explanation(), 0, X=_films())
-    locator = drawn.panels["tabular"].xaxis.get_major_locator()
-    assert isinstance(locator, ticker.MaxNLocator)
-    assert locator.view_limits is not None
+def test_narrow_bar_panel_limits_linear_ticks_and_avoids_overlap():
+    small = _explanation()
+    small.values[0, 0, :2] = [-0.00014, 0.00012]
+    long_exp = dataclasses.replace(
+        small,
+        feature_names=("very_long_feature_name_x", *FEATURES[1:]),
+        sources=("very_long_feature_name_x", *FEATURES[1:]),
+    )
+    drawn = plotting.plot_row(long_exp, 0, X=_films())
+    ax = drawn.panels["tabular"]
+    locator = ax.xaxis.get_major_locator()
+    assert type(locator) is ticker.MaxNLocator
+    drawn.figure.canvas.draw()
+    renderer = drawn.figure.canvas.get_renderer()
+    low, high = ax.get_xlim()
+    boxes = [
+        tick.label1.get_window_extent(renderer)
+        for tick in ax.xaxis.get_major_ticks()
+        if low <= tick.get_loc() <= high and tick.label1.get_text()
+    ]
+    assert 2 <= len(boxes) <= 3
+    for left, right in zip(boxes, boxes[1:], strict=False):
+        assert left.x1 < right.x0
     symlog_exp = _explanation()
     symlog_exp.values[0, 0, 0] = 1e4
     drawn_symlog = plotting.plot_row(symlog_exp, 0, X=_films())

@@ -4758,6 +4758,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 remedy,
                 rounding,
             )
+    sub_batch = _item_sub_batch(path.leaves)
     # Inside torch.no_grad() too, which would build no graph. The context
     # takes no gradient, so a backend may encode it once, without autograd.
     with (
@@ -4788,20 +4789,19 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 [np.zeros_like(h[:, rows]) for h in gradients] if halved else []
             )
             density_input: Any
-            table_grads: list[tuple[Any, ...]] | None = None
-            sub_batch = _item_sub_batch(path.leaves)
             total_points = n_points * count
-            if sub_batch is not None and total_points > sub_batch:
+            chunked = sub_batch is not None and total_points > sub_batch
+            if chunked:
+                assert sub_batch is not None
                 # Encode item leaves in micro-batches so integrated_gradients
                 # bounds peak VRAM while keeping exact soft_rank_offsets.
                 with torch.no_grad():
-                    encoded = _concat_tables(
+                    density_input = _concat_tables(
                         [
                             path.table([p[s : s + sub_batch] for p in points])
                             for s in range(0, total_points, sub_batch)
                         ]
                     )
-                density_input = _detach_tables(encoded)
             else:
                 density_input = path.table(points)
             density = path.density(density_input, context)
@@ -4852,7 +4852,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                         remedy,
                         rounding,
                     )
-            if sub_batch is not None and total_points > sub_batch:
+            if chunked:
+                assert sub_batch is not None
                 table_leaves = _flatten_tables(density_input)
                 table_grads = [
                     torch.autograd.grad(
@@ -4863,26 +4864,47 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                     )
                     for index, value in enumerate(values)
                 ]
-                metric_grads = _chunk_table_gradients(
-                    path, points, table_grads, sub_batch
+                metric_summed = _chunk_table_gradients(
+                    path,
+                    points,
+                    table_grads,
+                    weights,
+                    n_baseline,
+                    count,
+                    sub_batch,
                 )
             else:
-                metric_grads = [
-                    [
-                        None
-                        if gradient is None
-                        else gradient.detach().cpu().numpy()
-                        for gradient in torch.autograd.grad(
-                            value.sum(),
-                            points,
-                            retain_graph=index < n_metrics - 1,
-                            allow_unused=True,
-                        )
-                    ]
-                    for index, value in enumerate(values)
-                ]
-            for index, found in enumerate(metric_grads):
-                for position, (gradient, offset, gone, held, axes) in enumerate(
+                metric_summed = []
+                for index, value in enumerate(values):
+                    grad_tuple = torch.autograd.grad(
+                        value.sum(),
+                        points,
+                        retain_graph=index < n_metrics - 1,
+                        allow_unused=True,
+                    )
+                    row_summed: list[npt.NDArray[np.float64] | None] = []
+                    for gradient, offset in zip(
+                        grad_tuple, filled, strict=True
+                    ):
+                        if gradient is None:
+                            row_summed.append(None)
+                        else:
+                            grad_np = gradient.detach().cpu().numpy()
+                            along = grad_np.reshape(n_points, *offset.shape)[
+                                n_baseline:
+                            ]
+                            row_summed.append(
+                                np.tensordot(weights, along, axes=1)
+                            )
+                    metric_summed.append(row_summed)
+            for index, found in enumerate(metric_summed):
+                for position, (
+                    summed,
+                    offset,
+                    gone,
+                    held,
+                    axes,
+                ) in enumerate(
                     zip(
                         found,
                         filled,
@@ -4892,20 +4914,13 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                         strict=True,
                     )
                 ):
-                    if gradient is not None:
-                        along = gradient.reshape(n_points, *offset.shape)[
-                            n_baseline:
-                        ]
-                        summed = np.where(
-                            gone,
-                            0.0,
-                            np.tensordot(weights, along, axes=1) * offset,
-                        )
+                    if summed is not None:
+                        scaled = np.where(gone, 0.0, summed * offset)
                         if axes:
-                            summed = summed.sum(axis=tuple(a + 1 for a in axes))
-                        held[index, rows] = summed[0]
+                            scaled = scaled.sum(axis=tuple(a + 1 for a in axes))
+                        held[index, rows] = scaled[0]
                         if halved:
-                            gap_parts[position][index] = summed[1]
+                            gap_parts[position][index] = scaled[1]
             if halved:
                 gap[:, rows] = _by_column(
                     path.leaves,
@@ -5009,7 +5024,7 @@ def _flatten_tables(tables: Any) -> list[Any]:
 
 
 def _concat_tables(parts: Sequence[Any]) -> Any:
-    """Concatenates nested table structures along the batch axis."""
+    """Concatenates nested table structures as detached gradient leaves."""
     first = parts[0]
     if isinstance(first, (list, tuple)):
         return type(first)(
@@ -5018,34 +5033,39 @@ def _concat_tables(parts: Sequence[Any]) -> Any:
         )
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    return first if len(parts) == 1 else torch.cat(list(parts), dim=0)
-
-
-def _detach_tables(tables: Any) -> Any:
-    """Returns detached gradient-enabled leaves in the same nested structure."""
-    if isinstance(tables, (list, tuple)):
-        return type(tables)(_detach_tables(item) for item in tables)
-    return tables.detach().requires_grad_()
+    joined = first if len(parts) == 1 else torch.cat(list(parts), dim=0)
+    return joined.detach().requires_grad_()
 
 
 def _chunk_table_gradients(
     path: _paths.Path,
     points: Sequence[Any],
     table_grads: Sequence[Sequence[Any]],
+    weights: npt.NDArray[np.float64],
+    n_baseline: int,
+    count: int,
     sub_batch: int,
 ) -> list[list[npt.NDArray[np.float64] | None]]:
-    """Backpropagates table gradients through ``path.table`` in micro-batches.
+    """Backpropagates and contracts table gradients in micro-batches.
+
+    Skips baseline path points (``[0 : n_baseline * count]``) and reduces
+    each micro-batch directly across steps via ``weights`` into arrays of
+    shape ``(len(weights), count, ...)`` so peak host memory does not grow
+    with ``n_steps``.
 
     Args:
         path: The differentiable path from raw inputs to density inputs.
         points: Input leaf tensors of shape ``(total, ...)``.
         table_grads: Gradients with respect to flattened table leaves, one
             sequence per metric.
-        sub_batch: Maximum number of integrated-gradient points per encoder
-            forward/backward micro-batch.
+        weights: Step contraction weights, shape ``(n_weights, n_steps)``.
+        n_baseline: Number of leading baseline path steps to skip.
+        count: Number of rows in the current batch chunk.
+        sub_batch: Maximum number of path points per encoder micro-batch.
 
     Returns:
-        Gradients as NumPy arrays (or ``None`` when unused), indexed
+        Step-contracted gradients as NumPy arrays of shape ``(len(weights),
+        count, ...)`` (or ``None`` when unused), indexed
         ``[metric_index][leaf_index]``.
     """
     n_metrics = len(table_grads)
@@ -5053,9 +5073,10 @@ def _chunk_table_gradients(
     accum: list[list[npt.NDArray[np.float64] | None]] = [
         [None] * len(points) for _ in range(n_metrics)
     ]
+    halved = len(weights) > 1
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    for start in range(0, n_points_total, sub_batch):
+    for start in range(n_baseline * count, n_points_total, sub_batch):
         stop = min(start + sub_batch, n_points_total)
         sub_points = [p[start:stop].detach().requires_grad_() for p in points]
         sub_leaves = _flatten_tables(path.table(sub_points))
@@ -5070,6 +5091,11 @@ def _chunk_table_gradients(
                 outputs = [pair[0] for pair in pairs]
                 grad_outputs = [pair[1] for pair in pairs]
                 active.append((index, outputs, grad_outputs))
+        if not active:
+            continue
+        p_idx = np.arange(start, stop)
+        step_idx = (p_idx // count) - n_baseline
+        row_idx = p_idx % count
         for pos, (index, outputs, grad_outputs) in enumerate(active):
             found = torch.autograd.grad(
                 outputs,
@@ -5082,13 +5108,22 @@ def _chunk_table_gradients(
                 if grad_leaf is None:
                     continue
                 grad_np = grad_leaf.detach().cpu().numpy()
-                if accum[index][leaf_idx] is None:
-                    accum[index][leaf_idx] = np.zeros(
-                        points[leaf_idx].shape, dtype=grad_np.dtype
-                    )
                 target = accum[index][leaf_idx]
-                assert target is not None
-                target[start:stop] = grad_np
+                if target is None:
+                    target = np.zeros(
+                        (len(weights), count, *points[leaf_idx].shape[1:]),
+                        dtype=grad_np.dtype,
+                    )
+                    accum[index][leaf_idx] = target
+                w_all = weights[0, step_idx].reshape(
+                    -1, *[1] * (grad_np.ndim - 1)
+                )
+                np.add.at(target[0], row_idx, grad_np * w_all)
+                if halved:
+                    w_half = weights[1, step_idx].reshape(
+                        -1, *[1] * (grad_np.ndim - 1)
+                    )
+                    np.add.at(target[1], row_idx, grad_np * w_half)
     return accum
 
 

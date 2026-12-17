@@ -1307,21 +1307,11 @@ def test_micro_batched_encoder_vjp_matches_single_pass_reference(
 ):
     X_context, y_context, X, y = images
     X_sub, y_sub = X.iloc[:3], y[:3]
-    pipe = lazy.make_pipeline(
-        lazy.Tabularizer(
-            {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
-            n_columns=3,
-            statistics=False,
-        ),
-        backend(random_state=0),
+    pipe = _tabularized(
+        lambda: backend(random_state=0), n_columns=3, statistics=False
     ).fit(X_context, y_context)
-    pipe_two = lazy.make_pipeline(
-        lazy.Tabularizer(
-            {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
-            n_columns=3,
-            statistics=False,
-        ),
-        backend(random_state=1),
+    pipe_two = _tabularized(
+        lambda: backend(random_state=1), n_columns=3, statistics=False
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", lazy.EnsembleSizeWarning)
@@ -1340,32 +1330,38 @@ def test_micro_batched_encoder_vjp_matches_single_pass_reference(
     assert interp._item_sub_batch([series_leaf, table_leaf]) == 8
     assert interp._item_sub_batch([table_leaf]) is None
 
-    for model in (pipe, ens):
+    encoder = pipe[0].encoders_["cutout"]
+    orig_forward = encoder.forward
+    call_sizes = []
+
+    def spy_forward(items):
+        call_sizes.append(len(items))
+        return orig_forward(items)
+
+    data_sub = (X_context, y_context, X_sub, y_sub)
+    options = {
+        "method": "integrated_gradients",
+        "n_steps": 4,
+        "metric": ["nll", "mean"],
+    }
+    for index, model in enumerate((pipe, ens)):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", lazy.LazyWarning)
-            warnings.simplefilter("ignore", lazy.EnsembleSizeWarning)
             monkeypatch.setattr(interp, "_item_sub_batch", lambda _: None)
-            ref = interp.explain(
-                model,
-                X_sub,
-                y_sub,
-                X_context,
-                y_context,
-                method="integrated_gradients",
-                n_steps=4,
-                metric=["nll", "mean"],
-            )
+            ref = _explain(model, data_sub, **options)
+            call_sizes.clear()
+            if index == 0:
+                monkeypatch.setattr(encoder, "forward", spy_forward)
             monkeypatch.setattr(interp, "_item_sub_batch", lambda _: 2)
-            batched = interp.explain(
-                model,
-                X_sub,
-                y_sub,
-                X_context,
-                y_context,
-                method="integrated_gradients",
-                n_steps=4,
-                metric=["nll", "mean"],
-            )
+            batched = _explain(model, data_sub, **options)
+            if index == 0:
+                monkeypatch.setattr(encoder, "forward", orig_forward)
+                # Initial entry checks context rows (size 3); subsequent loop
+                # micro-batches path points (15 forward, 12 backward non-
+                # baseline) in sizes <= 2.
+                path_calls = call_sizes[1:]
+                assert len(path_calls) >= 14
+                assert max(path_calls) <= 2
         np.testing.assert_allclose(
             batched.values, ref.values, rtol=1e-5, atol=1e-6
         )
@@ -1395,15 +1391,36 @@ def test_categorical_remainder_gradient_error_explains_discrete_barrier(
     )
     X_cat_ctx = X_context.assign(kind=kinds[: len(X_context)])
     X_cat = X.assign(kind=kinds[len(X_context) :])
-    model = lazy.make_pipeline(
-        lazy.Tabularizer(
-            {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
-            table="reduce",
+    passthrough = _tabularized(
+        lambda: backend(random_state=0), table="reduce"
+    ).fit(X_cat_ctx, y_context)
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"(?s)pass through 'tabularizer' unchanged"
+            r".*remainder=.*n_columns="
         ),
-        backend(random_state=0),
+    ):
+        interp.explain(
+            passthrough, X_cat, y, X_cat_ctx, y_context, method="gradient"
+        )
+    reduced = _tabularized(
+        lambda: backend(random_state=0), n_columns=3, table="reduce"
     ).fit(X_cat_ctx, y_context)
     with pytest.raises(
         ValueError,
         match=r"(?s)categorical_encoder.*at='tabularizer'.*remainder=",
     ):
-        interp.explain(model, X_cat, y, X_cat_ctx, y_context, method="gradient")
+        interp.explain(
+            reduced, X_cat, y, X_cat_ctx, y_context, method="gradient"
+        )
+    after = interp.explain(
+        reduced,
+        X_cat,
+        y,
+        X_cat_ctx,
+        y_context,
+        method="gradient",
+        at="tabularizer",
+    )
+    assert "cutout" in after.feature_names

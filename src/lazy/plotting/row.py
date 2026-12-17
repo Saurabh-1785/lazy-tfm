@@ -28,7 +28,6 @@ from matplotlib import cm
 from matplotlib import collections as mpl_collections
 from matplotlib import figure as mpl_figure
 from matplotlib import font_manager
-from matplotlib import ticker
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
@@ -780,17 +779,17 @@ def _height(panel: _Panel, width: float) -> float:
     Returns:
         The height.
     """
-    extra = 0.2 if panel.kind != "bars" and panel.values is None else 0.0
     if panel.kind == "bars":
         return _TITLE_HEIGHT + 0.5 + 0.22 * len(panel.labels)
+    extra = 0.2 if panel.values is None else 0.0
     if panel.kind == "image":
         rows, columns = _image_shape(panel)
-        drawn = float(np.clip(0.85 * width * rows / columns, 1.2, 3.2))
-        return _TITLE_HEIGHT + extra + drawn + _BAR_ROOM
-    if panel.kind == "text" and panel.lines:
-        lines = len(panel.lines) * _LINE_HEIGHT / 72.0
-        return _TITLE_HEIGHT + extra + lines + 0.2 + _BAR_ROOM
-    return _TITLE_HEIGHT + extra + 1.4 + _BAR_ROOM
+        body = float(np.clip(0.85 * width * rows / columns, 1.2, 3.2))
+    elif panel.kind == "text" and panel.lines:
+        body = len(panel.lines) * _LINE_HEIGHT / 72.0 + 0.2
+    else:
+        body = 1.4
+    return _TITLE_HEIGHT + extra + body + _BAR_ROOM
 
 
 def _image_shape(panel: _Panel) -> tuple[int, int]:
@@ -859,7 +858,7 @@ def _draw(
     if panel.kind == "bars":
         second = _bars(ax, panel, metric, colour, signed)
     elif panel.values is None:
-        if method in ("gradient", "integrated_gradients"):
+        if method in interp._GRADIENT_METHODS:  # noqa: SLF001 - gradient methods.
             second = "no values below the column\n(gradient barrier)"
         elif panel.kind == "text":
             second = "no values below the column;\nuse a gradient method"
@@ -1120,7 +1119,7 @@ def _bars(
         metric.units,
     )
     if not log:
-        ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=4))
+        _figures.compact_linear_ticks(ax, nbins=2)
     ax.tick_params(axis="y", labelsize="small")
     n_columns = len(panel.index)
     return "" if len(shown) == n_columns else f"top {len(shown)} of {n_columns}"
@@ -1220,7 +1219,7 @@ def _caption(
     if whole:
         reason = (
             "which stop at a gradient barrier."
-            if method in ("gradient", "integrated_gradients")
+            if method in interp._GRADIENT_METHODS  # noqa: SLF001 - gradient methods.
             else "which the method removes whole."
         )
         caption += (
