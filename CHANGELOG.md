@@ -43,12 +43,12 @@ change the API.
   image, and its embeddings joined in band order: `n_bands` times the
   network's columns, named `band0_0` onwards, and one column per band for
   each appended statistic. A grey image, of one band, is so read as before,
-  to the bit. `bands="auto"`, the default, does this and warns, once per
-  call of `transform`, of the images not read as RGB; `bands="each"` embeds
-  every band alone, 3 included, and `bands="rgb"` refuses an image of any
-  other number than 3. Each band embedded alone has its own gradient. Every
-  image of a column gives one number of columns. `bands` enters the
-  cache's key but at `"auto"`, so the caches filed before stay valid, and an
+  to the bit, without warning. `bands="auto"`, the default, warns, once per
+  call of `transform`, when an image has neither one nor three bands;
+  `bands="each"` embeds every band alone, 1 and 3 included, and `bands="rgb"`
+  refuses an image of any other number than 3. Each band embedded alone has
+  its own gradient. Every image of a column gives one number of columns.
+  `bands` enters the cache's key but at `"auto"`, so the caches filed before stay valid, and an
   `image.Pretrained` pickled before `bands` existed loads with `"auto"`.
   Beside a Tabularizer's block of statistics, the columns that join the
   block are one per band
@@ -536,8 +536,8 @@ change the API.
   to set `n_channels`
   ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
 - `image.Pretrained` no longer refuses an image of 2, 4 or more bands, other
-  than an 8-bit array of 4, which is RGBA (see Added), and warns of a grey
-  image at `bands="auto"`, whose embedding is unchanged. An array that looks
+  than an 8-bit array of 4, which is RGBA (see Added), and warns when an image
+  has neither 1 nor 3 bands at `bands="auto"`. An array that looks
   like (bands, height, width) is refused, and an 8-bit RGBA array loses its
   alpha before an augmentation too, so that one that makes it float, such
   as `Rescale`, does not make the alpha a band. Its forward takes a tensor
@@ -891,11 +891,11 @@ change the API.
   a `LazyWarning` and encoding them to zero columns rather than crashing inside
   `OneHotEncoder.fit` ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
 - `lazy.image.Pretrained` at `bands="auto"` no longer warns for single-band
-  greyscale arrays, warning only when images have neither 1 nor 3 bands
+  greyscale images, warning only when images have neither 1 nor 3 bands
   ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
-- `BaseEncoder._cache_identity` checks `cls.__module__` and `<locals>` inside
-  the default `_identity_head()` method, so script-defined and function-local
-  subclasses that override `_identity_head()` can use the embedding cache
+- `BaseEncoder._identity_head()` checks `cls.__module__` and `<locals>` inside
+  the default method, so script-defined and function-local subclasses that
+  override `_identity_head()` can use the embedding cache
   ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
 - `lazy.encoders.Network.fit` keeps reachable `staticmethod` and `classmethod`
   attributes shared when deep-copying a module, avoiding pickling failures on

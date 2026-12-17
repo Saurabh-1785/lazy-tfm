@@ -1674,7 +1674,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         passed = (
             list(self._rest_names)
             if self._table_source().columns is None
-            or passing[len(blocks) :] == [True]
+            or (
+                passing[len(blocks) :] == [True]
+                and (n_tabular > 0 or not self._reads_table_whole())
+            )
             else None
         )
         adaptive = self._settings()
@@ -4710,7 +4713,7 @@ def _numeric_positions(frame: pd.DataFrame) -> list[int]:
 def _table_encoders(
     kept: pd.DataFrame | None, spec: Any
 ) -> list[tuple[int, Any, int]]:
-    """An encoder of each column of the table that is not numeric.
+    """An encoder of each non-missing, non-numeric column of the table.
 
     Args:
         kept: The columns of the table, as ``remainder`` gives them, or
@@ -4719,7 +4722,12 @@ def _table_encoders(
 
     Returns:
         A (position, fitted encoder, number of columns it makes) per
-        column that is not numeric, in the table's order.
+        column that is not numeric and has at least one non-missing value
+        in ``fit``, in the table's order.
+
+    Warns:
+        LazyWarning: If a non-numeric column has no non-missing value in
+            ``fit``; that column is skipped and produces zero columns.
     """
     if kept is None:
         return []

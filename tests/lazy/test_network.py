@@ -1,5 +1,7 @@
 """Tests of lazy.encoders.Network, an encoder from a user's torch module."""
 
+import collections
+import dataclasses
 import functools
 import json
 
@@ -75,12 +77,21 @@ def test_fit_leaves_the_callers_module_as_it_was():
 
 
 def test_fit_copies_a_module_with_staticmethod_and_classmethod_attributes():
+    @dataclasses.dataclass(slots=True)
+    class _SlottedHelper:
+        fn: staticmethod
+
     class _WithDescriptors(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.net = _cnn()
             self.helper = staticmethod(lambda x: x)
             self.cls_helper = classmethod(lambda cls, x: x)
+            self.ordered = collections.OrderedDict(
+                [("nested", staticmethod(lambda x: x))]
+            )
+            self.slotted = _SlottedHelper(staticmethod(lambda x: x))
+            self.frozen = frozenset([classmethod(lambda cls, x: x)])
 
         def forward(self, images):
             return self.net(self.helper.__func__(images))

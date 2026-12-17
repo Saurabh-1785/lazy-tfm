@@ -534,7 +534,8 @@ class BaseEncoder(
         Raises:
             TypeError: If a parameter is not a number, text, ``None``, or a
                 list, tuple or dict of those, or the class is defined in a
-                script (``__main__``) or inside a function.
+                script (``__main__``) or inside a function without
+                overriding :meth:`_identity_head`.
         """
         cls = type(self)
         params = {

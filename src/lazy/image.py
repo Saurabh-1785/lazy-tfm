@@ -1795,10 +1795,11 @@ def _warn_of_bands(encoder: Pretrained, X: Any) -> None:  # noqa: GS030 - scikit
         for item in _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
         if not _base._is_missing(item)  # noqa: SLF001 - as above.
     ]
-    other = sorted({count for count in counts if count not in (1, 3)})
-    if not other:
+    non_standard = [count for count in counts if count not in (1, 3)]
+    if not non_standard:
         return
-    n_other = sum(count not in (1, 3) for count in counts)
+    other = sorted(set(non_standard))
+    n_other = len(non_standard)
     _warnings.warn(
         f"lazy.image.Pretrained reads an image of 3 bands as RGB, and"
         f" {n_other} of the {len(counts)} images that are not missing have"

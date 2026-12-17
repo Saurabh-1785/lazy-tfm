@@ -863,6 +863,11 @@ def _digest(module: Any) -> str:
 def _copy_module(module: Any) -> Any:
     """Deep-copies a module, keeping descriptor attributes shared.
 
+    ``staticmethod`` and ``classmethod`` objects cannot be pickled by
+    ``copy.deepcopy`` and are immutable, so pre-seeding them in ``memo``
+    reuses them by identity while cloning parameters, buffers and nested
+    containers.
+
     Args:
         module: A torch module.
 
@@ -883,12 +888,29 @@ def _copy_module(module: Any) -> Any:
         if isinstance(current, (staticmethod, classmethod)):
             memo[cid] = current
             continue
-        attrs = getattr(current, "__dict__", None)
+        # Read __dict__ and __slots__ without triggering __getattr__, and walk
+        # containers separately so subclasses with __dict__ (like OrderedDict)
+        # still expose their elements.
+        try:
+            attrs = object.__getattribute__(current, "__dict__")
+        except AttributeError:
+            attrs = None
         if isinstance(attrs, dict):
             stack.extend(attrs.values())
-        elif isinstance(current, dict):
+        for cls in type(current).__mro__:
+            slots = cls.__dict__.get("__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                try:
+                    stack.append(object.__getattribute__(current, slot))
+                except AttributeError:
+                    pass
+        if isinstance(current, dict):
             stack.extend(current.values())
-        elif isinstance(current, (list, tuple, set)):
+        elif isinstance(current, (list, tuple, set, frozenset)):
             stack.extend(current)
     return copy.deepcopy(module, memo)
 

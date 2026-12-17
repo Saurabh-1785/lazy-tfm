@@ -1481,18 +1481,9 @@ def test_tirex_pools_as_its_authors_embed_a_series():
     )
 
 
-@pytest.mark.parametrize(
-    ("model", "side"),
-    [("e5-small-v2", "right"), ("Qwen3-Embedding-0.6B", "left")],
-)
-def test_long_texts_are_split_into_passes_under_the_token_budget(
-    fakes, monkeypatch, model, side
-):
-    pytest.importorskip("torch")
-    monkeypatch.setattr(fake_encoders.Tokenizer, "padding_side", side)
-    rng = np.random.default_rng(0)
-    sizes = [1, 40, 3, 2, 38, 5, 4, 1]
-    texts = [" ".join(rng.choice(["ab", "abc", "a"], n)) for n in sizes]
+def _record_text_batch_shapes(monkeypatch, padding_side):
+    """Records `(batch_size, seq_len)` of each `TextModel.__call__` forward."""
+    monkeypatch.setattr(fake_encoders.Tokenizer, "padding_side", padding_side)
     shapes = []
     call = fake_encoders.TextModel.__call__
 
@@ -1503,6 +1494,21 @@ def test_long_texts_are_split_into_passes_under_the_token_budget(
         )
 
     monkeypatch.setattr(fake_encoders.TextModel, "__call__", recording)
+    return shapes
+
+
+@pytest.mark.parametrize(
+    ("model", "side"),
+    [("e5-small-v2", "right"), ("Qwen3-Embedding-0.6B", "left")],
+)
+def test_long_texts_are_split_into_passes_under_the_token_budget(
+    fakes, monkeypatch, model, side
+):
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    sizes = [1, 40, 3, 2, 38, 5, 4, 1]
+    texts = [" ".join(rng.choice(["ab", "abc", "a"], n)) for n in sizes]
+    shapes = _record_text_batch_shapes(monkeypatch, side)
     settings = {"model": model, "device": "cpu", "cache": False}
     default_enc = lazy.text.Pretrained(**settings)
     assert default_enc.get_params()["max_batch_tokens"] is None
@@ -1539,17 +1545,7 @@ def test_qwen3_default_token_budget_splits_batches_over_4096_tokens(
     fakes, monkeypatch
 ):
     pytest.importorskip("torch")
-    monkeypatch.setattr(fake_encoders.Tokenizer, "padding_side", "left")
-    shapes = []
-    call = fake_encoders.TextModel.__call__
-
-    def recording(self, inputs_embeds, attention_mask):
-        shapes.append(tuple(inputs_embeds.shape[:2]))
-        return call(
-            self, inputs_embeds=inputs_embeds, attention_mask=attention_mask
-        )
-
-    monkeypatch.setattr(fake_encoders.TextModel, "__call__", recording)
+    shapes = _record_text_batch_shapes(monkeypatch, "left")
     long_texts = [" ".join(["word"] * 2_500), " ".join(["word"] * 2_500)]
     default_enc = lazy.text.Pretrained(
         model="Qwen3-Embedding-0.6B", device="cpu", cache=False

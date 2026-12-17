@@ -6,6 +6,7 @@ import itertools
 import pickle
 import warnings
 
+import fakes as backend_fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -2165,5 +2166,46 @@ def test_an_all_missing_categorical_column_warns_and_encodes_safely(
     # Transform succeeds even when held-out rows contain non-null strings.
     test_df = empty_cat.copy()
     test_df.loc[test_df.index[0], "all_missing"] = "unseen"
-    test_out = tab.transform(test_df)
-    assert list(test_out.columns) == list(fit_out.columns)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        test_out = tab.transform(test_df)
+    pd.testing.assert_frame_equal(test_out, fit_out, check_exact=True)
+
+
+@pytest.mark.parametrize("architecture", ["separate", "joint"])
+def test_an_all_missing_categorical_column_works_with_adaptive_reducer(
+    monkeypatch, architecture
+):
+    pytest.importorskip("torch")
+    backend_fakes.install("limix", monkeypatch)
+    rng = np.random.default_rng(7)
+    n_rows = 40
+    words = np.array(["alpha beta", "gamma delta", "eps zeta", "eta theta"])
+    frame = pd.DataFrame(
+        {
+            "notes": words[rng.integers(0, len(words), n_rows)],
+            "all_missing": pd.Series([None] * n_rows, dtype=object),
+        }
+    )
+    y = rng.normal(size=n_rows)
+    tab = lazy.Tabularizer(
+        {"notes": "text_hashing"},
+        n_columns=4,
+        table=lazy.Source(columns=1),
+        reducer=encoders.AdaptiveReducer(
+            n_steps=1, architecture=architecture, random_state=0
+        ),
+    )
+    model = lazy.LazyModel(
+        "limix", n_estimators=2, device="cpu", progress=False
+    )
+    pipe = lazy.make_pipeline(tab, model)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        pipe.fit(frame, y)
+        test_df = frame.copy()
+        test_df.loc[test_df.index[0], "all_missing"] = "unseen"
+        fit_out = pipe[0].transform(frame)
+        test_out = pipe[0].transform(test_df)
+    pd.testing.assert_frame_equal(test_out, fit_out, check_exact=True)
+    assert ("table", None) not in pipe[0].methods_
