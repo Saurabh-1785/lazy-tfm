@@ -193,7 +193,7 @@ def _load_classes(
         _write(path, _parse(fetch(_LIGHT_CURVES), fetch(_METADATA), True))
     with np.load(path) as saved:
         X = pd.DataFrame({column: saved[column] for column in _FEATURES})
-        y = pd.Categorical(saved[CLASS_TARGET].astype(str))
+        y = pd.Categorical(saved[CLASS_TARGET].astype(str), ordered=False)
         flux = np.split(saved["flux"], np.cumsum(saved["counts"])[:-1])
     for band, column in enumerate(_FLUX):
         X[column] = pd.Series(flux[band :: len(_BANDS)], dtype=object)

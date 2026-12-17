@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""MulTaBench's regression datasets, loaded through lazy.datasets.
+"""MulTaBench datasets loaded through lazy.datasets.
 
 A fake Hub serves a small table and a shard of images in place of each
 repository, so the loader runs offline; it needs pyarrow to write the
@@ -308,6 +308,51 @@ def test_every_dataset_is_listed_with_its_source():
         assert len(pinned.revision) == 40
         assert table.loc[name, "url"].endswith(f"multabench/{pinned.repo}")
         assert pinned.source in table.loc[name, "license"]
+        if pinned.task == "classification":
+            assert pinned.n_classes is not None and pinned.n_classes >= 2
+        else:
+            assert pinned.n_classes is None
+
+
+def test_classification_parquet_strips_ordered_and_unused_categories(
+    hub, monkeypatch
+):
+    imdb = _multabench.DATASETS["imdb_genre"]
+    frame = pd.DataFrame(
+        {
+            "notes": [f"row {i}" for i in range(N_ROWS)],
+            imdb.target: pd.Series(
+                pd.Categorical(
+                    ["a", "b", "c"] * (N_ROWS // 3),
+                    categories=["c", "b", "a", "unused"],
+                    ordered=True,
+                )
+            ),
+        }
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_frame", lambda table: frame)
+    dataset = datasets.load_dataset("multabench_imdb_genre", images=False)
+    assert hub[0]["filename"] == "data.parquet"
+    assert isinstance(dataset.y, pd.Categorical)
+    assert not dataset.y.ordered
+    assert set(dataset.y.categories) == {"a", "b", "c"}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert _inputs.resolve_task("auto", dataset.y) == "classification"
+    assert not caught
+
+
+def test_classification_split_handles_small_remainders_nans_and_empty():
+    rows = np.arange(5050)
+    y_many = np.repeat(np.arange(100), 51)[:5050]
+    kept = _multabench._cap(rows, 5000, 42, y=y_many)
+    assert len(kept) == 5000
+
+    y_nan = np.array(["a", np.nan] * (N_ROWS // 2), dtype=object)
+    train, test = _multabench.split(N_ROWS, 0, "10k", y=y_nan)
+    assert len(train) + len(test) == N_ROWS
+
+    assert _multabench._class_stats(np.array([], dtype=object)) == (0, 0)
 
 
 def test_classification_datasets_load_categorical_and_split(

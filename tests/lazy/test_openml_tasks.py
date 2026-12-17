@@ -153,6 +153,11 @@ def test_every_task_of_a_suite_is_listed(prefix, count):
     names = [n for n in table.index if n.startswith(f"{prefix}_")]
     assert names == [f"{prefix}_{name}" for name in SUITES[prefix]]
     assert len(names) == count
+    for task in SUITES[prefix].values():
+        if task.task == "classification":
+            assert task.n_classes is not None and task.n_classes >= 2
+        else:
+            assert task.n_classes is None
     if prefix == "tabarena":
         assert table.loc[names, "task"].value_counts().to_dict() == {
             "classification": 38,
@@ -205,24 +210,40 @@ def test_every_task_loads_its_pinned_dataset(monkeypatch, name):
     assert dataset.X.shape[1] == entry.n_features == task.n_features
 
 
+def _anneal_fetch_openml(**kwargs):
+    del kwargs
+    frame = pd.DataFrame(np.zeros((N_ROWS, 38)))
+    target = pd.Series(
+        pd.Categorical(
+            ["1", "2", "3", "U", "5", "1"],
+            categories=["5", "U", "3", "2", "1", "unused"],
+            ordered=True,
+        )
+    )
+    return sklearn_utils.Bunch(data=frame, target=target)
+
+
 def test_classification_task_splits_as_unordered_categorical(
     monkeypatch, tmp_path
 ):
     split_file = _write_splits(tmp_path / "splits.arff", ASSIGNMENTS)
-
-    def fetch_openml(**kwargs):
-        frame = pd.DataFrame(np.zeros((N_ROWS, 38)))
-        target = pd.Series(pd.Categorical(["1", "2", "3", "U", "5", "1"]))
-        return sklearn_utils.Bunch(data=frame, target=target)
-
-    monkeypatch.setattr(sklearn_datasets, "fetch_openml", fetch_openml)
+    monkeypatch.setattr(sklearn_datasets, "fetch_openml", _anneal_fetch_openml)
     monkeypatch.setattr(datasets, "_checked_file", lambda *a, **kw: split_file)
     train, test = datasets.load_dataset("tabarena_anneal", split=True, fold=0)
     assert train.task == test.task == "classification"
     assert isinstance(train.y, pd.Categorical)
     assert isinstance(test.y, pd.Categorical)
-    assert not train.y.ordered
+    assert not train.y.ordered and not test.y.ordered
+    assert "unused" not in train.y.categories
     assert len(train) == 4 and len(test) == 2
+
+    X_tr, X_te, y_tr, y_te = datasets.load_dataset(
+        "tabarena_anneal", split=True, return_X_y=True, fold=0
+    )
+    assert X_tr.shape == (4, 38) and X_te.shape == (2, 38)
+    assert isinstance(y_tr, pd.Categorical) and not y_tr.ordered
+    assert isinstance(y_te, pd.Categorical) and not y_te.ordered
+    assert "unused" not in y_tr.categories
 
 
 @pytest.mark.skipif(

@@ -53,12 +53,13 @@ through the same code, either via :meth:`Catalog.from_frame` or by calling
 :func:`build_features` on the frame directly.
 
 For trying a model on something other than photometry, :func:`load_dataset`
-loads a regression dataset by name -- DC1, one of a dozen OpenML datasets
-pinned to their ids, one of MulTaBench's 40 tables with text or images,
-PLAsTiCC's light curves, or ``"chirp"``, a one-feature toy curve with
-chunks cut out, generated on the spot -- downloading it once and caching it
-under :func:`data_home`, and :func:`list_datasets` lists them without
-downloading anything::
+loads a regression or classification dataset by name -- DC1, OpenML datasets
+pinned to their ids, TabArena's 51 tasks, OpenML-CTR23's 35 tasks,
+MulTaBench's 80 tables with text or images, PLAsTiCC's light curves
+(``"plasticc_ddf"`` and ``"plasticc_ddf_classes"``), or ``"chirp"``, a
+one-feature toy curve with chunks cut out, generated on the spot --
+downloading it once and caching it under :func:`data_home`, and
+:func:`list_datasets` lists them without downloading anything::
 
     X, y = datasets.load_dataset("california_housing", return_X_y=True)
 
@@ -2120,10 +2121,18 @@ def load_dataset(
     if entry.task == "regression":
         parts = [(X, np.asarray(y, dtype=np.float64)) for X, y in parts]
     if not split and len(parts) > 1:
+        joined_y: npt.NDArray[Any] | pd.Categorical = (
+            pd.Categorical(
+                pd.concat([pd.Series(y) for _, y in parts], ignore_index=True),
+                ordered=False,
+            ).remove_unused_categories()
+            if entry.task == "classification"
+            else np.concatenate([y for _, y in parts])
+        )
         parts = [
             (
                 pd.concat([X for X, _ in parts], ignore_index=True),
-                np.concatenate([y for _, y in parts]),
+                joined_y,
             )
         ]
     if return_X_y:
@@ -2239,13 +2248,9 @@ def _fetch_openml(
             .cat.reorder_categories(categories, ordered=True)
         )
     if entry.task == "classification":
-        target = bunch.target
-        if isinstance(target.dtype, pd.CategoricalDtype):
-            cleaned = target.cat.remove_unused_categories()
-            return features, pd.Categorical(
-                cleaned.cat.as_unordered() if cleaned.cat.ordered else cleaned
-            )
-        return features, pd.Categorical(target)
+        return features, pd.Categorical(
+            bunch.target, ordered=False
+        ).remove_unused_categories()
     return features, np.asarray(bunch.target, dtype=np.float64)
 
 

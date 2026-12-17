@@ -263,7 +263,11 @@ def _classes_table(name, data_home, images):
     )
     # 60, 24 and 6 rows.
     y = np.repeat(np.array(["common", "middling", "rare"]), [60, 24, 6])
-    return X, rng.permutation(y), {"notes": "text"}
+    return (
+        X,
+        pd.Categorical(rng.permutation(y), ordered=False),
+        {"notes": "text"},
+    )
 
 
 def test_a_table_of_classes_gets_class_scores_on_stratified_folds(

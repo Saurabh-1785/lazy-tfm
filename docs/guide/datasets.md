@@ -143,7 +143,8 @@ of a task under 2,500 rows and 3 otherwise, so `fold` runs from 0 to 29, or
 from 0 to 8. The task's split file, 0.3 to 72 MB, is downloaded once,
 checked against its checksum and cached under
 {func}`~lazy.datasets.data_home`. The rows keep their labels in the whole
-table. TabArena scores regression by the RMSE on each split.
+table. TabArena scores regression by the RMSE on each split; classification
+splits keep the class labels.
 
 ```python
 train, test = datasets.load_dataset("tabarena_houses", split=True, fold=4)

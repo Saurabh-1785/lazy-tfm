@@ -899,7 +899,7 @@ def load(
     frame = _read(table, folder)
     raw_target = frame.pop(table.target)
     y: _typing.FloatArray | pd.Categorical = (
-        pd.Categorical(raw_target)
+        pd.Categorical(raw_target, ordered=False).remove_unused_categories()
         if table.task == "classification"
         else raw_target.to_numpy(dtype=np.float64)
     )
@@ -946,7 +946,7 @@ def modalities(frame: pd.DataFrame, image_column: str | None) -> dict[str, str]:
     return found
 
 
-def split(
+def split(  # noqa: GS030 - scikit-learn's y.
     n_rows: int,
     fold: int,
     size: str,
@@ -973,7 +973,7 @@ def split(
         The sorted positions of the training rows and of the test rows.
     """
     y_arr = None if y is None else np.asarray(y)
-    if y_arr is not None and _min_count(y_arr) >= _FOLDS:
+    if y_arr is not None and _class_stats(y_arr)[0] >= _FOLDS:
         folds: Any = model_selection.RepeatedStratifiedKFold(
             n_splits=_FOLDS, n_repeats=_REPEATS, random_state=_SEED
         )
@@ -998,17 +998,27 @@ def _cap(
     """At most ``size`` of ``rows``, drawn as MulTaBench draws them."""
     if len(rows) <= size:
         return rows
-    stratify = y[rows] if y is not None and _min_count(y[rows]) >= 2 else None
+    stratify = None
+    if y is not None:
+        min_count, n_classes = _class_stats(y[rows])
+        if (
+            min_count >= 2
+            and size >= n_classes
+            and len(rows) - size >= n_classes
+        ):
+            stratify = y[rows]
     kept, _ = model_selection.train_test_split(
         rows, train_size=size, random_state=seed, stratify=stratify
     )
     return np.asarray(kept)
 
 
-def _min_count(y: np.ndarray[Any, Any]) -> int:
-    """Smallest class count in ``y``."""
+def _class_stats(y: np.ndarray[Any, Any]) -> tuple[int, int]:
+    """Smallest class count and number of distinct classes in ``y``."""
+    if y.size == 0 or bool(pd.isna(y).any()):
+        return 0, 0
     _, counts = np.unique(y, return_counts=True)
-    return int(counts.min())
+    return int(counts.min()), int(counts.size)
 
 
 def _read(table: Table, folder: pathlib.Path) -> pd.DataFrame:
