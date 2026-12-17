@@ -50,10 +50,10 @@ product of every option's values; a subset names fewer values, and several
 runs can append to one ``--out``, which must then hold this benchmark's
 columns.
 
-The datasets are MulTaBench's 40 regression tables and PLAsTiCC's Deep
-Drilling Field objects (``"plasticc_ddf"``), each split by MulTaBench's
-split (``size="10k"``: three folds repeated twice with seed 42, at most
-10,000 training and 5,000 test rows). Columns of other types are dropped,
+The datasets are MulTaBench's 80 tables and PLAsTiCC's Deep Drilling Field
+objects (``"plasticc_ddf"`` and ``"plasticc_ddf_classes"``), each split by
+MulTaBench's split (``size="10k"``: three folds repeated twice with seed 42, at
+most 10,000 training and 5,000 test rows). Columns of other types are dropped,
 and dates become days since 1970. ``--n-train`` and ``--n-test`` cut the
 rows further, for a quick run, drawn with ``--seed`` and ``--seed + 1``.
 ``--datasets`` may name a dataset of classes too, such as PLAsTiCC's
@@ -123,6 +123,7 @@ from sklearn import model_selection
 import torch
 
 import lazy
+from lazy import _inputs
 from lazy import _multabench
 from lazy import datasets
 from lazy import encoders
@@ -134,6 +135,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATASETS = (
     *(f"multabench_{name}" for name in sorted(_multabench.DATASETS)),
     "plasticc_ddf",
+    "plasticc_ddf_classes",
 )
 """Every dataset of the benchmark."""
 
@@ -399,12 +401,9 @@ _PROTOTYPE_TABLES = {
 }
 
 
-def _task(y: np.ndarray) -> str:
-    """``"regression"`` for float targets, ``"classification"`` for labels.
-
-    ``load_dataset`` gives a regression target as float64.
-    """
-    return "regression" if np.asarray(y).dtype.kind == "f" else "classification"
+def _task(y: Any) -> str:
+    """``"classification"`` if lazy resolves ``y`` to classes."""
+    return "classification" if _inputs.are_classes(y) else "regression"
 
 
 def _run(
