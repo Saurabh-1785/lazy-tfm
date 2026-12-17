@@ -1,19 +1,21 @@
 # Demo datasets
 
 To try a model on something other than photometry,
-{func}`~lazy.datasets.load_dataset` loads a regression benchmark by name. The
+{func}`~lazy.datasets.load_dataset` loads a regression or classification
+benchmark by name. The
 data are downloaded on first use and cached under
 {func}`~lazy.datasets.data_home`, so later calls need no network. It returns a
 {class}`~lazy.datasets.Dataset` holding the features as a
 {class}`pandas.DataFrame` (as the source gives them, with categorical columns
-keeping the `category` dtype), the target as a float64 array, and the source,
-license and citation of the data. With `return_X_y=True` it returns only the
-features and the target. The one change to the features is that categorical
-columns with a natural order are ordered from worst to best, so that
-`.cat.codes` gives integers that keep their order. For `diamonds` these are the
-cut (Fair to Ideal), the color (J to D) and the clarity (I1 to IF).
-{func}`~lazy.datasets.list_datasets` lists every dataset with its size and
-license without downloading anything:
+keeping the `category` dtype), the target as a float64 array for regression or
+an unordered {class}`pandas.Categorical` of labels for classification, and the
+source, license and citation of the data. With `return_X_y=True` it returns
+only the features and the target. The one change to the features is that
+categorical columns with a natural order are ordered from worst to best, so
+that `.cat.codes` gives integers that keep their order. For `diamonds` these
+are the cut (Fair to Ideal), the color (J to D) and the clarity (I1 to IF).
+{func}`~lazy.datasets.list_datasets` lists every dataset with its size, task
+and license without downloading anything:
 
 ```python
 from lazy import datasets
@@ -22,25 +24,25 @@ X, y = datasets.load_dataset("california_housing", return_X_y=True)
 datasets.list_datasets()
 ```
 
-| Name | Rows | Features | Target | What it is | Source | License |
-|---|---:|---:|---|---|---|---|
-| `california_housing` | 20,640 | 8 | `medianHouseValue` | Median house values of California census block groups | [OpenML 44977](https://www.openml.org/d/44977) | Public |
-| `insurance` | 1,338 | 6 | `charges` | Medical insurance charges of US individuals | [OpenML 46931](https://www.openml.org/d/46931) | DbCL v1.0 |
-| `diamonds` | 53,940 | 9 | `price` | Prices of round-cut diamonds, from ggplot2 | [OpenML 46923](https://www.openml.org/d/46923) | MIT |
-| `kings_county` | 21,613 | 21 | `price` | House sale prices in King County, WA, 2014-2015 | [OpenML 44989](https://www.openml.org/d/44989) | CC0 |
-| `bike_sharing` | 17,379 | 11 | `count` | Hourly bike rental counts in Washington, DC | [OpenML 44063](https://www.openml.org/d/44063) | Public |
-| `wine_quality` | 6,497 | 12 | `median_wine_quality` | Quality scores of red and white Portuguese wines | [OpenML 46964](https://www.openml.org/d/46964) | CC BY 4.0 |
-| `ames_housing` | 2,930 | 80 | `Sale_Price` | House sale prices in Ames, Iowa, 2006-2010 | [OpenML 43926](https://www.openml.org/d/43926) | Public |
-| `concrete` | 1,030 | 8 | `strength` | Compressive strength of concrete from its mixture and age | [OpenML 44959](https://www.openml.org/d/44959) | CC BY 4.0 |
-| `energy` | 768 | 8 | `heating_load` | Heating load of simulated residential buildings | [OpenML 44960](https://www.openml.org/d/44960) | CC BY 4.0 |
-| `kin8nm` | 8,192 | 8 | `y` | Simulated forward kinematics of an 8-link robot arm | [OpenML 44980](https://www.openml.org/d/44980) | Public |
-| `protein` | 45,730 | 9 | `RMSD` | Deviation of protein tertiary structures, from CASP 5-9 | [OpenML 44963](https://www.openml.org/d/44963) | CC BY 4.0 |
-| `yacht` | 308 | 6 | `Residuary.resistance` | Residuary resistance of sailing yacht hulls | [OpenML 42370](https://www.openml.org/d/42370) | CC0 |
-| `year` | 515,345 | 90 | `year` | Release years of songs from their audio timbre | [OpenML 44027](https://www.openml.org/d/44027) | CC BY 4.0 |
-| `dc1` | 434,476 | 12 | `redshift` | LSST DESC photo-z Data Challenge 1 galaxy photometry | [Zenodo 10975874](https://zenodo.org/records/10975874) | CC BY 4.0 |
-| `plasticc_ddf` | 32,699 | 11 | `true_z` | PLAsTiCC simulated LSST light curves of extragalactic objects in the Deep Drilling Fields | [Zenodo 2539456](https://zenodo.org/records/2539456) | CC BY 4.0 |
-| `plasticc_ddf_classes` | 32,926 | 11 | `true_target` | PLAsTiCC simulated LSST light curves in the Deep Drilling Fields, with their classes | [Zenodo 2539456](https://zenodo.org/records/2539456) | CC BY 4.0 |
-| `chirp` | 1,000 | 1 | `y` | A noisy chirp with chunks cut out, generated on the spot | Generated | MIT |
+| Name | Rows | Features | Target | Task | What it is | Source | License |
+|---|---:|---:|---|---|---|---|---|
+| `california_housing` | 20,640 | 8 | `medianHouseValue` | `regression` | Median house values of California census block groups | [OpenML 44977](https://www.openml.org/d/44977) | Public |
+| `insurance` | 1,338 | 6 | `charges` | `regression` | Medical insurance charges of US individuals | [OpenML 46931](https://www.openml.org/d/46931) | DbCL v1.0 |
+| `diamonds` | 53,940 | 9 | `price` | `regression` | Prices of round-cut diamonds, from ggplot2 | [OpenML 46923](https://www.openml.org/d/46923) | MIT |
+| `kings_county` | 21,613 | 21 | `price` | `regression` | House sale prices in King County, WA, 2014-2015 | [OpenML 44989](https://www.openml.org/d/44989) | CC0 |
+| `bike_sharing` | 17,379 | 11 | `count` | `regression` | Hourly bike rental counts in Washington, DC | [OpenML 44063](https://www.openml.org/d/44063) | Public |
+| `wine_quality` | 6,497 | 12 | `median_wine_quality` | `regression` | Quality scores of red and white Portuguese wines | [OpenML 46964](https://www.openml.org/d/46964) | CC BY 4.0 |
+| `ames_housing` | 2,930 | 80 | `Sale_Price` | `regression` | House sale prices in Ames, Iowa, 2006-2010 | [OpenML 43926](https://www.openml.org/d/43926) | Public |
+| `concrete` | 1,030 | 8 | `strength` | `regression` | Compressive strength of concrete from its mixture and age | [OpenML 44959](https://www.openml.org/d/44959) | CC BY 4.0 |
+| `energy` | 768 | 8 | `heating_load` | `regression` | Heating load of simulated residential buildings | [OpenML 44960](https://www.openml.org/d/44960) | CC BY 4.0 |
+| `kin8nm` | 8,192 | 8 | `y` | `regression` | Simulated forward kinematics of an 8-link robot arm | [OpenML 44980](https://www.openml.org/d/44980) | Public |
+| `protein` | 45,730 | 9 | `RMSD` | `regression` | Deviation of protein tertiary structures, from CASP 5-9 | [OpenML 44963](https://www.openml.org/d/44963) | CC BY 4.0 |
+| `yacht` | 308 | 6 | `Residuary.resistance` | `regression` | Residuary resistance of sailing yacht hulls | [OpenML 42370](https://www.openml.org/d/42370) | CC0 |
+| `year` | 515,345 | 90 | `year` | `regression` | Release years of songs from their audio timbre | [OpenML 44027](https://www.openml.org/d/44027) | CC BY 4.0 |
+| `dc1` | 434,476 | 12 | `redshift` | `regression` | LSST DESC photo-z Data Challenge 1 galaxy photometry | [Zenodo 10975874](https://zenodo.org/records/10975874) | CC BY 4.0 |
+| `plasticc_ddf` | 32,699 | 11 | `true_z` | `regression` | PLAsTiCC simulated LSST light curves of extragalactic objects in the Deep Drilling Fields | [Zenodo 2539456](https://zenodo.org/records/2539456) | CC BY 4.0 |
+| `plasticc_ddf_classes` | 32,926 | 11 | `true_target` | `classification` | PLAsTiCC simulated LSST light curves in the Deep Drilling Fields, with their classes | [Zenodo 2539456](https://zenodo.org/records/2539456) | CC BY 4.0 |
+| `chirp` | 1,000 | 1 | `y` | `regression` | A noisy chirp with chunks cut out, generated on the spot | Generated | MIT |
 
 Every dataset except DC1, PLAsTiCC and the chirp comes from
 [OpenML](https://www.openml.org) and is pinned to its OpenML id, so a later
@@ -70,9 +72,11 @@ X_train, X_test, y_train, y_test = datasets.load_dataset(
 ## TabArena
 
 [TabArena](https://arxiv.org/abs/2506.16791) is a living benchmark of tabular
-models. Its 13 regression tasks load by name, as `"tabarena_<name>"`. Each is
-an OpenML dataset pinned to its id, together with the OpenML task that fixes
-its splits:
+models. Its 51 tasks (13 regression and 38 classification) load by name, as
+`"tabarena_<name>"`. Each is an OpenML dataset pinned to its id, together with
+the OpenML task that fixes its splits.
+
+Regression tasks:
 
 | Name | Rows | Features | Repeats | OpenML task |
 |---|---:|---:|---:|---:|
@@ -90,10 +94,53 @@ its splits:
 | `tabarena_superconductivity` | 21,263 | 81 | 3 | [363705](https://www.openml.org/t/363705) |
 | `tabarena_wine_quality` | 6,497 | 12 | 3 | [363708](https://www.openml.org/t/363708) |
 
+Classification tasks:
+
+| Name | Rows | Features | Classes | Repeats | OpenML task |
+|---|---:|---:|---:|---:|---:|
+| `tabarena_amazon_employee_access` | 32,769 | 9 | 2 | 3 | [363613](https://www.openml.org/t/363613) |
+| `tabarena_anneal` | 898 | 38 | 5 | 10 | [363614](https://www.openml.org/t/363614) |
+| `tabarena_aps_failure` | 76,000 | 170 | 2 | 3 | [363616](https://www.openml.org/t/363616) |
+| `tabarena_bank_marketing` | 45,211 | 13 | 2 | 3 | [363618](https://www.openml.org/t/363618) |
+| `tabarena_bank_customer_churn` | 10,000 | 10 | 2 | 3 | [363619](https://www.openml.org/t/363619) |
+| `tabarena_bioresponse` | 3,751 | 1,776 | 2 | 3 | [363620](https://www.openml.org/t/363620) |
+| `tabarena_blood_transfusion_service_center` | 748 | 4 | 2 | 10 | [363621](https://www.openml.org/t/363621) |
+| `tabarena_churn` | 5,000 | 19 | 2 | 3 | [363623](https://www.openml.org/t/363623) |
+| `tabarena_coil2000_insurance_policies` | 9,822 | 85 | 2 | 3 | [363624](https://www.openml.org/t/363624) |
+| `tabarena_credit_g` | 1,000 | 20 | 2 | 10 | [363626](https://www.openml.org/t/363626) |
+| `tabarena_credit_card_clients_default` | 30,000 | 23 | 2 | 3 | [363627](https://www.openml.org/t/363627) |
+| `tabarena_customer_satisfaction_in_airline` | 129,880 | 21 | 2 | 3 | [363628](https://www.openml.org/t/363628) |
+| `tabarena_diabetes` | 768 | 8 | 2 | 10 | [363629](https://www.openml.org/t/363629) |
+| `tabarena_diabetes130us` | 71,518 | 47 | 2 | 3 | [363630](https://www.openml.org/t/363630) |
+| `tabarena_ecommerce_shipping_data` | 10,999 | 10 | 2 | 3 | [363632](https://www.openml.org/t/363632) |
+| `tabarena_fitness_club` | 1,500 | 6 | 2 | 10 | [363671](https://www.openml.org/t/363671) |
+| `tabarena_give_me_some_credit` | 150,000 | 10 | 2 | 3 | [363673](https://www.openml.org/t/363673) |
+| `tabarena_hazelnut_spread_contaminant_detection` | 2,400 | 30 | 2 | 10 | [363674](https://www.openml.org/t/363674) |
+| `tabarena_heloc` | 10,459 | 23 | 2 | 3 | [363676](https://www.openml.org/t/363676) |
+| `tabarena_hiva_agnostic` | 3,845 | 1,617 | 3 | 3 | [363677](https://www.openml.org/t/363677) |
+| `tabarena_hr_analytics_job_change_of_data_scientists` | 19,158 | 12 | 2 | 3 | [363679](https://www.openml.org/t/363679) |
+| `tabarena_in_vehicle_coupon_recommendation` | 12,684 | 24 | 2 | 3 | [363681](https://www.openml.org/t/363681) |
+| `tabarena_is_this_a_good_customer` | 1,723 | 13 | 2 | 10 | [363682](https://www.openml.org/t/363682) |
+| `tabarena_kddcup09_appetency` | 50,000 | 212 | 2 | 3 | [363683](https://www.openml.org/t/363683) |
+| `tabarena_marketing_campaign` | 2,240 | 25 | 2 | 10 | [363684](https://www.openml.org/t/363684) |
+| `tabarena_maternal_health_risk` | 1,014 | 6 | 3 | 10 | [363685](https://www.openml.org/t/363685) |
+| `tabarena_naticusdroid` | 7,491 | 86 | 2 | 3 | [363689](https://www.openml.org/t/363689) |
+| `tabarena_online_shoppers_intention` | 12,330 | 17 | 2 | 3 | [363691](https://www.openml.org/t/363691) |
+| `tabarena_polish_companies_bankruptcy` | 5,910 | 64 | 2 | 3 | [363694](https://www.openml.org/t/363694) |
+| `tabarena_qsar_biodeg` | 1,054 | 41 | 2 | 10 | [363696](https://www.openml.org/t/363696) |
+| `tabarena_sdss17` | 78,053 | 11 | 3 | 3 | [363699](https://www.openml.org/t/363699) |
+| `tabarena_seismic_bumps` | 2,584 | 15 | 2 | 3 | [363700](https://www.openml.org/t/363700) |
+| `tabarena_splice` | 3,190 | 60 | 3 | 3 | [363702](https://www.openml.org/t/363702) |
+| `tabarena_students_dropout_and_academic_success` | 4,424 | 36 | 3 | 3 | [363704](https://www.openml.org/t/363704) |
+| `tabarena_taiwanese_bankruptcy_prediction` | 6,819 | 94 | 2 | 3 | [363706](https://www.openml.org/t/363706) |
+| `tabarena_website_phishing` | 1,353 | 9 | 3 | 10 | [363707](https://www.openml.org/t/363707) |
+| `tabarena_mic` | 1,699 | 111 | 8 | 10 | [363711](https://www.openml.org/t/363711) |
+| `tabarena_jm1` | 10,885 | 21 | 2 | 3 | [363712](https://www.openml.org/t/363712) |
+
 `split=True` gives TabArena's split `fold`, default 0: fold `fold % 3` of
 repeat `fold // 3` of the task's three-fold splits. TabArena uses 10 repeats
 of a task under 2,500 rows and 3 otherwise, so `fold` runs from 0 to 29, or
-from 0 to 8. The task's split file, 0.4 to 25 MB, is downloaded once,
+from 0 to 8. The task's split file, 0.3 to 72 MB, is downloaded once,
 checked against its checksum and cached under
 {func}`~lazy.datasets.data_home`. The rows keep their labels in the whole
 table. TabArena scores regression by the RMSE on each split.
@@ -177,7 +224,8 @@ regression benchmarking suite*, AutoML Conference, workshop track.
 ## MulTaBench
 
 [MulTaBench](https://arxiv.org/abs/2605.10616) is a benchmark of tables with
-columns of text or images. Its 40 regression datasets load by name, as
+columns of text or images. Its 80 datasets (40 regression and 40
+classification) load by name, as
 `"multabench_<name>"`, from the
 [Hugging Face Hub](https://huggingface.co/multabench), each pinned to the commit
 that the `multabench` package 0.2.1 pins. They need the `multabench` extra,
@@ -187,8 +235,9 @@ which reads their parquet tables:
 pip install 'lazy-tfm[multabench]'
 ```
 
-20 of them have columns of text, and 20 have a column of images, often with
-text too. `list_datasets()` lists them with the others: MulTaBench's tier
+In each task type, 20 datasets have columns of text, and 20 have a column of
+images, often with text too (40 text and 40 image datasets in total).
+`list_datasets()` lists them with the others: MulTaBench's tier
 (`core` or `extended`) and kind are in the description. The image column holds
 the paths of the extracted image files, which {mod}`lazy.image` reads, and
 {attr}`Dataset.modalities <lazy.datasets.Dataset.modalities>` names each
@@ -203,13 +252,16 @@ model.score(test.X, test.y)
 ```
 
 `split=True` gives MulTaBench's own split, TabArena's: three folds repeated
-twice with seed 42, chosen by `fold` (0 to 5, default 0). By default,
+twice with seed 42, chosen by `fold` (0 to 5, default 0), stratified on the
+target for classification when class counts allow. By default,
 `size="10k"` keeps at most 10,000 training and 5,000 test rows of each split,
 as MulTaBench's results do; `size="full"` keeps them all. The rows keep their
 labels in the whole table.
 
-The tables total 210 MB. The images of a dataset take from 10 MB to 9.3 GB,
-24 GB for all 20. They download with the table and are extracted once under
+The 40 regression tables total 210 MB, and their images take from 10 MB to
+9.3 GB (24 GB for all 20); the 40 classification tables total 197 MB
+(excluding image downloads). Images download with the table and are extracted
+once under
 {func}`~lazy.datasets.data_home`; `images=False` skips them, and the image
 column then holds the files' names and is left out of `modalities`. Each dataset keeps the licence of its
 source, which the `license` column links. If you use them, cite MulTaBench:
@@ -257,8 +309,9 @@ too. The dataset has no train/test split of its own.
 
 `"plasticc_ddf_classes"` is the same file's objects for classification: all
 32,926, the galactic ones too, with the same 11 features, and the target
-`true_target`, the code of the model each object was simulated from, as a
-string, so that a model reads it as classes (see {doc}`classification`). The
+`true_target`, the code of the model each object was simulated from, as an
+unordered {class}`pandas.Categorical` of strings, so that a model reads it as
+classes (see {doc}`classification`). The
 file holds 18 classes, from 15,986 objects of class `"42"` to 2 of class
 `"64"`; Kessler et al. 2019 name the model of each code. With more than ten
 classes, it needs a model that takes as many, such as TabPFN v3 or v3.5, or

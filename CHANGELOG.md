@@ -9,6 +9,13 @@ change the API.
 
 ### Added
 
+- All 38 TabArena classification tasks and all 40 MulTaBench
+  classification datasets are now registered in
+  {func}`~lazy.datasets.load_dataset`, `Dataset.task` and a `task` column on
+  `list_datasets()` identify whether a dataset is regression or
+  classification, and all classification datasets return unordered
+  `pandas.Categorical` targets so `task="auto"` classifies with no warning
+  (#695).
 - TabPFN `v2`, `v2.5`, `v2.6` and `v3` now classify through upstream
   `TabPFNClassifier` using their pinned classifier checkpoints
   (`tabpfn:v2:classifier` under Apache-2.0 with attribution, and
