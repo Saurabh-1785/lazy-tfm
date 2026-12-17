@@ -12,6 +12,7 @@ import fakes
 from matplotlib import colors
 from matplotlib import container
 from matplotlib import markers
+from matplotlib import ticker
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -2519,6 +2520,7 @@ def test_each_buildup_metric_gets_a_sidebar_of_bars_in_its_colour(data, model):
         built.metrics, drawn.axes[1:], built.scores, strict=True
     ):
         assert sidebar.get_title(loc="left") == metric.label
+        assert isinstance(sidebar.xaxis.get_major_locator(), ticker.MaxNLocator)
         np.testing.assert_allclose(
             [bar.get_width() for bar in sidebar.patches], np.diff(scores)
         )

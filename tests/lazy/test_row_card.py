@@ -7,6 +7,7 @@ import warnings
 
 from fakes import encoders as fake_encoders
 import matplotlib as mpl
+from matplotlib import ticker
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -199,10 +200,32 @@ def test_without_x_the_panels_draw_the_values_alone_and_the_caption_says_so():
 def test_a_column_with_no_values_below_it_draws_its_item_alone():
     explanation = _explanation(method="loco", item_values=None)
     drawn = plotting.plot_row(explanation, 0, X=_films())
-    assert "no values below the column" in drawn.panels["image"].get_title(
-        loc="left"
-    )
+    title = drawn.panels["image"].get_title(loc="left")
+    assert "no values below the column" in title
+    assert "\n" in title.partition("\n")[2]
     assert "No values below the column: poster" in drawn.caption
+    barrier = _explanation(method="integrated_gradients", item_values=None)
+    drawn_barrier = plotting.plot_row(barrier, 0, X=_films())
+    barrier_title = drawn_barrier.panels["image"].get_title(loc="left")
+    assert barrier_title.endswith(
+        "no values below the column\n(gradient barrier)"
+    )
+    assert "stop at a gradient barrier." in drawn_barrier.caption
+    assert "use a gradient method" not in barrier_title
+
+
+def test_narrow_bar_panel_limits_linear_ticks_to_at_most_four_bins():
+    drawn = plotting.plot_row(_explanation(), 0, X=_films())
+    locator = drawn.panels["tabular"].xaxis.get_major_locator()
+    assert isinstance(locator, ticker.MaxNLocator)
+    assert locator.view_limits is not None
+    symlog_exp = _explanation()
+    symlog_exp.values[0, 0, 0] = 1e4
+    drawn_symlog = plotting.plot_row(symlog_exp, 0, X=_films())
+    assert not isinstance(
+        drawn_symlog.panels["tabular"].xaxis.get_major_locator(),
+        ticker.MaxNLocator,
+    )
 
 
 def test_a_mapping_of_groups_is_accepted_and_leaves_the_rest_alone():

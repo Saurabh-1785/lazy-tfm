@@ -7,6 +7,24 @@ change the API.
 
 ## [Unreleased]
 
+### Changed
+
+- `interp.explain` with `method="gradient"` or `"integrated_gradients"` now
+  evaluates item encoders and backpropagates table-to-input VJPs in small
+  micro-batches (`4` points for 2D+ image leaves, `8` for 1D series/text leaves)
+  rather than holding every path point's encoder graph in memory at once,
+  preventing GPU OOMs on multi-band images while preserving exact smoothed
+  ranks across all path points.
+- Clarified the non-numeric remainder `ValueError` during gradient explanations
+  to explain that `categorical_encoder` is discrete and has no input gradient,
+  and to suggest `at='tabularizer'` (or encoding before the pipeline or via
+  `remainder=`).
+- `plotting.plot_row` wraps and shortens missing item-attribution subtitles so
+  adjacent panels no longer overlap, names gradient barriers instead of
+  suggesting `"use a gradient method"` when already using a gradient method,
+  and limits linear horizontal bar panels in `plot_row` and `plot_buildup`
+  sidebars to at most four ticks via `MaxNLocator(nbins=4)`.
+
 ### Added
 
 - TabPFN `v2`, `v2.5`, `v2.6` and `v3` now classify through upstream

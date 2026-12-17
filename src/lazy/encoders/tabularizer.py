@@ -3153,7 +3153,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             leaves.append(
                 _steps.Leaf(
                     tuple(str(column) for column in rest[0].columns),
-                    _numeric_values(rest[0], "a gradient"),
+                    _numeric_values(rest[0], "a gradient", for_gradient=True),
                     rest[1].to_numpy(dtype=np.float64),
                 )
             )
@@ -4742,12 +4742,15 @@ def _table_encoders(
     return found
 
 
-def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
+def _numeric_values(
+    frame: pd.DataFrame, label: str, *, for_gradient: bool = False
+) -> _typing.FloatArray:
     """The values of the columns of the table, which must be numeric or bool.
 
     Args:
         frame: The columns of the table, as ``remainder`` gives them.
         label: What needs them numeric, to start the error.
+        for_gradient: Whether the caller is building a differentiable path.
 
     Returns:
         The values, float64, shape (n_rows, n_columns).
@@ -4762,11 +4765,21 @@ def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
         if position not in numeric
     ]
     if other:
+        remedy = (
+            " A categorical_encoder is discrete and has no gradient with"
+            " respect to raw category values. Pass at='tabularizer' (or"
+            " the Tabularizer step name) to explain after encoding, encode"
+            " them before the pipeline, or pass a transformer through"
+            " remainder= such as sklearn.preprocessing.OneHotEncoder to stop"
+            " the gradient at its numeric output"
+            if for_gradient
+            else " Encode them through remainder=, a transformer such as"
+            " sklearn.preprocessing.OneHotEncoder"
+        )
         raise ValueError(
             f"{label} needs the columns of the Tabularizer's table, those"
             f" not in columns, to be numeric; these are not: {list(other)}."
-            " Encode them through remainder=, a transformer such as"
-            " sklearn.preprocessing.OneHotEncoder"
+            + remedy
         )
     return frame.to_numpy(dtype=np.float64)
 
