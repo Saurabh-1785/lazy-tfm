@@ -969,8 +969,10 @@ def test_an_image_not_read_as_rgb_is_its_bands_embedded_alone_and_joined(
 
 
 @pytest.mark.parametrize("stretch", ["item", "context"])
-def test_a_grey_image_under_auto_is_rgb_of_its_band_and_warns(fakes, stretch):
-    """As it was read before ``bands``, which only the warning changes."""
+def test_a_grey_image_under_auto_is_rgb_of_its_band_without_warning(
+    fakes, stretch
+):
+    """As before ``bands``, without triggering the multi-band warning."""
     generator = np.random.default_rng(22)
     grey = [generator.lognormal(size=(12, 10)) for _ in range(3)]
     grey.append(generator.integers(0, 256, (12, 10), dtype=np.uint8))
@@ -981,10 +983,7 @@ def test_a_grey_image_under_auto_is_rgb_of_its_band_and_warns(fakes, stretch):
     items = grey if stretch == "item" else grey[:3]
     auto = _encoder(key, **options).fit(items)
     as_rgb = _encoder(key, bands="rgb", **options).fit(rgb[: len(items)])
-    (texts,) = _bands_warnings(auto, items)
-    assert len(texts) == 1
-    assert "another number of bands (1)" in texts[0]
-    assert "bands='each'" in texts[0] and "bands='rgb'" in texts[0]
+    assert _bands_warnings(auto, items) == [[]]
     rows = auto.transform(items)
     expected = as_rgb.transform(rgb[: len(items)])
     width = auto._recipe().width
