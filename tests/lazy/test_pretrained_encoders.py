@@ -2682,11 +2682,21 @@ def test_spectrum_pretrained_tabularizer_explanations(monkeypatch, tmp_path):
         lazy.clear_model_cache()
 
 
+def _fake_safetensors(monkeypatch, state):
+    """Installs a fake ``safetensors`` namespace returning ``state``."""
+    import types  # noqa: PLC0415
+
+    fake_torch = types.SimpleNamespace(
+        load_file=lambda path, device="cpu": state
+    )
+    fake_pkg = types.SimpleNamespace(torch=fake_torch)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "safetensors", fake_pkg)
+
+
 def test_mantis_torch_only_load_fit_transform_and_strict_error(
     monkeypatch, tmp_path
 ):
-    import types  # noqa: PLC0415
-
     torch = pytest.importorskip("torch")
     from lazy import _spectrum_mantis  # noqa: PLC0415
     from lazy.encoders import _pretrained  # noqa: PLC0415
@@ -2697,12 +2707,6 @@ def test_mantis_torch_only_load_fit_transform_and_strict_error(
     net = _spectrum_mantis.mantis_backbone_cls()(config)
     full_state = fake_encoders._seeded_state(torch, net, 1)
 
-    class _FakeSafetensors:
-        @staticmethod
-        def load_file(path, device="cpu"):
-            return full_state
-
-    fake_pkg = types.SimpleNamespace(torch=_FakeSafetensors())
     orig_version = _pretrained.metadata.version
 
     def _safe_version(pkg):
@@ -2714,8 +2718,7 @@ def test_mantis_torch_only_load_fit_transform_and_strict_error(
         return orig_version(pkg)
 
     monkeypatch.setattr(_pretrained.metadata, "version", _safe_version)
-    monkeypatch.setitem(sys.modules, "safetensors.torch", fake_pkg.torch)
-    monkeypatch.setitem(sys.modules, "safetensors", fake_pkg)
+    _fake_safetensors(monkeypatch, full_state)
     monkeypatch.setattr(
         lazy.models._hub.Checkpoint,
         "download",
@@ -2741,24 +2744,23 @@ def test_mantis_torch_only_load_fit_transform_and_strict_error(
         assert tensor.grad.isfinite().all()
         assert json.loads(enc._cache_identity())[0] == lazy.__version__
         assert json.loads(enc._cache_identity())[-1]["model"] == "mantis-v2"
-
-        # Missing required weights must raise RuntimeError under strict=True.
-        bad_dir = tmp_path / "bad_mantis"
-        fake_encoders._write_spectrum_config(bad_dir, "mantis-v2")
-        bad_state = dict(full_state)
-        bad_state.pop(next(iter(bad_state)))
-
-        class _BrokenSafetensors:
-            @staticmethod
-            def load_file(path, device="cpu"):
-                return bad_state
-
-        fake_pkg.torch = _BrokenSafetensors()
-        monkeypatch.setitem(sys.modules, "safetensors.torch", fake_pkg.torch)
-        with pytest.raises(RuntimeError):
-            _spectrum_mantis.load_mantis(bad_dir, "cpu")
     finally:
         lazy.clear_model_cache()
+
+
+def test_mantis_load_raises_when_weight_missing(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    from lazy import _spectrum_mantis  # noqa: PLC0415
+
+    weights_dir = tmp_path / "bad_mantis"
+    fake_encoders._write_spectrum_config(weights_dir, "mantis-v2")
+    config = json.loads((weights_dir / "config.json").read_text("utf-8"))
+    net = _spectrum_mantis.mantis_backbone_cls()(config)
+    bad_state = fake_encoders._seeded_state(torch, net, 1)
+    bad_state.pop(next(iter(bad_state)))
+    _fake_safetensors(monkeypatch, bad_state)
+    with pytest.raises(RuntimeError):
+        _spectrum_mantis.load_mantis(weights_dir, "cpu")
 
 
 def test_moment_loader_error_and_checkpoint_provenance(monkeypatch, tmp_path):
