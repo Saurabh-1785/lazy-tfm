@@ -322,7 +322,7 @@ class Network(_base.BaseEncoder):
                 " missing='interpolate', is a series with a channel of no"
                 " finite value"
             )
-        module = copy.deepcopy(self.module).to(device).eval()
+        module = _copy_module(self.module).to(device).eval()
         # The weights that the caller froze stay frozen in training.
         self._learnable = [value.requires_grad for value in module.parameters()]
         _differentiable.frozen(module)
@@ -858,6 +858,39 @@ def _digest(module: Any) -> str:
         # Its bytes, whatever its type, as numpy has no bfloat16.
         digest.update(memoryview(tensor.view(-1).view(torch.uint8).numpy()))
     return digest.hexdigest()
+
+
+def _copy_module(module: Any) -> Any:
+    """Deep-copies a module, keeping descriptor attributes shared.
+
+    Args:
+        module: A torch module.
+
+    Returns:
+        An independent copy whose parameters and buffers are cloned,
+        with any reachable ``staticmethod`` or ``classmethod`` objects
+        reused by identity in the local memo dict.
+    """
+    memo: dict[int, Any] = {}
+    seen: set[int] = set()
+    stack: list[Any] = [module]
+    while stack:
+        current = stack.pop()
+        cid = id(current)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(current, (staticmethod, classmethod)):
+            memo[cid] = current
+            continue
+        attrs = getattr(current, "__dict__", None)
+        if isinstance(attrs, dict):
+            stack.extend(attrs.values())
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple, set)):
+            stack.extend(current)
+    return copy.deepcopy(module, memo)
 
 
 def _qualname(function: Any) -> str:

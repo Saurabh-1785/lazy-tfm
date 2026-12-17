@@ -4737,6 +4737,13 @@ def _table_encoders(
     for position in (k for k in range(kept.shape[1]) if k not in numeric):
         # A missing category is no category; it reads as the mean.
         present = kept.iloc[:, [position]].dropna()
+        if present.empty:
+            _warnings.warn(
+                f"categorical column {kept.columns[position]!r} has no"
+                " non-missing value in fit and produces 0 encoded columns",
+                _warnings.LazyWarning,
+            )
+            continue
         fitted = sklearn_base.clone(encoder).fit(present)
         found.append((position, fitted, len(fitted.get_feature_names_out())))
     return found

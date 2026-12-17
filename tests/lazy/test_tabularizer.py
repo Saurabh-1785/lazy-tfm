@@ -2143,3 +2143,27 @@ def test_a_pickle_from_before_the_floor_loads_without_it():
     pd.testing.assert_frame_equal(
         old.transform(X), fitted.transform(X), check_exact=True
     )
+
+
+@pytest.mark.parametrize("table_mode", ["corr", "reduce"])
+def test_an_all_missing_categorical_column_warns_and_encodes_safely(
+    table, table_mode
+):
+    typed = _typed(table)
+    empty_cat = typed.assign(
+        all_missing=pd.Series([None] * len(typed), dtype=object)
+    )
+    tab = lazy.Tabularizer(
+        {"notes": "text_hashing"}, n_columns=6, table=table_mode
+    )
+    with pytest.warns(lazy.LazyWarning, match="'all_missing'.*0 encoded"):
+        fit_out = tab.fit_transform(empty_cat, typed["number"])
+    assert not any(
+        pos == empty_cat.drop(columns=["notes"]).columns.get_loc("all_missing")
+        for pos, _, _ in tab.table_encoders_
+    )
+    # Transform succeeds even when held-out rows contain non-null strings.
+    test_df = empty_cat.copy()
+    test_df.loc[test_df.index[0], "all_missing"] = "unseen"
+    test_out = tab.transform(test_df)
+    assert list(test_out.columns) == list(fit_out.columns)

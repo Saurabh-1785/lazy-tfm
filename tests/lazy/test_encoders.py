@@ -402,6 +402,25 @@ def test_a_class_of_a_script_or_a_function_must_name_itself(cache, monkeypatch):
         encoder.transform(TEXTS)
 
 
+def test_a_local_subclass_with_custom_identity_head_can_use_the_cache(cache):
+    class _LocalWithoutOverride(_Counts):
+        pass
+
+    class _LocalWithOverride(_Counts):
+        def _identity_head(self):
+            return ["local-v1"]
+
+    with pytest.raises(TypeError, match="override _identity_head"):
+        _LocalWithoutOverride(cache=cache).fit(TEXTS).transform(TEXTS)
+
+    encoder = _LocalWithOverride(cache=cache).fit(TEXTS)
+    first = encoder.transform(TEXTS)
+    second = _LocalWithOverride(cache=cache).fit(TEXTS)
+    again = second.transform(TEXTS)
+    np.testing.assert_array_equal(again, first)
+    assert not hasattr(second, "batches_")
+
+
 def test_a_cache_that_cannot_be_written_warns_and_still_encodes(tmp_path):
     blocked = tmp_path / "file"
     blocked.write_text("not a directory")

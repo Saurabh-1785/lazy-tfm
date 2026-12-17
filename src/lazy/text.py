@@ -235,12 +235,15 @@ class _Recipe:
             token, ``"cls"``, or of the last, ``"last"``.
         prefix: Text put before each item, as the model's card asks.
         max_tokens: The most tokens of a text that the model reads.
+        max_batch_tokens: The default token budget of a forward pass for
+            this network when ``max_batch_tokens=None`` is passed.
     """
 
     width: int
     pooling: str
     prefix: str = ""
     max_tokens: int = 512
+    max_batch_tokens: int = 32_768
 
 
 class Pretrained(_pretrained.PretrainedEncoder):
@@ -292,11 +295,14 @@ class Pretrained(_pretrained.PretrainedEncoder):
     Attributes:
         model: The network; ``"e5-small-v2"`` by default.
         max_batch_tokens: The most tokens, padding included, in one forward
-            pass; a single text longer than that is a pass of its own. The
-            default, 32,768, is 64 texts of 512 tokens, so a larger
-            ``batch_size`` needs a larger budget to take effect on long
-            texts. The cache does not key it: a split moves an embedding
-            by float rounding at most.
+            pass; a single text longer than that is a pass of its own.
+            ``None`` (the default) uses the recipe default set for
+            ``model`` (4,096 for ``"Qwen3-Embedding-0.6B"``, so a 16 GB GPU
+            does not run out of memory on long texts, and 32,768 for
+            every other model). Pass a positive integer explicitly to
+            override that limit; a larger ``batch_size`` needs a larger
+            budget to take effect on long texts. The cache does not key
+            it: a split moves an embedding by float rounding at most.
         device: ``"auto"``, or a torch device such as ``"cpu"``.
         batch_size: The most texts in one forward pass, which
             ``max_batch_tokens`` may lower.
@@ -317,15 +323,18 @@ class Pretrained(_pretrained.PretrainedEncoder):
         "all-MiniLM-L6-v2": _Recipe(384, "mean", max_tokens=256),
         "gte-modernbert-base": _Recipe(768, "cls", max_tokens=8192),
         # The card's own maximum; its tokenizer ends each text with
-        # <|endoftext|>, whose state is the embedding.
-        "Qwen3-Embedding-0.6B": _Recipe(1024, "last", max_tokens=8192),
+        # <|endoftext|>, whose state is the embedding. Capped to 4,096
+        # tokens by default so 8,192-token batches fit in 16 GB GPU memory.
+        "Qwen3-Embedding-0.6B": _Recipe(
+            1024, "last", max_tokens=8192, max_batch_tokens=4_096
+        ),
     }
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
         model: str = "e5-small-v2",
-        max_batch_tokens: int = 32_768,
+        max_batch_tokens: int | None = None,
         device: str = "auto",
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = True,
@@ -336,10 +345,20 @@ class Pretrained(_pretrained.PretrainedEncoder):
         self.batch_size = batch_size
         self.cache = cache
 
+    def _max_batch_tokens(self) -> int:
+        """The padded token cap per forward pass, checked positive."""
+        limit = (
+            self._recipe().max_batch_tokens
+            if self.max_batch_tokens is None
+            else self.max_batch_tokens
+        )
+        return _base.positive_integer("max_batch_tokens", limit)
+
     def _width(self) -> int:
         """The width of the model's embedding; checks the parameters."""
-        _base.positive_integer("max_batch_tokens", self.max_batch_tokens)
-        return super()._width()
+        width = super()._width()
+        self._max_batch_tokens()
+        return width
 
     def _length(self, item: Any) -> int:
         """The number of characters, which the tokens grow with."""
@@ -544,7 +563,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
         pooled = []
         for rows in _token_batches(
-            mask.sum(dim=1).tolist(), self.max_batch_tokens
+            mask.sum(dim=1).tolist(), self._max_batch_tokens()
         ):
             # The columns that hold a token of these texts: padding beyond
             # their longest is cut, on either side.

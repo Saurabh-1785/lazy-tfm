@@ -496,6 +496,12 @@ change the API.
 
 ### Changed
 
+- `lazy.text.Pretrained` sets a per-recipe `max_batch_tokens` default via
+  `max_batch_tokens=None` (`4,096` for `Qwen3-Embedding-0.6B` so long-context
+  batches fit on 16 GB GPUs without memory errors, and `32,768` for all other
+  models). Pass a positive integer explicitly to `max_batch_tokens` to
+  override the per-model limit
+  ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
 - Each training step of an adaptive reducer (`reducer="mlp"` or a module)
   now runs one member of the model's ensemble, drawn at random from the
   generator of `random_state`, in place of every member:
@@ -880,6 +886,21 @@ change the API.
 
 ### Fixed
 
+- `Tabularizer` skips categorical table columns that have no finite values in
+  `fit` (such as sparse columns that are all `NaN` in a sample split), emitting
+  a `LazyWarning` and encoding them to zero columns rather than crashing inside
+  `OneHotEncoder.fit` ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
+- `lazy.image.Pretrained` at `bands="auto"` no longer warns for single-band
+  greyscale arrays, warning only when images have neither 1 nor 3 bands
+  ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
+- `BaseEncoder._cache_identity` checks `cls.__module__` and `<locals>` inside
+  the default `_identity_head()` method, so script-defined and function-local
+  subclasses that override `_identity_head()` can use the embedding cache
+  ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
+- `lazy.encoders.Network.fit` keeps reachable `staticmethod` and `classmethod`
+  attributes shared when deep-copying a module, avoiding pickling failures on
+  third-party PyTorch modules such as `paris-noah/MantisV2`
+  ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
 - The adaptive reducer no longer fits the columns of its context rows to
   their own targets. Each step drew its training queries and its support
   rows from the same rows, so every support row was a training query in
