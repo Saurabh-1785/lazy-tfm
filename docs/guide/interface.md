@@ -159,8 +159,9 @@ fitted on the context rows, before the model sees the features.
 LAZY for every version rather than read from the installed package, so
 upgrading TabPFN or TabICL cannot change what it runs. It includes each
 model's extras: TabPFN's fingerprint feature, SVD components, target
-transforms, polynomial features (v2.6) and 12-sigma clip (v3.5); TabICL's and
-TabFM's 4-sigma clip; LimiX-2's eight pipelines, half of them
+transforms, polynomial features (v2.6) and 12-sigma clip (v3.5 and v2, v2.5,
+v3 classifiers); TabICL's and TabFM's 4-sigma clip; LimiX-2's eight
+pipelines, half of them
 quantile-uniform with the originals and SVD components and half power; and
 Kumo Tabular's four transforms in turn (none, a power transform, a robust
 scaling with a soft clip at 3, and a Gaussian rank transform), its 4-sigma clip

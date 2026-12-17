@@ -1059,7 +1059,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             ),
             size_note="~213 MB.",
             display_name="TabPFN-3",
-            parameters=53_153_144,
+            parameters=53_158_145,
             size_bytes=212_804_803,
             license_name="Prior Labs, non-commercial",
             gpu="recommended",

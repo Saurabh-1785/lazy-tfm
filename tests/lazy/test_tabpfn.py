@@ -903,6 +903,29 @@ def test_classifier_differentiates_own_recipe_when_unsubsampled_none(version):
     )
 
 
+def test_constant_class_group_predicts_pickles_and_allows_diff():
+    """A one-class bag bypasses upstream fit/network and round-trips."""
+    pytest.importorskip("torch")
+    est = tabpfn.TabPFNBarDistribution(version="v2", device="cpu")
+    est.task_ = "classification"
+    est.n_classes_ = 2
+    est.device_ = "cpu"
+    est.mixed_precision_ = False
+    handle = est._fit_class_group(np.zeros((1, 2)), np.array([1]), None)
+    assert handle == tabpfn._ConstantClassGroup(1)
+    est.handles_ = [handle]
+    logits = est._predict_class_group(handle, np.zeros((3, 2)))
+    np.testing.assert_array_equal(
+        logits, np.tile(np.array([[-np.inf, 0.0]]), (3, 1))
+    )
+    assert est._differentiates_own_recipe() is True
+    restored = pickle.loads(pickle.dumps(est))
+    np.testing.assert_array_equal(
+        restored._predict_class_group(restored.handles_[0], np.zeros((3, 2))),
+        logits,
+    )
+
+
 def test_only_the_identity_is_left_to_tabpfn():
     """Its other transforms differ from lazy's, so lazy applies its own."""
     assert tabpfn.TabPFNBarDistribution.native_transforms == {

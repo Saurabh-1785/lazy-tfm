@@ -910,6 +910,7 @@ class TabICLQuantile(
             self.device_,
             "float32",
             load,
+            checkpoint_key=getattr(self._checkpoint_spec(), "key", None),
         )
         network, config, path = _weights.network(
             cache_key,

@@ -28,6 +28,7 @@ import tiny_classifiers
 import lazy
 from lazy import _warnings
 from lazy import testing
+from lazy.models import _differentiable
 from lazy.models import _hub
 from lazy.models import _limix_source
 from lazy.models import _limix_stream
@@ -468,11 +469,15 @@ def test_tabpfn_classifies_as_upstream_on_the_pinned_weights(version):
     ).fit(X[:120], labels[:120])
     reference = upstream.TabPFNClassifier(**model.regressor_.get_params())
     reference.fit(X[:120], np.searchsorted(model.classes_, labels[:120]))
+    _differentiable.frozen(*reference.models_)
+    # Freeze reference to match lazy's frozen_on_load float32 kernels; on v2.6
+    # large logits (~200) also diverge ~2.4e-6 in float32 vs float64 softmax.
+    atol = 1e-5 if version == "v2.6" else FLOAT32_ATOL
     np.testing.assert_allclose(
         model.predict_proba(X[120:]),
         reference.predict_proba(X[120:]),
         rtol=0,
-        atol=FLOAT32_ATOL,
+        atol=atol,
     )
     if version in ("v3", "v3.5", "v3.5-fast"):
         assert model.max_classes[version] == 160
@@ -521,10 +526,15 @@ def test_tabpfn_pre_v35_classifies_options_ecoc_and_pickle(version):
         X_te = _inputs.numeric_frame(f_te, True, model.categories_).to_numpy()
         reference = upstream.TabPFNClassifier(**model.regressor_.get_params())
         reference.fit(X_tr, np.searchsorted(model.classes_, labels[:60]))
+        _differentiable.frozen(*reference.models_)
         probs = model.predict_proba(X.iloc[60:])
-        np.testing.assert_array_equal(
+        # Freeze reference to match lazy's frozen_on_load float32 kernels; under
+        # kv_cache=True, reference.fit populates KV caches before freezing.
+        np.testing.assert_allclose(
             model.regressor_.predict_raw_logits(X_te),
             reference.predict_raw_logits(X_te),
+            rtol=0,
+            atol=1e-5 if kv_cache else FLOAT32_ATOL,
         )
         # Upstream applies temperature and softmax in float32 (vs float64 in
         # lazy), which differs by ~2e-6 on v2.6 logits of magnitude ~200.
@@ -607,6 +617,11 @@ def test_the_class_recipes_are_what_the_checkpoints_store(version):
         tabpfn.TabPFNBarDistribution.max_classes[version]
         == stored.MAX_NUMBER_OF_CLASSES
     )
+
+
+@pytest.mark.checkpoint
+def test_tabpfn_constant_bag_and_pickle():
+    _assert_constant_bag_and_pickle(lazy.TabPFNBarDistribution, version="v2")
 
 
 def _refuse(*args, **kwargs):

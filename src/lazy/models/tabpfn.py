@@ -423,6 +423,13 @@ def _upstream_settings(
     return settings
 
 
+@dataclasses.dataclass(frozen=True)
+class _ConstantClassGroup:
+    """A one-row or constant-target class group with a single label."""
+
+    constant_class: int
+
+
 def _recipe_slot(
     settings: Mapping[str, Any], index: int, n_estimators: int
 ) -> tuple[dict[str, Any], str | None]:
@@ -508,7 +515,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             runs whatever the recipe: the removal of constant columns and
             TabPFN's internal standardization.
         feature_shuffle: TabPFN's own feature shuffling.
-        bag_size: Context rows per member. Each member is then a regressor
+        bag_size: Context rows per member. Each member is then a model
             of its own, fitted on its bag: its preprocessing, outlier clip,
             target standardization and buckets all come from those rows, and
             only the bag must lie within the limits
@@ -852,6 +859,9 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         y: _typing.IntArray,
         group: _members.MemberGroup,
     ) -> Any:
+        present = np.unique(y)
+        if present.size == 1:
+            return _ConstantClassGroup(int(present[0]))
         tabpfn = self._import_backend()
         return self._fitted(
             tabpfn.TabPFNClassifier(
@@ -866,6 +876,10 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
     def _predict_class_group(
         self, handle: Any, X: _typing.FloatArray
     ) -> _typing.FloatArray:
+        if isinstance(handle, _ConstantClassGroup):
+            logits = np.full((len(X), self._group_n_classes()), -np.inf)
+            logits[:, handle.constant_class] = 0.0
+            return logits
         # Each member's logits, the classes' permutation undone, then the
         # log of the mean of their softmaxes at the temperature, in float64,
         # as upstream's average_before_softmax=False takes it in float32.
@@ -1061,24 +1075,35 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                 map_location="cpu",
                 weights_only=False,
             )
-            (network,), *_ = self._network()
-            for regressor in self.handles_:
-                regressor.models_ = [network]
-                # A bag whose targets are all equal runs no network: no engine.
-                engine = getattr(regressor, "executor_", None)
-                if engine is not None:
-                    engine._set_models([network])  # noqa: SLF001 - upstream's.
+            real = [
+                handle
+                for handle in self.handles_
+                if not isinstance(handle, _ConstantClassGroup)
+            ]
+            if real:
+                (network,), *_ = self._network()
+                for regressor in real:
+                    regressor.models_ = [network]
+                    # A bag with equal targets runs no network, so no engine.
+                    engine = getattr(regressor, "executor_", None)
+                    if engine is not None:
+                        engine._set_models([network])  # noqa: SLF001 - upstream's.
             if len(self.handles_) == 1:
                 self.regressor_ = self.handles_[0]
         else:
+            real = [
+                handle
+                for handle in self.handles_
+                if not isinstance(handle, _ConstantClassGroup)
+            ]
             # Whole regressors bring their own networks, frozen as a loaded
             # network is, so the pass and predict run the same kernels.
-            for regressor in self.handles_:
+            for regressor in real:
                 _differentiable.frozen_on_load(
                     getattr(regressor, "models_", [])
                 )
         precision = self._inference_precision()
-        for regressor in self.handles_:
+        for regressor in real:
             regressor.inference_precision = precision
             regressor.to(self.device_)
 
@@ -1323,8 +1348,13 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         # must be "none" (v3.5's own), adding no column (no originals, SVD
         # or polynomial features), and read every column (v3.5 subsamples
         # above 768).
+        real = [
+            handle
+            for handle in self.handles_
+            if not isinstance(handle, _ConstantClassGroup)
+        ]
         configs = itertools.chain.from_iterable(
-            handle.ensemble_configs_ for handle in self.handles_
+            handle.ensemble_configs_ for handle in real
         )
         return all(
             config.preprocess_config.name == "none"
@@ -1332,7 +1362,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             and config.preprocess_config.global_transformer_name is None
             and config.polynomial_features == "no"
             for config in configs
-        ) and not any(map(_subsamples_features, self.handles_))
+        ) and not any(map(_subsamples_features, real))
 
     def _native_grid(self) -> grid_lib.Grid:
         return _bucket_head.native_grid(map(_bucket_borders, self.handles_))
@@ -1918,7 +1948,9 @@ def _without_networks(regressors: list[Any]) -> bytes:
 
     networks: set[int] = set()
     for regressor in regressors:
-        networks.update(id(network) for network in regressor.models_)
+        networks.update(
+            id(network) for network in getattr(regressor, "models_", ())
+        )
 
     class Pickler(pickle.Pickler):
         """Pickles each of ``networks`` as ``None``."""
