@@ -390,6 +390,13 @@ def test_every_class_survives_a_small_training_cut_of_every_fold(benchmark):
         assert len(test) == 5000
 
 
+def test_float_labeled_categorical_target_resolves_to_classification(
+    benchmark,
+):
+    assert benchmark._task(pd.Categorical([-1.0, 0.0, 1.0])) == "classification"
+    assert "plasticc_ddf_classes" in benchmark.DATASETS
+
+
 def _load_common():
     """The benchmarks' shared module."""
     spec = importlib.util.spec_from_file_location(
