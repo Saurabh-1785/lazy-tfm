@@ -1468,7 +1468,7 @@ def _make_chirp(
 
 @dataclasses.dataclass(frozen=True)
 class Dataset:
-    """A regression dataset, loaded by :func:`load_dataset`.
+    """A dataset, loaded by :func:`load_dataset`.
 
     Attributes:
         name: The name it was loaded by, a key of :func:`list_datasets`.
@@ -1476,8 +1476,9 @@ class Dataset:
             categorical columns keep the pandas ``category`` dtype, and those
             with a natural order (the cut, color and clarity of diamonds) are
             ordered from worst to best.
-        y: The target, shape (n_rows,): as float64, or the labels of a
-            dataset of classes.
+        y: The target, shape (n_rows,): float64 for regression, or an
+            unordered :class:`pandas.Categorical` of labels for
+            classification.
         target: The name of the target column at the source.
         description: What the dataset is, in one line.
         source: Where it comes from: ``"OpenML <data_id>"``,
@@ -1491,11 +1492,12 @@ class Dataset:
             mapped to ``"text"``, ``"image"`` or ``"time"``, as
             :class:`lazy.Tabularizer` takes them; empty for a dataset of
             numbers and categories only.
+        task: ``"regression"`` or ``"classification"``.
     """
 
     name: str
     X: pd.DataFrame
-    y: npt.NDArray[Any]
+    y: npt.NDArray[Any] | pd.Categorical
     target: str
     description: str
     source: str
@@ -1503,6 +1505,7 @@ class Dataset:
     url: str
     citation: str = ""
     modalities: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    task: Literal["regression", "classification"] = "regression"
 
     def __len__(self) -> int:
         return len(self.y)
@@ -1798,8 +1801,8 @@ _MULTABENCH_CITATION = (
 )
 
 
-# MulTaBench's regression datasets, after the others; each keeps the licence
-# of its source.
+# MulTaBench's datasets, after the others; each keeps the licence of its
+# source.
 _REGISTRY.update(
     {
         f"multabench_{name}": _Entry(
@@ -1816,6 +1819,7 @@ _REGISTRY.update(
             multabench=table,
             options=frozenset({"fold", "size", "images"}),
             has_split=True,
+            task=table.task,
         )
         for name, table in _multabench.DATASETS.items()
     }
@@ -1846,6 +1850,7 @@ def _suite(suite: types.ModuleType) -> dict[str, _Entry]:
             openml_task=task,
             options=frozenset({"fold"}),
             has_split=True,
+            task=task.task,
         )
         for name, task in suite.TASKS.items()
     }
@@ -1861,14 +1866,15 @@ def list_datasets() -> pd.DataFrame:
 
     Returns:
         One row per dataset, indexed by name, with columns ``n_rows``,
-        ``n_features``, ``target``, ``description``, ``source``, ``license``
-        and ``url``.
+        ``n_features``, ``target``, ``task``, ``description``, ``source``,
+        ``license`` and ``url``.
     """
     rows = {
         name: {
             "n_rows": entry.n_rows,
             "n_features": entry.n_features,
             "target": entry.target,
+            "task": entry.task,
             "description": entry.description,
             "source": entry.source,
             "license": entry.license,
@@ -1881,10 +1887,9 @@ def list_datasets() -> pd.DataFrame:
     return table
 
 
-_XY: TypeAlias = tuple[pd.DataFrame, _typing.FloatArray]
-_SplitXY: TypeAlias = tuple[
-    pd.DataFrame, pd.DataFrame, _typing.FloatArray, _typing.FloatArray
-]
+_Target: TypeAlias = npt.NDArray[Any] | pd.Categorical
+_XY: TypeAlias = tuple[pd.DataFrame, _Target]
+_SplitXY: TypeAlias = tuple[pd.DataFrame, pd.DataFrame, _Target, _Target]
 
 
 @typing.overload
@@ -1950,22 +1955,21 @@ def load_dataset(
     return_X_y: bool = False,
     **options: Any,
 ) -> Dataset | _XY | tuple[Dataset, Dataset] | _SplitXY:
-    """Loads a demo regression dataset, downloading and caching it on first use.
+    """Loads a demo dataset, downloading and caching it on first use.
 
-    The datasets named ``"multabench_<name>"`` are MulTaBench's regression
-    datasets: tables with columns of text or images, each pinned to a
-    commit on the Hugging Face Hub and cached under
-    ``data_home()/"multabench"``. They need the ``multabench`` extra, which
-    reads their parquet tables. An image column holds the paths of the
-    extracted image files, which :mod:`lazy.image` encoders read, and
-    :attr:`Dataset.modalities` names the columns of text, images and time
-    series;
-    ``return_X_y`` leaves it out.
+    The datasets named ``"multabench_<name>"`` are MulTaBench's datasets:
+    tables with columns of text or images, each pinned to a commit on the
+    Hugging Face Hub and cached under ``data_home()/"multabench"``. They
+    need the ``multabench`` extra, which reads their parquet tables. An
+    image column holds the paths of the extracted image files, which
+    :mod:`lazy.image` encoders read, and :attr:`Dataset.modalities` names
+    the columns of text, images and time series; ``return_X_y`` leaves it
+    out.
 
     The datasets named ``"tabarena_<name>"`` and ``"ctr23_<name>"`` are the
-    regression tasks of TabArena and of OpenML-CTR23: OpenML datasets pinned
-    to their ids and to the OpenML tasks that fix their splits. The user
-    guide's page on datasets describes them.
+    tasks of TabArena and of OpenML-CTR23: OpenML datasets pinned to their
+    ids and to the OpenML tasks that fix their splits. The user guide's page
+    on datasets describes them.
 
     ``"plasticc_ddf"`` is PLAsTiCC's simulated LSST light curves of the
     extragalactic objects in the Deep Drilling Fields, from Zenodo record
@@ -1984,9 +1988,10 @@ def load_dataset(
     MB) are parsed once, and each parsed table is cached beside them.
     ``"plasticc_ddf_classes"`` is every DDF object, galactic ones too, with
     the columns of ``"plasticc_ddf"`` and the target ``true_target``: the
-    code of the model it was simulated from, one of 18, as a string
-    (``"90"`` for a type Ia supernova), so that a model classifies it. It
-    reads the table of ``raw=True``.
+    code of the model it was simulated from, one of 18, as an unordered
+    :class:`pandas.Categorical` of strings (``"90"`` for a type Ia
+    supernova), so that a model classifies it. It reads the table of
+    ``raw=True``.
 
     The other datasets but DC1, PLAsTiCC and the chirp are OpenML datasets
     pinned to their ids, fetched with :func:`sklearn.datasets.fetch_openml`
@@ -2038,7 +2043,9 @@ def load_dataset(
 
     Returns:
         A :class:`Dataset`, or with ``return_X_y`` a tuple (X, y) of its
-        features and its target, shape (n_rows,), as float64. With
+        features and its target, shape (n_rows,): float64 for regression,
+        or an unordered :class:`pandas.Categorical` of labels for
+        classification. With
         ``split``, a tuple (train, test) of Datasets, or with ``return_X_y``
         too, ``X_train, X_test, y_train, y_test``, in the order of
         :func:`sklearn.model_selection.train_test_split`. The chirp's rows
@@ -2077,6 +2084,7 @@ def load_dataset(
             " sklearn.model_selection.train_test_split"
         )
     modalities: dict[str, str] = {}
+    parts: list[tuple[pd.DataFrame, _Target]]
     if entry.multabench is not None:
         parts, modalities = _load_multabench(entry, split, data_home, **options)
     elif entry.openml_task is not None:
@@ -2111,17 +2119,17 @@ def load_dataset(
         parts = [_fetch_openml(entry, data_home)]
     if entry.task == "regression":
         parts = [(X, np.asarray(y, dtype=np.float64)) for X, y in parts]
-    if not split:
+    if not split and len(parts) > 1:
         parts = [
             (
-                pd.concat([X for X, _ in parts], ignore_index=len(parts) > 1),
+                pd.concat([X for X, _ in parts], ignore_index=True),
                 np.concatenate([y for _, y in parts]),
             )
         ]
     if return_X_y:
         if split:
-            (X_train, y_train), (X_test, y_test) = parts
-            return X_train, X_test, y_train, y_test
+            (X_tr, y_tr), (X_te, y_te) = parts
+            return X_tr, X_te, y_tr, y_te
         return parts[0]
     loaded = [
         Dataset(
@@ -2135,6 +2143,7 @@ def load_dataset(
             url=entry.url,
             citation=entry.citation,
             modalities=dict(modalities),
+            task=entry.task,
         )
         for X, y in parts
     ]
@@ -2151,7 +2160,7 @@ def _load_multabench(
     fold: int | None = None,
     size: str | None = None,
     images: bool = True,
-) -> tuple[list[tuple[pd.DataFrame, _typing.FloatArray]], dict[str, str]]:
+) -> tuple[list[tuple[pd.DataFrame, _Target]], dict[str, str]]:
     """A MulTaBench dataset, whole or as MulTaBench splits it.
 
     Args:
@@ -2185,16 +2194,17 @@ def _load_multabench(
     )
     if not split:
         return [(X, y)], modalities
+    split_y = y if table.task == "classification" else None
     parts = [
         (X.iloc[rows], y[rows])
-        for rows in _multabench.split(len(y), fold, size)
+        for rows in _multabench.split(len(y), fold, size, y=split_y)
     ]
     return parts, modalities
 
 
 def _fetch_openml(
     entry: _Entry, root: str | pathlib.Path | None
-) -> tuple[pd.DataFrame, _typing.FloatArray]:
+) -> tuple[pd.DataFrame, _Target]:
     """An OpenML dataset's features and target, from the cache once fetched.
 
     Args:
@@ -2203,8 +2213,9 @@ def _fetch_openml(
 
     Returns:
         The features, with ordered columns ordered as ``entry`` states, and
-        the target as float64, shape (n_rows,), in the dataset's order of
-        rows.
+        the target as float64 for regression or an unordered
+        :class:`pandas.Categorical` for classification, shape (n_rows,), in
+        the dataset's order of rows.
 
     Raises:
         ValueError: If the source's categories of an ordered column are not
@@ -2227,6 +2238,14 @@ def _fetch_openml(
             .astype("category")
             .cat.reorder_categories(categories, ordered=True)
         )
+    if entry.task == "classification":
+        target = bunch.target
+        if isinstance(target.dtype, pd.CategoricalDtype):
+            cleaned = target.cat.remove_unused_categories()
+            return features, pd.Categorical(
+                cleaned.cat.as_unordered() if cleaned.cat.ordered else cleaned
+            )
+        return features, pd.Categorical(target)
     return features, np.asarray(bunch.target, dtype=np.float64)
 
 
@@ -2237,7 +2256,7 @@ def _load_openml_task(
     root: str | pathlib.Path | None,
     *,
     fold: int | None = None,
-) -> list[tuple[pd.DataFrame, _typing.FloatArray]]:
+) -> list[tuple[pd.DataFrame, _Target]]:
     """An OpenML task's dataset, whole or as its task splits it.
 
     Args:

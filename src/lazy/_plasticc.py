@@ -115,7 +115,7 @@ def load(
     *,
     raw: bool = False,
     classes: bool = False,
-) -> tuple[pd.DataFrame, npt.NDArray[Any], dict[str, str]]:
+) -> tuple[pd.DataFrame, npt.NDArray[Any] | pd.Categorical, dict[str, str]]:
     """Loads the DDF objects, parsing the files once.
 
     The parsed table is cached in ``folder``, one file for each value of
@@ -145,7 +145,7 @@ def load(
         for a galactic object. The modalities map the flux columns to
         ``"time"``. With ``classes``, X is the default table's columns for
         every object, and y is ``true_target``, PLAsTiCC's code of each
-        object's class, as strings.
+        object's class, as an unordered pandas categorical of strings.
 
     Raises:
         TypeError: If ``raw`` is not a bool.
@@ -180,7 +180,7 @@ def load(
 
 def _load_classes(
     folder: pathlib.Path, fetch: Callable[[str], pathlib.Path]
-) -> tuple[pd.DataFrame, npt.NDArray[np.str_], dict[str, str]]:
+) -> tuple[pd.DataFrame, pd.Categorical, dict[str, str]]:
     """Every object, with the default table's features, and its class.
 
     Reads the raw table, parsing it once, as :func:`load` with ``raw``.
@@ -193,7 +193,7 @@ def _load_classes(
         _write(path, _parse(fetch(_LIGHT_CURVES), fetch(_METADATA), True))
     with np.load(path) as saved:
         X = pd.DataFrame({column: saved[column] for column in _FEATURES})
-        y = saved[CLASS_TARGET].astype(str)
+        y = pd.Categorical(saved[CLASS_TARGET].astype(str))
         flux = np.split(saved["flux"], np.cumsum(saved["counts"])[:-1])
     for band, column in enumerate(_FLUX):
         X[column] = pd.Series(flux[band :: len(_BANDS)], dtype=object)

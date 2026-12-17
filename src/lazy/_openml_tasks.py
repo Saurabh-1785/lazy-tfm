@@ -48,6 +48,8 @@ class Task:
         ordered: The columns of categories with a natural order, each
             mapped to its categories in that order, as on
             :func:`lazy.datasets.load_dataset`'s OpenML entries.
+        task: ``"regression"`` or ``"classification"``.
+        n_classes: Number of classes for ``"classification"``, else ``None``.
     """
 
     task_id: int
@@ -65,6 +67,8 @@ class Task:
     ordered: Mapping[str, tuple[str, ...]] = dataclasses.field(
         default_factory=dict
     )
+    task: Literal["regression", "classification"] = "regression"
+    n_classes: int | None = None
 
     @property
     def filename(self) -> str:
