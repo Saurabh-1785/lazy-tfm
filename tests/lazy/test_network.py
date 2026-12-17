@@ -611,6 +611,37 @@ def test_targets_that_do_not_fit_the_items_are_refused():
         encoder.fit(_cutouts(), [1.0, np.nan, np.nan, np.nan])
 
 
+@pytest.mark.parametrize("bad_targets", [True, False])
+def test_a_failed_refit_preserves_the_fitted_network(tmp_path, bad_targets):
+    """Keep fitted weights, cache identity, and width after either failure."""
+    fail = False
+
+    def train(network, items, y, random_state):
+        _shifted(network, items, y, random_state)
+        if fail:
+            with torch.no_grad():
+                network.module[-1].bias.zero_()
+            raise RuntimeError("trainer failed")
+
+    images = _cutouts()
+    encoder = lazy.encoders.Network(
+        _cnn(), device="cpu", train=train, cache=tmp_path
+    ).fit(images, np.arange(4.0))
+    expected = encoder.transform(images)
+    module, digest, width = encoder.module_, encoder.digest_, encoder.width_
+    fail = not bad_targets
+    if bad_targets:
+        with pytest.raises(ValueError, match="3 targets for 4 items"):
+            encoder.fit(images, np.arange(3.0))
+    else:
+        with pytest.raises(RuntimeError, match="trainer failed"):
+            encoder.fit(images, np.arange(4.0))
+    assert encoder.module_ is module
+    assert encoder.digest_ == digest
+    assert encoder.width_ == width
+    np.testing.assert_array_equal(encoder.transform(images), expected)
+
+
 def test_without_targets_train_gets_none_and_supervised_refuses():
     record, seen = _recorder()
     images = _cutouts(n=3)

@@ -35,6 +35,7 @@ change the API.
   suggesting `"use a gradient method"` when already using a gradient method,
   and compacts linear horizontal bar ticks on `plot_row` and `plot_buildup`
   sidebars via `MaxNLocator(nbins=2, min_n_ticks=2)` and scientific offsets.
+- `Network.fit` preserves the fitted encoder when a refit fails.
 
 ### Added
 

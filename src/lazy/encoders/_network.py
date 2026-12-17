@@ -239,6 +239,8 @@ class Network(_base.BaseEncoder):
     def fit(self, X: Any, y: Any = None) -> Network:  # noqa: GS030 - scikit-learn's X, y.
         """Copies the module to ``device``, and runs it on the first item.
 
+        A failed refit preserves the previously fitted state.
+
         Args:
             X: One column of items; see the class docstring. One at least
                 is not missing.
@@ -312,33 +314,41 @@ class Network(_base.BaseEncoder):
                 " finite value"
             )
         module = _copy_module(self.module).to(device).eval()
-        # The weights that the caller froze stay frozen in training.
-        self._learnable = [value.requires_grad for value in module.parameters()]
-        _differentiable.frozen(module)
-        self.module_, self.device_ = module, torch.device(device)
-        self.dtype_ = next(
-            (
-                value.dtype
-                for value in (*module.parameters(), *module.buffers())
-                if value.is_floating_point()
-            ),
-            torch.float32,
-        )
-        self.digest_: str | None = None  # Taken when the cache needs it.
-        with torch.enable_grad():
-            if self.modality == "text":
-                probe = self._embedded([self._text(first)])
-                differentiable = False
-            else:
-                items = torch.from_numpy(self._read(first)[None])
-                items.requires_grad_(True)
-                probe = self._embedded(items)
-                differentiable = bool(probe.requires_grad)
-        self.width_ = int(probe.shape[1])
-        self.differentiable_ = differentiable
-        if self.train is not None:
-            self._train(self.train, X, y)
-        super().fit(X, y)
+        previous_state = self.__dict__.copy()
+        try:
+            # The weights that the caller froze stay frozen in training.
+            self._learnable = [
+                value.requires_grad for value in module.parameters()
+            ]
+            _differentiable.frozen(module)
+            self.module_, self.device_ = module, torch.device(device)
+            self.dtype_ = next(
+                (
+                    value.dtype
+                    for value in (*module.parameters(), *module.buffers())
+                    if value.is_floating_point()
+                ),
+                torch.float32,
+            )
+            self.digest_: str | None = None  # Taken when the cache needs it.
+            with torch.enable_grad():
+                if self.modality == "text":
+                    probe = self._embedded([self._text(first)])
+                    differentiable = False
+                else:
+                    items = torch.from_numpy(self._read(first)[None])
+                    items.requires_grad_(True)
+                    probe = self._embedded(items)
+                    differentiable = bool(probe.requires_grad)
+            self.width_ = int(probe.shape[1])
+            self.differentiable_ = differentiable
+            if self.train is not None:
+                self._train(self.train, X, y)
+            super().fit(X, y)
+        except BaseException:
+            self.__dict__.clear()
+            self.__dict__.update(previous_state)
+            raise
         return self
 
     def forward(self, items: Any) -> Any:
