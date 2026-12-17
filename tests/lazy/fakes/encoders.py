@@ -171,19 +171,96 @@ class ImageModel(Network):
     It reads the pixels that lazy prepares, shape (n, 3, height, width),
     and weighs each by a ramp down the rows and across the columns, so
     that a turned image gives another embedding. It records the shape and
-    the settings of each pass in ``calls``.
+    the settings of each pass in ``calls`` and whether hidden states were
+    requested in ``hidden_states_requested``.
     """
 
-    def __init__(self, width):
+    def __init__(
+        self,
+        width,
+        mid_width=None,
+        *,
+        network_kind="AutoModel",
+        patch=None,
+    ):
         super().__init__(width)
+        self.mid_width = mid_width
+        self.network_kind = network_kind
+        self.patch = patch
         self.calls = []
+        self.hidden_states_requested = []
+        if network_kind == "CLIPVisionModelWithProjection":
+            self.hidden_width = width + 256
+            self.vision_model = types.SimpleNamespace(
+                post_layernorm=lambda state: state * 0.9 - 0.1
+            )
+            self.visual_projection = lambda state: state[:, :width] * 1.1
+        elif network_kind == "SiglipVisionModel":
+            self.post_layernorm = lambda state: state * 1.2 + 0.05
+            self.head = lambda state: state.mean(dim=1)
+        elif mid_width is None:
+            self.layernorm = lambda state: state * 1.3 + 0.2
+
+    def _hidden_states(self, token, height, width):
+        """Returns architecture-matching hidden states for ``token``."""
+        import torch  # noqa: PLC0415
+
+        step = self.patch or 16
+        grid_h, grid_w = max(1, height // step), max(1, width // step)
+        if self.mid_width is not None:
+            ramp = torch.linspace(0.7, 1.8, grid_w, dtype=torch.float32)
+            ramp = ramp.reshape(1, 1, 1, grid_w)
+            mid_map = (
+                token[:, : self.mid_width, None, None].float() * ramp
+            ).expand(-1, -1, grid_h, grid_w)
+            last_w = max(1, grid_w // 2)
+            last_ramp = torch.linspace(0.7, 1.8, last_w, dtype=torch.float32)
+            last_ramp = last_ramp.reshape(1, 1, 1, last_w)
+            last_map = (token[:, :, None, None].float() * last_ramp).expand(
+                -1, -1, max(1, grid_h // 2), last_w
+            )
+            return (
+                mid_map[:, : self.mid_width // 4],
+                mid_map[:, : self.mid_width // 2],
+                mid_map,
+                last_map,
+            )
+        token_f = token.float()
+        if self.network_kind == "SiglipVisionModel":
+            patches = (
+                token_f[:, None, :].expand(-1, grid_h * grid_w, -1).clone()
+            )
+            if grid_h * grid_w > 1:
+                patches[:, 0] = 0.0
+            base = patches
+        else:
+            state_width = getattr(self, "hidden_width", self.width)
+            seq = torch.zeros(
+                (len(token), 1 + grid_h * grid_w, state_width),
+                dtype=torch.float32,
+                device=token.device,
+            )
+            seq[:, 0, : self.width] = token_f
+            base = seq
+        return tuple(base * (0.6 + 0.1 * idx) for idx in range(5))
 
     def __call__(self, pixel_values, **settings):
         import torch  # noqa: PLC0415
 
         assert pixel_values.dtype == torch.float32
-        assert settings in ({}, {"interpolate_pos_encoding": True})
-        self.calls.append((tuple(pixel_values.shape), settings))
+        assert set(settings) <= {
+            "interpolate_pos_encoding",
+            "output_hidden_states",
+        }
+        recorded = {
+            key: value
+            for key, value in settings.items()
+            if key != "output_hidden_states"
+        }
+        self.calls.append((tuple(pixel_values.shape), recorded))
+        self.hidden_states_requested.append(
+            bool(settings.get("output_hidden_states"))
+        )
         height, width = pixel_values.shape[2:]
         ramp = (
             torch.linspace(1, 2, height)[:, None]
@@ -193,7 +270,10 @@ class ImageModel(Network):
         waves = torch.arange(1, self.width // 3 + 2, dtype=torch.float64)
         token = torch.sin(means[:, :, None] * waves)
         token = token.reshape(len(means), -1)[:, : self.width]
-        return types.SimpleNamespace(pooler_output=token, image_embeds=token)
+        result = types.SimpleNamespace(pooler_output=token, image_embeds=token)
+        if settings.get("output_hidden_states"):
+            result.hidden_states = self._hidden_states(token, height, width)
+        return result
 
 
 class Chronos:
@@ -428,8 +508,14 @@ def install(monkeypatch, tmp_path):
         modality = pathlib.Path(path).parent.name
         if modality == "time":
             return TimesFM(found.states, found.patch, found.freq)
-        cls = {"text": TextModel, "image": ImageModel}
-        return cls[modality](found.width)
+        if modality == "image":
+            return ImageModel(
+                found.width,
+                mid_width=found.mid_width,
+                network_kind=found.network,
+                patch=found.patch,
+            )
+        return TextModel(found.width)
 
     def pipeline(path, device_map, **settings):
         import torch  # noqa: PLC0415

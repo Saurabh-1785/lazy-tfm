@@ -47,9 +47,9 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | Name | Class | Columns |
 | ---- | ----- | ------- |
 | `"text_pretrained"` (`"text"`) | {class}`lazy.text.Pretrained` | by `model` |
-| `"image_pretrained"` (`"image"`) | {class}`lazy.image.Pretrained` | by `model`, and 6 at `stretch="item"` |
+| `"image_pretrained"` (`"image"`) | {class}`lazy.image.Pretrained` | by `model` and `layer`, and 6 at `stretch="item"` |
 | `"spectrum_pretrained"` (`"spectrum"`) | {class}`lazy.spectrum.Pretrained` | by `model` and `pooling` (1026) |
-| `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model` |
+| `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model` and `pooling` |
 | `"spectrum_statistics"` | {class}`lazy.spectrum.Statistics` | `13 + 2 * n_bins + 3 * (n_peaks + n_troughs)` (60) |
 | `"time_statistics"` | {class}`lazy.time.Statistics` | 13 |
 | `"time_power_spectrum"` | {class}`lazy.time.PowerSpectrum` | `n_octaves + 3` (11) |
@@ -220,8 +220,12 @@ and time series are not yet measured there.
   TiRex a mean accuracy of 0.80 with a random forest, the highest of the
   forecasting networks they compared (0.79 for TimesFM 2.0, 0.77 for
   Chronos-Bolt), against 0.75 for the last layer alone. No general network
-  reads observation times or uncertainties, so an irregular light curve is
-  read as evenly sampled.
+  reads observation times or uncertainties, so the encoder reads an irregular
+  light curve as evenly sampled. By default (`pooling="mean"`), it averages
+  observed token states over time (`states + 2` columns, including `mean` and
+  `scale`). With `pooling="spatial"`, it pools observed tokens into `n_bins` (16)
+  sequence regions and `n_groups` (64) channel groups (`1026` total columns at
+  defaults).
 - **Spectra.** `lazy.spectrum.Pretrained` runs `moment-1-small` (the default) or
   `mantis-v2` directly in PyTorch from pinned `safetensors` weights. Neither
   model needs extra wrapper packages. Each spectrum has missing values filled
@@ -286,7 +290,8 @@ bands. After
 flux in those images that the stretch saturates. Several single-band columns
 of one object, each with an encoder of its own, keep the ratios between them
 under either stretch: through the bounds with `"item"`, and through a fixed
-scale per column with `"context"`.
+scale per column with `"context"`. When fluxes span orders of magnitude, use `"item"` to keep faint contrast.
+When shared brightness or colour across images carries signal, use `"context"`.
 
 ```python
 encoder = lazy.image.Pretrained(stretch="context", stretch_percentiles=(1, 99.9))
@@ -382,6 +387,10 @@ deviation of each channel. Each step is differentiable, so a gradient method
 of {doc}`interpretability` reaches each pixel of an 8-bit image. For an image
 that is not 8-bit, it reaches the raw values, such as fluxes, through the
 stretch.
+
+By default (`layer="last"`), {class}`lazy.image.Pretrained` returns the final
+embedding. Set `layer="mid"` for the middle block, or `layer="concat_mid_last"`
+to join both.
 
 ### Rotated and flipped views
 
@@ -589,17 +598,18 @@ equations.
 *sources*:
 
 - the embedding of each column of items, by the column's encoder;
-- the block of statistics of each column of images, such as the mean and the
-  spread of each band ({class}`lazy.image.Statistics`), beside its embedding
-  (see [A block of statistics](#a-block-of-statistics));
+- the block of statistics of each column of images ({class}`lazy.image.Statistics`)
+  and spectra ({class}`lazy.spectrum.Statistics`), beside its embedding (see
+  [A block of statistics](#a-block-of-statistics));
 - the table: the other columns, as `remainder` gives them.
 
-A column of spectra, text or time series has no block unless its `Source` asks
-for one, and neither has a column whose encoder is already `"image_statistics"`,
-which the block would repeat. The block reads each image as a file, a Pillow
-image or an array of shape (height, width) or (height, width, channels); a
-column of other items, such as arrays with the channels first, raises a
-`ValueError` at `fit` unless its block is off.
+A column of text or of time series has no block by default unless its `Source`,
+`Tabularizer(statistics="all")`, or an explicit modality-matched `statistics`
+setting asks for one. Columns already using `"image_statistics"` or
+`"spectrum_statistics"` never receive a duplicate block. The block reads each
+image as a file, a Pillow image or an array of shape (height, width) or (height,
+width, channels); a column of other items, such as arrays with the channels
+first, raises a `ValueError` at `fit` unless its block is off.
 
 **Settings.** Each source has four settings, which a {class}`lazy.Source`
 sets (see [Sources](#sources-budgets-methods-and-weights)). Their defaults:
@@ -609,7 +619,7 @@ sets (see [Sources](#sources-budgets-methods-and-weights)). Their defaults:
 | `method` | how the source is cut to its share | `reducer`, `"pca"` | `reducer`, `"pca"` | `"corr"` |
 | `columns` | its budget: `"share"`, a share of `n_columns`; an integer, a budget of its own; `None`, the source unchanged outside `n_columns` | `"share"` | `"share"` | `"share"` |
 | `weight` | its claim on the shared budget, its total variance | its column's entry of `weights` | its column's `Source`'s `weight` if set, else its column's entry of `weights` | its entry of `weights`, the last |
-| `statistics` | a block of statistics beside the embedding | the Tabularizer's `statistics`, `True`, for a column of images; `False` for spectra, text and time series | none | none |
+| `statistics` | a block of statistics beside the embedding | the Tabularizer's `statistics`: `True` for images and spectra, `"all"` for every registered modality, or `False` | none | none |
 
 With `weights="equal"`, the default, every source's total variance is 1,
 whatever its width.
@@ -645,9 +655,9 @@ shortcut for one:
 
 **Steps.** The Tabularizer fits the sources step by step:
 
-1. **Encode** each column of items with its encoder. A column of images is
-   also read by the statistics encoder of its block. Both read the items after
-   the column's augmentations.
+1. **Encode** each column of items with its encoder. A column of images or
+   spectra is also read by the statistics encoder of its block. Both read
+   the items after the column's augmentations.
 2. **Weight** each source: standardize each of its columns over the context,
    and scale the source to its total variance, 1 for every source with
    `weights="equal"`, whatever its width. A source's own `weight` replaces its
@@ -876,7 +886,10 @@ mango_mass, with 364 rows, improved by 15%. The floor helped in two ways:
   and 66. The model's context had fewer weak directions of text embeddings.
 
 Neither shows that the columns cut were noise. amazon_bestseller lost with
-the same kind of cut, so the floor is off by default.
+the same kind of cut, so the floor is off by default. When wide embeddings
+(512 or more columns) overwhelm narrower sources on small contexts, try
+`noise_floor=True`. When weak embedding directions carry signal, leave it
+`False`.
 
 The floor applies only to the embeddings of the columns of items that share
 the budget and are reduced by `"pca"`, a `"pls"` that falls back to PCA
@@ -1034,32 +1047,35 @@ variance when no few columns carry it.
 
 ### A block of statistics
 
-A column of items can have a block of statistics of its items beside its
-embedding, a source of its own. `statistics` sets it, on the column's
-`Source` or, for every column of images whose `Source` sets none, on the
-Tabularizer, whose default is `True`:
+A column of items can have a block of statistics beside its embedding, a source
+of its own. `statistics` sets it on the column's `Source` or on the Tabularizer,
+whose default is `True`:
 
 ```python
 lazy.Tabularizer(
     {
-        "poster": "image",  # the Tabularizer's statistics=True: a block
-        "cover": lazy.Source("image", statistics=False),  # no block
-        "curve": lazy.Source("time", statistics=True),  # a block
+        "poster": "image",    # Tabularizer's statistics=True: image_statistics
+        "spec": "spectrum",   # Tabularizer's statistics=True: spectrum_statistics
+        "cover": lazy.Source("image", statistics=False),  # opt out
+        "curve": lazy.Source("time", statistics=True),    # opt in
     },
     n_columns=120,
 )
 ```
 
-It takes `False`, for no block; `True`, for the statistics encoder of the
-column's modality with its defaults ({class}`lazy.image.Statistics`,
-{class}`lazy.spectrum.Statistics`, {class}`lazy.text.Statistics` or
-{class}`lazy.time.Statistics`); an encoder, or its name, for another; or a
-`Source` of the block, whose `encoder` is that encoder (`None` for the
-modality's) and whose `method`, `columns` and `weight` are the block's. The
-Tabularizer's `statistics` reaches columns of images alone; a column of spectra,
-text or time series has a block only through its own `Source`. `statistics=False`
-gives no column a
-block unless its `Source` asks for one.
+`statistics` accepts:
+
+- `False`: no block on a column unless its own `Source` asks for one.
+- `True` (default): {class}`lazy.image.Statistics` for each `"image"` column and
+  {class}`lazy.spectrum.Statistics` for each `"spectrum"` column.
+- `"all"` (`Tabularizer` only): the default statistics encoder for every
+  registered modality (`image`, `spectrum`, `text`, `time`).
+- An encoder or encoder name: scopes the `Tabularizer` block to columns of that
+  encoder's modality alone, dropping defaults on other modalities and opting in
+  matching `"text"` or `"time"` columns.
+- A `Source` of the block: sets the block's `method`, `columns`, `weight`, and
+  optional `encoder` (`None` keeps `"image"` and `"spectrum"` defaults; a
+  non-`None` encoder scopes the block to that encoder's modality alone).
 
 The block reads the column's items after the column's augmentations, once
 for both encoders, and it is reduced as every source is: standardized,

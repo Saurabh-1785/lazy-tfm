@@ -195,18 +195,6 @@ class Network(_base.BaseEncoder):
         self.train = train
         self.random_state = random_state
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restores a pickle, one from before ``missing`` too.
-
-        Such a pickle gets ``missing="interpolate"``, the default, which
-        reads a series without gaps as it read it.
-
-        Args:
-            state: The pickled ``__dict__``.
-        """
-        state.setdefault("missing", "interpolate")
-        super().__setstate__(state)
-
     @property
     def gradient_kind(self) -> str:  # type: ignore[override]  # By fit.
         """``"differentiable"`` if a gradient reaches the items."""

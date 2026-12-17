@@ -600,6 +600,12 @@ class BaseEncoder(
 
     # -- scikit-learn's interface --------------------------------------------
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores pickled instances with defaults from ``_KEYED_UNLESS``."""
+        for key, default in self._KEYED_UNLESS.items():
+            state.setdefault(key, default)
+        super().__setstate__(state)
+
     def fit(self, X: Any, y: Any = None) -> BaseEncoder:  # noqa: GS030 - scikit-learn's X, y.
         """Validates the parameters and the column; learns nothing.
 
@@ -866,6 +872,28 @@ def non_negative_integer(name: str, value: object) -> int:
         ValueError: If it is not a non-negative integer.
     """
     return _integer_parameter(name, value, 0, "non-negative")
+
+
+def one_of(name: str, value: object, choices: Sequence[str]) -> str:
+    """A parameter that must equal one of the named string choices.
+
+    Args:
+        name: The name of the parameter, for the message.
+        value: Its value.
+        choices: Permitted string values, in display order.
+
+    Returns:
+        The validated string value.
+
+    Raises:
+        ValueError: If ``value`` is not a string in ``choices``.
+    """
+    if not isinstance(value, str) or value not in choices:
+        raise ValueError(
+            f"{name} must be one of {', '.join(map(repr, choices))}:"
+            f" {name}={value!r}"
+        )
+    return value
 
 
 _ARRAYS = (np.ndarray, list, tuple, pd.Series, pd.api.extensions.ExtensionArray)

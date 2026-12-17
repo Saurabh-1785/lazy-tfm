@@ -9,6 +9,11 @@ change the API.
 
 ### Changed
 
+- `lazy.Tabularizer` with default `statistics=True` now adds summary
+  statistics blocks for both `"image"` and `"spectrum"` columns
+  ([#765](https://github.com/biprateep/lazy-tfm/issues/765)). Columns already
+  using `"image_statistics"` or `"spectrum_statistics"` receive no duplicate
+  block.
 - Renamed `lazy.time.Spectrum` to `lazy.time.PowerSpectrum` (`"time_power_spectrum"`)
   to avoid naming conflicts with the new `lazy.spectrum` modality
   ([#763](https://github.com/biprateep/lazy-tfm/issues/763)). Both
@@ -33,6 +38,15 @@ change the API.
 
 ### Added
 
+- Added a `layer` parameter to `lazy.image.Pretrained` (`"last"` by default,
+  `"mid"` for the middle block, and `"concat_mid_last"` to join both)
+  ([#765](https://github.com/biprateep/lazy-tfm/issues/765)).
+- Added `pooling` (`"mean"` by default, or `"spatial"` with `n_bins=16` and
+  `n_groups=64`) to `lazy.time.Pretrained`
+  ([#765](https://github.com/biprateep/lazy-tfm/issues/765)).
+- Added `statistics="all"` to `lazy.Tabularizer` to enable default statistics
+  blocks across all registered modalities
+  ([#765](https://github.com/biprateep/lazy-tfm/issues/765)).
 - Added the `lazy.spectrum` modality (`MODALITIES`, `lazy.encoders.Network`, and
   plotting cards/sparklines using Rose `#bf5887`)
   ([#763](https://github.com/biprateep/lazy-tfm/issues/763)). It includes

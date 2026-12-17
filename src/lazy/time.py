@@ -364,6 +364,14 @@ class Spectrum(PowerSpectrum):
         )
 
 
+def _observed_rows(states: Any, observed: _typing.FloatArray) -> list[Any]:
+    """Observed token slices for each series in a batch."""
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    flags = torch.as_tensor(observed, dtype=torch.bool, device=states.device)
+    return [row[flag] for row, flag in zip(states, flags, strict=True)]
+
+
 @dataclasses.dataclass(frozen=True)
 class _Recipe:
     """How one network turns a series into an embedding.
@@ -386,17 +394,20 @@ class _Recipe:
     quantized: ClassVar[bool] = False
     package: ClassVar[str]
 
-    @property
-    def width(self) -> int:
-        """The width of the embedding: the states, the mean and the scale."""
-        return self.states + 2
-
     def load(self, path: os.PathLike[str], device: str) -> Any:
         """The network, on ``device``, in float32."""
         raise NotImplementedError
 
-    def pooled(self, network: Any, series: list[Any]) -> Any:
-        """The mean state over the observed tokens of each series' window.
+    def pooled(
+        self,
+        network: Any,
+        series: list[Any],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
+    ) -> Any:
+        """Pooled states over the observed tokens of each series' window.
 
         It keeps torch's autograd graph, unless the network is quantized.
 
@@ -405,10 +416,14 @@ class _Recipe:
             series: The whole series, float torch tensors of shape
                 (length,), with ``NaN`` for a missing value; none starts or
                 ends with one.
+            pooling: Pooling strategy (``"mean"`` or ``"spatial"``).
+            n_bins: Number of sequence bins when ``pooling="spatial"``.
+            n_groups: Target number of channel groups under ``"spatial"``.
 
         Returns:
             The pooled states, a float torch tensor of shape (len(series),
-            states).
+            states) under ``"mean"`` or (len(series), n_bins * min(n_groups,
+            states)) under ``"spatial"``.
         """
         raise NotImplementedError
 
@@ -450,8 +465,16 @@ class _Chronos(_Recipe):
             pipeline.model.instance_norm = _masked_norm(norm)
         return pipeline
 
-    def pooled(self, network: Any, series: list[Any]) -> Any:
-        """The mean state over the observed tokens and the summary token."""
+    def pooled(
+        self,
+        network: Any,
+        series: list[Any],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
+    ) -> Any:
+        """Pooled state over the observed tokens and the summary token."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         # The model's instance norm takes the square root of a constant
@@ -470,8 +493,11 @@ class _Chronos(_Recipe):
             flags = _tokens(_arrays.detached(values), self.patch)
             observed = torch.as_tensor(np.append(flags, True))
             end = len(tokens) - self.outputs
-            own = tokens[end - len(observed) : end]
-            rows.append(own[observed.to(own.device)].mean(dim=0))
+            own = tokens[end - len(observed) : end][observed.to(tokens.device)]
+            if pooling == "spatial":
+                rows.append(_pretrained.spatial_pool(own, n_bins, n_groups))
+            else:
+                rows.append(own.mean(dim=0))
         return torch.stack(rows)
 
     def _states(self, network: Any, windows: list[Any]) -> Any:
@@ -541,8 +567,16 @@ class _TimesFm(_Recipe):
         network = _pretrained.load_quietly(transformers.AutoModel, path)
         return network.to(device)
 
-    def pooled(self, network: Any, series: list[Any]) -> Any:
-        """The mean state over the observed patches, pooled on the device."""
+    def pooled(
+        self,
+        network: Any,
+        series: list[Any],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
+    ) -> Any:
+        """Pooled state over the observed patches, on the device."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         # Filled before the window is cut, so that a missing value at its
@@ -564,6 +598,13 @@ class _TimesFm(_Recipe):
         # Summed in float64, except on an Apple GPU, which has none.
         dtype = torch.float32 if states.device.type == "mps" else torch.float64
         states = states.to(dtype)
+        if pooling == "spatial":
+            return torch.stack(
+                [
+                    _pretrained.spatial_pool(row, n_bins, n_groups)
+                    for row in _observed_rows(states, observed)
+                ]
+            )
         mask = torch.as_tensor(observed, dtype=dtype, device=states.device)
         mask = mask[..., None]
         return (states * mask).sum(dim=1) / mask.sum(dim=1)
@@ -685,8 +726,16 @@ class _TiRex(_Recipe):
         apple = torch.device(device).type == "mps"
         return network.to(torch.float32 if apple else torch.float64).eval()
 
-    def pooled(self, network: Any, series: list[Any]) -> Any:
-        """Each layer's mean state over the observed patches, normalized."""
+    def pooled(
+        self,
+        network: Any,
+        series: list[Any],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
+    ) -> Any:
+        """Pooled layer states over observed patches, normalized."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         weight = next(network.parameters())
@@ -709,11 +758,23 @@ class _TiRex(_Recipe):
             torch.cat([tokens, mask], dim=2), return_all_hidden=True
         )
         # The states are (series, patches, layers, width).
-        weights = torch.as_tensor(observed, dtype=states.dtype)
-        weights = weights.to(states.device)[..., None, None]
-        means = (states * weights).sum(dim=1) / weights.sum(dim=1)
-        means = torch.nn.functional.normalize(means, dim=-1).flatten(1)
-        return torch.nn.functional.layer_norm(means, means.shape[-1:])
+        if pooling == "spatial":
+            pooled = torch.stack(
+                [
+                    _pretrained.spatial_pool(
+                        torch.nn.functional.normalize(row, dim=-1).flatten(1),
+                        n_bins,
+                        n_groups,
+                    )
+                    for row in _observed_rows(states, observed)
+                ]
+            )
+        else:
+            weights = torch.as_tensor(observed, dtype=states.dtype)
+            weights = weights.to(states.device)[..., None, None]
+            means = (states * weights).sum(dim=1) / weights.sum(dim=1)
+            pooled = torch.nn.functional.normalize(means, dim=-1).flatten(1)
+        return torch.nn.functional.layer_norm(pooled, pooled.shape[-1:])
 
     def _scaled(self, context: Any) -> Any:
         """The patches of standardized values that TiRex's tokenizer gives.
@@ -746,7 +807,7 @@ class _TiRex(_Recipe):
         return scaled.unfold(-1, self.patch, self.patch)
 
 
-class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
+class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     """The embedding of each time series, from a frozen pretrained network.
 
     ``model`` picks one of the networks of ``recipes``, each pinned to a
@@ -771,13 +832,15 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
     the last finite one alone, to fill a missing value at the start of the
     window.
 
-    The embedding is the mean of the network's final states over the
-    tokens that hold an observed value and over its summary token, if it
-    has one (TimesFM has none), or, for TiRex, each layer's such mean,
-    normalized as its authors do; then ``mean`` and ``scale``, the mean and
-    the standard deviation of the observed values in the window it read,
-    missing values left out. The network scales each
-    series by its own level, so these two columns keep what it removes. A
+    With ``pooling="mean"`` (the default), the embedding is the mean of the
+    network's final states over the tokens that hold an observed value and
+    over its summary token, if it has one (TimesFM has none), or, for TiRex,
+    each layer's such mean, normalized as its authors do. With
+    ``pooling="spatial"``, observed token states are pooled into ``n_bins``
+    sequence regions and ``n_groups`` channel groups. In both modes, ``mean``
+    and ``scale`` follow: the mean and the standard deviation of the observed
+    values in the window it read, missing values left out. The network scales
+    each series by its own level, so these two columns keep what it removes. A
     value that is not finite is a missing value: Chronos and TiRex mask
     it, and TimesFM reads it filled in by linear interpolation, as
     TimesFM's own forecasts fill it.
@@ -791,6 +854,11 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
 
     Attributes:
         model: The network; ``"chronos-t5-tiny"`` by default.
+        pooling: How observed sequence states are pooled: ``"mean"`` (the
+            default) or ``"spatial"`` over ``n_bins`` sequence regions and
+            ``n_groups`` channel groups.
+        n_bins: Number of sequence regions pooled under ``pooling="spatial"``.
+        n_groups: Target number of channel groups under ``pooling="spatial"``.
         device: ``"auto"``, or a torch device such as ``"cpu"``.
         batch_size: The most series in one forward pass.
         cache: Whether, or where, to file the embeddings on disk; see
@@ -804,6 +872,11 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
         "Chronos-T5 reads each value as one of a set of tokens, which have"
         " no gradient"
     )
+    _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
+        "pooling": "mean",
+        "n_bins": 16,
+        "n_groups": 64,
+    }
     recipes = {
         "chronos-t5-tiny": _ChronosT5(256, 1, 512),
         "chronos-t5-mini": _ChronosT5(384, 1, 512),
@@ -832,19 +905,20 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
         self,
         *,
         model: str = "chronos-t5-tiny",
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
         device: str = "auto",
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = True,
     ) -> None:
         self.model = model
+        self.pooling = pooling
+        self.n_bins = n_bins
+        self.n_groups = n_groups
         self.device = device
         self.batch_size = batch_size
         self.cache = cache
-
-    def _names(self) -> list[str]:
-        """``0`` onwards for the states, then ``mean`` and ``scale``."""
-        states = self._recipe().states
-        return [*(str(i) for i in range(states)), "mean", "scale"]
 
     def _length(self, item: Any) -> int:
         """The number of values, which the tokens grow with."""
@@ -949,7 +1023,13 @@ class Pretrained(_pretrained.PretrainedEncoder, _SeriesEncoder):
                 for values in series
             ]
         ).double()
-        pooled = recipe.pooled(network, series)
+        pooled = recipe.pooled(
+            network,
+            series,
+            pooling=self.pooling,
+            n_bins=self.n_bins,
+            n_groups=self.n_groups,
+        )
         return torch.cat([pooled.to(spread), spread], dim=1)
 
 
