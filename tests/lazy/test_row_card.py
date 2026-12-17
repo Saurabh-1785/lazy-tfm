@@ -828,3 +828,34 @@ def test_plot_rows_reads_near_numbers_over_the_finite_ones():
     colours = [one.get_color() for one in _cells(drawn)[1:, 1]]
     ink, grey = _interp_style.INK, _interp_style.INK_SECONDARY
     assert colours == [ink, grey, ink, grey, grey]
+
+
+def test_spectrum_modality_plots_with_rose_color_and_axis_label():
+    assert _interp_style.MODALITY_COLORS["spectrum"] == "#bf5887"
+    rng = np.random.default_rng(21)
+    X = pd.DataFrame({"flux": [rng.normal(size=12) for _ in range(3)]})
+    modalities = {"flux": "spectrum"}
+    drawn_rows = plotting.plot_rows(X, [0, 1], modalities=modalities)
+    assert drawn_rows.figure is not None
+
+    explanation = interp.Explanation(
+        "gradient",
+        interp._check_metric("cde_loss"),
+        ("flux",),
+        rng.normal(size=(1, 3, 1)),
+        rng.normal(size=(1, 3)),
+        None,
+        item_values={"flux": rng.normal(size=(1, 3, 12))},
+        levels=("column",),
+        sources=("flux",),
+        modalities=modalities,
+        y=np.arange(3, dtype=float),
+    )
+    drawn = plotting.plot_row(explanation, 0, X=X)
+    assert drawn.panels["spectrum"].get_xlabel() == "position in the spectrum"
+    plain_exp = dataclasses.replace(explanation, item_values={})
+    drawn_plain = plotting.plot_row(plain_exp, 0, X=X)
+    assert (
+        drawn_plain.panels["spectrum"].get_xlabel()
+        == "position in the spectrum"
+    )

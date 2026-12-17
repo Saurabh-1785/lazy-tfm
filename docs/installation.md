@@ -12,7 +12,7 @@ pip install 'lazy-tfm[tabfm]'     # + the TabFM backend
 pip install 'lazy-tfm[limix]'     # + the LimiX-2 backend's dependencies
 pip install 'lazy-tfm[kumo]'      # + the Kumo Tabular backend's dependencies
 pip install 'lazy-tfm[causilo]'   # + the Causilo backend
-pip install 'lazy-tfm[encoders]'  # + the pretrained encoders of images, text and time series
+pip install 'lazy-tfm[encoders]'  # + the pretrained encoders of images, spectra, text and time series
 pip install 'lazy-tfm[tirex]'     # + the encoders and TiRex, whose package's licence restricts commercial use
 pip install 'lazy-tfm[multabench]' # + MulTaBench's datasets of text and images
 pip install 'lazy-tfm[qp]'        # + qp interoperability (to_qp / from_qp, for RAIL)

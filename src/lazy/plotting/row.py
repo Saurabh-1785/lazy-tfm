@@ -102,7 +102,8 @@ class _Panel:
 
     Attributes:
         key: The panel's name in :attr:`RowPlot.panels`.
-        kind: ``"image"``, ``"time"``, ``"text"`` or ``"bars"``.
+        kind: ``"image"``, ``"spectrum"``, ``"time"``, ``"text"`` or
+            ``"bars"``.
         title: The first line of its title.
         index: The positions of its features in the column level.
         source: The column of items it draws; ``None`` for bars.
@@ -870,7 +871,7 @@ def _draw(
         _plain(ax, panel)
     elif panel.kind == "image":
         second = _image(ax, panel, signed, patch)
-    elif panel.kind == "time":
+    elif panel.kind in _figures.SERIES:
         second = _series(ax, panel, signed)
     else:
         second = _text(ax, panel, signed)
@@ -892,9 +893,9 @@ def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
     item = panel.item
     if panel.kind == "image" and np.ndim(item) >= 2:
         _figures.show_image(ax, item, grey=True)
-    elif panel.kind == "time" and item is not None:
+    elif panel.kind in _figures.SERIES and item is not None:
         ax.plot(np.asarray(item, dtype=float), color=_interp_style.NEUTRAL)
-        _figures.quiet_columns(ax, "position in the series")
+        _figures.quiet_columns(ax, _figures.series_label(panel.kind))
     else:
         ax.set_axis_off()
         if isinstance(item, str):
@@ -1016,7 +1017,7 @@ def _series(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
         ax.scatter(x, series, c=own, cmap=cmap, norm=norm, zorder=3)
     ax.autoscale_view()
     # Not _figures.quiet_columns: its zero line would stretch the axis to zero.
-    _figures.quiet_frame(ax, "position in the series")
+    _figures.quiet_frame(ax, _figures.series_label(panel.kind))
     _bar_under(ax, lines, signed)
     return ""
 

@@ -9,8 +9,8 @@ colours from here rather than from the property cycle, so a colour names
 the same thing in every figure.
 Each colour does one job:
 
-- Categorical: eight hues in a fixed order, anchored on the University of
-  Toronto blue of the logo. Slots 1 to 4 are the metrics, slots 5 to 8 the
+- Categorical: nine hues in a fixed order, anchored on the University of
+  Toronto blue of the logo. Slots 1 to 4 are the metrics, slots 5 to 9 the
   modalities, so a metric and a modality never share a colour. On white,
   every slot clears 3:1 contrast, adjacent slots stay apart under
   protanopia and deuteranopia (OKLab ΔE ≥ 13), and so does every pair
@@ -95,6 +95,7 @@ CATEGORICAL = (
     "#5f439c",  # Violet.
     "#259cde",  # Sky.
     "#336627",  # Green.
+    "#bf5887",  # Rose.
 )
 """The categorical hues, in their fixed order, for a white surface."""
 
@@ -131,7 +132,11 @@ def metric_color(name: str) -> str:
 
 
 MODALITY_COLORS = dict(
-    zip(("tabular", "image", "text", "time"), CATEGORICAL[4:], strict=True)
+    zip(
+        ("tabular", "image", "text", "time", "spectrum"),
+        CATEGORICAL[4:],
+        strict=True,
+    )
 )
 """The colour of each modality an encoder reads, and of table columns."""
 

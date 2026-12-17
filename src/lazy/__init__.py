@@ -50,11 +50,11 @@ The package is laid out as follows.
     :func:`~lazy.metrics.summarize` for the comparison table.
 :mod:`lazy.encoders`
     :class:`~lazy.encoders.BaseEncoder`, the contract of the transformers
-    that turn items which are not table cells (images, text, time series)
-    into table columns, their registry, the cache of their embeddings, and
-    :class:`~lazy.encoders.Tabularizer`, which encodes a table's columns of
+    that turn items which are not table cells (images, spectra, text, time
+    series) into table columns, their registry, the cache of their embeddings,
+    and :class:`~lazy.encoders.Tabularizer`, which encodes a table's columns of
     items, and :class:`~lazy.encoders.Source`, the settings of each source.
-:mod:`lazy.image`, :mod:`lazy.text`, :mod:`lazy.time`
+:mod:`lazy.image`, :mod:`lazy.spectrum`, :mod:`lazy.text`, :mod:`lazy.time`
     The encoders of each kind of item: summary statistics and simple
     transforms that need no download.
 :mod:`lazy.augment`
@@ -103,6 +103,7 @@ from lazy import calibration
 from lazy import encoders
 from lazy import image
 from lazy import interp
+from lazy import spectrum
 from lazy import text
 from lazy import time
 from lazy._namespace import ImportNameWarning
@@ -204,6 +205,7 @@ __all__ = [
     "make_pipeline",
     "model_cache_enabled",
     "set_model_cache",
+    "spectrum",
     "text",
     "time",
 ]

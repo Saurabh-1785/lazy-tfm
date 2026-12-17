@@ -15,6 +15,7 @@ and the packages of the ``encoders`` extra.
 
 import importlib
 import importlib.util
+import json
 import pathlib
 import re
 import types
@@ -407,7 +408,10 @@ def install(monkeypatch, tmp_path):
     loads = {}
 
     def download(checkpoint, local_files_only=False):
-        return tmp_path / checkpoint.backend / checkpoint.version
+        path = tmp_path / checkpoint.backend / checkpoint.version
+        if checkpoint.backend == "spectrum":
+            _write_spectrum_config(path, checkpoint.version)
+        return path
 
     def recipe(path):
         """The recipe of the network whose weights are at ``path``."""
@@ -448,6 +452,26 @@ def install(monkeypatch, tmp_path):
         found = recipe(path.parent)
         return TiRex(found.states, found.patch, layers=12)
 
+    def safetensors_state(file_path, device="cpu"):
+        import torch  # noqa: PLC0415
+
+        path = pathlib.Path(file_path).parent
+        recipe(path)
+        config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        if path.name == "moment-1-small":
+            from lazy import _spectrum_moment  # noqa: PLC0415
+
+            net = _spectrum_moment.moment_from_config(config)
+            state = _seeded_state(torch, net, 0)
+            state.pop("encoder.embed_tokens.weight", None)
+            state["head.linear.weight"] = torch.zeros(1)
+            state["head.linear.bias"] = torch.zeros(1)
+            return state
+        from lazy import _spectrum_mantis  # noqa: PLC0415
+
+        net = _spectrum_mantis.mantis_backbone_cls()(config)
+        return _seeded_state(torch, net, 1)
+
     fakes.patch(
         monkeypatch,
         LAZY_SEAMS,
@@ -472,6 +496,9 @@ def install(monkeypatch, tmp_path):
     monkeypatch.setattr(
         chronos.BaseChronosPipeline, "from_pretrained", pipeline
     )
+    if installed("safetensors"):
+        safetensors_torch = importlib.import_module("safetensors.torch")
+        monkeypatch.setattr(safetensors_torch, "load_file", safetensors_state)
     # The packages of TimesFM 3 and TiRex come only with their own extras
     # or installs, so their fakes stand in only where they are installed.
     if installed("timesfm3"):
@@ -488,3 +515,67 @@ def install(monkeypatch, tmp_path):
 def installed(module):
     """Whether ``module`` can be imported, without importing it."""
     return importlib.util.find_spec(module) is not None
+
+
+def _write_spectrum_config(path, model):
+    """Writes a minimal fast backbone config for ``model`` in ``path``."""
+    path.mkdir(parents=True, exist_ok=True)
+    if model == "moment-1-small":
+        config = {
+            "seq_len": 512,
+            "patch_len": 8,
+            "patch_stride_len": 8,
+            "t5_config": {
+                "architectures": ["T5Model"],
+                "d_model": 512,
+                "d_ff": 32,
+                "d_kv": 64,
+                "num_heads": 4,
+                "num_layers": 1,
+                "num_decoder_layers": 0,
+                "vocab_size": 1,
+                "is_encoder_decoder": False,
+                "feed_forward_proj": "gated-gelu",
+            },
+        }
+    else:
+        config = {
+            "hidden_dim": 256,
+            "num_patches": 32,
+            "seq_len": 512,
+            "scalar_scales": [1e-2, 1.0, 1e2],
+            "hidden_dim_scalar_enc": 8,
+            "epsilon_scalar_enc": 1.1,
+            "kernel_size": 5,
+            "transf_depth": 1,
+            "transf_num_heads": 4,
+            "transf_mlp_dim": 32,
+            "transf_dim_head": 64,
+            "transf_dropout": 0.0,
+        }
+    (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (path / "model.safetensors").write_bytes(b"")
+
+
+def _seeded_state(torch, network, seed):
+    """Builds a deterministic small state dict matching ``network``."""
+    generator = torch.Generator().manual_seed(seed)
+    param_names = set(dict(network.named_parameters()))
+    state = {}
+    for name, tensor in network.state_dict().items():
+        if name not in param_names:
+            state[name] = tensor.clone()
+        elif "norm" in name and tensor.ndim == 1 and name.endswith("weight"):
+            state[name] = torch.ones_like(tensor)
+        elif name.endswith(".scale") and tensor.ndim == 1:
+            state[name] = torch.ones_like(tensor)
+        elif tensor.ndim == 1 and name.endswith("bias"):
+            state[name] = torch.zeros_like(tensor)
+        else:
+            state[name] = (
+                torch.randn(
+                    tensor.shape, generator=generator, dtype=tensor.dtype
+                )
+                * 0.02
+            )
+    return state

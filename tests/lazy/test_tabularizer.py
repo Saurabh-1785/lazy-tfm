@@ -769,7 +769,7 @@ def test_the_reduction_is_fitted_on_the_context_only(table):
 
 
 def test_an_encoder_given_is_cloned_and_a_name_builds_one(table):
-    given = lazy.time.Spectrum(n_octaves=3)
+    given = lazy.time.PowerSpectrum(n_octaves=3)
     tab = lazy.Tabularizer(
         {"curve": given, "notes": "text_statistics"},
         n_columns=None,
@@ -823,7 +823,8 @@ def test_fitting_in_a_pipeline_encodes_each_item_once(table):
         (
             {"columns": {"curve": "times"}},
             lazy.UnknownNameError,
-            "unknown encoder 'times'; known: .'image', 'text', 'time'",
+            "unknown encoder 'times';"
+            " known: .'image', 'spectrum', 'text', 'time'",
         ),
         (
             {"columns": {"curve": "time_statistics"}, "n_columns": 0},

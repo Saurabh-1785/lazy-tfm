@@ -1449,6 +1449,32 @@ ENCODER_CHECKPOINTS: dict[str, Checkpoint] = {
             # encoders extra nor all installs it.
             extra="tirex",
         ),
+        _encoder(
+            "spectrum",
+            "moment-1-small",
+            repo_id="AutonLab/MOMENT-1-small",
+            revision="411e288267f82cce86296dbe4d6c8bc533cc162f",
+            files=("config.json", "model.safetensors"),
+            size_bytes=151_616_275,
+            parameters=37_901_512,
+            display_name="MOMENT-1-small",
+            license_name="MIT",
+            package="transformers",
+            commercial_use=True,
+        ),
+        _encoder(
+            "spectrum",
+            "mantis-v2",
+            repo_id="paris-noah/MantisV2",
+            revision="8f6ca35cb54ab14b120618943c6fca5ddf5a76a6",
+            files=("config.json", "model.safetensors"),
+            size_bytes=16_772_023,
+            parameters=4_188_690,
+            display_name="MantisV2",
+            license_name="Apache-2.0",
+            package="safetensors",
+            commercial_use=True,
+        ),
     )
 }
 """The pinned weights of every pretrained encoder, keyed
@@ -1457,6 +1483,7 @@ ENCODER_CHECKPOINTS: dict[str, Checkpoint] = {
 
 DEFAULT_ENCODER_MODELS: dict[str, str] = {
     "image": "clip-vit-base-patch16",
+    "spectrum": "moment-1-small",
     "text": "e5-small-v2",
     "time": "chronos-t5-tiny",
 }
@@ -1483,8 +1510,8 @@ def get_checkpoint(name: str, version: str | None = None) -> Checkpoint:
     """Returns the pinned checkpoint for a backend, at a version.
 
     An encoder's weights are found the same way: ``name`` is its modality
-    (``"text"``, ``"image"`` or ``"time"``), the version is its model, and
-    the defaults are :data:`lazy.encoders.DEFAULT_MODELS`.
+    (``"text"``, ``"image"``, ``"spectrum"`` or ``"time"``), the version is its
+    model, and the defaults are :data:`lazy.encoders.DEFAULT_MODELS`.
 
     Args:
         name: A backend name, which takes that backend's default version, or

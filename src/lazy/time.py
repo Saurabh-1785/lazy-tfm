@@ -13,7 +13,7 @@ one of ``NaN``, is a missing item, as ``None`` is: its row is ``NaN``.
 :class:`Statistics`
     Summary statistics of the values: location, spread, shape, trend and
     roughness.
-:class:`Spectrum`
+:class:`PowerSpectrum`
     How the variance is shared among octaves of frequency.
 
 Typical usage example:
@@ -35,10 +35,17 @@ import numpy.typing as npt
 from lazy import _arrays
 from lazy import _steps
 from lazy import _typing
+from lazy import _warnings
 from lazy.encoders import _base
 from lazy.encoders import _pretrained
 
-__all__ = ["STATISTICS", "Pretrained", "Spectrum", "Statistics"]
+__all__ = [
+    "STATISTICS",
+    "PowerSpectrum",
+    "Pretrained",
+    "Spectrum",
+    "Statistics",
+]
 
 STATISTICS: tuple[str, ...] = (
     "mean",
@@ -223,7 +230,7 @@ def _is_constant(series: _typing.FloatArray) -> bool:
     return bool(series.min() == series.max())
 
 
-class Spectrum(_SeriesEncoder):
+class PowerSpectrum(_SeriesEncoder):
     """The share of each series' variance in each octave of frequency.
 
     The values of a series that are not finite are dropped first.
@@ -331,6 +338,30 @@ class Spectrum(_SeriesEncoder):
         variance = items.var(dim=1, correction=0, keepdim=True)
         scale = _arrays.deviation(torch.where(constant, 0.0, variance), 0.0)
         return torch.cat([shares, encoded[:, -3:-2], mean, scale], dim=1)
+
+
+class Spectrum(PowerSpectrum):
+    """Deprecated alias for :class:`PowerSpectrum`.
+
+    Emits :class:`FutureWarning` on initialization and will be removed in
+    lazy 0.9.0.
+    """
+
+    def __init__(  # noqa: D107 - arguments documented on PowerSpectrum.
+        self,
+        *,
+        n_octaves: int = 8,
+        batch_size: int = 64,
+        cache: bool | str | os.PathLike[str] = False,
+    ) -> None:
+        _warnings.warn(
+            "lazy.time.Spectrum was renamed to lazy.time.PowerSpectrum;"
+            " Spectrum will be removed in lazy 0.9.0",
+            FutureWarning,
+        )
+        super().__init__(
+            n_octaves=n_octaves, batch_size=batch_size, cache=cache
+        )
 
 
 @dataclasses.dataclass(frozen=True)

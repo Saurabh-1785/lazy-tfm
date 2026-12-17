@@ -3,7 +3,7 @@
 """From a table with columns of items to a table of numbers.
 
 :class:`Tabularizer` encodes each column of a table that holds items
-(images, texts, time series) with an encoder, and reduces all the
+(images, spectra, texts, time series) with an encoder, and reduces all the
 embeddings and the other columns together to a few columns. It is the
 step before the model in a pipeline::
 
@@ -276,7 +276,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     r"""Encodes the columns of items, and reduces them with the others.
 
     Each column named in ``columns`` is encoded by its encoder, which a
-    modality (``"image"``, ``"text"`` or ``"time"``, through
+    modality (``"image"``, ``"spectrum"``, ``"text"`` or ``"time"``, through
     :data:`~lazy.encoders.DEFAULT_ENCODERS`), the name of a registered
     encoder, or an encoder object names. A list gives the steps of
     :mod:`lazy.augment` that transform the column's items first, then its
@@ -434,7 +434,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             :class:`Source` sets none, as a Source's ``statistics`` takes
             it: ``True`` (the default) for the statistics encoder of
             images, ``False`` for none, an encoder or its name, or a Source
-            of the block. A column of text or of time series has a block
+            of the block. A column of spectra, text or time series has a block
             only through its own Source, and so has a column whose encoder
             is already its modality's statistics encoder, such as
             ``"image_statistics"``, which the block would repeat. The
