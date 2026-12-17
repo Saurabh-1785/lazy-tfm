@@ -9,6 +9,20 @@ change the API.
 
 ### Added
 
+- TabPFN `v2`, `v2.5`, `v2.6` and `v3` now classify through upstream
+  `TabPFNClassifier` using their pinned classifier checkpoints
+  (`tabpfn:v2:classifier` under Apache-2.0 with attribution, and
+  `tabpfn:v2.5:classifier`, `tabpfn:v2.6:classifier`, `tabpfn:v3:classifier`
+  under Prior Labs non-commercial licenses), fetched automatically beside each
+  version's regressor by `lazy download`
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)). `max_classes`
+  is confirmed from every checkpoint (`10` for `v2` to `v2.6`, `160` for `v3`,
+  `v3.5` and `v3.5-fast`), leaving `unconfirmed_classes` empty; all four
+  versions run their classifier checkpoint preprocessors, `softmax_temperature`
+  (0.9), and classifier soft clip (`12.0` for `v2`, `v2.5` and `v3`, none for
+  `v2.6`), support `transforms=("none",)` differentiable classification passes
+  and opt-in `class_extension="ecoc"`, and leave regression predictions
+  unchanged.
 - `Tabularizer` takes `noise_floor`, `False` by default. With
   `noise_floor=True`, each embedding of a column of items that shares the
   budget and is reduced by `"pca"` keeps only the principal components whose

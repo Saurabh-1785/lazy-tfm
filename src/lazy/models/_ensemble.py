@@ -2419,13 +2419,21 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         """
         precision, load = self._network_loader()
         checkpoint = self._checkpoint()
+        backend = self.backend or ""
+        tables = _hub.tables(backend)[0]
+        spec = (
+            self._checkpoint_spec()
+            if f"{backend}:{self.version}" in tables
+            else None
+        )
         cache_key = _weights.key(
-            self.backend or "",
+            backend,
             self.version,
             checkpoint,
             self.device_,
             precision,
             load,
+            checkpoint_key=getattr(spec, "key", None),
         )
         cached_key, network = getattr(self, "_network_cache", (None, None))
         if network is None or cached_key != cache_key:

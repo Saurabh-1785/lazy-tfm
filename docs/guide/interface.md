@@ -159,8 +159,9 @@ fitted on the context rows, before the model sees the features.
 LAZY for every version rather than read from the installed package, so
 upgrading TabPFN or TabICL cannot change what it runs. It includes each
 model's extras: TabPFN's fingerprint feature, SVD components, target
-transforms, polynomial features (v2.6) and 12-sigma clip (v3.5); TabICL's and
-TabFM's 4-sigma clip; LimiX-2's eight pipelines, half of them
+transforms, polynomial features (v2.6) and 12-sigma clip (v3.5 and v2, v2.5,
+v3 classifiers); TabICL's and TabFM's 4-sigma clip; LimiX-2's eight
+pipelines, half of them
 quantile-uniform with the originals and SVD components and half power; and
 Kumo Tabular's four transforms in turn (none, a power transform, a robust
 scaling with a soft clip at 3, and a Gaussian rank transform), its 4-sigma clip
@@ -196,8 +197,8 @@ many standard deviations of the context, and then recomputed without the
 values beyond the first bounds. A value past a bound is pulled back to the
 bound plus the logarithm of its magnitude, so extreme values keep their order
 but lose their leverage. Under `transforms="auto"`, `"auto"` is the model's
-own clip (4 on TabICL, TabFM and Kumo Tabular, 12 on TabPFN-3.5, none on the
-others), and
+own clip (4 on TabICL, TabFM and Kumo Tabular, 12 on TabPFN-3.5 and
+the v2, v2.5 and v3 classifiers, none on the others), and
 under an explicit recipe it means no clip. A number clips at that many
 standard deviations on every model (LimiX-2 has no clip of its own, so LAZY
 applies it there), and `None` turns clipping off everywhere.

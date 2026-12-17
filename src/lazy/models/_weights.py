@@ -141,6 +141,7 @@ def key(
     device: Any,
     precision: Any,
     *extra: Hashable,
+    checkpoint_key: str | None = None,
 ) -> tuple[Hashable, ...]:
     """The key a loaded network is filed under.
 
@@ -154,11 +155,13 @@ def key(
             decides it.
         *extra: Anything else that changes what the loader returns, the
             loader itself included.
+        checkpoint_key: Optional checkpoint table key overriding
+            ``f"{backend}:{version}"`` (for split classifier specs).
 
     Returns:
         A hashable key; its revision is the one pinned for that version.
     """
-    spec = _hub.tables(backend)[0].get(f"{backend}:{version}")
+    spec = _hub.tables(backend)[0].get(checkpoint_key or f"{backend}:{version}")
     revision = None if spec is None else spec.revision
     return (
         backend,

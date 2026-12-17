@@ -904,6 +904,33 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="optional",
             cpu="≤1,000 rows",
         ),
+        # TabPFN v2's classifier lives in its own repository at the same
+        # license (sha256
+        # cf8c519c01eaf1613ee91239006d57b1c806ff5f23ac1aeb1315ba1015210e49).
+        Checkpoint(
+            backend="tabpfn",
+            version="v2",
+            repo_id="Prior-Labs/TabPFN-v2-clf",
+            package="tabpfn",
+            commercial_use=True,
+            filename="tabpfn-v2-classifier-finetuned-zk73skhh.ckpt",
+            revision="275f19d2add9c2c0de38f9ebaded3856599fa2e7",
+            license_note=(
+                "TabPFN v2 weights are released by Prior Labs under the Prior "
+                "Labs License v1.1, which is Apache-2.0 with an added "
+                "attribution clause -- the only TabPFN version here that is "
+                "not non-commercial. See "
+                "https://huggingface.co/Prior-Labs/TabPFN-v2-clf."
+            ),
+            size_note="~29 MB. Pretrained for at most 10,000 context rows.",
+            display_name="TabPFN-2",
+            parameters=7_244_554,
+            size_bytes=29_009_539,
+            license_name="Apache-2.0 + attribution",
+            gpu="optional",
+            cpu="≤1,000 rows",
+            task="classification",
+        ),
         Checkpoint(
             backend="tabpfn",
             version="v2.5",
@@ -924,6 +951,30 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="optional",
             cpu="≤1,000 rows",
+        ),
+        # TabPFN-2.5's classifier: its own file in the same snapshot (sha256
+        # 5d7170e2d3af01f9c501bb09ec3bd12e9944f8604de18002c647873c6ec04a12).
+        Checkpoint(
+            backend="tabpfn",
+            version="v2.5",
+            repo_id="Prior-Labs/tabpfn_2_5",
+            package="tabpfn",
+            commercial_use=False,
+            filename="tabpfn-v2.5-classifier-v2.5_default.ckpt",
+            revision="6c45f3a6d0d07c6c5f62572e04a0c2929de91b8b",
+            license_note=(
+                "TabPFN-2.5 weights are released by Prior Labs under the "
+                "TABPFN-2.5 Non-Commercial License; read it at "
+                "https://huggingface.co/Prior-Labs/tabpfn_2_5 before use."
+            ),
+            size_note="~43 MB. Pretrained for at most 50,000 context rows.",
+            display_name="TabPFN-2.5",
+            parameters=10_718_218,
+            size_bytes=42_935_499,
+            license_name="Prior Labs, non-commercial",
+            gpu="optional",
+            cpu="≤1,000 rows",
+            task="classification",
         ),
         Checkpoint(
             backend="tabpfn",
@@ -946,6 +997,30 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="optional",
             cpu="≤1,000 rows",
         ),
+        # TabPFN-2.6's classifier: its own file in the same snapshot (sha256
+        # 0578fa56f97e11024e31735aaec2c4e7332584b7730242fbaf6c0bbd0299206a).
+        Checkpoint(
+            backend="tabpfn",
+            version="v2.6",
+            repo_id="Prior-Labs/tabpfn_2_6",
+            package="tabpfn",
+            commercial_use=False,
+            filename="tabpfn-v2.6-classifier-v2.6_default.ckpt",
+            revision="24148873a9a5992b429833d07363690dcffd02a8",
+            license_note=(
+                "TabPFN-2.6 weights are released by Prior Labs under the "
+                "TABPFN-2.6 Non-Commercial License; read it at "
+                "https://huggingface.co/Prior-Labs/tabpfn_2_6 before use."
+            ),
+            size_note="~43 MB.",
+            display_name="TabPFN-2.6",
+            parameters=10_732_042,
+            size_bytes=43_044_699,
+            license_name="Prior Labs, non-commercial",
+            gpu="optional",
+            cpu="≤1,000 rows",
+            task="classification",
+        ),
         Checkpoint(
             backend="tabpfn",
             version="v3",
@@ -966,6 +1041,30 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="recommended",
             cpu="no",
+        ),
+        # TabPFN-3's classifier: its own file in the same snapshot (sha256
+        # d0d865d54dfbc524f5703104be90620182dca7e5fb2c16de72e9959ea18f3988).
+        Checkpoint(
+            backend="tabpfn",
+            version="v3",
+            repo_id="Prior-Labs/tabpfn_3",
+            package="tabpfn",
+            commercial_use=False,
+            filename="tabpfn-v3-classifier-v3_default.ckpt",
+            revision="24a16a89d245878b846555110985634aa2e656d7",
+            license_note=(
+                "TabPFN-3 weights are released by Prior Labs under the "
+                "TABPFN-3 Non-Commercial License; read it at "
+                "https://huggingface.co/Prior-Labs/tabpfn_3 before use."
+            ),
+            size_note="~213 MB.",
+            display_name="TabPFN-3",
+            parameters=53_158_145,
+            size_bytes=212_804_803,
+            license_name="Prior Labs, non-commercial",
+            gpu="recommended",
+            cpu="no",
+            task="classification",
         ),
         # From v3.5 on one checkpoint carries both a classification and a
         # regression head, so these two files are not regressor-specific.
@@ -1479,8 +1578,10 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
          'kumo:v1-large:classifier', 'kumo:v1-medium',
          'kumo:v1-medium:classifier', 'kumo:v1-small',
          'kumo:v1-small:classifier', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1',
-         'tabicl:v2', 'tabicl:v2:classifier', 'tabpfn:v2', 'tabpfn:v2.5',
-         'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
+         'tabicl:v2', 'tabicl:v2:classifier', 'tabpfn:v2',
+         'tabpfn:v2.5', 'tabpfn:v2.5:classifier', 'tabpfn:v2.6',
+         'tabpfn:v2.6:classifier', 'tabpfn:v2:classifier', 'tabpfn:v3',
+         'tabpfn:v3.5', 'tabpfn:v3.5-fast', 'tabpfn:v3:classifier']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)

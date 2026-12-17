@@ -244,14 +244,16 @@ def test_download_fetches_each_named_checkpoint(monkeypatch, capsys):
 
     monkeypatch.setattr(_hub, "download_checkpoint", download)
     assert _cli.main(["download", "tabpfn:v2.5", "tabicl"]) == 0
-    # TabICL's classifier, a file of its own, comes with its regressor.
+    # Separate classifier weights come with each version's regressor.
     assert calls == [
         ("tabpfn:v2.5", None),
+        ("tabpfn:v2.5:classifier", None),
         ("tabicl", None),
         ("tabicl:v2:classifier", None),
     ]
     assert capsys.readouterr().out.splitlines() == [
         str(pathlib.Path("/cache/tabpfn:v2.5")),
+        str(pathlib.Path("/cache/tabpfn:v2.5:classifier")),
         str(pathlib.Path("/cache/tabicl")),
         str(pathlib.Path("/cache/tabicl:v2:classifier")),
     ]

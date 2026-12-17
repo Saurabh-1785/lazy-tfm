@@ -30,6 +30,7 @@ from lazy import grid as grid_lib
 from lazy.models import _ensemble
 from lazy.models import _members
 from lazy.models import ensemble
+from lazy.models import tabpfn
 
 # Every test but the warning's own fits on fewer rows than the warning's
 # threshold.
@@ -1027,16 +1028,16 @@ def test_ensemble_propagates_and_checks_member_tasks(
     )
 
 
-def test_real_ensemble_detects_missing_member_class_head():
+def test_real_ensemble_detects_missing_member_class_head(monkeypatch):
     assert (
         lazy.LazyEnsembleModel(["tabpfn", "tabicl"])._has_class_head() is True
     )
-    assert (
-        lazy.LazyEnsembleModel(
-            [lazy.LazyModel("tabpfn", version="v3"), "tabicl"]
-        )._has_class_head()
-        is False
+    pool = lazy.LazyEnsembleModel(
+        [lazy.LazyModel("tabpfn", version="v3"), "tabicl"]
     )
+    assert pool._has_class_head() is True
+    monkeypatch.delitem(tabpfn._CLASS_RECIPES, "v3")
+    assert pool._has_class_head() is False
 
 
 def test_ensemble_pools_classifying_pipelines(standin_backends, items):
