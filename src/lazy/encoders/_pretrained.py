@@ -43,7 +43,9 @@ from lazy.models import _weights
 __all__ = [
     "EXTRA",
     "PINNED",
+    "POOLINGS",
     "PretrainedEncoder",
+    "SequencePretrainedEncoder",
     "load_quietly",
     "series_spread",
     "spatial_pool",
@@ -56,6 +58,9 @@ EXTRA = "encoders"
 PINNED: dict[str, str] = {"dtype": "float32", "attn_implementation": "sdpa"}
 """What ``transformers`` loads a network with, never left to its defaults:
 the precision, which a model's config may set lower, and the attention."""
+
+POOLINGS: tuple[str, ...] = ("mean", "spatial")
+"""Supported token aggregation modes for 1D pretrained sequence encoders."""
 
 
 class PretrainedEncoder(_base.BaseEncoder):
@@ -222,6 +227,34 @@ class PretrainedEncoder(_base.BaseEncoder):
         ]
 
 
+class SequencePretrainedEncoder(PretrainedEncoder):
+    """Pretrained 1D sequence encoder pooling states into fixed columns."""
+
+    POOLINGS: ClassVar[tuple[str, ...]] = POOLINGS
+    pooling: str
+    n_bins: int
+    n_groups: int
+
+    def _pooled_width(self) -> int:
+        """Validates pooling options and returns pooled backbone width."""
+        _base.one_of("pooling", self.pooling, self.POOLINGS)
+        n_bins = _base.positive_integer("n_bins", self.n_bins)
+        n_groups = _base.positive_integer("n_groups", self.n_groups)
+        states = self._recipe().states
+        if self.pooling == "mean":
+            return states
+        return n_bins * min(n_groups, states)
+
+    def _width(self) -> int:
+        """Embedding width: pooled states plus mean and scale."""
+        return self._pooled_width() + 2
+
+    def _names(self) -> list[str]:
+        """Feature names ``0``..``width - 3``, ``mean``, and ``scale``."""
+        width = self._pooled_width()
+        return [*(str(index) for index in range(width)), "mean", "scale"]
+
+
 def load_quietly(network: Any, path: os.PathLike[str]) -> Any:
     """Loads a network with :data:`PINNED`, without transformers' report.
 
@@ -289,17 +322,21 @@ def spatial_pool(tokens: Any, n_bins: int, n_groups: int) -> Any:
 
     Args:
         tokens: Token states, a float torch tensor of shape
-            (n, patches, states).
+            (n, patches, states) or (patches, states).
         n_bins: Number of bins pooled along the patch axis.
         n_groups: Target number of feature groups pooled across states.
 
     Returns:
-        Pooled embeddings, shape (n, n_bins * min(n_groups, states)), on the
-        device and type of ``tokens``.
+        Pooled embeddings, shape (n, n_bins * min(n_groups, states)) or
+        (n_bins * min(n_groups, states)) for a 2D input, on the device and
+        type of ``tokens``.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
     from torch.nn import functional  # noqa: PLC0415 - as above.
 
+    single = tokens.ndim == 2
+    if single:
+        tokens = tokens[None]
     n_items, patches, width = tokens.shape
     binned = (
         tokens
@@ -310,15 +347,17 @@ def spatial_pool(tokens: Any, n_bins: int, n_groups: int) -> Any:
     )
     groups = min(n_groups, width)
     if width % groups == 0:
-        return (
+        pooled = (
             binned.view(n_items, n_bins, groups, width // groups)
             .mean(dim=3)
             .reshape(n_items, n_bins * groups)
         )
-    chunks = torch.tensor_split(binned, groups, dim=2)
-    return torch.stack([chunk.mean(dim=2) for chunk in chunks], dim=2).reshape(
-        n_items, n_bins * groups
-    )
+    else:
+        chunks = torch.tensor_split(binned, groups, dim=2)
+        pooled = torch.stack(
+            [chunk.mean(dim=2) for chunk in chunks], dim=2
+        ).reshape(n_items, n_bins * groups)
+    return pooled[0] if single else pooled
 
 
 def _finite_row_spread(row: Any, work_dtype: Any) -> Any:

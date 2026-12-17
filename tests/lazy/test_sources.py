@@ -16,6 +16,7 @@ from sklearn import base as sklearn_base
 from sklearn import preprocessing
 
 import lazy
+from lazy import _steps
 from lazy.encoders import tabularizer
 
 N_ROWS = 60
@@ -1813,3 +1814,113 @@ def test_the_tabularizer_refuses_a_block_it_cannot_make(images):
     for tab, match in refused:
         with pytest.raises(ValueError, match=match):
             tab.fit(X, y)
+    with pytest.raises(ValueError, match="only valid on Tabularizer"):
+        lazy.Source("spectrum", statistics="all")
+
+
+class _SpectrumMock(lazy.encoders.BaseEncoder):
+    """Minimal spectrum encoder for testing Tabularizer statistics routing."""
+
+    modality = "spectrum"
+    batch_size = 64
+    cache = False
+
+    def _width(self):
+        return 2
+
+    def _encode(self, items):
+        return np.array(
+            [
+                [float(np.nanmean(item)), float(np.nanstd(item))]
+                for item in items
+            ]
+        )
+
+
+def test_default_and_all_statistics_cover_spectrum_and_opt_out(images):
+    X, y = images
+    rng = np.random.default_rng(19)
+    frame = X.assign(
+        spec=[rng.normal(size=24) for _ in range(len(X))],
+        spec_stats=[rng.normal(size=24) for _ in range(len(X))],
+    )
+    cols = {
+        "poster": "image_pixels",
+        "spec": _SpectrumMock(),
+        "spec_stats": "spectrum_statistics",
+        "curve": "time_power_spectrum",
+        "notes": "text_hashing",
+    }
+    default_tab = lazy.Tabularizer(cols, n_columns=16).fit(frame, y)
+    assert set(default_tab.statistics_) == {"poster", "spec"}
+    assert isinstance(default_tab.statistics_["spec"], lazy.spectrum.Statistics)
+
+    all_tab = lazy.Tabularizer(cols, statistics="all", n_columns=20).fit(
+        frame, y
+    )
+    assert set(all_tab.statistics_) == {"poster", "spec", "curve", "notes"}
+    assert isinstance(all_tab.statistics_["curve"], lazy.time.Statistics)
+    assert isinstance(all_tab.statistics_["notes"], lazy.text.Statistics)
+
+    opt_out = lazy.Tabularizer(
+        {**cols, "spec": lazy.Source(_SpectrumMock(), statistics=False)},
+        n_columns=16,
+    ).fit(frame, y)
+    assert list(opt_out.statistics_) == ["poster"]
+
+    explicit_img = lazy.Tabularizer(
+        {"poster": "image_pixels", "spec": _SpectrumMock()},
+        statistics=lazy.image.Statistics(),
+        n_columns=12,
+    ).fit(frame[["x0", "poster", "spec"]], y)
+    assert list(explicit_img.statistics_) == ["poster"]
+
+
+def test_statistics_resolves_modalities_aliases_and_unknown_names(images):
+    X, y = images
+    ts_cols = {"poster": "image_pixels", "curve": "time_power_spectrum"}
+    for bad in ("nonexistent", lazy.Source("nonexistent")):
+        with pytest.raises(lazy.UnknownNameError, match="nonexistent"):
+            lazy.Tabularizer(
+                {"curve": "time_power_spectrum"}, statistics=bad
+            ).fit(X[["x0", "curve"]], y)
+    for mod in ("image", "time"):
+        for stat in (mod, lazy.Source(mod)):
+            assert lazy.Tabularizer(
+                ts_cols, statistics=stat
+            )._statistics_modalities() == (mod,)
+    routed = lazy.Tabularizer(
+        ts_cols, statistics="time_power_spectrum", n_columns=12
+    ).fit(X, y)
+    assert list(routed.statistics_) == ["curve"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        aliased = lazy.Tabularizer(
+            ts_cols, statistics="time_spectrum", n_columns=12
+        ).fit(X, y)
+    assert list(aliased.statistics_) == ["curve"]
+    assert any(isinstance(w.message, FutureWarning) for w in caught)
+
+
+def test_statistics_source_scope_barrier_and_all_pickle(images):
+    X, y = images
+    frame = X.assign(
+        spec=[np.random.default_rng(23).normal(size=24) for _ in range(len(X))]
+    )
+    both = lazy.Tabularizer(
+        {"poster": "image_pixels", "spec": _SpectrumMock()},
+        statistics=lazy.Source(method="corr"),
+        n_columns=12,
+    ).fit(frame[["x0", "poster", "spec"]], y)
+    assert set(both.statistics_) == {"poster", "spec"}
+    found = _steps.barrier("spec", both.statistics_["spec"])
+    assert found is not None and "spectral statistics" in found.reason.lower()
+
+    all_tab = lazy.Tabularizer(
+        {"poster": "image_pixels", "curve": "time_power_spectrum"},
+        statistics="all",
+        n_columns=12,
+    ).fit(X, y)
+    cloned = sklearn_base.clone(all_tab).fit(X, y)
+    unpickled = pickle.loads(pickle.dumps(all_tab))
+    pd.testing.assert_frame_equal(unpickled.transform(X), cloned.transform(X))

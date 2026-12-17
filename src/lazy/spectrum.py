@@ -56,8 +56,6 @@ STATISTICS: tuple[str, ...] = (
 )
 """The global columns of :class:`Statistics`, in order."""
 
-_POOLINGS = ("spatial", "mean")
-
 
 def _spectrum_data(item: Any) -> tuple[_typing.FloatArray, _typing.BoolArray]:
     """Validates one 1D spectrum and returns ``(array, finite_mask)``."""
@@ -434,7 +432,7 @@ class _Recipe:
     requires: tuple[str, ...] = ()
 
 
-class Pretrained(_pretrained.PretrainedEncoder, _SpectrumEncoder):
+class Pretrained(_pretrained.SequencePretrainedEncoder, _SpectrumEncoder):
     """Differentiable pretrained embeddings for 1D spectra.
 
     Loads ``moment-1-small`` (via ``transformers``) or ``mantis-v2`` (pure
@@ -458,6 +456,7 @@ class Pretrained(_pretrained.PretrainedEncoder, _SpectrumEncoder):
 
     package = "safetensors"
     gradient_kind = "differentiable"
+    POOLINGS = ("spatial", "mean")
     _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
         "pooling": "spatial",
         "n_bins": 16,
@@ -498,38 +497,9 @@ class Pretrained(_pretrained.PretrainedEncoder, _SpectrumEncoder):
         self.batch_size = batch_size
         self.cache = cache
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restores pickled instances with current pooling defaults."""
-        for key, default in self._KEYED_UNLESS.items():
-            state.setdefault(key, default)
-        super().__setstate__(state)
-
     def _package(self) -> str:
         """The primary distribution that constructs and loads ``model``."""
         return self._recipe().package
-
-    def _pooled_width(self) -> int:
-        """Validates pooling options and returns pooled backbone width."""
-        if self.pooling not in _POOLINGS:
-            raise ValueError(
-                f"pooling must be one of {', '.join(map(repr, _POOLINGS))}:"
-                f" pooling={self.pooling!r}"
-            )
-        n_bins = _base.positive_integer("n_bins", self.n_bins)
-        n_groups = _base.positive_integer("n_groups", self.n_groups)
-        states = self._recipe().states
-        if self.pooling == "mean":
-            return states
-        return n_bins * min(n_groups, states)
-
-    def _width(self) -> int:
-        """Embedding width: pooled states plus mean and scale."""
-        return self._pooled_width() + 2
-
-    def _names(self) -> list[str]:
-        """Feature names ``0``..``width - 3``, ``mean``, and ``scale``."""
-        width = self._pooled_width()
-        return [*(str(index) for index in range(width)), "mean", "scale"]
 
     def _length(self, item: Any) -> int:
         """Number of spectral channels, grouping similar lengths in batches."""

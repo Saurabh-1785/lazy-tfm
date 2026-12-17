@@ -47,6 +47,7 @@ from lazy.encoders import _base
 from lazy.encoders import registry
 from lazy.models import _differentiable as differentiable
 from lazy.models import _ensemble
+from lazy.models import _hub
 from lazy.models import _members
 
 __all__ = ["Source", "Tabularizer"]
@@ -70,16 +71,39 @@ _STATISTICS = "statistics"
 # The Tabularizer's default table.
 _DEFAULT_TABLE = "corr"
 
+# Modalities given a block of statistics under ``Tabularizer(statistics=True)``.
+_DEFAULT_STATISTICS_MODALITIES: tuple[str, ...] = ("image", "spectrum")
+# Keyword enabling statistics blocks across every registered modality.
+_ALL_STATISTICS = "all"
 
-def _check_statistics(value: object, name: str) -> None:
+
+def _statistics_name(modality: str) -> str:
+    """Registry name of ``modality``'s default statistics encoder."""
+    return f"{modality}_{_STATISTICS}"
+
+
+def _resolve_statistics_modality(name: str) -> str:
+    """Modality of a registered encoder name, default modality, or alias."""
+    resolved = registry._DEPRECATED_ENCODERS.get(name, name)  # noqa: SLF001 - shared alias map.
+    resolved = registry.DEFAULT_ENCODERS.get(resolved, resolved)
+    if resolved not in registry.ENCODERS:
+        known = [*registry.DEFAULT_ENCODERS, *registry.list_encoders()]
+        raise _hub.unknown_name("encoder", name, known)
+    return registry.ENCODERS[resolved].modality
+
+
+def _check_statistics(
+    value: object, name: str, *, allow_all: bool = False
+) -> None:
     """Checks a setting of a block of statistics, as :class:`Source` says.
 
     Args:
         value: The setting.
         name: Where it was given, to start the error.
+        allow_all: Whether ``"all"`` is allowed (only on ``Tabularizer``).
 
     Raises:
-        ValueError: If it is none of the values :class:`Source` lists.
+        ValueError: If it is none of the permitted values.
     """
     if isinstance(value, Source):
         if value.statistics not in (None, False):
@@ -94,9 +118,17 @@ def _check_statistics(value: object, name: str) -> None:
                 f" none: encoder={value.encoder!r}"
             )
         return
-    if not isinstance(value, (bool, str, _base.BaseEncoder)):
+    if isinstance(value, str) and value == _ALL_STATISTICS:
+        if allow_all:
+            return
         raise ValueError(
-            f"{name} must be True, False, an encoder, its name or a"
+            f"{name}='all' is only valid on Tabularizer; pass"
+            " statistics=True on a column's Source"
+        )
+    if not isinstance(value, (bool, str, _base.BaseEncoder)):
+        allowed = "True, False, 'all', " if allow_all else "True, False, "
+        raise ValueError(
+            f"{name} must be {allowed}an encoder, its name or a"
             f" lazy.Source of the block: {value!r}"
         )
 
@@ -149,8 +181,9 @@ class Source:
             (``None`` for the modality's) and which sets the block's method,
             budget and weight. A block reads the column's items after its
             augmentations. ``None``, the default, takes the Tabularizer's
-            ``statistics``, which reaches columns of images alone, and
-            not a column whose encoder is already its modality's
+            ``statistics``, which reaches columns of ``"image"`` and
+            ``"spectrum"`` under ``True`` (or every modality under ``"all"``),
+            and not a column whose encoder is already its modality's
             statistics encoder.
 
     Raises:
@@ -322,10 +355,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     A column of items may have a block of statistics of its items beside
     its embedding (``statistics``, or its :class:`Source`'s), such as
-    :class:`lazy.image.Statistics` of its images; by default, each column
-    of images has one. The block is a source of its own, standardized,
-    weighted, budgeted and cut as any other: by its Source's method, or
-    else by ``reducer``, as an embedding is, whatever the table's. Its
+    :class:`lazy.image.Statistics` of its images or
+    :class:`lazy.spectrum.Statistics` of its spectra; by default, each
+    column of images or spectra has one. The block is a source of its own,
+    standardized, weighted, budgeted and cut as any other: by its Source's
+    method, or else by ``reducer``, as an embedding is, whatever the
+    table's. Its
     columns are named ``<column>__statistics__<name>``, as
     ``poster__statistics__mean0``, and ``<column>__statistics__pc0``
     onwards when reduced. Beside a block, an encoder may leave some of its
@@ -430,19 +465,25 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ``Source(method=...)``; and ``"keep"`` is
             ``Source(columns=None)``, which passes its columns unchanged
             after the reduced columns, outside the budget.
-        statistics: The block of statistics of each column of images whose
+        statistics: The block of statistics of each column whose
             :class:`Source` sets none, as a Source's ``statistics`` takes
-            it: ``True`` (the default) for the statistics encoder of
-            images, ``False`` for none, an encoder or its name, or a Source
-            of the block. A column of spectra, text or time series has a block
-            only through its own Source, and so has a column whose encoder
-            is already its modality's statistics encoder, such as
-            ``"image_statistics"``, which the block would repeat. The
-            statistics encoder of images reads each image as a file, a
-            Pillow image or an array of shape (height, width) or (height,
-            width, channels); a column of other items, such as arrays with
-            the channels first, raises a ``ValueError`` at ``fit`` unless
-            its block is ``False``.
+            it: ``True`` (the default) for images and spectra, ``False`` for
+            none, ``"all"`` for every modality with a registered statistics
+            encoder, an encoder or its name, or a Source of the block.
+            Passing an encoder, its name, or a ``Source`` with a non-``None``
+            ``encoder`` scopes the Tabularizer-level block to columns of that
+            encoder's modality alone (dropping defaults on other modalities
+            and opting in matching text or time-series columns), whereas a
+            ``Source`` with ``encoder=None`` keeps the ``("image", "spectrum")``
+            defaults. Columns whose encoder is already that modality's
+            statistics encoder (such as ``"image_statistics"`` or
+            ``"spectrum_statistics"``) never get a duplicate block, and text
+            or time-series columns get one otherwise only through their own
+            ``Source`` or ``statistics="all"``. The statistics encoder of
+            images reads each image as a file, a Pillow image or an array of
+            shape (height, width) or (height, width, channels); a column of
+            other items, such as arrays with the channels first, raises a
+            ``ValueError`` at ``fit`` unless its block is ``False``.
         weights: The share of each source in the budget: ``"equal"``
             ranks the components as if every source had the same total
             variance, 1, whatever its width; ``None`` leaves every
@@ -1027,7 +1068,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 statistics with ``columns=None``.
         """
         table = self._table_source()
-        _check_statistics(self.statistics, "statistics")
+        _check_statistics(self.statistics, "statistics", allow_all=True)
+        self._statistics_modalities()
         if self.categorical_encoder is not None and not (
             hasattr(self.categorical_encoder, "fit")
             and hasattr(self.categorical_encoder, "transform")
@@ -1158,6 +1200,39 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         spec = self.columns[column]
         return spec if isinstance(spec, Source) else Source()
 
+    def _statistics_modalities(self) -> tuple[str, ...]:
+        """Modalities that ``self.statistics`` adds a block of statistics to."""
+        if self.statistics is False:
+            return ()
+        if (
+            isinstance(self.statistics, str)
+            and self.statistics == _ALL_STATISTICS
+        ):
+            return tuple(
+                dict.fromkeys(
+                    cls.modality
+                    for name, cls in registry.ENCODERS.items()
+                    if name == _statistics_name(cls.modality)
+                )
+            )
+        target = (
+            self.statistics.encoder
+            if isinstance(self.statistics, Source)
+            else self.statistics
+        )
+        if isinstance(target, _base.BaseEncoder):
+            return (target.modality,)
+        if isinstance(target, str):
+            return (_resolve_statistics_modality(target),)
+        return _DEFAULT_STATISTICS_MODALITIES
+
+    def _statistics_reaches(self, encoder: _base.BaseEncoder) -> bool:
+        """Whether ``self.statistics`` adds a block beside ``encoder``."""
+        if encoder.modality not in self._statistics_modalities():
+            return False
+        stats_name = _statistics_name(encoder.modality)
+        return not isinstance(encoder, registry.ENCODERS.get(stats_name, ()))
+
     def _statistics_of(
         self, column: Hashable, encoder: _base.BaseEncoder | None
     ) -> Source | None:
@@ -1165,9 +1240,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Args:
             column: A column of ``columns``.
-            encoder: Its encoder, as the Tabularizer's ``statistics``
-                reaches columns of images alone, and none whose encoder is
-                its modality's statistics encoder; ``None`` for a column
+            encoder: Its encoder, used when checking whether
+                ``self.statistics`` reaches the column's modality without
+                duplicating its statistics encoder; ``None`` for a column
                 known to have a block.
 
         Returns:
@@ -1177,14 +1252,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         spec = self.columns[column]
         setting = spec.statistics if isinstance(spec, Source) else None
         if setting is None:
-            reaches = encoder is None or (
-                encoder.modality == "image"
-                and not isinstance(
-                    encoder,
-                    registry.ENCODERS.get(f"image_{_STATISTICS}", ()),
-                )
+            if encoder is not None and not self._statistics_reaches(encoder):
+                return None
+            setting = (
+                True
+                if isinstance(self.statistics, str)
+                and self.statistics == _ALL_STATISTICS
+                else self.statistics
             )
-            setting = self.statistics if reaches else False
         if setting is False:
             return None
         if setting is True:
@@ -2499,8 +2574,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             f" per row: the standardized sources ({', '.join(parts)}) and"
             f" the mask, one column per source of items, {len(blocks)}"
             f"{read}. A block of statistics, which the defaults give each"
-            " column of images, is a source of its own; statistics=False"
-            " leaves it out"
+            " column of images or spectra, is a source of its own;"
+            " statistics=False leaves it out"
         )
 
     def transform(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
@@ -3539,8 +3614,8 @@ def _statistics_encoder(
     if block.encoder is not None:
         return _encoder(column, block.encoder)
     modality = encoder.modality
-    name = f"{modality}_{_STATISTICS}"
-    if name not in registry.list_encoders():
+    name = _statistics_name(modality)
+    if name not in registry.ENCODERS:
         raise ValueError(
             f"columns[{column!r}] has a block of statistics, but its"
             f" encoder's modality, {modality!r}, has no statistics encoder;"

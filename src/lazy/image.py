@@ -710,6 +710,9 @@ class _Recipe:
             position embeddings to an input that is not its square, as
             CLIP and SigLIP are; DINOv2 always does, and a convolutional
             network has none.
+        mid_width: Width of the middle hidden stage when it differs from
+            ``width`` (such as Zoobot's ConvNeXt stage); ``None`` when
+            equal.
     """
 
     width: int
@@ -725,6 +728,16 @@ class _Recipe:
     fill: tuple[float, float, float] | None = None
     patch: int | None = None
     interpolate: bool = False
+    mid_width: int | None = None
+
+    def embedding_width(self, layer: str) -> int:
+        """The network's embedding width for ``layer``."""
+        mid = self.mid_width or self.width
+        if layer == "mid":
+            return mid
+        if layer == "concat_mid_last":
+            return mid + self.width
+        return self.width
 
     def span(self, n: int, short: int) -> tuple[float, float]:
         """The span of an axis that becomes the ``side`` pixels read.
@@ -869,6 +882,9 @@ _STRETCHES = ("item", "context")
 # The ways Pretrained reads an image's bands: as RGB, or each band alone.
 _BANDS = ("auto", "rgb", "each")
 
+# The layers Pretrained can extract from a vision network.
+_LAYERS = ("last", "mid", "concat_mid_last")
+
 # The statistics of each band that Pretrained can append, and those it
 # appends by default under each stretch.
 _STATISTICS = ("low", "high", "mean", "std", "clipped")
@@ -895,7 +911,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
     features of the last stage for Zoobot, a network trained on galaxy
     images. Zoobot reads, at the framing ``"crop"``, the central square of
     an image, of 1/1.2 of its shorter side, at 224 by 224 pixels with
-    values in [0, 1].
+    values in [0, 1]. By default (``layer="last"``), the network returns its
+    final embedding; ``"mid"`` reads the middle block, and
+    ``"concat_mid_last"`` joins both.
     :doc:`/guide/encoders` lists the networks and gives the evidence behind
     the choice.
 
@@ -989,6 +1007,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
     Attributes:
         model: The network; ``"clip-vit-base-patch16"`` by default.
+        layer: The network stage extracted: ``"last"`` (the default),
+            ``"mid"`` for the middle block, or ``"concat_mid_last"`` to join
+            both.
         framing: How an image fills the network's input: ``"crop"`` (the
             default), ``"pad"`` or ``"native"``; it changes the
             embeddings, and is part of the cache's key.
@@ -1043,6 +1064,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
         "bands": "auto",
         "stretch_percentiles": _PERCENTILES,
         "stretch_softening": _SOFTENING,
+        "layer": "last",
     }
     # Each processor's settings, from its preprocessor_config.json at the
     # pinned commit. CLIP's omits the scale, whose default is 1 / 255.
@@ -1091,6 +1113,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
             requires=("timm",),
             fill=(0.5, 0.5, 0.5),
             patch=32,
+            mid_width=320,
         ),
     }
 
@@ -1104,6 +1127,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
         append: tuple[str, ...] | None = None,
         stretch_percentiles: tuple[float, float] = _PERCENTILES,
         stretch_softening: float = _SOFTENING,
+        layer: str = "last",
         device: str = "auto",
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = True,
@@ -1115,21 +1139,10 @@ class Pretrained(_pretrained.PretrainedEncoder):
         self.append = append
         self.stretch_percentiles = stretch_percentiles
         self.stretch_softening = stretch_softening
+        self.layer = layer
         self.device = device
         self.batch_size = batch_size
         self.cache = cache
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restores a pickle, one from before ``bands`` too.
-
-        Such a pickle gets ``bands="auto"``, which reads its images, of one
-        band or three, as it read them, with the network's one embedding.
-
-        Args:
-            state: The pickled ``__dict__``.
-        """
-        state.setdefault("bands", "auto")
-        super().__setstate__(state)
 
     def _load(self, path: os.PathLike[str], device: str) -> Any:
         """The network, on ``device``.
@@ -1171,9 +1184,10 @@ class Pretrained(_pretrained.PretrainedEncoder):
                 reads only its own square; if ``bands`` is not one of
                 ``"auto"``, ``"rgb"`` and ``"each"``, or is ``"rgb"`` and
                 the first image has another number of bands than 3; if
-                ``stretch`` is not ``"item"`` or ``"context"``; if
-                ``append`` names another statistic, or one twice; if
-                ``stretch_percentiles`` are not two percentiles in
+                ``layer`` is not one of ``"last"``, ``"mid"`` and
+                ``"concat_mid_last"``; if ``stretch`` is not ``"item"`` or
+                ``"context"``; if ``append`` names another statistic, or one
+                twice; if ``stretch_percentiles`` are not two percentiles in
                 increasing order, or
                 ``stretch_softening`` is not positive; if ``batch_size``,
                 ``cache``
@@ -1186,27 +1200,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
             RuntimeError: If ``device`` names an accelerator that is not
                 there.
         """
-        if self.framing not in _FRAMINGS:
-            raise ValueError(
-                f"framing must be one of {', '.join(map(repr, _FRAMINGS))}:"
-                f" framing={self.framing!r}"
-            )
-        if self.framing == "native" and self._recipe().patch is None:
-            raise ValueError(
-                "framing='native' needs a network that reads an image of any"
-                f" size, and {self.model!r} does not; use framing='pad' to"
-                " keep the whole image"
-            )
-        if self.bands not in _BANDS:
-            raise ValueError(
-                f"bands must be one of {', '.join(map(repr, _BANDS))}:"
-                f" bands={self.bands!r}"
-            )
-        if self.stretch not in _STRETCHES:
-            raise ValueError(
-                f"stretch must be one of {', '.join(map(repr, _STRETCHES))}:"
-                f" stretch={self.stretch!r}"
-            )
+        self._check_options()
         self._check_stretch()
         # Before the base's fit, which marks the encoder fitted.
         items = (
@@ -1233,6 +1227,22 @@ class Pretrained(_pretrained.PretrainedEncoder):
         self.bounds_ = bounds
         self.clipped_ = clipped
         return self
+
+    def _check_options(self) -> None:
+        """Checks framing, band, layer and stretch option names."""
+        for name, value, choices in (
+            ("framing", self.framing, _FRAMINGS),
+            ("bands", self.bands, _BANDS),
+            ("layer", self.layer, _LAYERS),
+            ("stretch", self.stretch, _STRETCHES),
+        ):
+            _base.one_of(name, value, choices)
+        if self.framing == "native" and self._recipe().patch is None:
+            raise ValueError(
+                "framing='native' needs a network that reads an image of any"
+                f" size, and {self.model!r} does not; use framing='pad' to"
+                " keep the whole image"
+            )
 
     def _check_stretch(self) -> None:
         """Checks ``append``, ``stretch_percentiles`` and the softening."""
@@ -1342,14 +1352,14 @@ class Pretrained(_pretrained.PretrainedEncoder):
     def _width(self) -> int:
         """The network's width per embedding, and the appended columns."""
         n_embeddings, n_columns = self._layout(self._fitted_bands())
-        return n_embeddings * super()._width() + n_columns * len(
-            self._appended()
-        )
+        layer_width = self._recipe().embedding_width(self.layer)
+        return n_embeddings * layer_width + n_columns * len(self._appended())
 
     def _cached_width(self) -> int:
         """The network's width per embedding, and every statistic's columns."""
         n_embeddings, n_columns = self._layout(self._fitted_bands())
-        return n_embeddings * super()._width() + n_columns * len(_STATISTICS)
+        layer_width = self._recipe().embedding_width(self.layer)
+        return n_embeddings * layer_width + n_columns * len(_STATISTICS)
 
     def _output_columns(self) -> list[int]:
         """The network's columns, then those of the appended statistics.
@@ -1361,7 +1371,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
             :meth:`_width` positions in a cached row.
         """
         n_embeddings, n_columns = self._layout(self._fitted_bands())
-        width = n_embeddings * super()._width()
+        layer_width = self._recipe().embedding_width(self.layer)
+        width = n_embeddings * layer_width
         columns = list(range(width))
         for name in self._appended():
             start = width + n_columns * _STATISTICS.index(name)
@@ -1379,13 +1390,13 @@ class Pretrained(_pretrained.PretrainedEncoder):
         appended = self._appended()
         if n_embeddings == 1 and not appended:
             return None
-        width = self._recipe().width
+        layer_width = self._recipe().embedding_width(self.layer)
         if n_embeddings == 1:
-            names = [str(i) for i in range(width)]
+            names = [str(i) for i in range(layer_width)]
         else:
             names = []
             for band in range(n_embeddings):
-                names.extend(f"band{band}_{i}" for i in range(width))
+                names.extend(f"band{band}_{i}" for i in range(layer_width))
         for name in appended:
             names.extend(f"{name}{band}" for band in range(n_columns))
         return names
@@ -1556,8 +1567,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
             grey = _each_band(stretched, n_embeddings)
             read = recipe.pixels(grey, self.framing).float()
             groups.setdefault(tuple(read.shape[1:]), []).append((rows, read))
+        layer_width = recipe.embedding_width(self.layer)
         embeddings = np.empty(
-            (len(items), n_embeddings * recipe.width), dtype=np.float32
+            (len(items), n_embeddings * layer_width), dtype=np.float32
         )
         for stacks in groups.values():
             rows = []
@@ -1714,10 +1726,18 @@ class Pretrained(_pretrained.PretrainedEncoder):
             if self.framing == "native" and recipe.interpolate
             else {}
         )
+        if self.layer != "last":
+            settings["output_hidden_states"] = True
         result = network(
             pixel_values=pixels.to(network.device, torch.float32), **settings
         )
-        return getattr(result, recipe.output)
+        if self.layer == "last":
+            return getattr(result, recipe.output)
+        states = result.hidden_states
+        mid = _pool_hidden_layer(network, states[len(states) // 2])
+        if self.layer == "mid":
+            return mid
+        return torch.cat([mid, getattr(result, recipe.output)], dim=1)
 
     def _read_item(self, item: Any) -> Any:
         """An image as an augmentation takes it: RGB, or a deep band.
@@ -1741,6 +1761,27 @@ class Pretrained(_pretrained.PretrainedEncoder):
         if isinstance(item, Image.Image):
             item = _rgb(item)
         return _image_bytes(item) or super()._item_bytes(item)
+
+
+def _pool_hidden_layer(network: Any, state: Any) -> Any:
+    """One hidden layer's states pooled as the network's head pools the last."""
+    # Dispatch per architecture: ConvNeXt 4D stage maps (Zoobot), CLIP,
+    # SigLIP 2, then DINOv2 (or CLS fallback).
+    if state.ndim == 4:
+        import torch  # noqa: PLC0415 - optional, heavy extra.
+
+        pooled = state.mean(dim=(2, 3))
+        return torch.nn.functional.layer_norm(pooled, (pooled.shape[-1],))
+    if hasattr(network, "visual_projection") and hasattr(
+        network, "vision_model"
+    ):
+        cls_token = network.vision_model.post_layernorm(state[:, 0, :])
+        return network.visual_projection(cls_token)
+    if hasattr(network, "head") and hasattr(network, "post_layernorm"):
+        return network.head(network.post_layernorm(state))
+    if hasattr(network, "layernorm"):
+        return network.layernorm(state)[:, 0]
+    return state[:, 0]
 
 
 _INSTALLATION = "https://lazy-tfm.readthedocs.io/en/latest/installation.html"
