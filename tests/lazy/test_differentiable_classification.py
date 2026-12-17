@@ -350,7 +350,9 @@ def test_finite_difference_gradient_matches_autograd(monkeypatch, tmp_path):
     )
     analytical = q_t.grad[row_i, col_j].item()
 
-    eps = 1e-4
+    # TabICL's forward pass is float32 (u ~ 1.2e-7), so the central-difference
+    # optimum ~u^(1/3) is ~5e-3; smaller steps amplify float32 cancellation.
+    eps = 5e-3
     q_plus, q_minus = q_np.copy(), q_np.copy()
     q_plus[row_i, col_j] += eps
     q_minus[row_i, col_j] -= eps

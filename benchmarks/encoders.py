@@ -50,18 +50,18 @@ product of every option's values; a subset names fewer values, and several
 runs can append to one ``--out``, which must then hold this benchmark's
 columns.
 
-The datasets are MulTaBench's 40 regression tables and PLAsTiCC's Deep
-Drilling Field objects (``"plasticc_ddf"``), each split by MulTaBench's
-split (``size="10k"``: three folds repeated twice with seed 42, at most
-10,000 training and 5,000 test rows). Columns of other types are dropped,
-and dates become days since 1970. ``--n-train`` and ``--n-test`` cut the
-rows further, for a quick run, drawn with ``--seed`` and ``--seed + 1``.
-``--datasets`` may name a dataset of classes too, such as PLAsTiCC's
-objects by class (``"plasticc_ddf_classes"``), whose target is labels: its
-folds are stratified (``RepeatedStratifiedKFold``, the same three folds
-repeated twice with seed 42), and every cut keeps a row of each class it
-has room for, then each class's share of the rows
-(``_common.draw_classes``).
+The datasets are MulTaBench's 80 tables and PLAsTiCC's Deep Drilling Field
+objects (``"plasticc_ddf"`` and ``"plasticc_ddf_classes"``). Each regression
+table is split by MulTaBench's split (``size="10k"``: three folds repeated
+twice with seed 42, at most 10,000 training and 5,000 test rows). Columns of
+other types are dropped, and dates become days since 1970. ``--n-train`` and
+``--n-test`` cut the rows further, for a quick run, drawn with ``--seed`` and
+``--seed + 1``. ``--datasets`` may name a dataset of classes too, such as
+PLAsTiCC's objects by class (``"plasticc_ddf_classes"``) or MulTaBench's
+classification tables, whose targets are labels: their folds are stratified
+(``RepeatedStratifiedKFold``, the same three folds repeated twice with seed
+42), and every cut keeps a row of each class it has room for, then each class's
+share of the rows (``_common.draw_classes``).
 
 Run it from the repository root on a GPU, with the extras of the models
 and encoders::
@@ -123,6 +123,7 @@ from sklearn import model_selection
 import torch
 
 import lazy
+from lazy import _inputs
 from lazy import _multabench
 from lazy import datasets
 from lazy import encoders
@@ -134,6 +135,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATASETS = (
     *(f"multabench_{name}" for name in sorted(_multabench.DATASETS)),
     "plasticc_ddf",
+    "plasticc_ddf_classes",
 )
 """Every dataset of the benchmark."""
 
@@ -216,7 +218,7 @@ COLUMNS = (
 
 def _load(
     name: str, data_home: str | None, images: bool
-) -> tuple[pd.DataFrame, np.ndarray, dict[str, str]]:
+) -> tuple[pd.DataFrame, np.ndarray | pd.Categorical, dict[str, str]]:
     """A whole dataset: the columns a model can read, its target, modalities.
 
     Args:
@@ -399,18 +401,15 @@ _PROTOTYPE_TABLES = {
 }
 
 
-def _task(y: np.ndarray) -> str:
-    """``"regression"`` for float targets, ``"classification"`` for labels.
-
-    ``load_dataset`` gives a regression target as float64.
-    """
-    return "regression" if np.asarray(y).dtype.kind == "f" else "classification"
+def _task(y: Any) -> str:
+    """``"classification"`` if lazy resolves ``y`` to classes."""
+    return "classification" if _inputs.are_classes(y) else "regression"
 
 
 def _run(
     model: Any,
-    train: tuple[pd.DataFrame, np.ndarray],
-    test: tuple[pd.DataFrame, np.ndarray],
+    train: tuple[pd.DataFrame, np.ndarray | pd.Categorical],
+    test: tuple[pd.DataFrame, np.ndarray | pd.Categorical],
 ) -> dict[str, Any]:
     """Fits a model on a fold's training rows and scores its test rows."""
     (X_train, y_train), (X_test, y_test) = train, test
@@ -459,7 +458,7 @@ def _row(
     arm: str,
     spec: dict[str, str],
     setting: dict[str, Any],
-    parts: tuple[tuple[pd.DataFrame, np.ndarray], ...],
+    parts: tuple[tuple[pd.DataFrame, np.ndarray | pd.Categorical], ...],
     modalities: dict[str, str],
     args: argparse.Namespace,
 ) -> dict[str, Any]:
@@ -513,7 +512,7 @@ def _row(
 def _fold(
     model_spec: str,
     fold: int,
-    data: tuple[pd.DataFrame, np.ndarray, dict[str, str]],
+    data: tuple[pd.DataFrame, np.ndarray | pd.Categorical, dict[str, str]],
     rows: tuple[np.ndarray, np.ndarray],
     base: dict[str, Any],
     args: argparse.Namespace,
@@ -685,7 +684,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _folds(
-    y: np.ndarray, args: argparse.Namespace
+    y: np.ndarray | pd.Categorical, args: argparse.Namespace
 ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     """The positions of each fold's training and test rows, by fold.
 

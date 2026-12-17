@@ -10,8 +10,10 @@ import gzip
 import hashlib
 import io
 import os
+import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from lazy import _inputs as lazy_inputs
@@ -145,10 +147,17 @@ def test_the_class_dataset_keeps_every_object_and_its_class_as_a_label(
     dataset = datasets.load_dataset("plasticc_ddf_classes")
     assert list(dataset.X.columns) == COLUMNS
     assert dataset.target == "true_target"
+    assert dataset.task == "classification"
+    assert isinstance(dataset.y, pd.Categorical)
+    assert not dataset.y.ordered
     # The galactic object 13 too; 99 has no light curves in the file.
     np.testing.assert_array_equal(dataset.y, ["42", "65", "90"])
     np.testing.assert_array_equal(dataset.X["ra"], [7.5, 13.5, 30.5])
     assert lazy_inputs.are_classes(dataset.y)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert lazy_inputs.resolve_task("auto", dataset.y) == "classification"
+    assert not caught
     regression = datasets.load_dataset("plasticc_ddf")
     rows = [0, 2]
     for column in COLUMNS:

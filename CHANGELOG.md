@@ -27,6 +27,12 @@ change the API.
 
 ### Added
 
+- All 38 TabArena classification tasks and all 40 MulTaBench
+  classification datasets are now registered in `load_dataset`
+  ([#695](https://github.com/biprateep/lazy-tfm/issues/695)). `Dataset.task`
+  and a new `"task"` column on `list_datasets()` identify `"regression"` vs
+  `"classification"`, and all classification datasets return unordered
+  `pandas.Categorical` targets so `task="auto"` classifies with no warning.
 - TabPFN `v2`, `v2.5`, `v2.6` and `v3` now classify through upstream
   `TabPFNClassifier` using their pinned classifier checkpoints
   (`tabpfn:v2:classifier` under Apache-2.0 with attribution, and
@@ -61,12 +67,12 @@ change the API.
   image, and its embeddings joined in band order: `n_bands` times the
   network's columns, named `band0_0` onwards, and one column per band for
   each appended statistic. A grey image, of one band, is so read as before,
-  to the bit. `bands="auto"`, the default, does this and warns, once per
-  call of `transform`, of the images not read as RGB; `bands="each"` embeds
-  every band alone, 3 included, and `bands="rgb"` refuses an image of any
-  other number than 3. Each band embedded alone has its own gradient. Every
-  image of a column gives one number of columns. `bands` enters the
-  cache's key but at `"auto"`, so the caches filed before stay valid, and an
+  to the bit, without warning. `bands="auto"`, the default, warns, once per
+  call of `transform`, when an image has neither one nor three bands;
+  `bands="each"` embeds every band alone, 1 and 3 included, and `bands="rgb"`
+  refuses an image of any other number than 3. Each band embedded alone has
+  its own gradient. Every image of a column gives one number of columns.
+  `bands` enters the cache's key but at `"auto"`, so the caches filed before stay valid, and an
   `image.Pretrained` pickled before `bands` existed loads with `"auto"`.
   Beside a Tabularizer's block of statistics, the columns that join the
   block are one per band
@@ -514,6 +520,12 @@ change the API.
 
 ### Changed
 
+- `lazy.text.Pretrained` sets a per-recipe `max_batch_tokens` default via
+  `max_batch_tokens=None` (`4,096` for `Qwen3-Embedding-0.6B` so long-context
+  batches fit on 16 GB GPUs without memory errors, and `32,768` for all other
+  models). Pass a positive integer explicitly to `max_batch_tokens` to
+  override the per-model limit
+  ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
 - Each training step of an adaptive reducer (`reducer="mlp"` or a module)
   now runs one member of the model's ensemble, drawn at random from the
   generator of `random_state`, in place of every member:
@@ -548,8 +560,8 @@ change the API.
   to set `n_channels`
   ([#697](https://github.com/biprateep/lazy-tfm/issues/697)).
 - `image.Pretrained` no longer refuses an image of 2, 4 or more bands, other
-  than an 8-bit array of 4, which is RGBA (see Added), and warns of a grey
-  image at `bands="auto"`, whose embedding is unchanged. An array that looks
+  than an 8-bit array of 4, which is RGBA (see Added), and warns when an image
+  has neither 1 nor 3 bands at `bands="auto"`. An array that looks
   like (bands, height, width) is refused, and an 8-bit RGBA array loses its
   alpha before an augmentation too, so that one that makes it float, such
   as `Rescale`, does not make the alpha a band. Its forward takes a tensor
@@ -898,6 +910,21 @@ change the API.
 
 ### Fixed
 
+- `Tabularizer` skips categorical table columns that have no finite values in
+  `fit` (such as sparse columns that are all `NaN` in a sample split), emitting
+  a `LazyWarning` and encoding them to zero columns rather than crashing inside
+  `OneHotEncoder.fit` ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
+- `lazy.image.Pretrained` at `bands="auto"` no longer warns for single-band
+  greyscale images, warning only when images have neither 1 nor 3 bands
+  ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
+- `BaseEncoder._identity_head()` checks `cls.__module__` and `<locals>` inside
+  the default method, so script-defined and function-local subclasses that
+  override `_identity_head()` can use the embedding cache
+  ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
+- `lazy.encoders.Network.fit` keeps reachable `staticmethod` and `classmethod`
+  attributes shared when deep-copying a module, avoiding pickling failures on
+  third-party PyTorch modules such as `paris-noah/MantisV2`
+  ([#710](https://github.com/biprateep/lazy-tfm/issues/710)).
 - The adaptive reducer no longer fits the columns of its context rows to
   their own targets. Each step drew its training queries and its support
   rows from the same rows, so every support row was a training query in

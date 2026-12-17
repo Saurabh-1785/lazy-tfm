@@ -969,8 +969,10 @@ def test_an_image_not_read_as_rgb_is_its_bands_embedded_alone_and_joined(
 
 
 @pytest.mark.parametrize("stretch", ["item", "context"])
-def test_a_grey_image_under_auto_is_rgb_of_its_band_and_warns(fakes, stretch):
-    """As it was read before ``bands``, which only the warning changes."""
+def test_a_grey_image_under_auto_is_rgb_of_its_band_without_warning(
+    fakes, stretch
+):
+    """As before ``bands``, without triggering the multi-band warning."""
     generator = np.random.default_rng(22)
     grey = [generator.lognormal(size=(12, 10)) for _ in range(3)]
     grey.append(generator.integers(0, 256, (12, 10), dtype=np.uint8))
@@ -981,10 +983,7 @@ def test_a_grey_image_under_auto_is_rgb_of_its_band_and_warns(fakes, stretch):
     items = grey if stretch == "item" else grey[:3]
     auto = _encoder(key, **options).fit(items)
     as_rgb = _encoder(key, bands="rgb", **options).fit(rgb[: len(items)])
-    (texts,) = _bands_warnings(auto, items)
-    assert len(texts) == 1
-    assert "another number of bands (1)" in texts[0]
-    assert "bands='each'" in texts[0] and "bands='rgb'" in texts[0]
+    assert _bands_warnings(auto, items) == [[]]
     rows = auto.transform(items)
     expected = as_rgb.transform(rgb[: len(items)])
     width = auto._recipe().width
@@ -1003,6 +1002,8 @@ def test_the_bands_warning_comes_once_per_call_and_only_at_auto(
     generator = np.random.default_rng(23)
     four = list(generator.lognormal(size=(5, 8, 8, 4)))
     rgb = list(generator.lognormal(size=(2, 8, 8, 3)))
+    grey = list(generator.lognormal(size=(3, 8, 8)))
+    two = list(generator.lognormal(size=(2, 8, 8, 2)))
     key = "image:dinov2-with-registers-small"
     auto = _encoder(key, cache=tmp_path).fit(four)
     # The second call is served by the cache, and warns all the same.
@@ -1012,6 +1013,9 @@ def test_the_bands_warning_comes_once_per_call_and_only_at_auto(
     each = _encoder(key, bands="each").fit(four)
     assert _bands_warnings(each, four) == [[]]
     assert _bands_warnings(_encoder(key).fit(rgb), rgb) == [[]]
+    assert _bands_warnings(_encoder(key).fit(grey), grey) == [[]]
+    two_warns = _bands_warnings(_encoder(key).fit(two), two)
+    assert len(two_warns[0]) == 1 and "2 of the 2" in two_warns[0][0]
 
 
 @pytest.mark.parametrize(
@@ -1477,18 +1481,9 @@ def test_tirex_pools_as_its_authors_embed_a_series():
     )
 
 
-@pytest.mark.parametrize(
-    ("model", "side"),
-    [("e5-small-v2", "right"), ("Qwen3-Embedding-0.6B", "left")],
-)
-def test_long_texts_are_split_into_passes_under_the_token_budget(
-    fakes, monkeypatch, model, side
-):
-    pytest.importorskip("torch")
-    monkeypatch.setattr(fake_encoders.Tokenizer, "padding_side", side)
-    rng = np.random.default_rng(0)
-    sizes = [1, 40, 3, 2, 38, 5, 4, 1]
-    texts = [" ".join(rng.choice(["ab", "abc", "a"], n)) for n in sizes]
+def _record_text_batch_shapes(monkeypatch, padding_side):
+    """Records `(batch_size, seq_len)` of each `TextModel.__call__` forward."""
+    monkeypatch.setattr(fake_encoders.Tokenizer, "padding_side", padding_side)
     shapes = []
     call = fake_encoders.TextModel.__call__
 
@@ -1499,11 +1494,32 @@ def test_long_texts_are_split_into_passes_under_the_token_budget(
         )
 
     monkeypatch.setattr(fake_encoders.TextModel, "__call__", recording)
+    return shapes
+
+
+@pytest.mark.parametrize(
+    ("model", "side"),
+    [("e5-small-v2", "right"), ("Qwen3-Embedding-0.6B", "left")],
+)
+def test_long_texts_are_split_into_passes_under_the_token_budget(
+    fakes, monkeypatch, model, side
+):
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    sizes = [1, 40, 3, 2, 38, 5, 4, 1]
+    texts = [" ".join(rng.choice(["ab", "abc", "a"], n)) for n in sizes]
+    shapes = _record_text_batch_shapes(monkeypatch, side)
     settings = {"model": model, "device": "cpu", "cache": False}
-    whole = lazy.text.Pretrained(**settings).fit_transform(texts)
+    default_enc = lazy.text.Pretrained(**settings)
+    assert default_enc.get_params()["max_batch_tokens"] is None
+    expected_cap = 4_096 if model == "Qwen3-Embedding-0.6B" else 32_768
+    assert default_enc._max_batch_tokens() == expected_cap
+    whole = default_enc.fit_transform(texts)
     # A first and a last token beside 40 words, and one for e5's prefix.
     assert shapes == [(8, 43 if model == "e5-small-v2" else 42)]
     shapes.clear()
+    overridden = lazy.text.Pretrained(max_batch_tokens=8_192, **settings)
+    assert overridden._max_batch_tokens() == 8_192
     split = lazy.text.Pretrained(max_batch_tokens=50, **settings).fit_transform(
         texts
     )
@@ -1523,6 +1539,31 @@ def test_long_texts_are_split_into_passes_under_the_token_budget(
     np.testing.assert_allclose(alone, whole, rtol=1e-6, atol=1e-7)
     with pytest.raises(ValueError, match="max_batch_tokens must be a posit"):
         lazy.text.Pretrained(max_batch_tokens=0, device="cpu").fit(texts)
+
+
+def test_qwen3_default_token_budget_splits_batches_over_4096_tokens(
+    fakes, monkeypatch
+):
+    pytest.importorskip("torch")
+    shapes = _record_text_batch_shapes(monkeypatch, "left")
+    long_texts = [" ".join(["word"] * 2_500), " ".join(["word"] * 2_500)]
+    default_enc = lazy.text.Pretrained(
+        model="Qwen3-Embedding-0.6B", device="cpu", cache=False
+    )
+    default_out = default_enc.fit_transform(long_texts)
+    assert len(shapes) == 2 and all(n == 1 for n, _ in shapes)
+    shapes.clear()
+    overridden = lazy.text.Pretrained(
+        model="Qwen3-Embedding-0.6B",
+        device="cpu",
+        cache=False,
+        max_batch_tokens=8_192,
+    )
+    overridden_out = overridden.fit_transform(long_texts)
+    assert len(shapes) == 1 and shapes[0][0] == 2
+    np.testing.assert_allclose(
+        default_out, overridden_out, rtol=1e-6, atol=1e-7
+    )
 
 
 # -- the forwards, on torch's autograd graph ----------------------------------

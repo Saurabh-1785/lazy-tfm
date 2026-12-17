@@ -8,6 +8,7 @@ loader runs offline.
 """
 
 import os
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -15,7 +16,9 @@ import pytest
 from sklearn import datasets as sklearn_datasets
 from sklearn import utils as sklearn_utils
 
+import lazy
 from lazy import _ctr23
+from lazy import _inputs
 from lazy import _openml_tasks
 from lazy import _tabarena
 from lazy import datasets
@@ -144,12 +147,22 @@ NAMES = [f"tabarena_{name}" for name in _tabarena.TASKS] + [
 ]
 
 
-@pytest.mark.parametrize(("prefix", "count"), [("tabarena", 13), ("ctr23", 35)])
-def test_every_regression_task_of_a_suite_is_listed(prefix, count):
+@pytest.mark.parametrize(("prefix", "count"), [("tabarena", 51), ("ctr23", 35)])
+def test_every_task_of_a_suite_is_listed(prefix, count):
     table = datasets.list_datasets()
     names = [n for n in table.index if n.startswith(f"{prefix}_")]
     assert names == [f"{prefix}_{name}" for name in SUITES[prefix]]
     assert len(names) == count
+    for task in SUITES[prefix].values():
+        if task.task == "classification":
+            assert task.n_classes is not None and task.n_classes >= 2
+        else:
+            assert task.n_classes is None
+    if prefix == "tabarena":
+        assert table.loc[names, "task"].value_counts().to_dict() == {
+            "classification": 38,
+            "regression": 13,
+        }
 
 
 @pytest.mark.parametrize(
@@ -188,14 +201,59 @@ def test_every_task_loads_its_pinned_dataset(monkeypatch, name):
     assert calls == [(task.data_id, task.target, True, task.parser)]
     assert dataset.source == f"OpenML task {task.task_id}"
     assert dataset.url == f"https://www.openml.org/t/{task.task_id}"
+    assert dataset.task == task.task
+    if task.task == "classification":
+        assert isinstance(dataset.y, pd.Categorical)
+        assert not dataset.y.ordered
+    else:
+        assert dataset.y.dtype == np.float64
     assert dataset.X.shape[1] == entry.n_features == task.n_features
+
+
+def _anneal_fetch_openml(**kwargs):
+    del kwargs
+    frame = pd.DataFrame(np.zeros((N_ROWS, 38)))
+    target = pd.Series(
+        pd.Categorical(
+            ["1", "2", "3", "U", "5", "1"],
+            categories=["5", "U", "3", "2", "1", "unused"],
+            ordered=True,
+        )
+    )
+    return sklearn_utils.Bunch(data=frame, target=target)
+
+
+def test_classification_task_splits_as_unordered_categorical(
+    monkeypatch, tmp_path
+):
+    split_file = _write_splits(tmp_path / "splits.arff", ASSIGNMENTS)
+    monkeypatch.setattr(sklearn_datasets, "fetch_openml", _anneal_fetch_openml)
+    monkeypatch.setattr(datasets, "_checked_file", lambda *a, **kw: split_file)
+    train, test = datasets.load_dataset("tabarena_anneal", split=True, fold=0)
+    assert train.task == test.task == "classification"
+    assert isinstance(train.y, pd.Categorical)
+    assert isinstance(test.y, pd.Categorical)
+    assert not train.y.ordered and not test.y.ordered
+    assert "unused" not in train.y.categories
+    assert len(train) == 4 and len(test) == 2
+
+    X_tr, X_te, y_tr, y_te = datasets.load_dataset(
+        "tabarena_anneal", split=True, return_X_y=True, fold=0
+    )
+    assert X_tr.shape == (4, 38) and X_te.shape == (2, 38)
+    assert isinstance(y_tr, pd.Categorical) and not y_tr.ordered
+    assert isinstance(y_te, pd.Categorical) and not y_te.ordered
+    assert "unused" not in y_tr.categories
 
 
 @pytest.mark.skipif(
     os.environ.get("LAZY_RUN_NETWORK_TESTS") != "1",
     reason="set LAZY_RUN_NETWORK_TESTS=1 to run tests that download data",
 )
-@pytest.mark.parametrize("name", ["tabarena_houses", "ctr23_cars"])
+@pytest.mark.parametrize(
+    "name",
+    ["tabarena_houses", "tabarena_anneal", "tabarena_diabetes", "ctr23_cars"],
+)
 def test_the_real_task_splits_its_rows_as_its_suite_states(name):
     task = datasets._REGISTRY[name].openml_task
     train, test = datasets.load_dataset(
@@ -203,7 +261,37 @@ def test_the_real_task_splits_its_rows_as_its_suite_states(name):
     )
     assert len(train) + len(test) == task.n_rows
     assert train.X.shape[1] == task.n_features
+    assert train.task == test.task == task.task
+    if task.task == "classification":
+        assert isinstance(train.y, pd.Categorical) and not train.y.ordered
+        assert isinstance(test.y, pd.Categorical) and not test.y.ordered
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert _inputs.resolve_task("auto", train.y) == "classification"
+        assert not caught
     assert set(train.X.index).isdisjoint(test.X.index)
+
+
+@pytest.mark.checkpoint
+@pytest.mark.skipif(
+    os.environ.get("LAZY_RUN_NETWORK_TESTS") != "1",
+    reason="set LAZY_RUN_NETWORK_TESTS=1 to run tests that download data",
+)
+def test_a_real_tabarena_classifier_fits_with_auto_task():
+    train, test = datasets.load_dataset("tabarena_diabetes", split=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model = lazy.LazyModel(
+            "tabpfn",
+            version="v3.5-fast",
+            n_estimators=2,
+            device="cpu",
+            progress=False,
+            random_state=0,
+        ).fit(train.X, train.y)
+    assert not caught
+    assert model.task_ == "classification"
+    assert model.predict_proba(test.X).shape == (len(test), 2)
 
 
 def test_forest_fires_text_months_and_days_load_as_ordered_categories(

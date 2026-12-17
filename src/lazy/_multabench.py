@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""MulTaBench's regression datasets: their pins, their files and their splits.
+"""MulTaBench's regression and classification datasets and splits.
 
 MulTaBench (Arazi et al. 2026, arXiv:2605.10616) is a benchmark of tables
 with columns of text or images. Each dataset is a repository on the Hugging
 Face Hub, ``multabench/<repo>``, that holds a typed ``data.parquet`` and,
-for images, ``images-*.zip`` shards. :data:`DATASETS` pins the 40
-regression datasets to the commits that the ``multabench`` package 0.2.1
-pins, with the target, the image column and the size its
+for images, ``images-*.zip`` shards. :data:`DATASETS` pins all 80 datasets
+(40 regression and 40 classification) to the commits that the ``multabench``
+package 0.2.1 pins, with the target, the image column and the size its
 ``metadata.json`` states. :func:`lazy.datasets.load_dataset` loads them;
 this module holds what is MulTaBench's own.
 """
@@ -19,8 +19,10 @@ import fnmatch
 import pathlib
 import shutil
 import tempfile
+from typing import Any, Literal
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 from sklearn import model_selection
 
@@ -41,7 +43,7 @@ SIZES = ("10k", "full")
 
 @dataclasses.dataclass(frozen=True)
 class Table:
-    """One of MulTaBench's regression datasets.
+    """One of MulTaBench's datasets.
 
     Attributes:
         repo: The repository under ``multabench/`` on the Hugging Face Hub.
@@ -51,6 +53,7 @@ class Table:
         n_rows: The number of rows.
         n_features: The number of feature columns, the target excluded.
         source: The page of the data's source, whose licence applies.
+        n_classes: Number of classes for ``"classification"``, else ``None``.
     """
 
     repo: str
@@ -60,6 +63,7 @@ class Table:
     n_rows: int
     n_features: int
     source: str
+    n_classes: int | None = None
 
     @property
     def tier(self) -> str:
@@ -70,6 +74,11 @@ class Table:
     def modality(self) -> str:
         """``"image"`` if the dataset has an image column, else ``"text"``."""
         return "text" if self.image_column is None else "image"
+
+    @property
+    def task(self) -> Literal["regression", "classification"]:
+        """``"classification"`` for ``-cls-`` tables, else ``"regression"``."""
+        return "classification" if "-cls-" in self.repo else "regression"
 
 
 # Read from each repository's metadata.json at its pinned commit; the
@@ -436,14 +445,416 @@ _TABLES = (
         15,
         "https://www.kaggle.com/datasets/himanshupoddar/zomato-bangalore-restaurants",
     ),
+    Table(
+        "extended-text-cls-american-eagle-prices",
+        "f88f6e84d97cbabd8dc6970698b7ed3cc846b1f5",
+        "price",
+        None,
+        22_662,
+        13,
+        "https://www.openml.org/search?type=data&id=46656",
+        n_classes=5,
+    ),
+    Table(
+        "extended-text-cls-books-goodreads",
+        "4526b20d4b81d14a1a55d965c5b7c27ede8da8e0",
+        "Rating",
+        None,
+        3_967,
+        14,
+        "http://pages.cs.wisc.edu/~anhai/data/784_data/books2/csv_files/goodreads.csv",
+        n_classes=3,
+    ),
+    Table(
+        "extended-text-cls-box-office",
+        "5b7e5c72ee622eca6b50a21b5d63f4b8961eb147",
+        "revenue",
+        None,
+        7_408,
+        19,
+        "https://www.kaggle.com/datasets/rounakbanik/the-movies-dataset",
+        n_classes=5,
+    ),
+    Table(
+        "extended-text-cls-california-prices",
+        "81f01a8293a9e7bc985e7100dc8d0c1163dea4a9",
+        "Sold_Price",
+        None,
+        37_951,
+        39,
+        "https://www.openml.org/search?type=data&id=46669",
+        n_classes=2,
+    ),
+    Table(
+        "core-img-cls-cbis-ddsm",
+        "d11f6687107c50eb1a6f0913ad87c2cc36709932",
+        "breast_density",
+        "image file path",
+        1_696,
+        9,
+        "https://www.kaggle.com/datasets/awsaf49/cbis-ddsm-breast-cancer-image-dataset",
+        n_classes=4,
+    ),
+    Table(
+        "core-img-cls-celeb-attractiveness",
+        "61b4ffb4e7f3e8d6e3d534c6e12712457ff0e365",
+        "Attractive",
+        "image_id",
+        99_999,
+        40,
+        "https://www.kaggle.com/datasets/jessicali9530/celeba-dataset",
+        n_classes=2,
+    ),
+    Table(
+        "core-img-cls-chexpert",
+        "926c52aac621708fe52ae0ce956f12e09e7f8a5a",
+        "Cardiomegaly",
+        "X-Ray Image",
+        46_437,
+        18,
+        "https://www.kaggle.com/datasets/ashery/chexpert",
+        n_classes=3,
+    ),
+    Table(
+        "extended-text-cls-consumer-complaint",
+        "d3dddfe494367a786051891cb4edb6a8c75cf4fa",
+        "Company response to consumer",
+        None,
+        100_000,
+        16,
+        "https://www.kaggle.com/selener/consumer-complaint-database",
+        n_classes=8,
+    ),
+    Table(
+        "core-img-cls-csgo-skin",
+        "ec848fb5913b80f24ded37664c2136b4aec2518a",
+        "Price_Category",
+        "Image Path",
+        956,
+        5,
+        "https://figshare.com/articles/dataset/21454413",
+        n_classes=10,
+    ),
+    Table(
+        "core-text-cls-data-scientist-salary",
+        "80e128ffe694237b6b6b65bba10b4ad8251a0a5f",
+        "salary",
+        None,
+        15_841,
+        6,
+        "https://www.openml.org/search?type=data&id=46664",
+        n_classes=6,
+    ),
+    Table(
+        "core-text-cls-fake-job-posting",
+        "5e9b376cdc42b2a54ec7023a8dd70069059c888e",
+        "fraudulent",
+        None,
+        12_725,
+        5,
+        "https://www.openml.org/search?type=data&id=46655",
+        n_classes=2,
+    ),
+    Table(
+        "core-img-cls-flower-bouquets",
+        "8ab994cc3d2713b0fa6ff73f9668b7f26c681a20",
+        "girlfriend_rating",
+        "image_name",
+        600,
+        5,
+        "https://www.kaggle.com/datasets/samoilovmikhail/floral-bouquets-images-and-girlfriend-scores",
+        n_classes=5,
+    ),
+    Table(
+        "core-img-cls-glaucoma-smdg",
+        "5b788486e4479325f7945cd1cd2668d45163e237",
+        "types",
+        "fundus",
+        12_449,
+        9,
+        "https://www.kaggle.com/datasets/deathtrooper/multichannel-glaucoma-benchmark-dataset",
+        n_classes=3,
+    ),
+    Table(
+        "extended-img-cls-ham10000-lesion",
+        "bbc8e59272e5e8bdfacb14583803ef46b4cf6731",
+        "dx",
+        "Lesion Image",
+        7_470,
+        4,
+        "https://www.kaggle.com/datasets/kmader/skin-cancer-mnist-ham10000",
+        n_classes=7,
+    ),
+    Table(
+        "core-img-cls-hateful-meme",
+        "5cbfd9dc6ee9cd6478e1a2adc67802b04f239ce0",
+        "label",
+        "img",
+        9_000,
+        21,
+        "https://www.kaggle.com/datasets/parthplc/facebook-hateful-meme-dataset",
+        n_classes=2,
+    ),
+    Table(
+        "extended-img-cls-hearthstone-class",
+        "1ebba1b261a9cac926bac998a82a443a110778c3",
+        "cardClass",
+        "Image Path",
+        4_281,
+        16,
+        "https://figshare.com/articles/dataset/21454413",
+        n_classes=11,
+    ),
+    Table(
+        "core-img-cls-hubmap-hpa",
+        "f1fcd58039ae698c39a3ae62f903e9e63b43a950",
+        "age",
+        "biopsy",
+        12_581,
+        7,
+        "https://www.kaggle.com/datasets/miquel0/hubmaphba-tiled-dataset-512x512",
+        n_classes=10,
+    ),
+    Table(
+        "extended-text-cls-imdb-genre",
+        "6a3425f5b16fb66939598475d58bf81c611c3bb8",
+        "Genre",
+        None,
+        800,
+        11,
+        "https://www.openml.org/search?type=data&id=46667",
+        n_classes=2,
+    ),
+    Table(
+        "core-text-cls-jigsaw-toxicity",
+        "e376c8428bebcd10c4366f0377f16de1c4c23845",
+        "Is Toxic",
+        None,
+        100_000,
+        31,
+        "https://www.openml.org/search?type=data&id=46654",
+        n_classes=2,
+    ),
+    Table(
+        "core-img-cls-justin-instagram",
+        "9080aa2fd62cc608a289afbdabeb08baa13cf72b",
+        "username",
+        "display_picture_url",
+        10_319,
+        7,
+        "https://www.kaggle.com/datasets/aldiandyainf/which-justin-posted-that",
+        n_classes=5,
+    ),
+    Table(
+        "core-text-cls-kickstarter-funding",
+        "4823a0268d8be89f4736d862cc36412189c94581",
+        "Funding Status",
+        None,
+        86_502,
+        9,
+        "https://www.openml.org/search?type=data&id=46668",
+        n_classes=2,
+    ),
+    Table(
+        "extended-text-cls-korean-drama",
+        "06614c227fa5ba8a2b6e7ac9297550de72a6d27f",
+        "Score",
+        None,
+        1_647,
+        9,
+        "https://www.kaggle.com/datasets/noorrizki/top-korean-drama-list-1500",
+        n_classes=10,
+    ),
+    Table(
+        "core-img-cls-mammography-cmmd",
+        "cb326fcc572b8f7d4378146c79d08f108a4ef1d4",
+        "Classification",
+        "Path",
+        5_202,
+        5,
+        "https://www.kaggle.com/datasets/nguynththanhho/cmmd-mammography",
+        n_classes=2,
+    ),
+    Table(
+        "extended-text-cls-melbourne-airbnb",
+        "b6998cf3915bf7e0449911891707d3dc624fc2c7",
+        "price_label",
+        None,
+        18_316,
+        88,
+        "https://www.openml.org/search?type=data&id=46665",
+        n_classes=10,
+    ),
+    Table(
+        "core-text-cls-michelin-restaurants",
+        "b8d1c811b98d3e2c3d14eced166e32828f8a7f98",
+        "Award",
+        None,
+        18_843,
+        11,
+        "https://www.kaggle.com/datasets/ngshiheng/michelin-guide-restaurants-2021",
+        n_classes=5,
+    ),
+    Table(
+        "extended-img-cls-minecraft",
+        "8206309dff9e4f5e172ea960fbe15911dd2cbc91",
+        "target_mob",
+        "screenshot_title",
+        6_089,
+        8,
+        "https://www.kaggle.com/datasets/sqdartemy/minecraft-screenshots-dataset-with-features",
+        n_classes=7,
+    ),
+    Table(
+        "extended-text-cls-news-channel",
+        "785311a3bd3dec4c51820f392afad94d90bef87e",
+        "News Category",
+        None,
+        20_284,
+        17,
+        "https://www.openml.org/search?type=data&id=46652",
+        n_classes=6,
+    ),
+    Table(
+        "extended-img-cls-oasis-alzheimers",
+        "6b7b82ff2c245180351f1422e3320eec04d8eb84",
+        "is_demented",
+        "ID",
+        436,
+        8,
+        "https://www.kaggle.com/datasets/shreyanmohanty/oasis-alzheimers-detection-multi-class-dataset",
+        n_classes=2,
+    ),
+    Table(
+        "extended-text-cls-osha-injury",
+        "9ccd5cef4f31764ecb7e550bf03a011279d2e226",
+        "Task Assigned",
+        None,
+        4_847,
+        16,
+        "https://www.kaggle.com/ruqaiyaship/osha-accident-and-injury-data-1517",
+        n_classes=2,
+    ),
+    Table(
+        "extended-img-cls-pad-ufes-lesion",
+        "819c23247e7ac6b294d4fa9ed5fc392209ac4f6d",
+        "diagnostic",
+        "img_id",
+        1_641,
+        22,
+        "https://www.kaggle.com/datasets/mahdavi1202/skin-cancer",
+        n_classes=6,
+    ),
+    Table(
+        "core-img-cls-petfinder",
+        "be8a8008e4ed5a3de7391b2b4f3a60b247d50cba",
+        "AGE_BIN",
+        "Pet Image",
+        14_652,
+        22,
+        "https://www.kaggle.com/c/petfinder-adoption-prediction",
+        n_classes=8,
+    ),
+    Table(
+        "extended-img-cls-pinterest-popular",
+        "455374c2d7f68027f00c4bbd852e433ad9aee5ac",
+        "widely repinned",
+        "pin",
+        1_504,
+        16,
+        "https://www.kaggle.com/datasets/andreacombette/pinterest-analysis-using-nlp-and-image-analysis",
+        n_classes=2,
+    ),
+    Table(
+        "extended-img-cls-pokemon-height",
+        "27f7fbd4b961ae8567b51eb6fe6ab017be426170",
+        "height_category",
+        "pokemon_image",
+        1_077,
+        32,
+        "https://www.kaggle.com/datasets/divyanshusingh369/complete-pokemon-library-32k-images-and-csv",
+        n_classes=10,
+    ),
+    Table(
+        "core-text-cls-product-sentiment",
+        "d5b055573bf145637c8514f7f50712597f9ce04f",
+        "Sentiment",
+        None,
+        5_091,
+        2,
+        "https://www.openml.org/search?type=data&id=46651",
+        n_classes=4,
+    ),
+    Table(
+        "extended-img-cls-reddit-memes",
+        "b16d8376054e542ee74c83f1b3de4bacff3c7494",
+        "Category",
+        "File Name",
+        4_821,
+        7,
+        "https://www.kaggle.com/datasets/musadiqpashak/reddit-memes-dataset",
+        n_classes=7,
+    ),
+    Table(
+        "core-text-cls-spotify-genres",
+        "e97feb3f63dd99d1650dd87de80110ac6c57663a",
+        "track_genre",
+        None,
+        114_000,
+        18,
+        "https://www.kaggle.com/datasets/maharshipandya/-spotify-tracks-dataset",
+        n_classes=114,
+    ),
+    Table(
+        "core-text-cls-us-accidents",
+        "d1430ed9e36171244e4d16dc7d413bac8f752b33",
+        "Severity",
+        None,
+        100_001,
+        44,
+        "https://www.kaggle.com/datasets/sobhanmoosavi/us-accidents",
+        n_classes=4,
+    ),
+    Table(
+        "core-text-cls-wine-review",
+        "e8d79f9dbb8e3082d2b54ef2680b6266880e0cfb",
+        "variety",
+        None,
+        84_123,
+        5,
+        "https://www.openml.org/search?type=data&id=46653",
+        n_classes=30,
+    ),
+    Table(
+        "core-text-cls-women-clothing-review",
+        "23946c2f5d1379a3a06cd13c30391d1e17358456",
+        "Rating",
+        None,
+        18_788,
+        10,
+        "https://www.openml.org/search?type=data&id=46659",
+        n_classes=5,
+    ),
+    Table(
+        "core-img-cls-zooscan-zooplankton",
+        "53ba8122e30fcea719b92bf6af45a110b614168b",
+        "taxon_cat",
+        "object_image",
+        100_000,
+        29,
+        "https://www.kaggle.com/datasets/raghavdharwal/pelgass-bay-of-biscay-zooscan-zooplankton-dataset",
+        n_classes=10,
+    ),
 )
 
 DATASETS: dict[str, Table] = {
     # The repository's name without its tier and task: "book_price".
-    table.repo.split("-reg-")[1].replace("-", "_"): table
+    table.repo.split("-cls-" if table.task == "classification" else "-reg-")[
+        1
+    ].replace("-", "_"): table
     for table in _TABLES
 }
-"""MulTaBench's 40 regression datasets, by name."""
+"""MulTaBench's 80 datasets (40 regression and 40 classification), by name."""
 
 
 def check(fold: object, size: object) -> None:
@@ -463,7 +874,7 @@ def check(fold: object, size: object) -> None:
 
 def load(
     table: Table, root: pathlib.Path, *, images: bool
-) -> tuple[pd.DataFrame, _typing.FloatArray, dict[str, str]]:
+) -> tuple[pd.DataFrame, _typing.FloatArray | pd.Categorical, dict[str, str]]:
     """Downloads a dataset once and reads it.
 
     Args:
@@ -473,9 +884,11 @@ def load(
             image column holds the paths of their files.
 
     Returns:
-        The features, the target as float64, and the modality of each
-        column of text or images. Without the images, the image column
-        holds names within the dataset, and is not among the modalities.
+        The features, the target (float64 for regression or an unordered
+        :class:`pandas.Categorical` for classification), and the modality
+        of each column of text or images. Without the images, the image
+        column holds names within the dataset, and is not among the
+        modalities.
 
     Raises:
         ImportError: If pyarrow, which reads the parquet table, is missing.
@@ -484,7 +897,12 @@ def load(
     # Absolute, so the image paths hold wherever the frame is used.
     folder = (root / "multabench" / f"{table.repo}@{table.revision}").resolve()
     frame = _read(table, folder)
-    y = frame.pop(table.target).to_numpy(dtype=np.float64)
+    raw_target = frame.pop(table.target)
+    y: _typing.FloatArray | pd.Categorical = (
+        pd.Categorical(raw_target, ordered=False).remove_unused_categories()
+        if table.task == "classification"
+        else raw_target.to_numpy(dtype=np.float64)
+    )
     image_column = table.image_column if images else None
     if image_column is not None:
         _extract_images(table, folder)
@@ -528,43 +946,79 @@ def modalities(frame: pd.DataFrame, image_column: str | None) -> dict[str, str]:
     return found
 
 
-def split(
-    n_rows: int, fold: int, size: str
+def split(  # noqa: GS030 - scikit-learn's y.
+    n_rows: int,
+    fold: int,
+    size: str,
+    *,
+    y: npt.ArrayLike | None = None,
 ) -> tuple[_typing.IntArray, _typing.IntArray]:
-    """MulTaBench's split of a regression dataset, as row positions.
+    """MulTaBench's split of a dataset, as row positions.
 
     Split ``fold`` is fold ``fold % 3`` of repeat ``fold // 3`` of a 3-fold
-    split, repeated twice with seed 42. With ``"10k"``, its training and
-    test rows are then cut to 10,000 and 5,000 at random, with seed
-    ``42 + fold``. This is TabArena's scheme, as ``multabench.get_split``
-    applies it.
+    split, repeated twice with seed 42. For classification (when ``y`` is
+    given and every class has at least 3 rows), the outer folds are
+    stratified. With ``"10k"``, its training and test rows are then cut to
+    10,000 and 5,000 with seed ``42 + fold`` (stratified when ``y`` is
+    given and every class on that side has at least 2 rows). This is
+    TabArena's scheme, as ``multabench.get_split`` 0.2.1 applies it.
 
     Args:
         n_rows: The number of rows.
         fold: The split, from 0 to 5.
         size: ``"10k"`` or ``"full"``.
+        y: Optional class labels for stratified classification splits.
 
     Returns:
         The sorted positions of the training rows and of the test rows.
     """
-    folds = model_selection.RepeatedKFold(
-        n_splits=_FOLDS, n_repeats=_REPEATS, random_state=_SEED
-    )
-    train, test = list(folds.split(np.zeros(n_rows)))[fold]
+    y_arr = None if y is None else np.asarray(y)
+    if y_arr is not None and _class_stats(y_arr)[0] >= _FOLDS:
+        folds: Any = model_selection.RepeatedStratifiedKFold(
+            n_splits=_FOLDS, n_repeats=_REPEATS, random_state=_SEED
+        )
+    else:
+        folds = model_selection.RepeatedKFold(
+            n_splits=_FOLDS, n_repeats=_REPEATS, random_state=_SEED
+        )
+    train, test = list(folds.split(np.zeros(n_rows), y_arr))[fold]
     if size == "10k":
-        train = _cap(train, _MAX_TRAIN, _SEED + fold)
-        test = _cap(test, _MAX_TEST, _SEED + fold)
+        train = _cap(train, _MAX_TRAIN, _SEED + fold, y=y_arr)
+        test = _cap(test, _MAX_TEST, _SEED + fold, y=y_arr)
     return np.sort(train), np.sort(test)
 
 
-def _cap(rows: _typing.IntArray, size: int, seed: int) -> _typing.IntArray:
+def _cap(
+    rows: _typing.IntArray,
+    size: int,
+    seed: int,
+    *,
+    y: np.ndarray[Any, Any] | None = None,
+) -> _typing.IntArray:
     """At most ``size`` of ``rows``, drawn as MulTaBench draws them."""
     if len(rows) <= size:
         return rows
+    stratify = None
+    if y is not None:
+        min_count, n_classes = _class_stats(y[rows])
+        if (
+            min_count >= 2
+            and size >= n_classes
+            and len(rows) - size >= n_classes
+        ):
+            stratify = y[rows]
     kept, _ = model_selection.train_test_split(
-        rows, train_size=size, random_state=seed
+        rows, train_size=size, random_state=seed, stratify=stratify
     )
     return np.asarray(kept)
+
+
+def _class_stats(y: np.ndarray[Any, Any]) -> tuple[int, int]:
+    """Smallest class count and number of distinct classes in ``y``."""
+    if y.size == 0 or bool(pd.isna(y).any()):
+        return 0, 0
+    _, counts = np.unique(y, return_counts=True)
+    return int(counts.min()), int(counts.size)
 
 
 def _read(table: Table, folder: pathlib.Path) -> pd.DataFrame:
