@@ -7,6 +7,25 @@ change the API.
 
 ## [Unreleased]
 
+### Changed
+
+- `interp.explain` with `method="gradient"` or `"integrated_gradients"` now
+  evaluates item encoders and backpropagates table-to-input VJPs in small
+  micro-batches (`4` points when any item leaf has rank at least 3, such as
+  images or token embeddings, and `8` for rank-2 1D sequence leaves) rather
+  than holding every path point's encoder graph in memory at once, preventing GPU
+  OOMs on multi-band images while preserving exact smoothed ranks across all
+  path points.
+- Clarified the non-numeric remainder `ValueError` during gradient explanations
+  to distinguish pass-through remainders from discrete `categorical_encoder`
+  columns and to suggest valid `at=`, `n_columns=`, or dense `remainder=`
+  remedies.
+- `plotting.plot_row` wraps and shortens missing item-attribution subtitles so
+  adjacent panels no longer overlap, names gradient barriers instead of
+  suggesting `"use a gradient method"` when already using a gradient method,
+  and compacts linear horizontal bar ticks on `plot_row` and `plot_buildup`
+  sidebars via `MaxNLocator(nbins=2, min_n_ticks=2)` and scientific offsets.
+
 ### Added
 
 - All 38 TabArena classification tasks and all 40 MulTaBench

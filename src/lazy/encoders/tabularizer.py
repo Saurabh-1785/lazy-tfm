@@ -3153,10 +3153,30 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     )
                     for part in rest
                 ]
+            if self._map.table_passes:
+                remedy = (
+                    f" These columns pass through {name!r} unchanged, so"
+                    f" passing at={name!r} would also see non-numeric"
+                    " columns. Encode them before the pipeline, pass a dense"
+                    " transformer through remainder= (such as a"
+                    " ColumnTransformer with"
+                    " OneHotEncoder(sparse_output=False)), or reduce the"
+                    f" table with n_columns= and pass at={name!r}"
+                )
+            else:
+                remedy = (
+                    " A categorical_encoder is discrete and has no gradient"
+                    " with respect to raw category values. Pass"
+                    f" at={name!r} to explain after encoding, encode them"
+                    " before the pipeline, or pass a dense transformer"
+                    " through remainder= such as a ColumnTransformer with"
+                    " OneHotEncoder(sparse_output=False) to stop the gradient"
+                    " at its numeric output"
+                )
             leaves.append(
                 _steps.Leaf(
                     tuple(str(column) for column in rest[0].columns),
-                    _numeric_values(rest[0], "a gradient"),
+                    _numeric_values(rest[0], "a gradient", remedy=remedy),
                     rest[1].to_numpy(dtype=np.float64),
                 )
             )
@@ -4757,12 +4777,24 @@ def _table_encoders(
     return found
 
 
-def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
+_DEFAULT_NUMERIC_REMEDY = (
+    " Encode them through remainder=, a transformer such as"
+    " sklearn.preprocessing.OneHotEncoder"
+)
+
+
+def _numeric_values(
+    frame: pd.DataFrame,
+    label: str,
+    *,
+    remedy: str = _DEFAULT_NUMERIC_REMEDY,
+) -> _typing.FloatArray:
     """The values of the columns of the table, which must be numeric or bool.
 
     Args:
         frame: The columns of the table, as ``remainder`` gives them.
         label: What needs them numeric, to start the error.
+        remedy: Guidance appended to the error after the column list.
 
     Returns:
         The values, float64, shape (n_rows, n_columns).
@@ -4780,8 +4812,7 @@ def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
         raise ValueError(
             f"{label} needs the columns of the Tabularizer's table, those"
             f" not in columns, to be numeric; these are not: {list(other)}."
-            " Encode them through remainder=, a transformer such as"
-            " sklearn.preprocessing.OneHotEncoder"
+            + remedy
         )
     return frame.to_numpy(dtype=np.float64)
 
