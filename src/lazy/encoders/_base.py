@@ -2,7 +2,8 @@
 # Copyright (c) 2025 Biprateep Dey
 """The contract every encoder meets.
 
-An *encoder* turns one item -- an image, a text, a time series -- into a
+An *encoder* turns one item -- an image, a text, a time series or a
+spectrum -- into a
 vector of fixed length, its *embedding*, so that a column of items becomes
 numeric columns a tabular foundation model can take as features.
 :class:`BaseEncoder` is a scikit-learn transformer that holds what encoders
@@ -49,7 +50,7 @@ from lazy.models import _ensemble
 
 __all__ = ["BASE_DEFAULTS", "BASE_PARAMS", "MODALITIES", "BaseEncoder"]
 
-MODALITIES: tuple[str, ...] = ("image", "text", "time")
+MODALITIES: tuple[str, ...] = ("image", "spectrum", "text", "time")
 """The kinds of item an encoder can declare that it reads."""
 
 BASE_PARAMS: tuple[str, ...] = ("batch_size", "cache")
@@ -826,6 +827,15 @@ def _as_items(X: Any) -> Sequence[Any] | npt.NDArray[Any]:  # noqa: GS030 - scik
     return list(X)
 
 
+def _integer_parameter(
+    name: str, value: object, minimum: int, label: str
+) -> int:
+    """Validates an integer parameter with lower bound ``minimum``."""
+    if not _ensemble.is_integer(value) or int(value) < minimum:
+        raise ValueError(f"{name} must be a {label} integer: {name}={value!r}")
+    return int(value)
+
+
 def positive_integer(name: str, value: object) -> int:
     """A parameter that must be a positive integer, checked.
 
@@ -839,9 +849,23 @@ def positive_integer(name: str, value: object) -> int:
     Raises:
         ValueError: If it is not a positive integer.
     """
-    if not _ensemble.is_integer(value) or value < 1:
-        raise ValueError(f"{name} must be a positive integer: {name}={value!r}")
-    return int(value)
+    return _integer_parameter(name, value, 1, "positive")
+
+
+def non_negative_integer(name: str, value: object) -> int:
+    """A parameter that must be a non-negative integer, checked.
+
+    Args:
+        name: The name of the parameter, for the message.
+        value: Its value.
+
+    Returns:
+        The value as an ``int``.
+
+    Raises:
+        ValueError: If it is not a non-negative integer.
+    """
+    return _integer_parameter(name, value, 0, "non-negative")
 
 
 _ARRAYS = (np.ndarray, list, tuple, pd.Series, pd.api.extensions.ExtensionArray)

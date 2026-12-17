@@ -2135,6 +2135,7 @@ causilo = [
 ]
 encoders = [
     { name = "chronos-forecasting" },
+    { name = "safetensors" },
     { name = "timesfm", extra = ["torch"] },
     { name = "timm" },
     { name = "torch" },
@@ -2168,6 +2169,7 @@ tabpfn = [
 ]
 tirex = [
     { name = "chronos-forecasting" },
+    { name = "safetensors" },
     { name = "timesfm", extra = ["torch"] },
     { name = "timm" },
     { name = "tirex-ts" },
@@ -2217,6 +2219,7 @@ requires-dist = [
     { name = "pillow", specifier = ">=10.1" },
     { name = "pyarrow", marker = "extra == 'multabench'", specifier = ">=16" },
     { name = "qp-prob", marker = "extra == 'qp'", specifier = ">=1.1" },
+    { name = "safetensors", marker = "extra == 'encoders'", specifier = ">=0.4.3" },
     { name = "safetensors", marker = "extra == 'tabfm'", specifier = ">=0.4.3" },
     { name = "scikit-learn", specifier = ">=1.6" },
     { name = "scipy", specifier = ">=1.13" },

@@ -1,7 +1,7 @@
 # Encoders
 
 A model takes a table of numbers. An *encoder* turns a column of items that
-are not numbers (time series, images, texts) into numeric columns, one row
+are not numbers (time series, spectra, images, texts) into numeric columns, one row
 per item, which the model takes as features. {class}`lazy.Tabularizer` puts
 the encoders in front of the model: it names the encoder of each column of
 items, and reduces the embeddings and the other columns, which must be
@@ -29,9 +29,9 @@ an empty one, is a text.
 
 An encoder that scales an item by the item's own statistics gives that scale
 as columns of its own, so that the model still reads what the scaling
-removes: {class}`lazy.time.Pretrained` and {class}`lazy.time.Spectrum` give
-a series' `mean` and `scale`, {class}`lazy.image.Pretrained` the bounds of the
-stretch of an image ([Images that are not
+removes: {class}`lazy.time.Pretrained`, {class}`lazy.spectrum.Pretrained` and
+{class}`lazy.time.PowerSpectrum` give a series' or spectrum's `mean` and `scale`,
+{class}`lazy.image.Pretrained` the bounds of the stretch of an image ([Images that are not
 8-bit](#images-that-are-not-8-bit)), and {class}`lazy.text.Hashing` the
 `norm` of a text's n-grams. A network's own normalization of its output,
 such as the unit length of a text network's embedding, is part of the
@@ -48,9 +48,11 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | ---- | ----- | ------- |
 | `"text_pretrained"` (`"text"`) | {class}`lazy.text.Pretrained` | by `model` |
 | `"image_pretrained"` (`"image"`) | {class}`lazy.image.Pretrained` | by `model`, and 6 at `stretch="item"` |
+| `"spectrum_pretrained"` (`"spectrum"`) | {class}`lazy.spectrum.Pretrained` | by `model` and `pooling` (1026) |
 | `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model` |
+| `"spectrum_statistics"` | {class}`lazy.spectrum.Statistics` | `13 + 2 * n_bins + 3 * (n_peaks + n_troughs)` (60) |
 | `"time_statistics"` | {class}`lazy.time.Statistics` | 13 |
-| `"time_spectrum"` | {class}`lazy.time.Spectrum` | `n_octaves + 3` (11) |
+| `"time_power_spectrum"` | {class}`lazy.time.PowerSpectrum` | `n_octaves + 3` (11) |
 | `"image_statistics"` | {class}`lazy.image.Statistics` | `8 * n_channels` (24 for RGB) |
 | `"image_pixels"` | {class}`lazy.image.Pixels` | `size**2 * n_channels` (192 for RGB) |
 | `"text_statistics"` | {class}`lazy.text.Statistics` | 8 |
@@ -64,7 +66,8 @@ at most a few hundred features well ({doc}`limits`), so keep the total small.
 ## Pretrained encoders
 
 The pretrained encoders need the `encoders` extra, which installs PyTorch,
-Hugging Face `transformers`, `chronos-forecasting`, `timm` and `timesfm`:
+Hugging Face `transformers`, `safetensors`, `chronos-forecasting`, `timm` and
+`timesfm`:
 
 ```console
 pip install 'lazy-tfm[encoders]'
@@ -141,8 +144,8 @@ returns the embeddings with a warning that it could not count the tokens.
 The networks were chosen from published evaluations of frozen embeddings as
 features, and of embeddings fed to tabular foundation models (TFMs). The
 default network of images was then measured in LAZY's own pipeline, which
-predicts a distribution, on the MulTaBench benchmark; those of text and time
-series are not yet measured there.
+predicts a distribution, on the MulTaBench benchmark; those of spectra, text
+and time series are not yet measured there.
 
 - **Text.** On tables, a text encoder's rank on the MTEB leaderboard predicts
   its value poorly: on MulTaBench text regression and on STRABLE, TF-IDF
@@ -219,6 +222,14 @@ series are not yet measured there.
   Chronos-Bolt), against 0.75 for the last layer alone. No general network
   reads observation times or uncertainties, so an irregular light curve is
   read as evenly sampled.
+- **Spectra.** `lazy.spectrum.Pretrained` runs `moment-1-small` (the default) or
+  `mantis-v2` directly in PyTorch from pinned `safetensors` weights. Neither
+  model needs extra wrapper packages. Each spectrum has missing values filled
+  linearly across gaps, held flat at the endpoints, and resampled to 512
+  channels, with `mean` and `scale` appended. By default (`pooling="spatial"`),
+  patch tokens are pooled into `n_bins` (16) spectral regions and `n_groups`
+  (64) channel groups (`1026` total columns); `pooling="mean"` averages all
+  tokens instead (`514` columns for `moment-1-small`, `258` for `mantis-v2`).
 
 Issue [#344](https://github.com/biprateep/lazy-tfm/issues/344) gives the
 sources and the figures of the published evaluations, and issue
@@ -414,14 +425,19 @@ If you use a pretrained encoder, cite its network as well as LAZY:
   Extractors for Time Series Classification. arXiv:2510.26777. TiRex's
   licence asks a product that uses it to display "Built with technology
   from NXAI".
+- MOMENT: Goswami, M., et al. (2024). MOMENT: A Family of Open Time-series
+  Foundation Models. ICML.
+- MantisV2: Feofanov, V., et al. (2026). MantisV2: Closing the Zero-Shot Gap in
+  Time Series Classification with Synthetic Data and Test-Time Strategies.
+  arXiv:2602.17868.
 
 ## The Tabularizer
 
 {class}`lazy.Tabularizer` takes a map from a column to its encoder:
 
-- a modality, `"image"`, `"text"` or `"time"`, for the default encoder of
-  that modality ({data}`lazy.encoders.DEFAULT_ENCODERS`);
-- the name of an encoder, such as `"time_spectrum"`;
+- a modality, `"image"`, `"spectrum"`, `"text"` or `"time"`, for the default
+  encoder of that modality ({data}`lazy.encoders.DEFAULT_ENCODERS`);
+- the name of an encoder, such as `"time_power_spectrum"`;
 - an encoder, such as `lazy.text.Hashing(n_features=32)`.
 
 An embedding can have many columns, such as the 192 of `image_pixels`, and a
@@ -578,8 +594,8 @@ equations.
   (see [A block of statistics](#a-block-of-statistics));
 - the table: the other columns, as `remainder` gives them.
 
-A column of text or of time series has no block unless its `Source` asks for
-one, and neither has a column whose encoder is already `"image_statistics"`,
+A column of spectra, text or time series has no block unless its `Source` asks
+for one, and neither has a column whose encoder is already `"image_statistics"`,
 which the block would repeat. The block reads each image as a file, a Pillow
 image or an array of shape (height, width) or (height, width, channels); a
 column of other items, such as arrays with the channels first, raises a
@@ -593,7 +609,7 @@ sets (see [Sources](#sources-budgets-methods-and-weights)). Their defaults:
 | `method` | how the source is cut to its share | `reducer`, `"pca"` | `reducer`, `"pca"` | `"corr"` |
 | `columns` | its budget: `"share"`, a share of `n_columns`; an integer, a budget of its own; `None`, the source unchanged outside `n_columns` | `"share"` | `"share"` | `"share"` |
 | `weight` | its claim on the shared budget, its total variance | its column's entry of `weights` | its column's `Source`'s `weight` if set, else its column's entry of `weights` | its entry of `weights`, the last |
-| `statistics` | a block of statistics beside the embedding | the Tabularizer's `statistics`, `True`, for a column of images; `False` for text and time series | none | none |
+| `statistics` | a block of statistics beside the embedding | the Tabularizer's `statistics`, `True`, for a column of images; `False` for spectra, text and time series | none | none |
 
 With `weights="equal"`, the default, every source's total variance is 1,
 whatever its width.
@@ -1036,12 +1052,13 @@ lazy.Tabularizer(
 
 It takes `False`, for no block; `True`, for the statistics encoder of the
 column's modality with its defaults ({class}`lazy.image.Statistics`,
-{class}`lazy.text.Statistics` or {class}`lazy.time.Statistics`); an
-encoder, or its name, for another; or a `Source` of the block, whose
-`encoder` is that encoder (`None` for the modality's) and whose `method`,
-`columns` and `weight` are the block's. The Tabularizer's `statistics`
-reaches columns of images alone; a column of text or of time series has a
-block only through its own `Source`. `statistics=False` gives no column a
+{class}`lazy.spectrum.Statistics`, {class}`lazy.text.Statistics` or
+{class}`lazy.time.Statistics`); an encoder, or its name, for another; or a
+`Source` of the block, whose `encoder` is that encoder (`None` for the
+modality's) and whose `method`, `columns` and `weight` are the block's. The
+Tabularizer's `statistics` reaches columns of images alone; a column of spectra,
+text or time series has a block only through its own `Source`. `statistics=False`
+gives no column a
 block unless its `Source` asks for one.
 
 The block reads the column's items after the column's augmentations, once
@@ -1245,7 +1262,9 @@ values that remain, $m$ for their mean and $s$ for their standard deviation.
 A statistic that a series does not define, such as the skewness of a constant
 series, is 0.
 
-{class}`lazy.time.Spectrum` describes the periodic content. The discrete
+{class}`lazy.time.PowerSpectrum` (formerly `lazy.time.Spectrum`, retained as
+a deprecated alias emitting `FutureWarning`) describes the periodic content.
+The discrete
 Fourier transform $\hat x_k$ of the series, less its mean, splits its variance
 among the frequencies $f_k = k/n$ cycles per sample, for $0 < f_k \le 1/2$:
 
@@ -1267,6 +1286,22 @@ share of the variance, from `octave0` (the fastest variations) downwards;
 $s$, which the shares leave out. The octaves do not depend on $n$, so series
 of different lengths compare. A constant series gives zeros but for its
 `mean`.
+
+### Spectra
+
+A spectrum is a 1D numeric array of intensities along a fixed wavelength,
+frequency or bin axis. Non-finite entries (`NaN` or `inf`) mark masked channels
+without trimming or shifting grid indices. An item with no finite entry is
+missing (`NaN` row).
+
+{class}`lazy.spectrum.Statistics` extracts 60 domain-agnostic summary features by
+default (`n_bins=16`, `n_peaks=3`, `n_troughs=2`). It computes 13 global
+coverage, distribution, polynomial continuum trend and roughness features. It
+also adds `mean` and `std` relative to the global median and scale within
+`n_bins` equal-index regions, plus continuum-subtracted `position`, amplitude
+and `prominence` of the top local peaks and troughs. For frozen foundation
+embeddings of spectra, see [Pretrained encoders](#pretrained-encoders)
+({class}`lazy.spectrum.Pretrained`).
 
 ### Images
 
@@ -1330,7 +1365,7 @@ lazy.Tabularizer({"cutout": encoder})
 ```
 
 - **Items.** `modality` says what the module reads: `"image"` (the default),
-  `"time"` or `"text"`. An image is read as its array, with any number of
+  `"spectrum"`, `"time"` or `"text"`. An image is read as its array, with any number of
   bands, such as five bands of fluxes, with no stretch and no resizing.
   `preprocess` maps a batch to the module's input, and `output` picks the
   embedding from its output; the class's reference gives their defaults.

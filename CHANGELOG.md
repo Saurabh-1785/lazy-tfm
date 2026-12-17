@@ -9,6 +9,11 @@ change the API.
 
 ### Changed
 
+- Renamed `lazy.time.Spectrum` to `lazy.time.PowerSpectrum` (`"time_power_spectrum"`)
+  to avoid naming conflicts with the new `lazy.spectrum` modality
+  ([#763](https://github.com/biprateep/lazy-tfm/issues/763)). Both
+  `lazy.time.Spectrum` and `"time_spectrum"` remain as deprecated aliases that
+  emit `FutureWarning`.
 - `interp.explain` with `method="gradient"` or `"integrated_gradients"` now
   evaluates item encoders and backpropagates table-to-input VJPs in small
   micro-batches (`4` points when any item leaf has rank at least 3, such as
@@ -28,6 +33,16 @@ change the API.
 
 ### Added
 
+- Added the `lazy.spectrum` modality (`MODALITIES`, `lazy.encoders.Network`, and
+  plotting cards/sparklines using Rose `#bf5887`)
+  ([#763](https://github.com/biprateep/lazy-tfm/issues/763)). It includes
+  `lazy.spectrum.Statistics` (`"spectrum_statistics"`, 60 default features
+  for coverage, moments, continuum trend, regional bins, and peaks/troughs) and
+  differentiable `lazy.spectrum.Pretrained` (`"spectrum_pretrained"`, default
+  `"spectrum"`), which runs `moment-1-small` and `mantis-v2` directly in
+  PyTorch from pinned `safetensors` weights with `pooling="spatial"` or
+  `"mean"`. Added `"safetensors>=0.4.3"` to the `encoders` extra with no new
+  wrapper packages.
 - All 38 TabArena classification tasks and all 40 MulTaBench
   classification datasets are now registered in `load_dataset`
   ([#695](https://github.com/biprateep/lazy-tfm/issues/695)). `Dataset.task`

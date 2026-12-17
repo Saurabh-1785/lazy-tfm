@@ -1,7 +1,8 @@
 # Adding an encoder
 
-An encoder turns one item that is not a table cell (an image, a text, a time
-series) into a vector of fixed length, its embedding. A column of $n$ items
+An encoder turns one item that is not a table cell (an image, a spectrum, a
+text, a time series) into a vector of fixed length, its embedding. A column of
+$n$ items
 becomes $n$ rows of numeric columns, which the models take as features.
 {doc}`guide/encoders` lists the encoders that ship. An
 encoder is a subclass of {class}`~lazy.encoders.BaseEncoder`, which already
@@ -32,7 +33,7 @@ A subclass does the following.
 - Its constructor takes `batch_size` (default 64) and `cache` as keywords,
   with its own parameters, stores each one verbatim, gives every parameter
   a default and takes no `**kwargs`, so that `cls()` builds a working encoder.
-- It sets `modality` to `"image"`, `"text"` or `"time"`.
+- It sets `modality` to `"image"`, `"spectrum"`, `"text"` or `"time"`.
 - It implements `_width`, the length of an embedding, and `_encode`, which
   returns the finite embeddings of a batch of at most `batch_size` items,
   shape `(len(items), width)`. No item of a batch is missing. `fit` calls
@@ -52,7 +53,7 @@ A subclass does the following.
 three points, and `transform` checks the shape and the values of every answer.
 
 An encoder that ships with `lazy` lives in the module of its modality
-(`lazy.image`, `lazy.text` or `lazy.time`), and `lazy/encoders/registry.py`
+(`lazy.image`, `lazy.spectrum`, `lazy.text` or `lazy.time`), and `lazy/encoders/registry.py`
 registers it under `<modality>_<name>`. `import lazy` imports these modules,
 so an encoder imports a heavy package, such as PyTorch, inside its methods.
 

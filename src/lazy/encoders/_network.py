@@ -74,6 +74,7 @@ class Network(_base.BaseEncoder):
       are as read: no stretch, no resizing, and 8-bit values from 0 to
       255.
     - ``"time"``: an array of shape (length,) or (length, channels).
+    - ``"spectrum"``: an array of shape (length,) or (length, channels).
     - ``"text"``: a string.
 
     A value of a series that is not finite, ``NaN`` or infinite, is a gap.
@@ -134,7 +135,7 @@ class Network(_base.BaseEncoder):
     Attributes:
         module: The torch module.
         modality: What the module reads: ``"image"`` (the default),
-            ``"time"`` or ``"text"``.
+            ``"spectrum"``, ``"time"`` or ``"text"``.
         missing: What a gap in a series becomes: ``"interpolate"`` (the
             default) or ``"refuse"``; part of the cache's key.
         preprocess: What maps a batch of items to the module's input;
@@ -497,7 +498,9 @@ class Network(_base.BaseEncoder):
         Such a series is missing: nothing in that channel fills its gaps.
         An item that cannot be read is left to :meth:`_read` to refuse.
         """
-        if self.modality != "time" or self.missing != "interpolate":
+        if self.modality not in ("time", "spectrum") or (
+            self.missing != "interpolate"
+        ):
             return False
         try:
             array = np.asarray(self._read_item(item), dtype=float)
@@ -637,7 +640,7 @@ class Network(_base.BaseEncoder):
         Raises:
             ValueError: As :meth:`_read`.
         """
-        return _interpolated(self._read(item)[None])[0]
+        return interpolate_gaps(self._read(item)[None])[0]
 
     def _text(self, item: Any) -> str:
         """One text, checked to be a string."""
@@ -653,7 +656,7 @@ class Network(_base.BaseEncoder):
         Args:
             items: Images or series of one shape, a float torch tensor of
                 shape (n, ...), ``NaN`` in a gap of a series, which is
-                filled (:func:`_interpolated`); or a list of n texts.
+                filled (:func:`interpolate_gaps`); or a list of n texts.
 
         Returns:
             The embeddings, a tensor of shape (n, width) on the module's
@@ -669,8 +672,8 @@ class Network(_base.BaseEncoder):
             assert self.preprocess is not None  # Checked by fit.
             inputs = _to_device(self.preprocess(items), self.device_)
         else:
-            if self.modality == "time":
-                items = _interpolated(items)
+            if self.modality in ("time", "spectrum"):
+                items = interpolate_gaps(items)
             batch = items.to(self.device_, self.dtype_)
             preprocess = self.preprocess or _DEFAULTS[self.modality]
             inputs = preprocess(batch)
@@ -706,7 +709,7 @@ _MISSING = ("interpolate", "refuse")
 """What a Network's ``missing`` can say of a gap in a series."""
 
 
-def _interpolated(values: Any) -> Any:
+def interpolate_gaps(values: Any) -> Any:
     """Series with each gap filled linearly along their first axis.
 
     A gap's value is ``(1 - w) * a + w * b``, with ``a`` and ``b`` the
@@ -772,6 +775,9 @@ def _interpolated(values: Any) -> Any:
     return (1 - share) * ends[0] + share * ends[1]
 
 
+_interpolated = interpolate_gaps
+
+
 def by_shape(items: list[Any]) -> list[list[int]]:
     """The positions of items, grouped by shape, in order within a group.
 
@@ -827,6 +833,7 @@ def _channels_first(images: Any) -> Any:
 
 _DEFAULTS: dict[str, Callable[[Any], Any]] = {
     "image": _channels_first,
+    "spectrum": lambda series: series,
     "time": lambda series: series,
 }
 

@@ -1571,7 +1571,7 @@ def test_qwen3_default_token_budget_splits_batches_over_4096_tokens(
 DIFFERENTIABLE = [
     _needing_its_package(key)
     for key in sorted(encoders.CHECKPOINTS)
-    if key.startswith("image:")
+    if key.startswith(("image:", "spectrum:"))
     or (
         key.startswith("time:")
         and not lazy.time.Pretrained.recipes[key.partition(":")[2]].quantized
@@ -2514,3 +2514,413 @@ def test_a_context_without_gradients_is_read_as_its_forward_reads_it(
             [lazy._paths.tensor(leaf.context) for leaf in leaves.leaves]
         )
     np.testing.assert_allclose(encoded.context, forward, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("model", ["moment-1-small", "mantis-v2"])
+@pytest.mark.parametrize("pooling", ["spatial", "mean"])
+def test_spectrum_pretrained_pooling_gaps_and_gradients(
+    fakes, tmp_path, model, pooling
+):
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(19)
+    spectra = [
+        rng.normal(loc=1.2, scale=0.3, size=80),
+        np.full(80, 2.5),
+        np.zeros(80),
+        np.array([np.nan, 4.0, np.inf, *([np.nan] * 77)]),
+        np.concatenate(
+            [
+                [np.nan, np.inf],
+                rng.normal(size=36),
+                [np.nan, np.nan],
+                rng.normal(size=38),
+                [np.nan, np.inf],
+            ]
+        ),
+    ]
+    kwargs = {"n_bins": 8, "n_groups": 10} if pooling == "spatial" else {}
+    encoder = lazy.spectrum.Pretrained(
+        model=model,
+        pooling=pooling,
+        device="cpu",
+        cache=tmp_path / "cache",
+        **kwargs,
+    )
+    transformed = encoder.fit_transform(spectra)
+    expected_pooled = (
+        8 * 10
+        if pooling == "spatial"
+        else lazy.spectrum.Pretrained.recipes[model].states
+    )
+    assert transformed.shape == (len(spectra), expected_pooled + 2)
+    assert list(encoder.get_feature_names_out()[-2:]) == [
+        "spectrum_pretrained_mean",
+        "spectrum_pretrained_scale",
+    ]
+    # Cache hits without reloading the network again.
+    again = sklearn_base.clone(encoder).fit_transform(spectra)
+    np.testing.assert_array_equal(again, transformed)
+    assert fakes[f"spectrum:{model}"] == 1
+
+    # Forward matches transform cleanly with zero gradient on NaN/inf gaps.
+    forward, tf, gradient = _forward_and_transform(encoder, spectra)
+    np.testing.assert_allclose(forward, tf, rtol=1e-6, atol=1e-6)
+    stacked = encoder._stacked(spectra)
+    assert (gradient[_tensor(np.isnan(stacked))] == 0).all()
+    _check_gradient(gradient)
+
+    # Uneven lengths encode identically row-by-row via transform().
+    ragged = [spectra[0], spectra[0][:48]]
+    np.testing.assert_allclose(
+        encoder.transform(ragged)[0], transformed[0], rtol=1e-6
+    )
+
+
+def test_spectrum_pretrained_validation_and_cache_identity(fakes, tmp_path):
+    torch = pytest.importorskip("torch")
+    items = golden_data.encoder_items()["spectrum"]
+    for bad, match in (
+        ({"pooling": "cls"}, "pooling must be"),
+        ({"n_bins": 0}, "n_bins must be a positive"),
+        ({"n_groups": True}, "n_groups must be a positive"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            lazy.spectrum.Pretrained(device="cpu", cache=False, **bad).fit(
+                items
+            )
+
+    default = lazy.spectrum.Pretrained(device="cpu", cache=False).fit(items)
+    mean_enc = lazy.spectrum.Pretrained(
+        pooling="mean", device="cpu", cache=False
+    ).fit(items)
+    default_id = json.loads(default._cache_identity())
+    mean_id = json.loads(mean_enc._cache_identity())
+    assert "pooling" not in default_id[-1]
+    assert "n_bins" not in default_id[-1]
+    assert "n_groups" not in default_id[-1]
+    assert mean_id[-1]["pooling"] == "mean"
+    for bad_tensor in (
+        torch.ones(16),
+        torch.ones(2, 4, 4),
+        torch.ones(2, 0),
+        torch.full((2, 16), float("nan")),
+    ):
+        with pytest.raises(steps.BarrierError, match="spectra of one length"):
+            default.forward(bad_tensor)
+
+    import pickle  # noqa: PLC0415
+
+    unpickled = pickle.loads(pickle.dumps(default))
+    assert (unpickled.pooling, unpickled.n_bins, unpickled.n_groups) == (
+        "spatial",
+        16,
+        64,
+    )
+    legacy_state = default.__getstate__()
+    for key in ("pooling", "n_bins", "n_groups"):
+        legacy_state.pop(key, None)
+    restored = lazy.spectrum.Pretrained()
+    restored.__setstate__(legacy_state)
+    assert (restored.pooling, restored.n_bins, restored.n_groups) == (
+        "spatial",
+        16,
+        64,
+    )
+
+
+def test_spectrum_pretrained_tabularizer_explanations(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2, device="cpu", progress=False
+    )
+    fake_encoders.install(monkeypatch, tmp_path / "weights")
+    lazy.clear_model_cache()
+    try:
+        rng = np.random.default_rng(14)
+        spectra = [rng.normal(size=32) + i * 0.1 for i in range(28)]
+        X = pd.DataFrame({"flux": spectra})
+        y = np.array([float(spec[:8].mean()) for spec in spectra])
+        enc = lazy.spectrum.Pretrained(
+            model="mantis-v2",
+            pooling="spatial",
+            n_bins=4,
+            n_groups=8,
+            device="cpu",
+            cache=False,
+        )
+        model = lazy.make_pipeline(
+            lazy.Tabularizer({"flux": enc}, n_columns=None, remainder="drop"),
+            backend,
+        ).fit(X[:22], y[:22])
+        exp = lazy.interp.explain(
+            model,
+            X[22:],
+            y[22:],
+            X[:22],
+            y[:22],
+            method="integrated_gradients",
+            n_steps=16,
+        )
+        assert exp.barriers == ()
+        assert exp.item_values["flux"].shape == (1, 6, 32)
+        np.testing.assert_allclose(
+            exp.item_values["flux"].sum(axis=-1), exp.values[..., 0]
+        )
+        elements = lazy.interp.explain(
+            model,
+            X[22:],
+            y[22:],
+            X[:22],
+            y[:22],
+            method="permutation",
+            n_repeats=1,
+            expand={"flux": ("elements", 4)},
+        )
+        assert len(elements.feature_names) == 8
+        assert elements.modalities == {"flux": "spectrum"}
+    finally:
+        lazy.clear_model_cache()
+
+
+def _fake_safetensors(monkeypatch, state):
+    """Installs a fake ``safetensors`` namespace returning ``state``."""
+    import types  # noqa: PLC0415
+
+    fake_torch = types.SimpleNamespace(
+        load_file=lambda path, device="cpu": state
+    )
+    fake_pkg = types.SimpleNamespace(torch=fake_torch)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "safetensors", fake_pkg)
+
+
+def test_mantis_torch_only_load_fit_transform_and_strict_error(
+    monkeypatch, tmp_path
+):
+    torch = pytest.importorskip("torch")
+    from lazy import _spectrum_mantis  # noqa: PLC0415
+    from lazy.encoders import _pretrained  # noqa: PLC0415
+
+    weights_dir = tmp_path / "weights" / "spectrum" / "mantis-v2"
+    fake_encoders._write_spectrum_config(weights_dir, "mantis-v2")
+    config = json.loads((weights_dir / "config.json").read_text("utf-8"))
+    net = _spectrum_mantis.mantis_backbone_cls()(config)
+    full_state = fake_encoders._seeded_state(torch, net, 1)
+
+    orig_version = _pretrained.metadata.version
+
+    def _safe_version(pkg):
+        if pkg == "safetensors":
+            try:
+                return orig_version(pkg)
+            except _pretrained.metadata.PackageNotFoundError:
+                return "0.0.0"
+        return orig_version(pkg)
+
+    monkeypatch.setattr(_pretrained.metadata, "version", _safe_version)
+    _fake_safetensors(monkeypatch, full_state)
+    monkeypatch.setattr(
+        lazy.models._hub.Checkpoint,
+        "download",
+        lambda self: weights_dir,
+    )
+    lazy.clear_model_cache()
+    try:
+        items = [np.linspace(-1.0, 1.0, 24), np.linspace(0.5, 2.0, 24)]
+        enc = lazy.spectrum.Pretrained(
+            model="mantis-v2",
+            n_bins=4,
+            n_groups=512,
+            device="cpu",
+            cache=tmp_path / "cache",
+        )
+        out = enc.fit_transform(items)
+        # n_groups > states (256) clamps to 256 per spatial bin.
+        assert out.shape == (2, 4 * 256 + 2)
+        tensor = torch.tensor(enc._stacked(items), requires_grad=True)
+        fwd = enc.forward(tensor)
+        np.testing.assert_allclose(fwd.detach().numpy(), out, rtol=1e-5)
+        fwd.sum().backward()
+        assert tensor.grad.isfinite().all()
+        assert json.loads(enc._cache_identity())[0] == lazy.__version__
+        assert json.loads(enc._cache_identity())[-1]["model"] == "mantis-v2"
+    finally:
+        lazy.clear_model_cache()
+
+
+def test_mantis_load_raises_when_weight_missing(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    from lazy import _spectrum_mantis  # noqa: PLC0415
+
+    weights_dir = tmp_path / "bad_mantis"
+    fake_encoders._write_spectrum_config(weights_dir, "mantis-v2")
+    config = json.loads((weights_dir / "config.json").read_text("utf-8"))
+    net = _spectrum_mantis.mantis_backbone_cls()(config)
+    bad_state = fake_encoders._seeded_state(torch, net, 1)
+    bad_state.pop(next(iter(bad_state)))
+    _fake_safetensors(monkeypatch, bad_state)
+    with pytest.raises(RuntimeError):
+        _spectrum_mantis.load_mantis(weights_dir, "cpu")
+
+
+def test_moment_loader_error_and_checkpoint_provenance(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("safetensors")
+    from lazy import _spectrum_moment  # noqa: PLC0415
+
+    moment_ckpt = lazy.get_checkpoint("spectrum", "moment-1-small")
+    mantis_ckpt = lazy.get_checkpoint("spectrum", "mantis-v2")
+    assert moment_ckpt.provenance()["package"].startswith("transformers ")
+    assert mantis_ckpt.provenance()["package"].startswith("safetensors ")
+
+    weights_dir = tmp_path / "moment_bad"
+    fake_encoders._write_spectrum_config(weights_dir, "moment-1-small")
+    monkeypatch.setattr(
+        "safetensors.torch.load_file", lambda path, device="cpu": {}
+    )
+    with pytest.raises(RuntimeError, match="missing MOMENT weights"):
+        _spectrum_moment.load_moment(weights_dir, "cpu")
+
+
+def test_spectrum_pretrained_endpoint_hold_and_extreme_scales(fakes):
+    torch = pytest.importorskip("torch")
+    gapped = np.array([np.nan, np.nan, 1.0, 2.0, 4.0, 3.0, 5.0, 6.0])
+    held = np.array([1.0, 1.0, 1.0, 2.0, 4.0, 3.0, 5.0, 6.0])
+    for model in ("moment-1-small", "mantis-v2"):
+        enc = _encoder(f"spectrum:{model}").fit([gapped, held])
+        t_gap = torch.tensor(
+            gapped[None], dtype=torch.float64, requires_grad=True
+        )
+        t_held = torch.tensor(
+            held[None], dtype=torch.float64, requires_grad=True
+        )
+        out_gap = enc.forward(t_gap)
+        out_held = enc.forward(t_held)
+        np.testing.assert_allclose(
+            out_gap[:, :-2].detach().numpy(),
+            out_held[:, :-2].detach().numpy(),
+            rtol=1e-6,
+        )
+        finite = gapped[np.isfinite(gapped)]
+        np.testing.assert_allclose(
+            out_gap[0, -2:].detach().numpy(),
+            [finite.mean(), finite.std()],
+            rtol=1e-6,
+        )
+        # Sensitivity to gap-derived scale uses pooled columns (not mean/scale).
+        weights = torch.arange(1, out_gap.shape[1] - 1, dtype=torch.float64)
+        (out_gap[:, :-2] @ weights).sum().backward()
+        (out_held[:, :-2] @ weights).sum().backward()
+        assert (t_gap.grad[0, :2] == 0).all()
+        np.testing.assert_allclose(
+            t_gap.grad[0, 2].item(), t_held.grad[0, :3].sum().item(), rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            t_gap.grad[0, 3:].numpy(), t_held.grad[0, 3:].numpy(), rtol=1e-5
+        )
+
+        # Extreme 1e20 scale stays finite in forward and backward passes.
+        for dtype in (torch.float32, torch.float64):
+            big = torch.tensor(
+                held[None] * 1e20, dtype=dtype, requires_grad=True
+            )
+            res = enc.forward(big)
+            assert res.isfinite().all()
+            (res[:, :-2] @ weights.to(res)).sum().backward()
+            assert big.grad.isfinite().all()
+
+
+def test_moment_forward_central_fd_gradient_parity(fakes):
+    torch = pytest.importorskip("torch")
+    x0 = np.linspace(0.5, 2.5, 32)
+    enc = _encoder("spectrum:moment-1-small", pooling="mean").fit([x0])
+    weights = torch.linspace(-1.0, 1.0, enc._width(), dtype=torch.float64)
+    tensor = torch.tensor(x0[None], dtype=torch.float64, requires_grad=True)
+    loss = (enc.forward(tensor) * weights).sum()
+    loss.backward()
+    analytical = tensor.grad[0].numpy()
+
+    eps = 1e-3
+    fd = np.empty_like(analytical)
+    with torch.no_grad():
+        for idx in (0, 7, 15, 24, 31):
+            plus = x0.copy()
+            minus = x0.copy()
+            plus[idx] += eps
+            minus[idx] -= eps
+            lp = (enc.forward(torch.tensor(plus[None])) * weights).sum().item()
+            lm = (enc.forward(torch.tensor(minus[None])) * weights).sum().item()
+            fd[idx] = (lp - lm) / (2 * eps)
+            np.testing.assert_allclose(
+                analytical[idx], fd[idx], rtol=3e-2, atol=2e-3
+            )
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("model", ["moment-1-small", "mantis-v2"])
+def test_real_spectrum_weights_forward_match_transform_and_ig(
+    monkeypatch, model
+):
+    pytest.importorskip("torch")
+    encoder = lazy.spectrum.Pretrained(model=model, device="cpu", cache=False)
+    items = [
+        np.sin(np.linspace(0, 6, 48)) + 2.0,
+        np.concatenate(
+            [[np.nan, np.inf], np.cos(np.linspace(0, 4, 44)), [np.nan, np.nan]]
+        ),
+    ]
+    stacked = encoder.fit(items)._stacked(items)
+    with golden_data.pinned_threads():
+        forward, transform, gradient = _forward_and_transform(encoder, items)
+    np.testing.assert_allclose(forward, transform, rtol=1e-5, atol=1e-5)
+    assert gradient.isfinite().all()
+    assert (gradient[_tensor(np.isnan(stacked))] == 0).all()
+    _check_gradient(gradient)
+    if model == "moment-1-small":
+        orig_download = lazy.models._hub.Checkpoint.download
+        backend = backend_fakes.install("tabpfn", monkeypatch)(
+            n_estimators=2, device="cpu", progress=False
+        )
+        patched_download = lazy.models._hub.Checkpoint.download
+        monkeypatch.setattr(
+            lazy.models._hub.Checkpoint,
+            "download",
+            lambda self: (
+                orig_download(self)
+                if self.backend == "spectrum"
+                else patched_download(self)
+            ),
+        )
+        rng = np.random.default_rng(21)
+        spectra = [rng.normal(size=48) + i * 0.2 for i in range(28)]
+        X = pd.DataFrame({"flux": spectra})
+        y = np.array([float(spec[:12].mean()) for spec in spectra])
+        pipe = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {
+                    "flux": lazy.spectrum.Pretrained(
+                        model=model, device="cpu", cache=False
+                    )
+                },
+                n_columns=16,
+                remainder="drop",
+            ),
+            backend,
+        ).fit(X[:22], y[:22])
+        exp = lazy.interp.explain(
+            pipe,
+            X[22:],
+            y[22:],
+            X[:22],
+            y[:22],
+            method="integrated_gradients",
+            n_steps=256,
+        )
+        gained = exp.full_values - exp.base_values
+        np.testing.assert_allclose(
+            exp.values.sum(axis=-1),
+            gained,
+            atol=0.05 * np.abs(gained).max(),
+        )
+        assert exp.item_values["flux"].shape == (1, 6, 48)

@@ -39,7 +39,18 @@ from lazy.plotting import _interp_style
 
 # The modalities whose columns hold items that a panel draws, in the
 # order of their panels.
-ITEMS = ("image", "time", "text")
+ITEMS = ("image", "spectrum", "time", "text")
+SERIES = ("spectrum", "time")
+
+
+def series_label(kind: str) -> str:
+    """Axis label for 1D series or spectral element panels."""
+    return (
+        "position in the spectrum"
+        if kind == "spectrum"
+        else "position in the series"
+    )
+
 
 METHOD_LABELS = {
     "shapley": "Shapley values",

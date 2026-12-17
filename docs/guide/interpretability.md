@@ -528,12 +528,14 @@ The fitted parameters are constants: the gradient does not see how they
 depend on the context.
 
 A {class}`~lazy.Tabularizer` is entered column by column. Its reduction is
-differentiable, and so are the classical encoders of images and time series
-(`image_pixels`, `image_statistics`, `time_statistics`, `time_spectrum`), so
-the gradient reaches the pixels of an image or the values of a series when
-the items of a column have one shape. The value of such a column is the sum
-over its elements, and `explanation.item_values` keeps the value of each
-element, such as a map over the pixels:
+differentiable, and so are {class}`lazy.spectrum.Pretrained` (over fixed
+spectral grids, with missing values filled linearly on the graph) and the
+classical encoders of images and time series (`image_pixels`,
+`image_statistics`, `time_statistics`, `time_power_spectrum`). The gradient
+therefore reaches the pixels of an image or the values of a series or spectrum
+when the items of a column have one shape. The value of such a column is the sum over its elements, and
+`explanation.item_values` keeps the value of each element, such as a map over
+the pixels:
 
 ```python
 model = lazy.make_pipeline(
@@ -609,21 +611,22 @@ words, sums = encoder.word_values(X_test["note"].iloc[row], values[0, row])
 A step that is a barrier ends the attribution: its output columns become the
 features. `explain` warns with the step's name and the reason, and lists them
 in `explanation.barriers`. The classical encoders of text are barriers, since
-characters have no gradient, and so is Chronos-T5, which reads each value of a
-series as one of a set of tokens. The other networks of `lazy.time.Pretrained`
-pass the gradient to each value of a series, those of `lazy.text.Pretrained`
-to each token of a text, and every network of `lazy.image.Pretrained` to each
-pixel of an image of one size. For an image that is not 8-bit, the gradient
-reaches its raw values through the stretch ({doc}`encoders`), behind
-augmentations too. A column of 8-bit images that an augmentation makes
-float, such as `Rescale`, is a barrier, since its items as they are given are
-not read as the encoder reads them. Behind
-augmentations, a column whose items are padded or lack some values is a
-barrier too, since the augmentations' forwards do not read the `NaN` that
-marks them: series of different lengths or with missing values. A text
-augmentation is a barrier in its own right, since words have no gradient. A
-scikit-learn transformer that lazy does not know is a barrier too, although it
-still predicts as before.
+characters have no gradient, as are {class}`lazy.spectrum.Statistics` (order
+statistics and peak positions) and Chronos-T5, which reads each value of a
+series as one of a set of tokens.
+The other networks of `lazy.time.Pretrained` pass the gradient to each value of
+a series, those of `lazy.spectrum.Pretrained` to each value of a spectrum, those
+of `lazy.text.Pretrained` to each token of a text, and every network of
+`lazy.image.Pretrained` to each pixel of an image of one size. For an image that
+is not 8-bit, the gradient reaches its raw values through the stretch
+({doc}`encoders`), behind augmentations too. A column of 8-bit images that an
+augmentation makes float, such as `Rescale`, is a barrier, since its items as
+they are given are not read as the encoder reads them. Behind augmentations, a
+column whose items are padded or lack some values is a barrier too, since the
+augmentations' forwards do not read the `NaN` that marks them: series of
+different lengths or with missing values. A text augmentation is a barrier in
+its own right, since words have no gradient. A scikit-learn transformer that lazy
+does not know is a barrier too, although it still predicts as before.
 
 ### Stages
 
@@ -856,11 +859,11 @@ explained row's attributions as a card. Its top panel sums the row's
 attributions over each group of source columns, by default each modality
 of the columns' encoders, the largest group on top: a solid bar for the sum
 of the positive attributions, a hatched bar for the sum of the negative
-ones, and a tick at their net sum. Below it, a panel per group draws the
-columns' inputs from `X`, each with its own colour scale centred at zero:
-an image under a heat map of its pixels' attributions summed into square
-patches of `patch` pixels, a series as a line coloured point by point, a
-text's tokenizer pieces in shaded boxes, and the tabular columns as bars.
+ones, and a tick at their net sum. Below it, a panel per group draws the item
+of each column in the group. An image renders under a heat map of its pixel
+attributions summed into square patches of `patch` pixels. A spectrum or time
+series renders as a line coloured point by point. Text renders as tokenizer
+pieces in shaded boxes, and tabular columns render as bars.
 A gradient method gives values below the column in `item_values`, and
 `expand` gives them for any method; a column without them draws its item
 alone. The text panel needs `model`, whose encoder splits the text into

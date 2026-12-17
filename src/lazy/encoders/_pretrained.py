@@ -30,6 +30,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from lazy import _arrays
 from lazy import _typing
 from lazy import _warnings
 from lazy.encoders import _base
@@ -44,6 +45,8 @@ __all__ = [
     "PINNED",
     "PretrainedEncoder",
     "load_quietly",
+    "series_spread",
+    "spatial_pool",
     "warn_of_cuts",
 ]
 
@@ -279,3 +282,90 @@ def warn_of_cuts(
         " network's.",
         _warnings.LazyWarning,
     )
+
+
+def spatial_pool(tokens: Any, n_bins: int, n_groups: int) -> Any:
+    """Pools token states over sequence bins and feature groups.
+
+    Args:
+        tokens: Token states, a float torch tensor of shape
+            (n, patches, states).
+        n_bins: Number of bins pooled along the patch axis.
+        n_groups: Target number of feature groups pooled across states.
+
+    Returns:
+        Pooled embeddings, shape (n, n_bins * min(n_groups, states)), on the
+        device and type of ``tokens``.
+    """
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+    from torch.nn import functional  # noqa: PLC0415 - as above.
+
+    n_items, patches, width = tokens.shape
+    binned = (
+        tokens
+        if patches == n_bins
+        else functional.adaptive_avg_pool1d(
+            tokens.transpose(1, 2), n_bins
+        ).transpose(1, 2)
+    )
+    groups = min(n_groups, width)
+    if width % groups == 0:
+        return (
+            binned.view(n_items, n_bins, groups, width // groups)
+            .mean(dim=3)
+            .reshape(n_items, n_bins * groups)
+        )
+    chunks = torch.tensor_split(binned, groups, dim=2)
+    return torch.stack([chunk.mean(dim=2) for chunk in chunks], dim=2).reshape(
+        n_items, n_bins * groups
+    )
+
+
+def _finite_row_spread(row: Any, work_dtype: Any) -> Any:
+    """Computes overflow-safe finite ``[mean, std]`` of one 1D series."""
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    observed = row[row.isfinite()].to(work_dtype)
+    mean = observed.mean()
+    centred = observed - mean
+    scale = centred.detach().abs().amax().clamp(min=1e-30)
+    scaled_var = (centred / scale).square().mean()
+    std = scale * _arrays.deviation(scaled_var, 0.0)
+    return torch.stack([mean, std])
+
+
+def series_spread(rows: Any) -> Any:
+    """Mean and overflow-safe standard deviation over finite values.
+
+    Args:
+        rows: 2D float torch tensor or sequence of 1D float tensors with
+            ``NaN`` or ``inf`` at missing positions. Each row must hold at
+            least one finite value.
+
+    Returns:
+        Float tensor of shape (n, 2) holding ``[mean, std]`` per row, computed
+        in float64 (float32 on MPS) with finite gradients on constant rows.
+    """
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    if not isinstance(rows, (list, tuple)) and rows.ndim == 2:
+        work_dtype = (
+            torch.float32 if rows.device.type == "mps" else torch.float64
+        )
+        if bool(rows.isfinite().all()):
+            vals = rows.to(work_dtype)
+            mean = vals.mean(dim=1)
+            centred = vals - mean[:, None]
+            scale = (
+                centred.detach()
+                .abs()
+                .amax(dim=1, keepdim=True)
+                .clamp(min=1e-30)
+            )
+            scaled_var = (centred / scale).square().mean(dim=1, keepdim=True)
+            std = (scale * _arrays.deviation(scaled_var, 0.0)).squeeze(1)
+            return torch.stack([mean, std], dim=1)
+    work_dtype = (
+        torch.float32 if rows[0].device.type == "mps" else torch.float64
+    )
+    return torch.stack([_finite_row_spread(row, work_dtype) for row in rows])

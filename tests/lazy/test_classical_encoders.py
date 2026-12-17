@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""The classical encoders of time series, images and text."""
+"""The classical encoders of time series, spectra, images and text."""
 
 import numpy as np
 import pandas as pd
@@ -17,6 +17,10 @@ from lazy.encoders import _pretrained
 RNG = np.random.default_rng(0)
 ITEMS = {
     "time": [RNG.normal(size=n).cumsum() for n in (40, 7, 128, 1, 33)],
+    "spectrum": [
+        1.0 + 0.3 * np.sin(np.linspace(0, 6, n)) + 0.05 * RNG.normal(size=n)
+        for n in (40, 7, 128, 1, 33)
+    ],
     "image": [
         RNG.uniform(size=(h, w, 3)) for h, w in ((9, 12), (1, 1), (20, 5))
     ],
@@ -86,7 +90,7 @@ def test_a_series_too_short_or_constant_for_a_statistic_gives_zero():
     for name in ("std", "skewness", "kurtosis", "slope", "autocorrelation"):
         np.testing.assert_array_equal(rows[f"time_statistics_{name}"], 0)
     np.testing.assert_array_equal(rows["time_statistics_roughness"], 0)
-    spectrum = lazy.time.Spectrum().fit_transform(series)
+    spectrum = lazy.time.PowerSpectrum().fit_transform(series)
     np.testing.assert_array_equal(spectrum[:, :-2], 0)
     np.testing.assert_array_equal(spectrum[:, -2:], [[3, 0], [2, 0]])
 
@@ -95,13 +99,13 @@ def test_a_constant_series_with_rounding_residue_is_still_constant():
     series = [[0.1] * 7]  # 0.1 - mean(0.1, ...) is not exactly 0.
     rows = lazy.time.Statistics().fit_transform(series)
     np.testing.assert_array_equal(rows[0, 7:12], 0)
-    spectrum = lazy.time.Spectrum().fit_transform(series)[0]
+    spectrum = lazy.time.PowerSpectrum().fit_transform(series)[0]
     np.testing.assert_array_equal(np.delete(spectrum, -2), 0)
 
 
 def test_values_that_are_not_finite_are_dropped_from_a_series():
     gappy = [1.0, np.nan, 4.0, np.inf, 2.0, 8.0]
-    for encoder in (lazy.time.Statistics(), lazy.time.Spectrum()):
+    for encoder in (lazy.time.Statistics(), lazy.time.PowerSpectrum()):
         np.testing.assert_array_equal(
             encoder.fit_transform([gappy]),
             encoder.transform([[1.0, 4.0, 2.0, 8.0]]),
@@ -117,7 +121,11 @@ def test_a_masked_series_is_read_without_its_mask_so_is_not_missing():
 
 
 def test_a_series_of_two_dimensions_is_refused():
-    for encoder in (lazy.time.Statistics(), lazy.time.Spectrum()):
+    for encoder in (
+        lazy.time.Statistics(),
+        lazy.time.PowerSpectrum(),
+        lazy.spectrum.Statistics(),
+    ):
         with pytest.raises(ValueError, match="one-dimensional"):
             encoder.fit_transform([[[1.0, 2.0]], [1.0]])
 
@@ -137,7 +145,11 @@ def test_a_series_of_two_dimensions_is_refused():
 )
 def test_a_series_with_no_finite_value_is_a_missing_item(gone):
     series = [np.arange(5.0), gone, [3.0, 1.0, 2.0]]
-    for encoder in (lazy.time.Statistics(), lazy.time.Spectrum()):
+    for encoder in (
+        lazy.time.Statistics(),
+        lazy.time.PowerSpectrum(),
+        lazy.spectrum.Statistics(),
+    ):
         rows = encoder.fit_transform(series)
         assert np.isnan(rows[1]).all()
         np.testing.assert_array_equal(
@@ -150,7 +162,7 @@ def test_a_sine_has_its_power_in_its_octave_whatever_the_length(length):
     # 0.1 cycles per sample is in octave 2: (1/16, 1/8].
     cycles = round(0.1 * length)
     series = np.sin(2 * np.pi * cycles * np.arange(length) / length)
-    row = lazy.time.Spectrum(n_octaves=4).fit_transform([series])[0]
+    row = lazy.time.PowerSpectrum(n_octaves=4).fit_transform([series])[0]
     expected = [0, 0, 1, 0, cycles / length, 0, np.sqrt(0.5)]
     np.testing.assert_allclose(row, expected, atol=1e-12)
 
@@ -159,14 +171,14 @@ def test_the_shares_are_shares_of_the_variance_up_to_the_nyquist_frequency():
     # Two parts of variance 1 each: at 1/2 and at 1/8 cycles per sample.
     t = np.arange(64)
     series = (-1.0) ** t + np.sqrt(2) * np.sin(2 * np.pi * t / 8)
-    row = lazy.time.Spectrum(n_octaves=3).fit_transform([series])[0]
+    row = lazy.time.PowerSpectrum(n_octaves=3).fit_transform([series])[0]
     np.testing.assert_allclose(row[:3], [0.5, 0, 0.5], atol=1e-12)
 
 
 def test_the_shares_of_the_octaves_sum_to_one_and_the_last_takes_the_rest():
     series = ITEMS["time"][2]
-    fine = lazy.time.Spectrum(n_octaves=6).fit_transform([series])[0]
-    coarse = lazy.time.Spectrum(n_octaves=2).fit_transform([series])[0]
+    fine = lazy.time.PowerSpectrum(n_octaves=6).fit_transform([series])[0]
+    coarse = lazy.time.PowerSpectrum(n_octaves=2).fit_transform([series])[0]
     assert fine[:6].sum() == pytest.approx(1)
     np.testing.assert_allclose(coarse[:2], [fine[0], fine[1:6].sum()])
     np.testing.assert_array_equal(coarse[2:], fine[6:])
@@ -174,13 +186,35 @@ def test_the_shares_of_the_octaves_sum_to_one_and_the_last_takes_the_rest():
 
 def test_the_spectrum_keeps_the_mean_and_the_scale_its_shares_remove():
     series = ITEMS["time"][0]
-    spectrum = lazy.time.Spectrum().fit(ITEMS["time"])
+    spectrum = lazy.time.PowerSpectrum().fit(ITEMS["time"])
     names = list(spectrum.get_feature_names_out())
     row, moved = spectrum.transform([series, 3 * series + 5])
     np.testing.assert_allclose(moved[:-2], row[:-2], atol=1e-12)
     np.testing.assert_allclose(row[-2:], [series.mean(), series.std()])
     np.testing.assert_allclose(moved[-2:], 3 * row[-2:] + [5, 0])
-    assert names[-2:] == ["time_spectrum_mean", "time_spectrum_scale"]
+    assert names[-2:] == [
+        "time_powerspectrum_mean",
+        "time_powerspectrum_scale",
+    ]
+
+
+def test_deprecated_time_spectrum_aliases_warn_and_clone():
+    with pytest.warns(FutureWarning, match=r"lazy 0\.9\.0") as warnings_seen:
+        legacy = lazy.time.Spectrum(n_octaves=4)
+    assert "PowerSpectrum" in str(warnings_seen[0].message)
+    with pytest.warns(FutureWarning, match=r"lazy 0\.9\.0"):
+        cloned = sklearn_base.clone(legacy)
+    assert isinstance(legacy, lazy.time.PowerSpectrum)
+    assert cloned.get_params() == legacy.get_params()
+    np.testing.assert_allclose(
+        legacy.fit_transform(ITEMS["time"]),
+        lazy.time.PowerSpectrum(n_octaves=4).fit_transform(ITEMS["time"]),
+    )
+    with pytest.warns(FutureWarning, match=r"lazy 0\.9\.0") as by_name_warns:
+        by_name = encoders.get_encoder("time_spectrum", n_octaves=3)
+    assert "time_power_spectrum" in str(by_name_warns[0].message)
+    assert type(by_name) is lazy.time.PowerSpectrum
+    assert by_name.n_octaves == 3
 
 
 def test_the_image_statistics_agree_with_direct_computations():
@@ -440,7 +474,20 @@ def test_an_item_that_is_no_text_is_refused():
 @pytest.mark.parametrize(
     ("encoder", "message"),
     [
-        (lazy.time.Spectrum(n_octaves=0), "n_octaves must be a positive"),
+        (lazy.time.PowerSpectrum(n_octaves=0), "n_octaves must be a positive"),
+        (lazy.spectrum.Statistics(n_bins=-1), "n_bins must be a non-negative"),
+        (
+            lazy.spectrum.Statistics(n_bins=True),
+            "n_bins must be a non-negative",
+        ),
+        (
+            lazy.spectrum.Statistics(n_peaks=-1),
+            "n_peaks must be a non-negative",
+        ),
+        (
+            lazy.spectrum.Statistics(n_troughs=1.5),
+            "n_troughs must be a non-negative",
+        ),
         (lazy.image.Pixels(size=2.5), "size must be a positive"),
         (lazy.image.Statistics(n_channels=True), "n_channels must be a"),
         (lazy.text.Hashing(n_features=0), "n_features"),
@@ -463,7 +510,7 @@ def test_a_bad_parameter_of_an_encoder_is_refused_at_fit(encoder, message):
         lazy.image.Pixels(size=3, n_channels=2),
         lazy.image.Statistics(n_channels=2),
         lazy.time.Statistics(),
-        lazy.time.Spectrum(n_octaves=3),
+        lazy.time.PowerSpectrum(n_octaves=3),
     ],
     ids=lambda encoder: f"{encoder.modality}_{type(encoder).__name__}",
 )
@@ -501,7 +548,7 @@ def test_items_that_do_not_stack_have_no_tensor(encoder):
 
 @pytest.mark.parametrize("length", [1, 2])
 @pytest.mark.parametrize(
-    "encoder", [lazy.time.Statistics(), lazy.time.Spectrum()]
+    "encoder", [lazy.time.Statistics(), lazy.time.PowerSpectrum()]
 )
 def test_a_very_short_series_has_a_forward_on_the_graph(encoder, length):
     torch = pytest.importorskip("torch")
@@ -558,7 +605,7 @@ def test_the_spectrums_peak_is_transforms_when_two_frequencies_tie():
     torch = pytest.importorskip("torch")
     series = np.zeros((1, 16))
     series[0, 3] = 2.0  # An impulse: every frequency holds the same power.
-    encoder = lazy.time.Spectrum().fit(series)
+    encoder = lazy.time.PowerSpectrum().fit(series)
     forward = encoder.forward(torch.tensor(series))
     np.testing.assert_allclose(forward.numpy(), encoder.transform(series))
 
@@ -566,7 +613,7 @@ def test_the_spectrums_peak_is_transforms_when_two_frequencies_tie():
 def test_a_forward_refuses_a_tensor_that_stacking_would_not_give():
     torch = pytest.importorskip("torch")
     gappy = torch.tensor([[1.0, float("nan"), 3.0]])
-    for encoder in (lazy.time.Statistics(), lazy.time.Spectrum()):
+    for encoder in (lazy.time.Statistics(), lazy.time.PowerSpectrum()):
         with pytest.raises(_steps.BarrierError, match="all finite"):
             encoder.forward(gappy)
     assert lazy.time.Statistics()._stacked([np.array([]), np.array([])]) is None
@@ -576,3 +623,131 @@ def test_a_forward_refuses_a_tensor_that_stacking_would_not_give():
     assert pixels.forward(grey).shape == (3, 4)
     with pytest.raises(_steps.BarrierError, match="with 1 channels"):
         pixels.forward(torch.ones(3, 4, 4, 3, dtype=torch.float64))
+
+
+def test_spectrum_statistics_features_coverage_and_peaks():
+    x = np.linspace(0.0, 1.0, 200)
+    emission_peak = 3.0 * np.exp(-0.5 * ((x - 0.3) / 0.015) ** 2)
+    absorption_trough = -2.2 * np.exp(-0.5 * ((x - 0.72) / 0.015) ** 2)
+    spectrum = 1.0 + 0.4 * x + emission_peak + absorption_trough
+    constant = np.full(20, 2.5)
+    two_points = np.array([1.0, 3.0])
+    one_valid = np.array([np.nan, 4.0, np.inf, np.nan])
+    gappy = spectrum.copy()
+    gappy[:13] = np.nan
+    gappy[50:55] = np.inf
+    gappy[-13:] = np.nan
+    encoder = lazy.spectrum.Statistics().fit([spectrum])
+    rows = encoder.transform([spectrum, constant, two_points, one_valid, gappy])
+    assert rows.shape == (5, 60)
+    assert np.isfinite(rows).all()
+    by_name = dict(zip(encoder.get_feature_names_out(), rows[0], strict=True))
+    assert by_name["spectrum_statistics_valid_frac"] == pytest.approx(1.0)
+    assert by_name["spectrum_statistics_peak0_position"] == pytest.approx(
+        0.3, abs=0.02
+    )
+    assert by_name["spectrum_statistics_trough0_position"] == pytest.approx(
+        0.72, abs=0.02
+    )
+    gappy_by_name = dict(
+        zip(encoder.get_feature_names_out(), rows[4], strict=True)
+    )
+    assert gappy_by_name["spectrum_statistics_valid_frac"] == pytest.approx(
+        169 / 200
+    )
+    assert gappy_by_name["spectrum_statistics_valid_span"] == pytest.approx(
+        174 / 200
+    )
+    assert gappy_by_name["spectrum_statistics_bin0_mean"] == 0.0
+    assert gappy_by_name["spectrum_statistics_bin15_mean"] == 0.0
+    assert _steps.gradient_kind(encoder) == "barrier"
+    assert (
+        "spectral statistics" in _steps.barrier("spec", encoder).reason.lower()
+    )
+    zero_opts = lazy.spectrum.Statistics(n_bins=0, n_peaks=0, n_troughs=0)
+    out = zero_opts.fit_transform([spectrum])
+    assert out.shape == (1, len(lazy.spectrum.STATISTICS))
+
+
+def test_spectrum_statistics_scale_invariance_and_extreme_scales():
+    import warnings  # noqa: PLC0415
+
+    x = np.linspace(0.0, 1.0, 200)
+    base = (
+        1.0
+        + 0.4 * x
+        + 3.0 * np.exp(-0.5 * ((x - 0.3) / 0.015) ** 2)
+        - 2.2 * np.exp(-0.5 * ((x - 0.72) / 0.015) ** 2)
+    )
+    encoder = lazy.spectrum.Statistics().fit([base])
+    names = list(encoder.get_feature_names_out())
+    amplitude_cols = {
+        f"spectrum_statistics_{col}"
+        for col in ("mean", "std", "median", "iqr", "dynamic_range")
+    }
+    log_col = names.index("spectrum_statistics_log_rms")
+    amp_idx = [idx for idx, name in enumerate(names) if name in amplitude_cols]
+    inv_idx = [
+        idx
+        for idx, name in enumerate(names)
+        if name not in amplitude_cols and idx != log_col
+    ]
+    ref = encoder.transform([base])[0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for factor in (1e-17, 1e20, 1e80, 1e150, 1e200):
+            row = encoder.transform([base * factor])[0]
+            assert np.isfinite(row).all()
+            np.testing.assert_allclose(row[inv_idx], ref[inv_idx], rtol=1e-9)
+            np.testing.assert_allclose(
+                row[amp_idx], ref[amp_idx] * factor, rtol=1e-9
+            )
+            assert row[log_col] == pytest.approx(
+                ref[log_col] + np.log10(factor), abs=1e-9
+            )
+
+
+def test_spectrum_statistics_edge_cases_and_fast_smoothing():
+    import time  # noqa: PLC0415
+
+    from lazy import spectrum as spec_mod  # noqa: PLC0415
+
+    zeros = lazy.spectrum.Statistics().fit_transform([np.zeros(32)])[0]
+    assert np.isfinite(zeros).all()
+    names = list(
+        lazy.spectrum.Statistics().fit([np.zeros(32)]).get_feature_names_out()
+    )
+    assert zeros[names.index("spectrum_statistics_log_rms")] == -300.0
+
+    peaks_only = lazy.spectrum.Statistics(n_bins=0, n_peaks=2, n_troughs=0).fit(
+        [np.linspace(0.0, 1.0, 64)]
+    )
+    assert (
+        len(peaks_only.get_feature_names_out())
+        == len(lazy.spectrum.STATISTICS) + 6
+    )
+    troughs_only = lazy.spectrum.Statistics(
+        n_bins=0, n_peaks=0, n_troughs=2
+    ).fit([np.linspace(0.0, 1.0, 64)])
+    assert (
+        len(troughs_only.get_feature_names_out())
+        == len(lazy.spectrum.STATISTICS) + 6
+    )
+    assert peaks_only._stacked([np.ones((2, 4))]) is None
+
+    # Uniform filter smoothing agrees with an exact reflected/edge boxcar mean.
+    rng = np.random.default_rng(7)
+    short = rng.normal(size=128)
+    window = 5
+    pad = window // 2
+    exact = np.convolve(
+        np.pad(short, pad, mode="edge"), np.ones(window) / window, mode="valid"
+    )
+    fast = spec_mod.ndimage.uniform_filter1d(short, size=window, mode="nearest")
+    np.testing.assert_allclose(fast, exact, rtol=1e-12, atol=1e-12)
+
+    long_spec = rng.normal(size=100_000)
+    t0 = time.perf_counter()
+    long_row = lazy.spectrum.Statistics().fit_transform([long_spec])
+    assert time.perf_counter() - t0 < 0.5
+    assert np.isfinite(long_row).all()

@@ -824,3 +824,33 @@ def test_supervised_tabularizer_pipeline_with_integer_lazy_classifier(
     probs = piped.predict_proba(table.iloc[:8])
     assert probs.shape == (8, 3)
     np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+
+
+def test_network_supports_spectrum_modality_and_missing_interpolation():
+    spectra = [
+        np.array([1.0, np.nan, 3.0, 5.0]),
+        np.array([2.0, 4.0, np.inf, 8.0]),
+    ]
+    module = torch.nn.Linear(4, 2).double()
+    enc = lazy.encoders.Network(module, modality="spectrum", device="cpu").fit(
+        spectra
+    )
+    transformed = enc.transform(spectra)
+    expected = module(
+        torch.tensor(
+            [[1.0, 2.0, 3.0, 5.0], [2.0, 4.0, 6.0, 8.0]], dtype=torch.float64
+        )
+    )
+    np.testing.assert_allclose(transformed, expected.detach().numpy())
+    tensor = torch.tensor(enc._stacked(spectra), requires_grad=True)
+    forward = enc.forward(tensor)
+    forward.sum().backward()
+    np.testing.assert_allclose(forward.detach().numpy(), transformed)
+    assert tensor.grad.isfinite().all()
+    assert (tensor.grad[torch.isnan(tensor)] == 0).all()
+
+    refused = lazy.encoders.Network(
+        module, modality="spectrum", missing="refuse", device="cpu"
+    )
+    with pytest.raises(ValueError, match="missing='refuse'"):
+        refused.fit_transform(spectra[:1])

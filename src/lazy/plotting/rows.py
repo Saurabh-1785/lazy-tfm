@@ -186,10 +186,10 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         max_text: The most characters a text shows, cut with an ellipsis
             beyond; ``None`` for every character. Either way the text is
             wrapped to its cell.
-        modalities: ``{column: "image", "time" or "text"}`` for the columns
-            of items; ``None`` to infer them from the first row: a numeric
-            array of two or more axes, a Pillow image, a path or a string
-            that names an image file is an image, any other string of two
+        modalities: ``{column: "image", "spectrum", "time" or "text"}`` for the
+            columns of items; ``None`` to infer them from the first row: a
+            numeric array of two or more axes, a Pillow image, a path or a
+            string that names an image file is an image, any other string of two
             or more words a text, and any other numeric array or list a
             series; a single word, such as a category, is tabular.
         value_label: The header of the values' cell.
@@ -229,9 +229,11 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     )
     unknown = set(found.values()) - set(_figures.ITEMS)
     if unknown:
-        raise ValueError(
-            f"modalities must be 'image', 'time' or 'text': {sorted(unknown)}"
+        allowed = (
+            f"{', '.join(map(repr, _figures.ITEMS[:-1]))}"
+            f" or {_figures.ITEMS[-1]!r}"
         )
+        raise ValueError(f"modalities must be {allowed}: {sorted(unknown)}")
     asked = None if columns is None else [str(name) for name in columns]
     shown = _columns(X, asked, found)
     own = {"row"}
@@ -281,7 +283,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     for name in shown:
         if kinds[name] == "image":
             width = _image_width(pixels[name])
-        elif kinds[name] == "time":
+        elif kinds[name] in _figures.SERIES:
             width = _SERIES_WIDTH + _PAD
         elif kinds[name] == "text":
             width = _text_cell(cells[name], tiny, _TEXT_WIDTH)
@@ -295,7 +297,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
             ]
     base = (
         _ITEM_HEIGHT
-        if {"image", "time"} & set(kinds.values())
+        if {"image", *_figures.SERIES} & set(kinds.values())
         else _TABULAR_HEIGHT
     )
     heights = [
@@ -378,7 +380,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
                 one = cell(strip, line, c)
                 _figures.show_image(one, pixels[name][key], grey=False)
                 one.set_anchor("W")
-            elif kinds[name] == "time" and not _is_missing(item):
+            elif kinds[name] in _figures.SERIES and not _is_missing(item):
                 one = cell(strip, line, c)
                 one.set_axis_off()
                 _sparkline(one, item)
@@ -702,7 +704,7 @@ def _cell_texts(items: pd.Series, kind: str, max_text: int | None) -> list[str]:
         its ``str``; the modality for an image or a series. Empty for a
         missing text.
     """
-    if kind in ("image", "time"):
+    if kind in _figures.ITEMS and kind != "text":
         return [kind] * len(items)
     if kind == "tabular":
         shown = map(_figures.shown, items)

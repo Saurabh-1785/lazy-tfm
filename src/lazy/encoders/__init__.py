@@ -2,8 +2,8 @@
 # Copyright (c) 2025 Biprateep Dey
 """Encoders: from items that are not table cells to table columns.
 
-An encoder turns each item of a column -- an image, a text, a time series
--- into a vector of fixed length, so that a tabular foundation model can
+An encoder turns each item of a column -- an image, a spectrum, a text, a time
+series -- into a vector of fixed length, so that a tabular foundation model can
 take the column as features. :class:`BaseEncoder` is the contract every
 encoder meets, a scikit-learn transformer; :func:`register`,
 :func:`list_encoders` and :func:`get_encoder` file encoders by name;

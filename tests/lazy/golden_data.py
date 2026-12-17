@@ -202,6 +202,24 @@ def encoder_items() -> dict[str, list[Any]]:
             np.sin(2 * np.pi * t / 25) + 0.1 * rng.normal(size=300),
             np.append(rng.normal(size=40).cumsum(), np.nan),
         ],
+        "spectrum": [
+            (
+                1.0
+                + 0.2 * t[:128] / 128
+                + 0.6 * np.exp(-0.5 * ((t[:128] - 42) / 3.0) ** 2)
+                - 0.3 * np.exp(-0.5 * ((t[:128] - 88) / 2.5) ** 2)
+                + 0.02 * rng.normal(size=128)
+            ),
+            np.concatenate(
+                [
+                    [np.nan],
+                    0.5 + 0.1 * rng.normal(size=60),
+                    [np.nan, np.inf],
+                    0.8 + 0.1 * rng.normal(size=40),
+                    [np.nan],
+                ]
+            ),
+        ],
     }
 
 
