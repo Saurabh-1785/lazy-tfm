@@ -534,15 +534,10 @@ class BaseEncoder(
         Raises:
             TypeError: If a parameter is not a number, text, ``None``, or a
                 list, tuple or dict of those, or the class is defined in a
-                script (``__main__``) or inside a function.
+                script (``__main__``) or inside a function without
+                overriding :meth:`_identity_head`.
         """
         cls = type(self)
-        if cls.__module__ == "__main__" or "<locals>" in cls.__qualname__:
-            raise TypeError(
-                f"{cls.__name__} is defined in a script or a function, so"
-                " its name does not tell it from another class of that"
-                " name: override _identity_head to use the cache"
-            )
         params = {
             name: value
             for name, value in self.get_params(deep=False).items()
@@ -562,12 +557,25 @@ class BaseEncoder(
         """What sets the output beyond the class and its parameters.
 
         By default the version of lazy, so that a release discards the
-        embeddings of the last one. An encoder whose output depends on
-        more, such as the revision of its weights, overrides it.
+        embeddings of the last one. An encoder defined in a script
+        (``__main__``) or inside a function must override this method to
+        use the cache. An encoder whose output depends on more, such as
+        the revision of its weights, overrides it too.
 
         Returns:
             Text that leads the identity.
+
+        Raises:
+            TypeError: If the class is defined in a script (``__main__``)
+                or inside a function without overriding this method.
         """
+        cls = type(self)
+        if cls.__module__ == "__main__" or "<locals>" in cls.__qualname__:
+            raise TypeError(
+                f"{cls.__name__} is defined in a script or a function, so"
+                " its name does not tell it from another class of that"
+                " name: override _identity_head to use the cache"
+            )
         return [lazy.__version__]
 
     def _unkeyed_parameter(self, value: object) -> Any:

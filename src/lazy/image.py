@@ -926,8 +926,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
     network reads as RGB of that band repeated: its embeddings are joined
     in band order, ``n_bands`` times the network's width, named
     ``band0_0`` onwards. A grey image, of one band, is so read as RGB of
-    its band, as it always was. ``transform`` warns, once per call, of the
-    images not read as RGB. ``"each"`` embeds every band alone, 3 included;
+    its band, as it always was. ``transform`` warns, once per call, of
+    images that have neither one nor three bands. ``"each"`` embeds every
+    band alone, 3 included;
     ``"rgb"`` reads only images of 3 bands. lazy never chooses which bands
     are red, green and blue: that is the order of the image's bands.
     Every image of a column must give one number of columns: of one band
@@ -1439,8 +1440,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
     def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X.
         """The embedding of each image, then its appended statistics.
 
-        At ``bands="auto"``, it warns once per call if an image is not
-        read as RGB, as an image of any number of bands but 3 is not.
+        At ``bands="auto"``, it warns once per call if some images have
+        neither one nor three bands.
 
         Args:
             X: One column of images; see the class docstring.
@@ -1783,7 +1784,7 @@ def _torchvision_mismatch() -> str | None:
 
 
 def _warn_of_bands(encoder: Pretrained, X: Any) -> None:  # noqa: GS030 - scikit-learn's X.
-    """Warns once if some images are not read as RGB, naming ``bands``.
+    """Warns once if images have neither one nor three bands, naming ``bands``.
 
     Args:
         encoder: The encoder, at ``bands="auto"``.
@@ -1794,10 +1795,11 @@ def _warn_of_bands(encoder: Pretrained, X: Any) -> None:  # noqa: GS030 - scikit
         for item in _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
         if not _base._is_missing(item)  # noqa: SLF001 - as above.
     ]
-    other = sorted({count for count in counts if count != 3})
-    if not other:
+    non_standard = [count for count in counts if count not in (1, 3)]
+    if not non_standard:
         return
-    n_other = sum(count != 3 for count in counts)
+    other = sorted(set(non_standard))
+    n_other = len(non_standard)
     _warnings.warn(
         f"lazy.image.Pretrained reads an image of 3 bands as RGB, and"
         f" {n_other} of the {len(counts)} images that are not missing have"

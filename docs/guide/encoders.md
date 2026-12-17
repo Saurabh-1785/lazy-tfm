@@ -113,11 +113,11 @@ The default network of each modality allows commercial use.
 
 A row depends on its own item alone, up to float rounding: a batch pads its
 items to one shape, and the items are batched in order of length. A batch of
-texts whose padded tokens would exceed `max_batch_tokens` (32,768 by default)
-is split into passes, so that a few long texts do
-not exhaust a GPU's memory. The
-pretrained encoders cache their embeddings by default (see
-[The cache](#the-cache)).
+texts whose padded tokens would exceed `max_batch_tokens` (4,096 by default for
+`Qwen3-Embedding-0.6B` to fit 16 GB GPUs, and 32,768 for all other networks;
+pass a positive integer explicitly to override it) is split into passes, so
+that a few long texts do not exhaust a GPU's memory. The pretrained encoders
+cache their embeddings by default (see [The cache](#the-cache)).
 
 A network of time series or of text reads a bounded part of each item: a
 series' last values, from 512 for Chronos-T5 to 16,384 for TimesFM-2.5, or
@@ -286,11 +286,11 @@ encoder.fit(images).clipped_  # the fraction of each band's flux saturated
 
 The networks read RGB, and `bands` sets how an image's bands reach them:
 
-| `bands` | An image of 3 bands | An image of any other number |
-| ------- | ------------------- | ---------------------------- |
-| `"auto"` (default) | read as RGB | each band embedded alone, with a warning |
-| `"each"` | each band embedded alone | each band embedded alone |
-| `"rgb"` | read as RGB | refused |
+| `bands` | An image of 3 bands | An image of 1 band | Any other band count |
+| ------- | ------------------- | ------------------ | -------------------- |
+| `"auto"` (default) | read as RGB | embedded as grey | each band embedded alone, with a warning |
+| `"each"` | each band embedded alone | embedded as grey | each band embedded alone |
+| `"rgb"` | read as RGB | refused | refused |
 
 A band embedded alone is a grey image, which the network reads as RGB of
 that band repeated. The embeddings of an image's bands are joined in band
@@ -300,9 +300,9 @@ one column per band. A grey image, of one band, is so read as RGB of its
 band. Each band is stretched on its own, as above, and has its own
 gradient: an attribution of a band's embedding reaches that band alone.
 
-Under `"auto"`, `transform` warns once per call when some images are not
-read as RGB, and names `bands`: setting it, to either value, silences the
-warning. lazy never chooses which bands become red, green and blue. To read
+Under `"auto"`, `transform` warns once per call when some images have
+neither one nor three bands, and names `bands`: setting it, to either value,
+silences the warning. lazy never chooses which bands become red, green and blue. To read
 a cutout of 5 bands as colour, build a 3-band image from the bands you
 choose, in the order red, green, blue, and pass `bands="rgb"` to refuse any
 other.
